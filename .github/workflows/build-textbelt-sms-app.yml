@@ -1,0 +1,45 @@
+name: Build Textbelt Free SMS Tester
+on:
+  push:
+    branches: [all-projects-textbelt-sms]
+    paths:
+      - textbelt-sms-app/**
+      - .github/workflows/build-textbelt-sms-app.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.9.4'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-37" "build-tools;37.0.0"
+      - name: Build and verify
+        run: |
+          set -euo pipefail
+          cd textbelt-sms-app
+          gradle :app:assembleDebug --no-daemon
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose "$APK"
+          "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$APK" | grep -q "package: name='dev.shell.textbelt'"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/Textbelt-Free-SMS-Tester.apk"
+          cd "$GITHUB_WORKSPACE"
+          sha256sum dist/Textbelt-Free-SMS-Tester.apk > dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Textbelt-Free-SMS-Tester
+          path: dist/
+          retention-days: 14

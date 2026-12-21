@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="com.android.launcher3" />
+    </queries>
+
+    <application
+        android:name=".LauncherIconApplication"
+        android:allowBackup="false"
+        android:description="@string/module_description"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar">
+        <!-- No MAIN/LAUNCHER filter: this editor is opened explicitly by the launcher hook. -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize" />
+
+        <!-- Local icon files are served on demand in the application process. -->
+        <provider
+            android:name=".LocalIconProvider"
+            android:authorities="dev.shell.launchericons.icons"
+            android:exported="true"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>
