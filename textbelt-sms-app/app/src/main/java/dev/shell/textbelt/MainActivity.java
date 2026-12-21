@@ -3,7 +3,6 @@ package dev.shell.textbelt;
 import android.app.Activity;
 import android.os.Bundle;
 import android.text.InputType;
-import android.view.ViewGroup;
 import android.widget.*;
 import org.json.JSONObject;
 import java.io.*;
@@ -29,10 +28,10 @@ public final class MainActivity extends Activity {
         TextView title=new TextView(this); title.setText("Textbelt 免费短信"); title.setTextSize(24); root.addView(title);
         TextView note=new TextView(this); note.setText("固定使用官网公开免费 Key：textbelt。额度按服务器实时返回为准；本应用不假定它是个人额度或全球共享额度。"); root.addView(note);
         quota=button(root,"查询免费额度",()->run("查询额度…",()->request("GET","/quota/"+FREE_KEY,null)));
-        test=button(root,"无消耗验证 API（不发短信）",()->run("测试请求…",()->request("POST","/text",form("phone","2025550123","message","API validation only; no SMS will be sent.","key",TEST_KEY))));
-        label(root,"接收者手机号"); phone=edit(root,"国际格式，例如 +1…",InputType.TYPE_CLASS_PHONE);
+        label(root,"接收者手机号"); phone=edit(root,"国际格式，例如 +86…",InputType.TYPE_CLASS_PHONE);
         label(root,"短信正文"); message=edit(root,"短信内容",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         message.setMinLines(3);
+        test=button(root,"无消耗验证 API（不发短信）",()->testApi());
         consent=new CheckBox(this); consent.setText("我确认接收者已同意接收此短信"); root.addView(consent);
         send=button(root,"使用免费 Key 发送真实短信",()->sendSms());
         label(root,"短信 textId"); textId=edit(root,"发送成功后填写",InputType.TYPE_CLASS_TEXT);
@@ -40,6 +39,13 @@ public final class MainActivity extends Activity {
         TextView privacy=new TextView(this); privacy.setText("隐私：不读取 SIM、通讯录或短信，不保存输入内容。请求直接发送给 Textbelt；服务方能处理请求 IP、收件号码和正文。发送号码由 Textbelt 提供，不是本机 SIM。隐藏本机号码不等于对服务商匿名。周期性短信须标明发送者并提供 STOP 退订方式。"); root.addView(privacy);
         output=new TextView(this); output.setTextIsSelectable(true); output.setText("尚未请求"); root.addView(output);
         setContentView(scroll);
+    }
+    private void testApi(){
+        String n=phone.getText().toString().trim();
+        if(n.isEmpty()){show("请先填写接收者手机号。此测试不会真实发送短信，也不会扣除额度。");return;}
+        String m=message.getText().toString().trim();
+        if(m.isEmpty())m="Textbelt API validation test; no SMS will be sent.";
+        run("正在使用当前填写的号码进行无消耗验证…",()->request("POST","/text",form("phone",n,"message",m,"key",TEST_KEY)));
     }
     private void sendSms(){
         String n=phone.getText().toString().trim(),m=message.getText().toString().trim();
