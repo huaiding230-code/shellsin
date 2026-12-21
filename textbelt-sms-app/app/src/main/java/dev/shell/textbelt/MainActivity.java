@@ -8,6 +8,7 @@ import org.json.JSONObject;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.util.Set;
 import java.util.concurrent.*;
 
 public final class MainActivity extends Activity {
@@ -15,6 +16,7 @@ public final class MainActivity extends Activity {
     private static final String FREE_KEY="textbelt";
     private static final String TEST_KEY="textbelt_test";
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
+    private final Set<String> testTextIds=ConcurrentHashMap.newKeySet();
     private EditText phone,message,textId;
     private CheckBox consent;
     private TextView output;
@@ -35,21 +37,27 @@ public final class MainActivity extends Activity {
         label(root,"短信正文");
         message=edit(root,"短信内容",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         message.setMinLines(3);
-        test=button(root,"无消耗验证 API（不发短信）",()->testApi());
+        test=button(root,"无消耗验证 API（模拟，不发送）",()->testApi());
         TextView testNote=new TextView(this);
-        testNote.setText("此按钮使用 textbelt_test，只验证 API 请求和 Key 是否被接受，不实际发送短信，也不验证目标号码的运营商投递能力。测试返回的 textId 是占位值，不能查询投递状态。");
+        testNote.setText("测试模式只验证 Textbelt API 是否接受请求。不会发送短信，也不测试号码、运营商线路或实际送达。测试响应即使 success=true 并带 textId，也只是模拟回执；该 ID 不可查询投递状态。");
         root.addView(testNote);
         consent=new CheckBox(this);
         consent.setText("我确认接收者已同意接收此短信");
         root.addView(consent);
         send=button(root,"使用免费 Key 发送真实短信",()->sendSms());
-        label(root,"短信 textId");
-        textId=edit(root,"仅填写真实发送返回的 textId",InputType.TYPE_CLASS_TEXT);
+        label(root,"真实短信 textId");
+        textId=edit(root,"只使用真实发送返回的 textId",InputType.TYPE_CLASS_TEXT);
         status=button(root,"查询真实短信状态",()->{
             String id=textId.getText().toString().trim();
-            if(id.equals("-1")){show("这是 textbelt_test 的测试占位 ID。测试请求没有发送短信，不能查询投递状态。");return;}
-            if(!id.matches("[A-Za-z0-9_]+")){show("请输入真实发送成功后返回的 textId；不要填写测试模式的占位 ID。");return;}
-            run("查询状态…",()->request("GET","/status/"+id,null));
+            if(testTextIds.contains(id)||id.equals("-1")){
+                show("这是 textbelt_test 测试请求返回的 ID。测试模式没有发送短信，此 ID 不能查询投递状态。请使用真实发送返回的 textId。");
+                return;
+            }
+            if(!id.matches("[A-Za-z0-9_-]+")){
+                show("请输入真实短信发送请求返回的 textId。测试模式 ID 不可查询。");
+                return;
+            }
+            run("查询真实短信状态…",()->request("GET","/status/"+id,null));
         });
         TextView privacy=new TextView(this);
         privacy.setText("隐私：不读取 SIM、通讯录或短信，不保存输入内容。请求直接发送给 Textbelt；服务方能处理请求 IP、收件号码和正文。发送号码由 Textbelt 提供，不是本机 SIM。隐藏本机号码不等于对服务商匿名。周期性短信须标明发送者并提供 STOP 退订方式。");
@@ -64,9 +72,9 @@ public final class MainActivity extends Activity {
         final String m=enteredMessage.isEmpty()
                 ? "Textbelt API validation test; no SMS will be sent."
                 : enteredMessage;
-        if(n.isEmpty()){show("请先填写目标号码。测试只验证 API 请求，不会向该号码发送短信。");return;}
+        if(n.isEmpty()){show("请先填写目标号码。测试模式只验证 API，不会向号码发送短信。");return;}
         textId.setText("");
-        run("正在验证 Textbelt API（不会发送短信）…",()->{
+        run("正在执行模拟 API 验证（不会发送短信）…",()->{
             String raw=request("POST","/text",form("phone",n,"message",m,"key",TEST_KEY));
             return explainTestResult(raw);
         });
@@ -74,23 +82,43 @@ public final class MainActivity extends Activity {
 
     private String explainTestResult(String raw){
         int split=raw.indexOf('\n');
-        if(split<0)return raw+"\n\n测试模式不会发送短信，也不能验证运营商送达。";
+        if(split<0)return raw+"\n\n这是测试模式，不会发送真实短信。";
         try{
             JSONObject json=new JSONObject(raw.substring(split+1));
             if(json.optBoolean("success")){
-                return raw+"\n\n测试模式结果：API 请求已被接受。未发送真实短信；本结果不证明目标号码可以收到短信。测试用 textId 是占位值，不要拿去查询 /status。";
+                if(!json.isNull("textId")){
+                    String id=String.valueOf(json.get("textId"));
+                    testTextIds.add(id);
+                }
+                return raw+"\n\n【测试模式】Textbelt 接受了模拟请求。这不是短信发送成功：没有短信发出，号码和运营商线路均未被实际测试。该响应的 textId 是测试 ID，不应查询 /status。";
             }
-            return raw+"\n\n测试模式请求未通过。请根据上面的 error 字段检查请求参数或 Key。";
+            return raw+"\n\n【测试模式】API 拒绝了模拟请求。请检查上方 error。没有发送短信，也未消耗免费短信额度。";
         }catch(Exception e){
-            return raw+"\n\n测试模式不会发送短信，也不能验证运营商送达。";
+            return raw+"\n\n【测试模式】本次只验证 API，不发送短信，也不产生可查询的投递状态。";
         }
     }
 
     private void sendSms(){
-        String n=phone.getText().toString().trim(),m=message.getText().toString().trim();
+        final String n=phone.getText().toString().trim();
+        final String m=message.getText().toString().trim();
         if(n.isEmpty()||m.isEmpty()){show("请填写号码和正文");return;}
         if(!consent.isChecked()){show("请先确认接收者同意");return;}
-        run("正在提交真实短信…",()->request("POST","/text",form("phone",n,"message",m,"key",FREE_KEY)));
+        textId.setText("");
+        run("正在提交真实短信…",()->explainRealSend(request("POST","/text",form("phone",n,"message",m,"key",FREE_KEY))));
+    }
+
+    private String explainRealSend(String raw){
+        int split=raw.indexOf('\n');
+        if(split<0)return raw;
+        try{
+            JSONObject json=new JSONObject(raw.substring(split+1));
+            if(json.optBoolean("success")){
+                String id=json.isNull("textId")?"":String.valueOf(json.get("textId"));
+                if(!id.isEmpty())runOnUiThread(()->textId.setText(id));
+                return raw+"\n\n【真实发送】Textbelt 已接受真实短信请求，但 success=true 不是送达确认。请使用上方自动填入的 textId 查询状态；只有状态 DELIVERED 才代表运营商报告已送达，FAILED 表示投递失败。";
+            }
+            return raw+"\n\n【真实发送】Textbelt 没有接受发送请求。请根据 error 字段处理；本次未获得真实短信 textId。";
+        }catch(Exception e){return raw;}
     }
 
     private void run(String loading,Task task){
