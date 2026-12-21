@@ -25,13 +25,13 @@ jobs:
         with:
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
-          packages: 'platform-tools platforms;android-37 build-tools;37.0.0'
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
       - name: Verify Android SDK
         run: |
           set -euo pipefail
           command -v sdkmanager
-          test -x "$ANDROID_HOME/build-tools/37.0.0/apksigner"
-          test -x "$ANDROID_HOME/build-tools/37.0.0/aapt"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/aapt"
       - name: Build and verify
         run: |
           set -euo pipefail
@@ -39,8 +39,8 @@ jobs:
           gradle :app:assembleDebug --no-daemon
           APK=app/build/outputs/apk/debug/app-debug.apk
           test -s "$APK"
-          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose "$APK"
-          "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$APK" | grep -q "package: name='dev.shell.textbelt'"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" | grep -q "package: name='dev.shell.textbelt'"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp "$APK" "$GITHUB_WORKSPACE/dist/Textbelt-Free-SMS-Tester.apk"
           cd "$GITHUB_WORKSPACE"
