@@ -23,6 +23,9 @@ jobs:
       - name: Prepare phone geo database asset
         run: bash call-auto-answer-module/phone_geo/fetch_database.sh
 
+      - name: Prepare offline special-number database
+        run: bash call-auto-answer-module/phone_lookup/fetch_database.sh
+
       - name: Set up Java 21
         uses: actions/setup-java@v6
         with:
@@ -91,6 +94,12 @@ jobs:
           test "$PHONE_DB_SIZE" = "4665431"
           unzip -p "$APK" assets/phone_geo/LICENSE | grep -Fq "MIT License"
           unzip -p "$APK" assets/phone_geo/NOTICE.md | grep -Fq "kurisu994/phone_data"
+          SPECIAL_DB_SIZE="$(unzip -p "$APK" assets/call_log_lookup/special_numbers.dat | wc -c | tr -d '[:space:]')"
+          test "$SPECIAL_DB_SIZE" -gt 1000
+          unzip -p "$APK" assets/call_log_lookup/LICENSE | grep -Fq "Apache License"
+          unzip -p "$APK" assets/call_log_lookup/NOTICE.md | grep -Fq "xdtianyu/PhoneNumber"
+          unzip -p "$APK" assets/call_log_lookup/special_numbers.dat > "$RUNNER_TEMP/special_numbers.dat"
+          python3 phone_lookup/build_special_numbers.py --verify "$RUNNER_TEMP/special_numbers.dat"
           VERIFY_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$APK")"
           printf '%s\\n' "$VERIFY_OUTPUT"
           printf '%s\\n' "$VERIFY_OUTPUT" | grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true"

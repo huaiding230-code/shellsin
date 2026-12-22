@@ -10,6 +10,7 @@ import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import dev.shell.callautoanswer.phonegeo.PhoneGeoDatabase;
+import dev.shell.callautoanswer.phonegeo.SpecialNumberDatabase;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedModule;
@@ -95,15 +96,40 @@ public final class CallLogGeoFallbackHook {
     }
 
     private void applyFallback(Object listItemHelper, Object details) throws Exception {
+        // Contacts already have their own name and number label. Avoid doing
+        // any extra local lookup for those rows.
+        if (!TextUtils.isEmpty(toString(getField(details, "namePrimary")))) {
+            return;
+        }
+
         String number = toString(getField(details, "number"));
+        boolean needsSpecialLookup = SpecialNumberDatabase.mayContain(number);
         String nativeDescription = toString(getField(details, "geocode"));
-        if (!PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription)) {
+        boolean needsGeoLookup =
+                PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription);
+        if (!needsSpecialLookup && !needsGeoLookup) {
             return;
         }
 
         Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
         Context context = (Context) getField(phoneDetailsHelper, "context");
         if (context == null) {
+            return;
+        }
+
+        // Both labels are placed into the same native geocode field, so call
+        // log layout and rendering remain unchanged. A precise service-number
+        // match takes precedence over a broad geographic label.
+        if (needsSpecialLookup) {
+            String specialLabel = SpecialNumberDatabase.lookup(
+                    context, number, moduleApkPath);
+            if (!TextUtils.isEmpty(specialLabel)) {
+                setField(details, "geocode", specialLabel);
+                return;
+            }
+        }
+
+        if (!needsGeoLookup) {
             return;
         }
 
