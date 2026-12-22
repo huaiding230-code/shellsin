@@ -118,6 +118,10 @@ public final class CallLogDisplayNumberHook {
                         // The holder's real number remains untouched for call/SMS actions.
                         originalNumber = getField(details, "number");
                         setField(details, "number", override.number);
+                        // Resolve geo for the edited number through Dialer's own offline geocoder.
+                        // Do this before loadData builds callLocationAndDate, and leave every
+                        // number/action field unchanged.
+                        updateNativeGeoDescription(holder, details, override.number);
                         result = chain.proceed();
                     } finally {
                         if (originalNumber != null) {
@@ -136,6 +140,31 @@ public final class CallLogDisplayNumberHook {
                     }
                     return result;
                 });
+    }
+
+    private void updateNativeGeoDescription(
+            Object holder, Object details, String number) {
+        try {
+            Context context = getHolderContext(holder);
+            if (context == null) {
+                return;
+            }
+            String countryIso = (String) getField(details, "countryIso");
+            Class<?> helperClass =
+                    Class.forName(
+                            "com.android.dialer.phonenumberutil.PhoneNumberHelper",
+                            false,
+                            appClassLoader);
+            Method getGeoDescription =
+                    helperClass.getDeclaredMethod(
+                            "getGeoDescription", Context.class, String.class, String.class);
+            Object geoDescription =
+                    getGeoDescription.invoke(null, context, number, countryIso);
+            // Clear the original number's geo when the edited number has no geo result.
+            setField(details, "geocode", geoDescription);
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not resolve geo for edited call-log number", error);
+        }
     }
 
     private void installContextMenuHook() throws Exception {
