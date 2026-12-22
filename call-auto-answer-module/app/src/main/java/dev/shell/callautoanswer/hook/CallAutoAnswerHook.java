@@ -1,22 +1,19 @@
 package dev.shell.callautoanswer.hook;
 
+import android.app.Application;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.telecom.Call;
-import android.view.View;
-import android.view.ViewGroup;
 import android.util.AttributeSet;
-import android.widget.CompoundButton;
-import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
+import io.github.libxposed.api.XposedInterface.HookHandle;
 import io.github.libxposed.api.XposedModule;
 
 public final class CallAutoAnswerHook extends XposedModule {
@@ -30,11 +27,9 @@ public final class CallAutoAnswerHook extends XposedModule {
             "call_log_display_number_feature";
     private static final String CALL_LOG_PREFERENCE_ENABLED = "enabled";
 
-    private WeakReference<Object> autoAnswerPreference = new WeakReference<>(null);
-    private WeakReference<Object> callLogPreference = new WeakReference<>(null);
     private WeakReference<Object> autoAnswerScreen = new WeakReference<>(null);
-    private WeakReference<Context> autoAnswerContext = new WeakReference<>(null);
-    private WeakReference<Context> callLogContext = new WeakReference<>(null);
+    private HookHandle incomingCallHook;
+    private HookHandle startupRestoreHook;
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
@@ -42,15 +37,13 @@ public final class CallAutoAnswerHook extends XposedModule {
 
         ClassLoader loader = param.getClassLoader();
         try {
-            installPreferenceBindHook(loader);
             installSettingsHook(loader);
         } catch (Throwable ignored) {
         }
         try {
-            installIncomingCallHook(loader);
+            installStartupRestoreHook(loader);
         } catch (Throwable ignored) {
         }
-
     }
 
     private void installSettingsHook(ClassLoader loader) throws Exception {
@@ -64,6 +57,29 @@ public final class CallAutoAnswerHook extends XposedModule {
                 .intercept(chain -> {
                     Object result = chain.proceed();
                     addAutoAnswerPreference(chain.getThisObject());
+                    return result;
+                });
+    }
+
+    private void installStartupRestoreHook(ClassLoader loader) throws Exception {
+        Method attachMethod = Application.class.getDeclaredMethod("attach", Context.class);
+
+        startupRestoreHook = hook(attachMethod)
+                .setId("call-auto-answer-startup-restore")
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+
+                    HookHandle handle = startupRestoreHook;
+                    startupRestoreHook = null;
+                    if (handle != null) handle.unhook();
+
+                    Context context = (Context) chain.getArg(0);
+                    if (context != null) {
+                        boolean enabled = getSettings(context)
+                                .getBoolean(PREFERENCE_ENABLED, false);
+                        setIncomingCallHookEnabled(loader, enabled);
+                    }
                     return result;
                 });
     }
@@ -85,7 +101,13 @@ public final class CallAutoAnswerHook extends XposedModule {
         Class<?> listenerClass = Class.forName(
                 "androidx.preference.Preference$OnPreferenceChangeListener", false, loader);
 
-        Object preference = switchClass.getConstructor(Context.class, AttributeSet.class).newInstance(context, null);
+        Object preference = switchClass.getConstructor(Context.class, AttributeSet.class)
+                .newInstance(context, null);
+        preferenceClass.getMethod("setTitle", CharSequence.class)
+                .invoke(preference, "AutoAns");
+        preferenceClass.getMethod("setSummary", CharSequence.class)
+                .invoke(preference, "");
+
         SharedPreferences settings = getSettings(context);
         switchClass.getMethod("setChecked", boolean.class)
                 .invoke(preference, settings.getBoolean(PREFERENCE_ENABLED, false));
@@ -94,9 +116,9 @@ public final class CallAutoAnswerHook extends XposedModule {
                 new Class<?>[]{listenerClass},
                 (proxy, method, args) -> {
                     if (args != null && args.length == 2 && args[1] instanceof Boolean) {
-                        settings.edit()
-                                .putBoolean(PREFERENCE_ENABLED, (Boolean) args[1])
-                                .apply();
+                        boolean enabled = (Boolean) args[1];
+                        settings.edit().putBoolean(PREFERENCE_ENABLED, enabled).apply();
+                        setIncomingCallHookEnabled(loader, enabled);
                         return true;
                     }
                     if ("equals".equals(method.getName())) return proxy == args[0];
@@ -110,14 +132,16 @@ public final class CallAutoAnswerHook extends XposedModule {
         findSingleArgumentMethod(
                 preferenceClass, listenerClass, void.class).invoke(preference, listener);
 
-        autoAnswerPreference = new WeakReference<>(preference);
         autoAnswerScreen = new WeakReference<>(screen);
-        autoAnswerContext = new WeakReference<>(context);
         findAddPreference(groupClass, preferenceClass).invoke(screen, preference);
 
         Object callLogSwitch = switchClass
                 .getConstructor(Context.class, AttributeSet.class)
                 .newInstance(context, null);
+        preferenceClass.getMethod("setTitle", CharSequence.class)
+                .invoke(callLogSwitch, "CL Spoof");
+        preferenceClass.getMethod("setSummary", CharSequence.class)
+                .invoke(callLogSwitch, "");
         SharedPreferences callLogSettings = getCallLogSettings(context);
         switchClass.getMethod("setChecked", boolean.class)
                 .invoke(callLogSwitch,
@@ -141,115 +165,7 @@ public final class CallAutoAnswerHook extends XposedModule {
                 preferenceClass, listenerClass, void.class)
                 .invoke(callLogSwitch, callLogListener);
 
-        callLogPreference = new WeakReference<>(callLogSwitch);
-        callLogContext = new WeakReference<>(context);
         findAddPreference(groupClass, preferenceClass).invoke(screen, callLogSwitch);
-    }
-
-    private void installPreferenceBindHook(ClassLoader loader) throws Exception {
-        Class<?> switchClass = Class.forName(
-                "androidx.preference.SwitchPreferenceCompat", true, loader);
-        Class<?> holderClass = Class.forName(
-                "androidx.preference.PreferenceViewHolder", false, loader);
-        Method bindMethod = null;
-
-        for (Method method : switchClass.getDeclaredMethods()) {
-            Class<?>[] parameters = method.getParameterTypes();
-            if (Modifier.isPublic(method.getModifiers())
-                    && method.getReturnType() == void.class
-                    && parameters.length == 1
-                    && parameters[0] == holderClass) {
-                bindMethod = method;
-                break;
-            }
-        }
-        if (bindMethod == null) throw new NoSuchMethodException();
-
-        hook(bindMethod)
-                .setId("call-auto-answer-preference-bind")
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .intercept(chain -> {
-                    Object result = chain.proceed();
-                    Object currentPreference = chain.getThisObject();
-                    Object preference = autoAnswerPreference.get();
-                    if (preference != null && preference == currentPreference) {
-                        bindAutoAnswerPreference(chain.getArg(0));
-                    } else {
-                        Object callLog = callLogPreference.get();
-                        if (callLog != null && callLog == currentPreference) {
-                            bindCallLogPreference(chain.getArg(0));
-                        }
-                    }
-                    return result;
-                });
-    }
-
-    private void bindAutoAnswerPreference(Object holder) throws Exception {
-        View itemView = findItemView(holder);
-        if (itemView == null) return;
-
-        TextView title = itemView.findViewById(android.R.id.title);
-        if (title != null) {
-            title.setText("AutoAns");
-            title.setVisibility(View.VISIBLE);
-        }
-
-        TextView summary = itemView.findViewById(android.R.id.summary);
-        if (summary != null) {
-            summary.setVisibility(View.GONE);
-        }
-
-        CompoundButton switchView = findCompoundButton(itemView);
-        Context context = autoAnswerContext.get();
-        if (switchView != null && context != null) {
-            switchView.setChecked(getSettings(context).getBoolean(PREFERENCE_ENABLED, false));
-        }
-    }
-
-    private void bindCallLogPreference(Object holder) throws Exception {
-        View itemView = findItemView(holder);
-        if (itemView == null) return;
-
-        TextView title = itemView.findViewById(android.R.id.title);
-        if (title != null) {
-            title.setText("CL Spoof");
-            title.setVisibility(View.VISIBLE);
-        }
-
-        TextView summary = itemView.findViewById(android.R.id.summary);
-        if (summary != null) {
-            summary.setVisibility(View.GONE);
-        }
-
-        CompoundButton switchView = findCompoundButton(itemView);
-        Context context = callLogContext.get();
-        if (switchView != null && context != null) {
-            switchView.setChecked(
-                    getCallLogSettings(context)
-                            .getBoolean(CALL_LOG_PREFERENCE_ENABLED, false));
-        }
-    }
-
-    private static View findItemView(Object holder) throws IllegalAccessException {
-        for (Field field : holder.getClass().getFields()) {
-            if (View.class.isAssignableFrom(field.getType())) {
-                Object value = field.get(holder);
-                if (value instanceof View) return (View) value;
-            }
-        }
-        return null;
-    }
-
-    private static CompoundButton findCompoundButton(View view) {
-        if (view instanceof CompoundButton) return (CompoundButton) view;
-        if (view instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) view;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                CompoundButton result = findCompoundButton(group.getChildAt(i));
-                if (result != null) return result;
-            }
-        }
-        return null;
     }
 
     private static SharedPreferences getCallLogSettings(Context context) {
@@ -293,30 +209,38 @@ public final class CallAutoAnswerHook extends XposedModule {
         throw new NoSuchMethodException();
     }
 
-    private void installIncomingCallHook(ClassLoader loader) throws Exception {
-        Class<?> service = Class.forName(INCALL_SERVICE, false, loader);
-        Method method = service.getDeclaredMethod("onCallAdded", Call.class);
+    private synchronized void setIncomingCallHookEnabled(ClassLoader loader, boolean enabled) {
+        if (!enabled) {
+            HookHandle handle = incomingCallHook;
+            incomingCallHook = null;
+            if (handle != null) handle.unhook();
+            return;
+        }
 
-        hook(method)
-                .setId("call-auto-answer-on-call-added")
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .intercept(chain -> {
-                    Object result = chain.proceed();
-                    Context context = (Context) chain.getThisObject();
-                    Call call = (Call) chain.getArg(0);
-                    answerIfEnabled(context, call);
-                    return result;
-                });
+        if (incomingCallHook != null) return;
+
+        try {
+            Class<?> service = Class.forName(INCALL_SERVICE, false, loader);
+            Method method = service.getDeclaredMethod("onCallAdded", Call.class);
+
+            incomingCallHook = hook(method)
+                    .setId("call-auto-answer-on-call-added")
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        answerIncomingCall((Call) chain.getArg(0));
+                        return result;
+                    });
+        } catch (Throwable ignored) {
+        }
     }
 
-    private static void answerIfEnabled(Context context, Call call) {
+    private static void answerIncomingCall(Call call) {
         if (call == null || call.getState() != Call.STATE_RINGING) return;
 
         Call.Details details = call.getDetails();
         if (details == null
                 || details.getCallDirection() != Call.Details.DIRECTION_INCOMING) return;
-
-        if (!getSettings(context).getBoolean(PREFERENCE_ENABLED, false)) return;
 
         try {
             call.answer(details.getVideoState());
