@@ -44,28 +44,16 @@ public final class SpecialNumberDatabase {
     private SpecialNumberDatabase() {}
 
     /**
-     * Fast gate so ordinary mobile numbers and normal regional geocodes do not
-     * cause the special-number asset to be opened.
+     * Fast gate for the final fallback stage.
+     *
+     * Native geocoding and the regular phone.dat database handle geographic
+     * numbers first. Only numbers whose normalized national form is not an
+     * 11-digit mainland mobile number are eligible for exact special-number
+     * lookup. The database itself is not opened until lookup() is called.
      */
     public static boolean mayContain(String number) {
         String normalized = normalize(number);
-        if (normalized == null) {
-            return false;
-        }
-
-        int length = normalized.length();
-        if (length <= 10 || normalized.startsWith("0")
-                || normalized.startsWith("400") || normalized.startsWith("800")
-                || normalized.startsWith("95") || normalized.startsWith("96")) {
-            return true;
-        }
-
-        // The bundled source also identifies these five mobile-format service numbers.
-        return length == 11
-                && (normalized.startsWith("138001")
-                    || normalized.startsWith("156222")
-                    || normalized.startsWith("186186")
-                    || normalized.startsWith("189189"));
+        return normalized != null && normalized.length() != 11;
     }
 
     /** Returns the known service/business label, or null when not indexed. */

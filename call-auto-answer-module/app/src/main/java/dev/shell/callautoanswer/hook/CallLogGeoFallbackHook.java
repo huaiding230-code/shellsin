@@ -7,6 +7,7 @@ import android.util.Log;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import dev.shell.callautoanswer.phonegeo.PhoneGeoDatabase;
@@ -28,6 +29,8 @@ public final class CallLogGeoFallbackHook {
             "com.android.dialer.app.calllog.CallLogListItemHelper";
     private static final String TARGET_DETAILS =
             "com.android.dialer.calllogutils.PhoneCallDetails";
+    private static final String TARGET_INCALL_CACHE =
+            "com.android.incallui.ContactInfoCache";
 
     private static final AtomicBoolean ERROR_LOGGED = new AtomicBoolean(false);
 
@@ -94,82 +97,103 @@ public final class CallLogGeoFallbackHook {
             Log.e(TAG, "Could not install native call-log geo fallback", error);
         }
 
-        installSpecialNumberDisplayHook(loader);
+        // The incoming-call screen uses ContactInfoCache instead of the
+        // call-log PhoneCallDetails path. Hook the existing cache-population
+        // method so the same local result is available before the UI binds.
+        installIncomingGeoHook(loader);
     }
 
-    private void installSpecialNumberDisplayHook(ClassLoader loader) {
+    private void installIncomingGeoHook(ClassLoader loader) {
         try {
-            Class<?> helperClass = Class.forName(
-                    "com.android.dialer.app.calllog.PhoneCallDetailsHelper", false, loader);
-            Class<?> detailsClass = Class.forName(TARGET_DETAILS, false, loader);
-            Method getCallTypeOrLocation = helperClass.getDeclaredMethod(
-                    "getCallTypeOrLocation", detailsClass);
-            getCallTypeOrLocation.setAccessible(true);
+            Class<?> cacheClass = Class.forName(TARGET_INCALL_CACHE, false, loader);
+            Method populateCacheEntry = null;
+            for (Method method : cacheClass.getDeclaredMethods()) {
+                if ("populateCacheEntry".equals(method.getName())
+                        && Modifier.isStatic(method.getModifiers())
+                        && method.getParameterCount() == 4) {
+                    populateCacheEntry = method;
+                    break;
+                }
+            }
+            if (populateCacheEntry == null) {
+                throw new NoSuchMethodException(TARGET_INCALL_CACHE + ".populateCacheEntry");
+            }
+            populateCacheEntry.setAccessible(true);
 
-            module.hook(getCallTypeOrLocation)
-                    .setId("call-log-special-number-display")
+            module.hook(populateCacheEntry)
+                    .setId("call-log-special-number-incoming-cache")
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
-                        Object original = chain.proceed();
+                        Object result = chain.proceed();
                         try {
-                            return resolveSpecialNumberDisplay(
-                                    chain.getThisObject(), chain.getArg(0), original);
+                            applyIncomingFallback(
+                                    (Context) chain.getArg(0),
+                                    chain.getArg(1),
+                                    chain.getArg(2));
                         } catch (Throwable error) {
                             if (ERROR_LOGGED.compareAndSet(false, true)) {
-                                Log.w(TAG, "Could not resolve call-log service label", error);
+                                Log.w(TAG, "Could not resolve incoming-call local label", error);
                             }
-                            return original;
                         }
+                        return result;
                     });
-            Log.i(TAG, "Installed call-log service-number display fallback");
+            Log.i(TAG, "Installed existing ContactInfoCache local-label fallback");
         } catch (Throwable error) {
-            Log.e(TAG, "Could not install call-log service-number display fallback", error);
+            Log.e(TAG, "Could not install incoming-call local-label fallback", error);
         }
     }
 
-    private Object resolveSpecialNumberDisplay(Object helper, Object details, Object original)
+    private void applyIncomingFallback(Context context, Object callerInfo, Object cacheEntry)
             throws Exception {
-        if (details == null) {
-            return original;
+        if (context == null || callerInfo == null || cacheEntry == null) {
+            return;
         }
 
-        if (Boolean.TRUE.equals(getField(details, "isSpam"))
-                || Boolean.TRUE.equals(getField(details, "isBlocked"))) {
-            return original;
+        // Never replace a real contact's name/location.
+        Object contactExists = getField(callerInfo, "contactExists");
+        if (Boolean.TRUE.equals(contactExists)) {
+            return;
         }
 
-        // A real native region always wins. Country-only results such as
-        // "中国" are not a region and allow the final exact-match fallback.
-        // Return before even checking the special-number candidate prefixes.
-        String nativeDescription = toString(getField(details, "geocode"));
+        String number = toString(getField(callerInfo, "phoneNumber"));
+        String nativeDescription = toString(getField(callerInfo, "geoDescription"));
+        String displayName = toString(getField(cacheEntry, "namePrimary"));
+
+        // Preserve CNAP/business names. A name that is merely the number itself
+        // is not a contact name and may still use the location line.
+        if (!displayName.isEmpty() && !isSameDisplayedNumber(displayName, number)) {
+            return;
+        }
+
         if (PhoneGeoDatabase.hasUsableNativeLocation(nativeDescription)) {
-            return original;
+            return;
         }
 
-        String number = toString(getField(details, "number"));
-        // This is only a lightweight number-shape/prefix gate. The special
-        // database is opened and searched only if this uncommon candidate
-        // test passes; ordinary 11-digit mobile numbers stop here.
+        boolean needsGeoLookup =
+                PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription);
+        if (needsGeoLookup) {
+            String resolved = PhoneGeoDatabase.resolve(
+                    context,
+                    number,
+                    toString(getField(callerInfo, "countryIso")),
+                    nativeDescription,
+                    moduleApkPath);
+            if (!TextUtils.isEmpty(resolved) && !resolved.equals(nativeDescription)) {
+                setField(cacheEntry, "location", resolved);
+                setField(cacheEntry, "shouldShowLocation", true);
+                return;
+            }
+        }
+
         if (!SpecialNumberDatabase.mayContain(number)) {
-            return original;
+            return;
         }
 
-        // Preserve a real contact's chosen name and label. Unknown callers,
-        // including rows whose display name is just the number, can use the
-        // exact service-number label in the same second-line position.
-        String namePrimary = toString(getField(details, "namePrimary"));
-        if (!namePrimary.isEmpty() && !isSameDisplayedNumber(namePrimary, number)) {
-            return original;
+        String specialLabel = SpecialNumberDatabase.lookup(context, number, moduleApkPath);
+        if (!TextUtils.isEmpty(specialLabel)) {
+            setField(cacheEntry, "location", specialLabel);
+            setField(cacheEntry, "shouldShowLocation", true);
         }
-
-        Context context = (Context) getField(helper, "context");
-        if (context == null) {
-            return original;
-        }
-
-        String specialLabel = SpecialNumberDatabase.lookup(
-                context, number, moduleApkPath);
-        return TextUtils.isEmpty(specialLabel) ? original : specialLabel;
     }
 
     private static boolean isSameDisplayedNumber(String displayedName, String number) {
@@ -203,7 +227,7 @@ public final class CallLogGeoFallbackHook {
 
     private void applyFallback(Object listItemHelper, Object details) throws Exception {
         // Contacts already have their own name and number label. Avoid doing
-        // any extra ordinary geo lookup for those rows.
+        // any extra local lookup for those rows.
         if (!TextUtils.isEmpty(toString(getField(details, "namePrimary")))) {
             return;
         }
@@ -211,29 +235,55 @@ public final class CallLogGeoFallbackHook {
         String number = toString(getField(details, "number"));
         String nativeDescription = toString(getField(details, "geocode"));
 
-        // Native region first. The ordinary offline mobile prefix database is
-        // only consulted for empty/country-only native results.
+        // Priority 1: keep any usable result from Dialer's native geocoder.
+        // In this case neither supplemental database is consulted.
         if (PhoneGeoDatabase.hasUsableNativeLocation(nativeDescription)) {
             return;
         }
-        if (!PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription)) {
+
+        Context context = null;
+        boolean needsGeoLookup =
+                PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription);
+
+        // Priority 2: only when native lookup missed, try the ordinary
+        // mainland-mobile prefix database first.
+        if (needsGeoLookup) {
+            Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
+            context = (Context) getField(phoneDetailsHelper, "context");
+            if (context != null) {
+                String countryIso = toString(getField(details, "countryIso"));
+                String resolved = PhoneGeoDatabase.resolve(
+                        context,
+                        number,
+                        countryIso,
+                        nativeDescription,
+                        moduleApkPath);
+
+                if (!TextUtils.isEmpty(resolved) && !resolved.equals(nativeDescription)) {
+                    setField(details, "geocode", resolved);
+                    return;
+                }
+            }
+        }
+
+        // Priority 3: only after native and ordinary offline geo lookup miss,
+        // test whether this uncommon number could be a known service number.
+        if (!SpecialNumberDatabase.mayContain(number)) {
             return;
         }
 
-        Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
-        Context context = (Context) getField(phoneDetailsHelper, "context");
+        if (context == null) {
+            Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
+            context = (Context) getField(phoneDetailsHelper, "context");
+        }
         if (context == null) {
             return;
         }
 
-        String resolved = PhoneGeoDatabase.resolve(
-                context,
-                number,
-                toString(getField(details, "countryIso")),
-                nativeDescription,
-                moduleApkPath);
-        if (!TextUtils.isEmpty(resolved) && !resolved.equals(nativeDescription)) {
-            setField(details, "geocode", resolved);
+        String specialLabel = SpecialNumberDatabase.lookup(
+                context, number, moduleApkPath);
+        if (!TextUtils.isEmpty(specialLabel)) {
+            setField(details, "geocode", specialLabel);
         }
     }
 
