@@ -63,6 +63,9 @@ public final class CallLogDisplayNumberHook {
 
     private static final class OverrideValue {
         final String number;
+        volatile boolean specialNameResolved;
+        volatile String specialName;
+
         OverrideValue(String number) {
             this.number = number;
         }
@@ -227,10 +230,6 @@ public final class CallLogDisplayNumberHook {
                 .setId("call-log-display-number-load-data")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    if (overrides.isEmpty()) {
-                        return chain.proceed();
-                    }
-
                     Object holder = chain.getArg(0);
                     long rowId = ((Number) chain.getArg(1)).longValue();
                     OverrideValue override = overrides.get(rowId);
@@ -711,7 +710,27 @@ public final class CallLogDisplayNumberHook {
         if (context == null || TextUtils.isEmpty(number)) {
             return null;
         }
-        return SpecialNumberDatabase.lookup(context, number, moduleApkPath);
+
+        long rowId = getRowId(holder);
+        OverrideValue override = rowId > 0 ? overrides.get(rowId) : null;
+        if (override == null || !number.equals(override.number)) {
+            return SpecialNumberDatabase.lookup(context, number, moduleApkPath);
+        }
+
+        // Cache both a matched label and a miss on this edited row. The same
+        // row will not normalize and search this number again on later list binds.
+        synchronized (override) {
+            if (override.specialNameResolved) {
+                return override.specialName;
+            }
+
+            String label = SpecialNumberDatabase.lookup(context, number, moduleApkPath);
+            if (overrides.get(rowId) == override) {
+                override.specialName = label;
+                override.specialNameResolved = true;
+            }
+            return label;
+        }
     }
 
     private static String formatMobileNumber(String number) {

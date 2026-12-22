@@ -52,12 +52,9 @@ public final class SpecialNumberDatabase {
 
         int length = normalized.length();
 
-        // Exclude ordinary Chinese landline numbers with area codes such as 0310.
-        // Keep 400/800 toll-free numbers eligible for special-number lookup.
-        if (normalized.startsWith("0")
-                && !normalized.startsWith("400")
-                && !normalized.startsWith("800")
-                && length >= 10 && length <= 12) {
+        // Exclude ordinary Chinese landlines with a leading area-code prefix,
+        // and ordinary 11-digit mobile numbers before any database work.
+        if (length >= 10 && length <= 12 && normalized.charAt(0) == '0') {
             return false;
         }
 
@@ -67,7 +64,7 @@ public final class SpecialNumberDatabase {
     /** Returns the known service/business label, or null when not indexed. */
     public static String lookup(Context context, String number, String moduleApkPath) {
         String normalized = normalize(number);
-        if (!mayContainNormalized(normalized) || context == null) {
+        if (normalized == null || context == null) {
             return null;
         }
 
@@ -120,6 +117,13 @@ public final class SpecialNumberDatabase {
             input = input.substring(4);
         }
 
+        // The common case is already plain digits. Filter it directly so normal
+        // mobile and area-coded landline numbers avoid a temporary StringBuilder.
+        if (isAsciiDigits(input)) {
+            return input.length() <= KEY_WIDTH && mayContainNormalized(input)
+                    ? input : null;
+        }
+
         StringBuilder digits = new StringBuilder(input.length());
         for (int i = 0; i < input.length(); i++) {
             char c = input.charAt(i);
@@ -143,7 +147,21 @@ public final class SpecialNumberDatabase {
         } else if (value.startsWith("86") && value.length() > 11) {
             value = value.substring(2);
         }
-        return value.length() <= KEY_WIDTH ? value : null;
+        return value.length() <= KEY_WIDTH && mayContainNormalized(value)
+                ? value : null;
+    }
+
+    private static boolean isAsciiDigits(String value) {
+        if (value.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static int compareKey(ByteBuffer data, int position, String key) {
