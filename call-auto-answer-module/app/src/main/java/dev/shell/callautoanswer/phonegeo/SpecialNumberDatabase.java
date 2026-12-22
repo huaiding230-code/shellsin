@@ -53,7 +53,23 @@ public final class SpecialNumberDatabase {
      */
     public static boolean mayContain(String number) {
         String normalized = normalize(number);
-        return normalized != null && normalized.length() != 11;
+        if (normalized == null) {
+            return false;
+        }
+
+        int length = normalized.length();
+
+        // Exclude ordinary Chinese landline numbers with area codes such as
+        // 0310. They are geographic numbers, not service short codes.
+        // Keep 400/800 toll-free numbers eligible for special-number lookup.
+        if (normalized.startsWith("0")
+                && !normalized.startsWith("400")
+                && !normalized.startsWith("800")
+                && length >= 10 && length <= 12) {
+            return false;
+        }
+
+        return length != 11;
     }
 
     /** Returns the known service/business label, or null when not indexed. */
