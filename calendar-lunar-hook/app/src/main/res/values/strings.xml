@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">日历农历补充</string>
+    <string name="module_description">为 LineageOS Etar 日历补充离线农历、节日、节气及中国法定休息和补班标记。</string>
+</resources>

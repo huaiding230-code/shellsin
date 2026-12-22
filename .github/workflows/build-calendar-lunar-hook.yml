@@ -1,0 +1,114 @@
+name: Build LSPosed calendar lunar hook
+
+on:
+  push:
+    branches:
+      - call-auto-answer-module
+    paths:
+      - calendar-lunar-hook/**
+      - .github/workflows/build-calendar-lunar-hook.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout module source
+        uses: actions/checkout@v7
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle 9.9.4
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.9.4'
+
+      - name: Set up Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "$SDK_ROOT"
+          curl -fsSL https://dl.google.com/android/cli/latest/linux_x86_64/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          yes | android --sdk="$SDK_ROOT" sdk install platforms/android-37.0 build-tools/37.0.0 platform-tools || true
+          if [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
+            ln -s android-37.0 "$SDK_ROOT/platforms/android-37"
+          fi
+          test -d "$SDK_ROOT/platforms/android-37"
+          test -x "$SDK_ROOT/build-tools/37.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/37.0.0/aapt"
+
+      - name: Build signed LSPosed module
+        env:
+          LAUNCHER9_KEYSTORE_BASE64: ${{ secrets.LAUNCHER9_KEYSTORE_BASE64 }}
+          LAUNCHER9_KEYSTORE_PASSWORD: ${{ secrets.LAUNCHER9_KEYSTORE_PASSWORD }}
+          LAUNCHER9_KEY_ALIAS: ${{ secrets.LAUNCHER9_KEY_ALIAS }}
+          LAUNCHER9_KEY_PASSWORD: ${{ secrets.LAUNCHER9_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -d "$ANDROID_HOME/platforms/android-37"
+          test -x "$ANDROID_HOME/build-tools/37.0.0/apksigner"
+
+          : "${LAUNCHER9_KEYSTORE_BASE64:?Missing LAUNCHER9_KEYSTORE_BASE64 secret}"
+          : "${LAUNCHER9_KEYSTORE_PASSWORD:?Missing LAUNCHER9_KEYSTORE_PASSWORD secret}"
+          : "${LAUNCHER9_KEY_ALIAS:?Missing LAUNCHER9_KEY_ALIAS secret}"
+          : "${LAUNCHER9_KEY_PASSWORD:?Missing LAUNCHER9_KEY_PASSWORD secret}"
+
+          KEYSTORE_PATH="$RUNNER_TEMP/calendar-lunar-release.jks"
+          printf '%s' "$LAUNCHER9_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          keytool -list -keystore "$KEYSTORE_PATH" \
+            -storepass "$LAUNCHER9_KEYSTORE_PASSWORD" \
+            -alias "$LAUNCHER9_KEY_ALIAS" >/dev/null
+
+          cd calendar-lunar-hook
+          gradle :app:assembleRelease --no-daemon --stacktrace \
+            -PbuildNumber="$GITHUB_RUN_NUMBER" \
+            -Prelease.storeFile="$KEYSTORE_PATH" \
+            -Prelease.storePassword="$LAUNCHER9_KEYSTORE_PASSWORD" \
+            -Prelease.keyAlias="$LAUNCHER9_KEY_ALIAS" \
+            -Prelease.keyPassword="$LAUNCHER9_KEY_PASSWORD"
+
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK"
+          unzip -p "$APK" assets/licenses/lunar-java-LICENSE.txt | grep -Fq "Copyright (c) 2018 6tail"
+
+          VERIFY_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$APK")"
+          printf '%s\n' "$VERIFY_OUTPUT"
+          printf '%s\n' "$VERIFY_OUTPUT" | grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true"
+
+          BADGING="$("$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$APK")"
+          EXPECTED_VERSION_CODE="$((300000 + GITHUB_RUN_NUMBER))"
+          printf '%s\n' "$BADGING" | grep -q "package: name='dev.shell.calendarlunar'"
+          printf '%s\n' "$BADGING" | grep -q "versionCode='$EXPECTED_VERSION_CODE'"
+          printf '%s\n' "$BADGING" | grep -q "versionName='1.0.0-r${GITHUB_RUN_NUMBER}'"
+
+          unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.calendarlunar.hook.CalendarLunarHook'
+          unzip -p "$APK" META-INF/xposed/scope.list | grep -Fxq 'org.lineageos.etar'
+          unzip -p "$APK" META-INF/xposed/module.prop | grep -q '^targetApiVersion=102$'
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/Calendar-Lunar-LSPosed.apk"
+          sha256sum "$GITHUB_WORKSPACE/dist/Calendar-Lunar-LSPosed.apk" \
+            | tee "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
+
+      - name: Upload module APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Calendar-Lunar-LSPosed
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
