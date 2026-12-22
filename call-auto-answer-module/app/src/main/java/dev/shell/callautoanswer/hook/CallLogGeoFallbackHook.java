@@ -29,15 +29,14 @@ public final class CallLogGeoFallbackHook {
             "com.android.dialer.app.calllog.CallLogListItemViewHolder";
     private static final String TARGET_DETAILS =
             "com.android.dialer.calllogutils.PhoneCallDetails";
-    private static final String TARGET_DETAILS_HELPER =
-            "com.android.dialer.app.calllog.PhoneCallDetailsHelper";
+    private static final String TARGET_LIST_ITEM_HELPER =
+            "com.android.dialer.app.calllog.CallLogListItemHelper";
 
     private static final AtomicBoolean ERROR_LOGGED = new AtomicBoolean(false);
-    private static final AtomicBoolean SPECIAL_MATCH_LOGGED = new AtomicBoolean(false);
 
     private final XposedModule module;
     private final String moduleApkPath;
-    private XposedInterface.HookHandle specialNumberLabelHookHandle;
+    private XposedInterface.HookHandle specialNumberNameHookHandle;
     private XposedInterface.HookHandle loadDataHookHandle;
 
     private CallLogGeoFallbackHook(XposedModule module) {
@@ -60,48 +59,46 @@ public final class CallLogGeoFallbackHook {
     }
 
     /**
-     * Override the final native text-generation result for exact service-number
-     * matches. This is the method that produces the second-line label shown in
-     * the call log, so the name is not routed through geocode or contact fields.
+     * Set the native primary-name fields for exact service-number matches
+     * before Dialer builds the call-log row text and accessibility description.
      */
     private void installSpecialNumberLabelHook(ClassLoader loader) throws Exception {
-        Class<?> helperClass = Class.forName(TARGET_DETAILS_HELPER, false, loader);
+        Class<?> helperClass = Class.forName(TARGET_LIST_ITEM_HELPER, false, loader);
         Class<?> detailsClass = Class.forName(TARGET_DETAILS, false, loader);
-        Method getCallTypeOrLocation = helperClass.getDeclaredMethod(
-                "getCallTypeOrLocation", detailsClass);
-        getCallTypeOrLocation.setAccessible(true);
+        Method updatePhoneCallDetails = helperClass.getDeclaredMethod(
+                "updatePhoneCallDetails", detailsClass);
+        updatePhoneCallDetails.setAccessible(true);
 
-        specialNumberLabelHookHandle = module.hook(getCallTypeOrLocation)
-                .setId("call-log-special-number-label")
+        specialNumberNameHookHandle = module.hook(updatePhoneCallDetails)
+                .setId("call-log-special-number-primary-name")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    Object nativeLabel = chain.proceed();
                     try {
                         Object details = chain.getArg(0);
                         String number = toString(getField(details, "number"));
-                        if (!SpecialNumberDatabase.mayContain(number)) {
-                            return nativeLabel;
-                        }
-
-                        Object helper = chain.getThisObject();
-                        Context context = (Context) getField(helper, "context");
-                        String specialLabel = SpecialNumberDatabase.lookup(
-                                context, number, moduleApkPath);
-                        if (!TextUtils.isEmpty(specialLabel)) {
-                            if (SPECIAL_MATCH_LOGGED.compareAndSet(false, true)) {
-                                Log.i(TAG, "Applied service label for exact number " + number);
+                        if (SpecialNumberDatabase.mayContain(number)) {
+                            Object listItemHelper = chain.getThisObject();
+                            Object detailsHelper = getField(
+                                    listItemHelper, "phoneCallDetailsHelper");
+                            Context context = (Context) getField(detailsHelper, "context");
+                            String specialLabel = SpecialNumberDatabase.lookup(
+                                    context, number, moduleApkPath);
+                            if (!TextUtils.isEmpty(specialLabel)) {
+                                // getPreferredName() may choose either field according
+                                // to the user's contact-name display-order preference.
+                                setField(details, "namePrimary", specialLabel);
+                                setField(details, "nameAlternative", specialLabel);
                             }
-                            return specialLabel;
                         }
                     } catch (Throwable error) {
                         if (ERROR_LOGGED.compareAndSet(false, true)) {
-                            Log.w(TAG, "Could not resolve special call-log label", error);
+                            Log.w(TAG, "Could not resolve special call-log name", error);
                         }
                     }
-                    return nativeLabel;
+                    return chain.proceed();
                 });
 
-        Log.i(TAG, "Installed native special-number label hook");
+        Log.i(TAG, "Installed first-line special-number name hook");
     }
 
     private void installLoadDataHook(ClassLoader loader) throws Exception {
