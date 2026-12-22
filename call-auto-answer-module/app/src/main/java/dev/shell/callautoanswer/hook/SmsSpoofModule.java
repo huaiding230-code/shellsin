@@ -2,73 +2,73 @@ package dev.shell.callautoanswer.hook;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Process;
+import android.provider.Telephony;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.ActionMode;
 import android.view.Menu;
 import android.view.MenuItem;
-import android.view.View;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
-import java.util.Collections;
 import java.util.Date;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
-import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedModule;
 
 /**
- * Local-only SMS record presentation spoofing for LineageOS Messaging.
+ * One-shot SMS record editing for LineageOS Messaging.
  *
- * Message body, message time and sender/conversation number are overridden only in views.
- * This module never writes to Messaging's database, Telephony Provider or send pipeline.
+ * No message/list binding hooks, polling, timers, services or persistent workers.
+ * The only hooks add the long-press menu item. A save performs one targeted provider
+ * update and one targeted Messaging database transaction, then returns to idle.
  */
 public final class SmsSpoofModule extends XposedModule {
     private static final String TAG = "SmsSpoof";
     private static final String TARGET_PACKAGE = "com.android.messaging";
     private static final String CONVERSATION_FRAGMENT =
             "com.android.messaging.ui.conversation.ConversationFragment";
-    private static final String MESSAGE_VIEW =
-            "com.android.messaging.ui.conversation.ConversationMessageView";
-    private static final String CONVERSATION_LIST_ITEM =
-            "com.android.messaging.ui.conversationlist.ConversationListItemView";
-
-    private static final String PREFERENCES_NAME = "sms_spoof_display_overrides";
-    private static final String BODY_PREFIX = "message_body_";
-    private static final String TIME_PREFIX = "message_time_";
-    private static final String SENDER_PREFIX = "message_sender_";
-    private static final String CONVERSATION_NUMBER_PREFIX = "conversation_number_";
     private static final int MENU_SPOOF_MESSAGE = 0x06A1B003;
 
-    private final Map<String, String> bodyOverrides = new ConcurrentHashMap<>();
-    private final Map<String, Long> timeOverrides = new ConcurrentHashMap<>();
-    private final Map<String, String> senderNumberOverrides = new ConcurrentHashMap<>();
-    private final Map<String, String> conversationNumberOverrides = new ConcurrentHashMap<>();
-    private final Set<Class<?>> hookedActionModeCallbacks = ConcurrentHashMap.newKeySet();
-    // Conversation-list rows show only the latest message; retain that row's message ID
-    // so setSnippet() can reapply the matching local override after layout changes.
-    private final Map<Object, String> listItemMessageIds =
-            Collections.synchronizedMap(new WeakHashMap<>());
-    private volatile boolean overridesLoaded;
+    private static final String PREFERENCES_NAME = "sms_spoof_original_records";
+    private static final String BACKUP_EXISTS = "backup_exists_";
+    private static final String BACKUP_BODY = "backup_body_";
+    private static final String BACKUP_ADDRESS = "backup_address_";
+    private static final String BACKUP_DATE = "backup_date_";
+    private static final String BACKUP_DATE_SENT = "backup_date_sent_";
+    private static final String BACKUP_LOCAL_SENT = "backup_local_sent_";
+    private static final String BACKUP_LOCAL_RECEIVED = "backup_local_received_";
+    private static final String BACKUP_SENDER_ID = "backup_sender_id_";
+    private static final String BACKUP_THREAD_ID = "backup_thread_id_";
+    private static final String BACKUP_CONVERSATION_SENDER_ID = "backup_conversation_sender_id_";
+    private static final String BACKUP_CONVERSATION_NAME = "backup_conversation_name_";
+    private static final String BACKUP_CONVERSATION_DESTINATION =
+            "backup_conversation_destination_";
+    private static final String BACKUP_CONVERSATION_CONTACT_ID =
+            "backup_conversation_contact_id_";
+    private static final String BACKUP_CONVERSATION_LOOKUP_KEY =
+            "backup_conversation_lookup_key_";
 
+    private final Set<Class<?>> hookedActionModeCallbacks = ConcurrentHashMap.newKeySet();
     private Class<?> conversationFragmentClass;
-    private Class<?> messageViewClass;
-    private Class<?> conversationListItemClass;
-    private int conversationTitleId;
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
@@ -76,91 +76,18 @@ public final class SmsSpoofModule extends XposedModule {
             return;
         }
 
-        ClassLoader loader = param.getClassLoader();
         try {
-            messageViewClass = Class.forName(MESSAGE_VIEW, false, loader);
-            installMessageBindHook();
+            conversationFragmentClass = Class.forName(
+                    CONVERSATION_FRAGMENT, false, param.getClassLoader());
+            installConversationFragmentHook();
         } catch (Throwable error) {
-            Log.e(TAG, "Could not install SMS message-view hook", error);
-        }
-
-        try {
-            conversationListItemClass = Class.forName(CONVERSATION_LIST_ITEM, false, loader);
-            installConversationListHook();
-        } catch (Throwable error) {
-            Log.e(TAG, "Could not install SMS conversation-list hook", error);
-        }
-
-        try {
-            conversationFragmentClass = Class.forName(CONVERSATION_FRAGMENT, false, loader);
-            installConversationFragmentHooks();
-        } catch (Throwable error) {
-            Log.e(TAG, "Could not install SMS conversation-fragment hooks", error);
+            Log.e(TAG, "Could not install SMS spoof menu hook", error);
         }
     }
 
-    private void installMessageBindHook() throws Exception {
-        Method bind = messageViewClass.getDeclaredMethod(
-                "bind", android.database.Cursor.class, boolean.class, String.class);
-        bind.setAccessible(true);
-
-        hook(bind)
-                .setId("sms-spoof-message-bind")
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .intercept(chain -> {
-                    Object result = chain.proceed();
-                    applyMessageOverrides(chain.getThisObject());
-                    return result;
-                });
-    }
-
-    private void installConversationListHook() throws Exception {
-        Method setConversationName =
-                conversationListItemClass.getDeclaredMethod("setConversationName");
-        setConversationName.setAccessible(true);
-
-        hook(setConversationName)
-                .setId("sms-spoof-conversation-list-number")
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .intercept(chain -> {
-                    Object result = chain.proceed();
-                    applyConversationListNumber(chain.getThisObject());
-                    return result;
-                });
-
-        Class<?> hostInterfaceClass = Class.forName(
-                CONVERSATION_LIST_ITEM + "$HostInterface",
-                false,
-                conversationListItemClass.getClassLoader());
-        Method bind = conversationListItemClass.getDeclaredMethod(
-                "bind", android.database.Cursor.class, hostInterfaceClass);
-        bind.setAccessible(true);
-        hook(bind)
-                .setId("sms-spoof-conversation-list-bind")
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .intercept(chain -> {
-                    Object result = chain.proceed();
-                    applyConversationListItem(
-                            chain.getThisObject(),
-                            (android.database.Cursor) chain.getArg(0));
-                    return result;
-                });
-
-        Method setSnippet = conversationListItemClass.getDeclaredMethod("setSnippet");
-        setSnippet.setAccessible(true);
-        hook(setSnippet)
-                .setId("sms-spoof-conversation-list-snippet")
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .intercept(chain -> {
-                    Object result = chain.proceed();
-                    applyConversationListSnippet(chain.getThisObject());
-                    return result;
-                });
-    }
-
-    private void installConversationFragmentHooks() throws Exception {
-        Method onCreate =
-                conversationFragmentClass.getDeclaredMethod("onCreate", android.os.Bundle.class);
+    private void installConversationFragmentHook() throws Exception {
+        Method onCreate = conversationFragmentClass.getDeclaredMethod(
+                "onCreate", android.os.Bundle.class);
         onCreate.setAccessible(true);
 
         hook(onCreate)
@@ -169,30 +96,6 @@ public final class SmsSpoofModule extends XposedModule {
                 .intercept(chain -> {
                     Object result = chain.proceed();
                     installMessageActionModeItem(chain.getThisObject());
-                    return result;
-                });
-
-        Method updateActionBar = null;
-        for (Method method : conversationFragmentClass.getDeclaredMethods()) {
-            Class<?>[] parameters = method.getParameterTypes();
-            if ("updateActionBar".equals(method.getName())
-                    && method.getReturnType() == void.class
-                    && parameters.length == 1) {
-                updateActionBar = method;
-                break;
-            }
-        }
-        if (updateActionBar == null) {
-            throw new NoSuchMethodException(CONVERSATION_FRAGMENT + ".updateActionBar");
-        }
-        updateActionBar.setAccessible(true);
-
-        hook(updateActionBar)
-                .setId("sms-spoof-conversation-title-number")
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .intercept(chain -> {
-                    Object result = chain.proceed();
-                    applyConversationTitleNumber(chain.getThisObject(), chain.getArg(0));
                     return result;
                 });
     }
@@ -249,7 +152,12 @@ public final class SmsSpoofModule extends XposedModule {
             Object messageData = invokeNoArgs(selectedMessageView, "getData");
             String messageId = asString(invokeNoArgs(messageData, "getMessageId"));
             String conversationId = asString(invokeNoArgs(messageData, "getConversationId"));
-            if (TextUtils.isEmpty(messageId) || TextUtils.isEmpty(conversationId)) {
+            String smsUri = asString(invokeNoArgs(messageData, "getSmsMessageUri"));
+            int protocol = ((Number) invokeNoArgs(messageData, "getProtocol")).intValue();
+            if (TextUtils.isEmpty(messageId) || TextUtils.isEmpty(conversationId)
+                    || TextUtils.isEmpty(smsUri) || protocol != 0) {
+                Toast.makeText(fragmentContext(fragment),
+                        "只支持已存储的 SMS 短信", Toast.LENGTH_SHORT).show();
                 return;
             }
 
@@ -257,45 +165,20 @@ public final class SmsSpoofModule extends XposedModule {
             Object conversationData = invokeNoArgs(binding, "getData");
             boolean oneOnOne = Boolean.TRUE.equals(getField(selectedMessageView, "mOneOnOne"));
 
-            String body = asString(invokeNoArgs(messageData, "getText"));
-            if (body == null) {
-                body = "";
-            }
-
-            String currentNumber;
-            String numberKey;
+            String number;
             if (oneOnOne) {
-                currentNumber = asString(
-                        invokeNoArgs(conversationData, "getParticipantPhoneNumber"));
-                numberKey = CONVERSATION_NUMBER_PREFIX + conversationId;
+                number = asString(invokeNoArgs(conversationData, "getParticipantPhoneNumber"));
             } else {
-                currentNumber = asString(
+                number = asString(
                         invokeNoArgs(messageData, "getSenderNormalizedDestination"));
-                numberKey = SENDER_PREFIX + messageId;
             }
 
-            ensureOverridesLoaded(fragmentContext(fragment));
-            String savedNumber = getPreferences(fragmentContext(fragment))
-                    .getString(numberKey, null);
-            if (savedNumber != null) {
-                currentNumber = savedNumber;
-            }
+            String body = asString(invokeNoArgs(messageData, "getText"));
+            long timestamp = ((Number) invokeNoArgs(
+                    messageData, "getReceivedTimeStamp")).longValue();
 
-            Long savedTime = timeOverrides.get(messageId);
-            // The Messaging bubble displays getFormattedReceivedTimeStamp(), so use
-            // that exact timestamp as the editor's initial displayed time.
-            long originalTime = ((Number) invokeNoArgs(messageData, "getReceivedTimeStamp"))
-                    .longValue();
-            long currentTime = savedTime == null ? originalTime : savedTime;
-
-            showEditor(
-                    fragment,
-                    messageId,
-                    conversationId,
-                    oneOnOne,
-                    bodyOverrides.containsKey(messageId) ? bodyOverrides.get(messageId) : body,
-                    currentNumber == null ? "" : currentNumber,
-                    currentTime);
+            showEditor(fragment, messageId, conversationId, smsUri, oneOnOne,
+                    body == null ? "" : body, number == null ? "" : number, timestamp);
         } catch (Throwable error) {
             Log.e(TAG, "Could not open SMS spoof editor", error);
         }
@@ -305,6 +188,7 @@ public final class SmsSpoofModule extends XposedModule {
             Object fragment,
             String messageId,
             String conversationId,
+            String smsUri,
             boolean oneOnOne,
             String initialBody,
             String initialNumber,
@@ -348,47 +232,41 @@ public final class SmsSpoofModule extends XposedModule {
         scrollView.addView(form);
 
         SharedPreferences preferences = getPreferences(activity);
-        String numberKey = (oneOnOne ? CONVERSATION_NUMBER_PREFIX : SENDER_PREFIX)
-                + (oneOnOne ? conversationId : messageId);
-        boolean hasExistingOverride = bodyOverrides.containsKey(messageId)
-                || timeOverrides.containsKey(messageId)
-                || preferences.contains(numberKey);
-
+        boolean hasBackup = preferences.getBoolean(BACKUP_EXISTS + messageId, false);
         AlertDialog.Builder builder = new AlertDialog.Builder(activity)
                 .setTitle("短信伪装")
-                .setMessage("只修改本机短信界面的显示，不写入短信数据库，也不改变实际发送号码。")
+                .setMessage("保存后直接修改本机短信记录，不改变实际发送功能。")
                 .setView(scrollView)
                 .setPositiveButton("保存", null)
                 .setNegativeButton("取消", null);
 
-        if (hasExistingOverride) {
-            builder.setNeutralButton("恢复原始短信", (dialog, which) -> {
-                clearMessageOverride(activity, messageId, conversationId, oneOnOne);
-                refreshConversation(fragment);
-            });
+        if (hasBackup) {
+            builder.setNeutralButton("恢复原始短信", null);
         }
 
         AlertDialog dialog = builder.create();
-        dialog.setOnShowListener(ignored ->
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-                    String timeText = timeInput.getText().toString().trim();
-                    Long timestamp = parseEditableTime(timeText);
-                    if (timestamp == null) {
-                        timeInput.setError("时间格式应为 yyyy-MM-dd HH:mm:ss");
-                        return;
-                    }
+        dialog.setOnShowListener(ignored -> {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+                Long timestamp = parseEditableTime(timeInput.getText().toString().trim());
+                if (timestamp == null) {
+                    timeInput.setError("时间格式应为 yyyy-MM-dd HH:mm:ss");
+                    return;
+                }
+                String number = numberInput.getText().toString().trim();
+                if (number.isEmpty()) {
+                    numberInput.setError("号码不能为空");
+                    return;
+                }
+                runOneShotWrite(activity, dialog, fragment, messageId, conversationId, smsUri,
+                        oneOnOne, bodyInput.getText().toString(), number, timestamp, false);
+            });
 
-                    saveMessageOverride(
-                            activity,
-                            messageId,
-                            conversationId,
-                            oneOnOne,
-                            bodyInput.getText().toString(),
-                            numberInput.getText().toString().trim(),
-                            timestamp);
-                    refreshConversation(fragment);
-                    dialog.dismiss();
-                }));
+            if (hasBackup) {
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view ->
+                        runOneShotWrite(activity, dialog, fragment, messageId, conversationId,
+                                smsUri, oneOnOne, null, null, 0L, true));
+            }
+        });
         dialog.show();
 
         Object host = getField(fragment, "mHost");
@@ -397,310 +275,580 @@ public final class SmsSpoofModule extends XposedModule {
         }
     }
 
-    private void applyMessageOverrides(Object messageView) {
-        try {
-            Object data = getField(messageView, "mData");
-            String messageId = asString(invokeNoArgs(data, "getMessageId"));
-            String conversationId = asString(invokeNoArgs(data, "getConversationId"));
-            if (TextUtils.isEmpty(messageId) || TextUtils.isEmpty(conversationId)) {
-                return;
-            }
-
-            Context context = ((View) messageView).getContext();
-            ensureOverridesLoaded(context);
-
-            String body = bodyOverrides.get(messageId);
-            if (body != null) {
-                TextView textView = (TextView) getField(messageView, "mMessageTextView");
-                textView.setText(body);
-                textView.setVisibility(TextUtils.isEmpty(body) ? View.GONE : View.VISIBLE);
-                setField(messageView, "mMessageTextHasLinks", false);
-                setField(messageView, "mMessageHasYouTubeLink", false);
-                try {
-                    Class<?> linkify = Class.forName(
-                            "com.android.messaging.util.LinkifyHelper",
-                            false,
-                            messageView.getClass().getClassLoader());
-                    Method addLinks = linkify.getDeclaredMethod("addLinks", TextView.class);
-                    Object linked = addLinks.invoke(null, textView);
-                    setField(messageView, "mMessageTextHasLinks", Boolean.TRUE.equals(linked));
-                } catch (Throwable ignored) {
-                }
-
-                // A formerly empty SMS can become visible, and clearing its body must not
-                // leave an empty bubble unless it still contains status/time metadata.
-                View textAndInfo = (View) getField(messageView, "mMessageTextAndInfoView");
-                View status = (View) getField(messageView, "mStatusTextView");
-                View subject = (View) getField(messageView, "mSubjectView");
-                View title = (View) getField(messageView, "mMessageTitleLayout");
-                boolean visible = !TextUtils.isEmpty(body)
-                        || status.getVisibility() == View.VISIBLE
-                        || subject.getVisibility() == View.VISIBLE
-                        || title.getVisibility() == View.VISIBLE;
-                textAndInfo.setVisibility(visible ? View.VISIBLE : View.GONE);
-
-                Method updateDescription = messageView.getClass()
-                        .getDeclaredMethod("updateContentDescription");
-                updateDescription.setAccessible(true);
-                updateDescription.invoke(messageView);
-                ((View) messageView).requestLayout();
-            }
-
-            Long timestamp = timeOverrides.get(messageId);
-            if (timestamp != null) {
-                TextView statusView = (TextView) getField(messageView, "mStatusTextView");
-                statusView.setText(formatNativeTime(messageView, timestamp));
-                statusView.setVisibility(View.VISIBLE);
-                Object metadata = getField(messageView, "mMessageMetadataView");
-                if (metadata instanceof View) {
-                    ((View) metadata).setVisibility(View.VISIBLE);
-                }
-                Object textAndInfo = getField(messageView, "mMessageTextAndInfoView");
-                if (textAndInfo instanceof View) {
-                    ((View) textAndInfo).setVisibility(View.VISIBLE);
-                }
-            }
-
-            String senderNumber = senderNumberOverrides.get(messageId);
-            if (senderNumber != null && !senderNumber.isEmpty()) {
-                TextView senderView = (TextView) getField(messageView, "mSenderNameTextView");
-                senderView.setText(senderNumber);
-                senderView.setVisibility(View.VISIBLE);
-                Object metadata = getField(messageView, "mMessageMetadataView");
-                if (metadata instanceof View) {
-                    ((View) metadata).setVisibility(View.VISIBLE);
-                }
-            }
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not apply SMS display override", error);
+    /**
+     * A single low-priority worker is created only after the user taps Save/Restore.
+     * It exits immediately after the two database writes; there is no idle worker.
+     */
+    private void runOneShotWrite(
+            Activity activity,
+            AlertDialog dialog,
+            Object fragment,
+            String messageId,
+            String conversationId,
+            String smsUri,
+            boolean oneOnOne,
+            String body,
+            String number,
+            long timestamp,
+            boolean restore) {
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+        if (restore && dialog.getButton(AlertDialog.BUTTON_NEUTRAL) != null) {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(false);
         }
+
+        Thread worker = new Thread(() -> {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                if (restore) {
+                    restoreOriginalRecord(activity, messageId, conversationId, smsUri,
+                            oneOnOne);
+                } else {
+                    saveEditedRecord(activity, messageId, conversationId, smsUri,
+                            oneOnOne, body, number, timestamp);
+                }
+                activity.runOnUiThread(() -> {
+                    notifyConversationChanged(fragment, conversationId);
+                    dialog.dismiss();
+                    Toast.makeText(activity,
+                            restore ? "已恢复原始短信" : "已保存到短信记录",
+                            Toast.LENGTH_SHORT).show();
+                });
+            } catch (Throwable error) {
+                Log.e(TAG, restore ? "Could not restore SMS record" : "Could not save SMS record",
+                        error);
+                activity.runOnUiThread(() -> {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                    if (restore && dialog.getButton(AlertDialog.BUTTON_NEUTRAL) != null) {
+                        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(true);
+                    }
+                    Toast.makeText(activity,
+                            (restore ? "恢复失败：" : "保存失败：") + errorMessage(error),
+                            Toast.LENGTH_LONG).show();
+                });
+            }
+        }, "SmsSpoofWrite");
+        worker.setPriority(Thread.MIN_PRIORITY);
+        worker.start();
     }
 
-    private void applyConversationListItem(Object itemView, android.database.Cursor cursor) {
-        try {
-            int messageIdColumn = cursor.getColumnIndex("message_id");
-            String messageId = messageIdColumn >= 0 ? cursor.getString(messageIdColumn) : null;
-            if (TextUtils.isEmpty(messageId)) {
-                listItemMessageIds.remove(itemView);
-            } else {
-                listItemMessageIds.put(itemView, messageId);
-            }
-
-            applyConversationListNumber(itemView);
-            if (!TextUtils.isEmpty(messageId)) {
-                applyConversationListSnippet(itemView);
-            }
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not apply SMS conversation-list item override", error);
-        }
-    }
-
-    private void applyConversationListSnippet(Object itemView) {
-        try {
-            String messageId = listItemMessageIds.get(itemView);
-            if (TextUtils.isEmpty(messageId)) {
-                return;
-            }
-
-            Context context = ((View) itemView).getContext();
-            ensureOverridesLoaded(context);
-            Object data = getField(itemView, "mData");
-
-            // A visible draft takes precedence over the last sent/received SMS preview.
-            boolean showDraft = Boolean.TRUE.equals(invokeNoArgs(data, "getShowDraft"));
-            if (!showDraft) {
-                String body = bodyOverrides.get(messageId);
-                if (body != null) {
-                    TextView snippet = (TextView) getField(itemView, "mSnippetTextView");
-                    snippet.setText(body);
-                    boolean isRead = Boolean.TRUE.equals(invokeNoArgs(data, "getIsRead"));
-                    snippet.setMaxLines(TextUtils.isEmpty(body) ? 0 : (isRead ? 1 : 3));
-                }
-            }
-
-            Long timestamp = timeOverrides.get(messageId);
-            if (timestamp != null) {
-                TextView timestampView = (TextView) getField(itemView, "mTimestampTextView");
-                timestampView.setText(formatConversationListTime(itemView, timestamp));
-            }
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not apply SMS conversation-list preview override", error);
-        }
-    }
-
-    private void applyConversationListNumber(Object itemView) {
-        try {
-            Object data = getField(itemView, "mData");
-            String conversationId = asString(invokeNoArgs(data, "getConversationId"));
-            if (TextUtils.isEmpty(conversationId)) {
-                return;
-            }
-
-            Context context = ((View) itemView).getContext();
-            ensureOverridesLoaded(context);
-            String number = conversationNumberOverrides.get(conversationId);
-            if (number == null) {
-                return;
-            }
-
-            TextView title = (TextView) getField(itemView, "mConversationNameView");
-            title.setText(number);
-            title.setContentDescription(number);
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not apply SMS conversation-list number", error);
-        }
-    }
-
-    private void applyConversationTitleNumber(Object fragment, Object actionBar) {
-        try {
-            String conversationId = asString(getField(fragment, "mConversationId"));
-            if (TextUtils.isEmpty(conversationId)) {
-                return;
-            }
-
-            Context context = fragmentContext(fragment);
-            ensureOverridesLoaded(context);
-            String number = conversationNumberOverrides.get(conversationId);
-            if (number == null) {
-                return;
-            }
-
-            Object customView = actionBar.getClass().getMethod("getCustomView").invoke(actionBar);
-            if (!(customView instanceof View)) {
-                return;
-            }
-
-            View root = (View) customView;
-            if (conversationTitleId == 0) {
-                conversationTitleId = root.getResources().getIdentifier(
-                        "conversation_title", "id", TARGET_PACKAGE);
-            }
-            if (conversationTitleId == 0) {
-                return;
-            }
-
-            View titleObject = root.findViewById(conversationTitleId);
-            if (titleObject instanceof TextView) {
-                ((TextView) titleObject).setText(number);
-                ((TextView) titleObject).setContentDescription(number);
-                Activity activity = (Activity) invokeNoArgs(fragment, "getActivity");
-                if (activity != null) {
-                    activity.setTitle(number);
-                }
-            }
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not apply SMS conversation title number", error);
-        }
-    }
-
-    private void saveMessageOverride(
+    private void saveEditedRecord(
             Context context,
+            String messageId,
+            String conversationId,
+            String smsUriString,
+            boolean oneOnOne,
+            String body,
+            String number,
+            long timestamp) throws Exception {
+        Uri smsUri = Uri.parse(smsUriString);
+        SmsSnapshot sms = readSmsSnapshot(context.getContentResolver(), smsUri);
+        LocalSnapshot local = readLocalSnapshot(messageId, conversationId);
+
+        SharedPreferences preferences = getPreferences(context);
+        if (!preferences.getBoolean(BACKUP_EXISTS + messageId, false)) {
+            saveOriginalSnapshot(preferences, messageId, conversationId, oneOnOne, sms, local);
+        }
+
+        boolean providerChanged = false;
+        try {
+            updateTelephonyRecord(context.getContentResolver(), smsUri, sms, oneOnOne,
+                    number, body, timestamp, timestamp);
+            providerChanged = true;
+
+            updateMessagingDatabase(messageId, conversationId, oneOnOne, body, timestamp,
+                    number, null, local, false);
+        } catch (Throwable error) {
+            if (providerChanged) {
+                try {
+                    updateTelephonyRecord(context.getContentResolver(), smsUri, sms, oneOnOne,
+                            sms.address, sms.body, sms.date, sms.dateSent);
+                } catch (Throwable rollbackError) {
+                    Log.e(TAG, "Could not roll back Telephony SMS update", rollbackError);
+                }
+            }
+            throw error;
+        }
+    }
+
+    private void restoreOriginalRecord(
+            Context context,
+            String messageId,
+            String conversationId,
+            String smsUriString,
+            boolean oneOnOne) throws Exception {
+        SharedPreferences preferences = getPreferences(context);
+        if (!preferences.getBoolean(BACKUP_EXISTS + messageId, false)) {
+            throw new IllegalStateException("没有可恢复的原始记录");
+        }
+
+        Uri smsUri = Uri.parse(smsUriString);
+        SmsSnapshot currentSms = readSmsSnapshot(context.getContentResolver(), smsUri);
+        LocalSnapshot currentLocal = readLocalSnapshot(messageId, conversationId);
+
+        String oldBody = preferences.getString(BACKUP_BODY + messageId, "");
+        String oldAddress = preferences.getString(BACKUP_ADDRESS + messageId, "");
+        long oldDate = preferences.getLong(BACKUP_DATE + messageId, currentSms.date);
+        long oldDateSent = preferences.getLong(
+                BACKUP_DATE_SENT + messageId, currentSms.dateSent);
+        long oldLocalSent = preferences.getLong(
+                BACKUP_LOCAL_SENT + messageId, currentLocal.sentTimestamp);
+        long oldLocalReceived = preferences.getLong(
+                BACKUP_LOCAL_RECEIVED + messageId, currentLocal.receivedTimestamp);
+        String oldSenderId = preferences.getString(BACKUP_SENDER_ID + messageId, "");
+        String oldConversationSenderId = preferences.getString(
+                BACKUP_CONVERSATION_SENDER_ID + conversationId, "");
+        String oldConversationName = preferences.getString(
+                BACKUP_CONVERSATION_NAME + conversationId, "");
+        String oldConversationDestination = preferences.getString(
+                BACKUP_CONVERSATION_DESTINATION + conversationId, "");
+        long oldContactId = preferences.getLong(
+                BACKUP_CONVERSATION_CONTACT_ID + conversationId, -2L);
+        String oldLookupKey = preferences.getString(
+                BACKUP_CONVERSATION_LOOKUP_KEY + conversationId, "");
+
+        updateTelephonyRecord(context.getContentResolver(), smsUri, currentSms, oneOnOne,
+                oldAddress, oldBody, oldDate, oldDateSent);
+
+        try {
+            updateMessagingDatabase(messageId, conversationId, oneOnOne, oldBody,
+                    oldLocalReceived, oldAddress, oldSenderId, currentLocal, true,
+                    oldLocalSent, oldConversationSenderId, oldConversationName,
+                    oldConversationDestination, oldContactId, oldLookupKey);
+        } catch (Throwable error) {
+            try {
+                updateTelephonyRecord(context.getContentResolver(), smsUri, currentSms,
+                        oneOnOne, currentSms.address, currentSms.body,
+                        currentSms.date, currentSms.dateSent);
+            } catch (Throwable rollbackError) {
+                Log.e(TAG, "Could not roll back Telephony SMS restore", rollbackError);
+            }
+            throw error;
+        }
+
+        SharedPreferences.Editor editor = preferences.edit()
+                .remove(BACKUP_EXISTS + messageId)
+                .remove(BACKUP_BODY + messageId)
+                .remove(BACKUP_ADDRESS + messageId)
+                .remove(BACKUP_DATE + messageId)
+                .remove(BACKUP_DATE_SENT + messageId)
+                .remove(BACKUP_LOCAL_SENT + messageId)
+                .remove(BACKUP_LOCAL_RECEIVED + messageId)
+                .remove(BACKUP_SENDER_ID + messageId)
+                .remove(BACKUP_THREAD_ID + messageId);
+        if (oneOnOne) {
+            editor.remove(BACKUP_CONVERSATION_SENDER_ID + conversationId)
+                    .remove(BACKUP_CONVERSATION_NAME + conversationId)
+                    .remove(BACKUP_CONVERSATION_DESTINATION + conversationId)
+                    .remove(BACKUP_CONVERSATION_CONTACT_ID + conversationId)
+                    .remove(BACKUP_CONVERSATION_LOOKUP_KEY + conversationId);
+        }
+        editor.apply();
+    }
+
+    private void saveOriginalSnapshot(
+            SharedPreferences preferences,
+            String messageId,
+            String conversationId,
+            boolean oneOnOne,
+            SmsSnapshot sms,
+            LocalSnapshot local) {
+        SharedPreferences.Editor editor = preferences.edit()
+                .putString(BACKUP_BODY + messageId, sms.body == null ? "" : sms.body)
+                .putString(BACKUP_ADDRESS + messageId, sms.address == null ? "" : sms.address)
+                .putLong(BACKUP_DATE + messageId, sms.date)
+                .putLong(BACKUP_DATE_SENT + messageId, sms.dateSent)
+                .putLong(BACKUP_LOCAL_SENT + messageId, local.sentTimestamp)
+                .putLong(BACKUP_LOCAL_RECEIVED + messageId, local.receivedTimestamp)
+                .putString(BACKUP_SENDER_ID + messageId,
+                        local.senderId == null ? "" : local.senderId)
+                .putLong(BACKUP_THREAD_ID + messageId, sms.threadId);
+
+        if (oneOnOne
+                && !preferences.contains(BACKUP_CONVERSATION_SENDER_ID + conversationId)) {
+            editor.putString(BACKUP_CONVERSATION_SENDER_ID + conversationId,
+                            local.conversationSenderId == null ? "" : local.conversationSenderId)
+                    .putString(BACKUP_CONVERSATION_NAME + conversationId,
+                            local.conversationName == null ? "" : local.conversationName)
+                    .putString(BACKUP_CONVERSATION_DESTINATION + conversationId,
+                            local.conversationDestination == null
+                                    ? "" : local.conversationDestination)
+                    .putLong(BACKUP_CONVERSATION_CONTACT_ID + conversationId,
+                            local.contactId)
+                    .putString(BACKUP_CONVERSATION_LOOKUP_KEY + conversationId,
+                            local.lookupKey == null ? "" : local.lookupKey);
+        }
+
+        editor.putBoolean(BACKUP_EXISTS + messageId, true);
+        if (!editor.commit()) {
+            throw new IllegalStateException("无法保存原始短信备份");
+        }
+    }
+
+    private void updateTelephonyRecord(
+            ContentResolver resolver,
+            Uri smsUri,
+            SmsSnapshot current,
+            boolean oneOnOne,
+            String address,
+            String body,
+            long date,
+            long dateSent) {
+        String safeAddress = address == null ? "" : address;
+        if (oneOnOne && !TextUtils.equals(current.address, safeAddress)) {
+            ContentValues addressValues = new ContentValues();
+            addressValues.put(Telephony.Sms.ADDRESS, safeAddress);
+            Uri threadUri = Uri.withAppendedPath(
+                    Telephony.Sms.Conversations.CONTENT_URI,
+                    Long.toString(current.threadId));
+            int changed = resolver.update(threadUri, addressValues, null, null);
+            if (changed <= 0) {
+                throw new IllegalStateException("系统短信库没有更新会话号码");
+            }
+        }
+
+        ContentValues values = new ContentValues();
+        values.put(Telephony.Sms.BODY, body == null ? "" : body);
+        values.put(Telephony.Sms.DATE, date);
+        values.put(Telephony.Sms.DATE_SENT, dateSent);
+        if (!oneOnOne && !TextUtils.equals(current.address, safeAddress)) {
+            values.put(Telephony.Sms.ADDRESS, safeAddress);
+        }
+        int changed = resolver.update(smsUri, values, null, null);
+        if (changed <= 0) {
+            throw new IllegalStateException("系统短信库没有更新选中的短信");
+        }
+    }
+
+    private void updateMessagingDatabase(
             String messageId,
             String conversationId,
             boolean oneOnOne,
             String body,
+            long timestamp,
             String number,
-            long timestamp) {
-        SharedPreferences.Editor editor = getPreferences(context).edit()
-                .putString(BODY_PREFIX + messageId, body)
-                .putLong(TIME_PREFIX + messageId, timestamp);
-
-        bodyOverrides.put(messageId, body);
-        timeOverrides.put(messageId, timestamp);
-
-        if (oneOnOne) {
-            if (number.isEmpty()) {
-                editor.remove(CONVERSATION_NUMBER_PREFIX + conversationId);
-                conversationNumberOverrides.remove(conversationId);
-            } else {
-                editor.putString(CONVERSATION_NUMBER_PREFIX + conversationId, number);
-                conversationNumberOverrides.put(conversationId, number);
-            }
-        } else {
-            if (number.isEmpty()) {
-                editor.remove(SENDER_PREFIX + messageId);
-                senderNumberOverrides.remove(messageId);
-            } else {
-                editor.putString(SENDER_PREFIX + messageId, number);
-                senderNumberOverrides.put(messageId, number);
-            }
-        }
-        editor.apply();
+            String restoreSenderId,
+            LocalSnapshot local,
+            boolean restoring) throws Exception {
+        updateMessagingDatabase(messageId, conversationId, oneOnOne, body, timestamp,
+                number, restoreSenderId, local, restoring,
+                local.sentTimestamp, local.conversationSenderId, local.conversationName,
+                local.conversationDestination, local.contactId, local.lookupKey);
     }
 
-    private void clearMessageOverride(
-            Context context, String messageId, String conversationId, boolean oneOnOne) {
-        SharedPreferences.Editor editor = getPreferences(context).edit()
-                .remove(BODY_PREFIX + messageId)
-                .remove(TIME_PREFIX + messageId);
-        bodyOverrides.remove(messageId);
-        timeOverrides.remove(messageId);
+    private void updateMessagingDatabase(
+            String messageId,
+            String conversationId,
+            boolean oneOnOne,
+            String body,
+            long timestamp,
+            String number,
+            String restoreSenderId,
+            LocalSnapshot local,
+            boolean restoring,
+            long restoreSentTimestamp,
+            String restoreConversationSenderId,
+            String restoreConversationName,
+            String restoreConversationDestination,
+            long restoreContactId,
+            String restoreLookupKey) throws Exception {
+        Object db = getMessagingDatabase();
+        Class<?> dbClass = Class.forName("com.android.messaging.datamodel.DatabaseWrapper");
+        Method begin = dbClass.getMethod("beginTransaction");
+        Method successful = dbClass.getMethod("setTransactionSuccessful");
+        Method end = dbClass.getMethod("endTransaction");
+        begin.invoke(db);
 
-        if (oneOnOne) {
-            editor.remove(CONVERSATION_NUMBER_PREFIX + conversationId);
-            conversationNumberOverrides.remove(conversationId);
-        } else {
-            editor.remove(SENDER_PREFIX + messageId);
-            senderNumberOverrides.remove(messageId);
-        }
-        editor.apply();
-    }
-
-    private void refreshConversation(Object fragment) {
         try {
-            Object adapter = getField(fragment, "mAdapter");
-            if (adapter != null) {
-                adapter.getClass().getMethod("notifyDataSetChanged").invoke(adapter);
-            }
-            Object host = getField(fragment, "mHost");
-            if (host != null) {
-                Method invalidate = host.getClass().getMethod("invalidateActionBar");
-                invalidate.invoke(host);
+            ContentValues partValues = new ContentValues();
+            partValues.put("text", body == null ? "" : body);
+            int partCount = ((Number) invokeDb(db, "update",
+                    new Class<?>[]{String.class, ContentValues.class, String.class, String[].class},
+                    "parts", partValues, "message_id=?", new String[]{messageId})).intValue();
+            if (partCount <= 0) {
+                throw new IllegalStateException("Messaging 本地短信正文不存在");
             }
 
-            // The conversation list can remain bound while this fragment is open.
-            // Notify its loader after saving so the list row is rebound and the same
-            // message-ID-based body/time overrides are applied to its preview.
-            String conversationId = asString(getField(fragment, "mConversationId"));
-            if (!TextUtils.isEmpty(conversationId)) {
-                Class<?> provider = Class.forName(
-                        "com.android.messaging.datamodel.MessagingContentProvider",
-                        false,
-                        fragment.getClass().getClassLoader());
-                Method notifyMessagesChanged = provider.getDeclaredMethod(
-                        "notifyMessagesChanged", String.class);
-                notifyMessagesChanged.setAccessible(true);
-                notifyMessagesChanged.invoke(null, conversationId);
+            ContentValues messageValues = new ContentValues();
+            messageValues.put("sent_timestamp",
+                    restoring ? restoreSentTimestamp : timestamp);
+            messageValues.put("received_timestamp", timestamp);
+            int messageCount = ((Number) invokeDb(db, "update",
+                    new Class<?>[]{String.class, ContentValues.class, String.class, String[].class},
+                    "messages", messageValues, "_id=?", new String[]{messageId})).intValue();
+            if (messageCount <= 0) {
+                throw new IllegalStateException("Messaging 本地短信记录不存在");
             }
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not refresh SMS spoofed views", error);
-        }
-    }
 
-    private void ensureOverridesLoaded(Context context) {
-        if (overridesLoaded) {
-            return;
-        }
-        synchronized (this) {
-            if (overridesLoaded) {
-                return;
-            }
-            for (Map.Entry<String, ?> entry : getPreferences(context).getAll().entrySet()) {
-                String key = entry.getKey();
-                Object value = entry.getValue();
-                if (key.startsWith(BODY_PREFIX) && value instanceof String) {
-                    bodyOverrides.put(key.substring(BODY_PREFIX.length()), (String) value);
-                } else if (key.startsWith(TIME_PREFIX) && value instanceof Long) {
-                    timeOverrides.put(key.substring(TIME_PREFIX.length()), (Long) value);
-                } else if (key.startsWith(SENDER_PREFIX) && value instanceof String) {
-                    senderNumberOverrides.put(key.substring(SENDER_PREFIX.length()), (String) value);
-                } else if (key.startsWith(CONVERSATION_NUMBER_PREFIX) && value instanceof String) {
-                    conversationNumberOverrides.put(
-                            key.substring(CONVERSATION_NUMBER_PREFIX.length()), (String) value);
+            if (oneOnOne) {
+                String participantId;
+                if (restoring) {
+                    participantId = restoreConversationSenderId;
+                } else {
+                    participantId = getOrCreateSpoofParticipant(db, number, local.referenceSubId);
+                    updateParticipantDisplay(db, participantId, number);
+                }
+                if (TextUtils.isEmpty(participantId)) {
+                    throw new IllegalStateException("无法恢复会话号码关联");
+                }
+
+                ContentValues senderValues = new ContentValues();
+                senderValues.put("sender_id", participantId);
+                invokeDb(db, "update",
+                        new Class<?>[]{String.class, ContentValues.class, String.class,
+                                String[].class},
+                        "messages", senderValues,
+                        "conversation_id=? AND message_status>=100",
+                        new String[]{conversationId});
+
+                replaceConversationParticipant(db, conversationId, participantId);
+
+                ContentValues conversationValues = new ContentValues();
+                conversationValues.put("name",
+                        restoring ? nullToEmpty(restoreConversationName) : number);
+                conversationValues.put("other_participant_normalized_destination",
+                        restoring ? nullToEmpty(restoreConversationDestination)
+                                : getParticipantNormalizedDestination(db, participantId));
+                conversationValues.put("participant_contact_id",
+                        restoring ? restoreContactId : -2L);
+                String lookup = restoring ? restoreLookupKey : null;
+                if (lookup == null || lookup.isEmpty()) {
+                    conversationValues.putNull("participant_lookup_key");
+                } else {
+                    conversationValues.put("participant_lookup_key", lookup);
+                }
+                invokeDb(db, "update",
+                        new Class<?>[]{String.class, ContentValues.class, String.class,
+                                String[].class},
+                        "conversations", conversationValues, "_id=?",
+                        new String[]{conversationId});
+            } else {
+                String senderId = restoring ? restoreSenderId
+                        : getOrCreateSpoofParticipant(db, number, local.referenceSubId);
+                if (!TextUtils.isEmpty(senderId)) {
+                    ContentValues senderValues = new ContentValues();
+                    senderValues.put("sender_id", senderId);
+                    invokeDb(db, "update",
+                            new Class<?>[]{String.class, ContentValues.class, String.class,
+                                    String[].class},
+                            "messages", senderValues, "_id=?", new String[]{messageId});
+                    if (!restoring) {
+                        updateParticipantDisplay(db, senderId, number);
+                    }
                 }
             }
-            overridesLoaded = true;
+
+            if (TextUtils.equals(local.latestMessageId, messageId)) {
+                updateConversationMetadata(db, conversationId, messageId, timestamp);
+            }
+
+            successful.invoke(db);
+        } finally {
+            end.invoke(db);
         }
+    }
+
+    private String getOrCreateSpoofParticipant(Object db, String number, int referenceSubId)
+            throws Exception {
+        ClassLoader loader = db.getClass().getClassLoader();
+        Class<?> participantClass = Class.forName(
+                "com.android.messaging.datamodel.data.ParticipantData", false, loader);
+        Object participant = participantClass.getMethod(
+                "getFromRawPhoneBySimLocale", String.class, int.class)
+                .invoke(null, number, referenceSubId);
+        // Mark the local participant as resolved so the Messaging helper does not perform
+        // a contact-provider lookup just to create this one-off display participant.
+        setField(participant, "mContactId", -2L);
+        setField(participant, "mFullName", number);
+        setField(participant, "mFirstName", number);
+
+        Class<?> operations = Class.forName(
+                "com.android.messaging.datamodel.BugleDatabaseOperations", false, loader);
+        Class<?> wrapperClass = Class.forName(
+                "com.android.messaging.datamodel.DatabaseWrapper", false, loader);
+        Method getOrCreate = operations.getDeclaredMethod(
+                "getOrCreateParticipantInTransaction", wrapperClass, participantClass);
+        getOrCreate.setAccessible(true);
+        return (String) getOrCreate.invoke(null, db, participant);
+    }
+
+    private void updateParticipantDisplay(Object db, String participantId, String number)
+            throws Exception {
+        ContentValues values = new ContentValues();
+        values.put("send_destination", number);
+        values.put("display_destination", number);
+        values.put("full_name", number);
+        values.put("first_name", number);
+        values.put("contact_id", -2L);
+        values.putNull("lookup_key");
+        invokeDb(db, "update",
+                new Class<?>[]{String.class, ContentValues.class, String.class, String[].class},
+                "participants", values, "_id=?", new String[]{participantId});
+    }
+
+    private String getParticipantNormalizedDestination(Object db, String participantId)
+            throws Exception {
+        try (Cursor cursor = (Cursor) invokeDb(db, "query",
+                new Class<?>[]{String.class, String[].class, String.class, String[].class,
+                        String.class, String.class, String.class},
+                "participants", new String[]{"normalized_destination"}, "_id=?",
+                new String[]{participantId}, null, null, null)) {
+            return cursor.moveToFirst() ? cursor.getString(0) : "";
+        }
+    }
+
+    private void replaceConversationParticipant(Object db, String conversationId,
+            String participantId) throws Exception {
+        invokeDb(db, "delete",
+                new Class<?>[]{String.class, String.class, String[].class},
+                "conversation_participants", "conversation_id=?", new String[]{conversationId});
+        ContentValues values = new ContentValues();
+        values.put("conversation_id", conversationId);
+        values.put("participant_id", participantId);
+        invokeDb(db, "insert",
+                new Class<?>[]{String.class, String.class, ContentValues.class},
+                "conversation_participants", null, values);
+    }
+
+    private void updateConversationMetadata(
+            Object db, String conversationId, String messageId, long timestamp) throws Exception {
+        ClassLoader loader = db.getClass().getClassLoader();
+        Class<?> operations = Class.forName(
+                "com.android.messaging.datamodel.BugleDatabaseOperations", false, loader);
+        Class<?> wrapperClass = Class.forName(
+                "com.android.messaging.datamodel.DatabaseWrapper", false, loader);
+        Method update = operations.getDeclaredMethod(
+                "updateConversationMetadataInTransaction",
+                wrapperClass, String.class, String.class, long.class,
+                boolean.class, String.class, boolean.class);
+        update.setAccessible(true);
+        // Preserve the archive state while recomputing the latest-message preview.
+        update.invoke(null, db, conversationId, messageId, timestamp, true, null, false);
+    }
+
+    private Object getMessagingDatabase() throws Exception {
+        Class<?> dataModel = Class.forName("com.android.messaging.datamodel.DataModel");
+        Object model = dataModel.getMethod("get").invoke(null);
+        return dataModel.getMethod("getDatabase").invoke(model);
+    }
+
+    private SmsSnapshot readSmsSnapshot(ContentResolver resolver, Uri smsUri) {
+        String[] projection = new String[]{
+                Telephony.Sms.THREAD_ID,
+                Telephony.Sms.ADDRESS,
+                Telephony.Sms.BODY,
+                Telephony.Sms.DATE,
+                Telephony.Sms.DATE_SENT
+        };
+        try (Cursor cursor = resolver.query(smsUri, projection, null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst()) {
+                throw new IllegalStateException("找不到系统短信记录");
+            }
+            SmsSnapshot snapshot = new SmsSnapshot();
+            snapshot.threadId = cursor.getLong(0);
+            snapshot.address = cursor.getString(1);
+            snapshot.body = cursor.getString(2);
+            snapshot.date = cursor.getLong(3);
+            snapshot.dateSent = cursor.getLong(4);
+            return snapshot;
+        }
+    }
+
+    private LocalSnapshot readLocalSnapshot(String messageId, String conversationId)
+            throws Exception {
+        Object db = getMessagingDatabase();
+        LocalSnapshot snapshot = new LocalSnapshot();
+
+        try (Cursor cursor = (Cursor) invokeDb(db, "query",
+                new Class<?>[]{String.class, String[].class, String.class, String[].class,
+                        String.class, String.class, String.class},
+                "messages",
+                new String[]{"sender_id", "self_id", "sent_timestamp",
+                        "received_timestamp", "message_status"},
+                "_id=?", new String[]{messageId}, null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst()) {
+                throw new IllegalStateException("找不到 Messaging 本地短信记录");
+            }
+            snapshot.senderId = cursor.getString(0);
+            snapshot.selfId = cursor.getString(1);
+            snapshot.sentTimestamp = cursor.getLong(2);
+            snapshot.receivedTimestamp = cursor.getLong(3);
+            snapshot.status = cursor.getInt(4);
+        }
+
+        try (Cursor cursor = (Cursor) invokeDb(db, "query",
+                new Class<?>[]{String.class, String[].class, String.class, String[].class,
+                        String.class, String.class, String.class},
+                "conversations",
+                new String[]{"sms_thread_id", "latest_message_id", "name",
+                        "other_participant_normalized_destination",
+                        "participant_contact_id", "participant_lookup_key"},
+                "_id=?", new String[]{conversationId}, null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst()) {
+                throw new IllegalStateException("找不到短信会话记录");
+            }
+            snapshot.latestMessageId = cursor.getString(1);
+            snapshot.conversationName = cursor.getString(2);
+            snapshot.conversationDestination = cursor.getString(3);
+            snapshot.contactId = cursor.getLong(4);
+            snapshot.lookupKey = cursor.getString(5);
+        }
+
+        try (Cursor cursor = (Cursor) invokeDb(db, "query",
+                new Class<?>[]{String.class, String[].class, String.class, String[].class,
+                        String.class, String.class, String.class},
+                "conversation_participants", new String[]{"participant_id"},
+                "conversation_id=?", new String[]{conversationId}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                snapshot.conversationSenderId = cursor.getString(0);
+            }
+        }
+
+        if (!TextUtils.isEmpty(snapshot.selfId)) {
+            try (Cursor cursor = (Cursor) invokeDb(db, "query",
+                    new Class<?>[]{String.class, String[].class, String.class, String[].class,
+                            String.class, String.class, String.class},
+                    "participants", new String[]{"sub_id"}, "_id=?",
+                    new String[]{snapshot.selfId}, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    snapshot.referenceSubId = cursor.getInt(0);
+                }
+            }
+        }
+        return snapshot;
+    }
+
+    private void notifyConversationChanged(Object fragment, String conversationId) {
+        try {
+            Class<?> provider = Class.forName(
+                    "com.android.messaging.datamodel.MessagingContentProvider",
+                    false, fragment.getClass().getClassLoader());
+            Method messagesChanged = provider.getDeclaredMethod(
+                    "notifyMessagesChanged", String.class);
+            messagesChanged.setAccessible(true);
+            messagesChanged.invoke(null, conversationId);
+
+            Method metadataChanged = provider.getDeclaredMethod(
+                    "notifyConversationMetadataChanged", String.class);
+            metadataChanged.setAccessible(true);
+            metadataChanged.invoke(null, conversationId);
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not notify Messaging after SMS update", error);
+        }
+    }
+
+    private static Object invokeDb(Object db, String name, Class<?>[] parameterTypes,
+            Object... args) throws Exception {
+        Method method = db.getClass().getMethod(name, parameterTypes);
+        return method.invoke(db, args);
+    }
+
+    private static String errorMessage(Throwable error) {
+        Throwable cause = error;
+        while (cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        String message = cause.getMessage();
+        return TextUtils.isEmpty(message) ? cause.getClass().getSimpleName() : message;
     }
 
     private static SharedPreferences getPreferences(Context context) {
@@ -712,41 +860,29 @@ public final class SmsSpoofModule extends XposedModule {
     }
 
     private static Context fragmentContext(Object fragment) throws Exception {
-        Object activity = invokeNoArgs(fragment, "getActivity");
-        return activity instanceof Context ? (Context) activity : null;
+        return (Context) invokeNoArgs(fragment, "getActivity");
     }
 
-    private static CharSequence formatNativeTime(Object messageView, long timestamp)
-            throws Exception {
-        Class<?> dates = Class.forName(
-                "com.android.messaging.util.Dates",
-                false,
-                messageView.getClass().getClassLoader());
-        Method method = dates.getDeclaredMethod("getMessageTimeString", long.class);
-        return (CharSequence) method.invoke(null, timestamp);
+    private static void addField(
+            LinearLayout parent, Context context, String label, EditText input) {
+        TextView title = new TextView(context);
+        title.setText(label);
+        parent.addView(title);
+        parent.addView(input);
     }
 
-    private static CharSequence formatConversationListTime(Object itemView, long timestamp)
-            throws Exception {
-        Class<?> dates = Class.forName(
-                "com.android.messaging.util.Dates",
-                false,
-                itemView.getClass().getClassLoader());
-        Method method = dates.getDeclaredMethod("getConversationTimeString", long.class);
-        return (CharSequence) method.invoke(null, timestamp);
+    private static int dp(Context context, int value) {
+        return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
 
     private static String formatEditableTime(long timestamp) {
-        if (timestamp <= 0) {
-            timestamp = System.currentTimeMillis();
-        }
         return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
                 .format(new Date(timestamp));
     }
 
     private static Long parseEditableTime(String value) {
-        SimpleDateFormat format =
-                new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
+        SimpleDateFormat format = new SimpleDateFormat(
+                "yyyy-MM-dd HH:mm:ss", Locale.getDefault());
         format.setLenient(false);
         try {
             Date date = format.parse(value);
@@ -756,47 +892,19 @@ public final class SmsSpoofModule extends XposedModule {
         }
     }
 
-    private static void addField(
-            LinearLayout form, Context context, String labelText, EditText input) {
-        TextView label = new TextView(context);
-        label.setText(labelText);
-        form.addView(label, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        params.bottomMargin = dp(context, 8);
-        form.addView(input, params);
-    }
-
-    private static int dp(Context context, int value) {
-        return Math.round(value * context.getResources().getDisplayMetrics().density);
-    }
-
-    private static Object invokeNoArgs(Object target, String methodName) throws Exception {
-        if (target == null) {
-            throw new IllegalArgumentException("Null target for " + methodName);
-        }
-        Method method = target.getClass().getMethod(methodName);
+    private static Object invokeNoArgs(Object target, String name) throws Exception {
+        Method method = target.getClass().getMethod(name);
         method.setAccessible(true);
         return method.invoke(target);
     }
 
     private static Object getField(Object target, String name) throws Exception {
-        if (target == null) {
-            throw new IllegalArgumentException("Null target for field " + name);
-        }
         Field field = findField(target.getClass(), name);
         field.setAccessible(true);
         return field.get(target);
     }
 
     private static void setField(Object target, String name, Object value) throws Exception {
-        if (target == null) {
-            throw new IllegalArgumentException("Null target for field " + name);
-        }
         Field field = findField(target.getClass(), name);
         field.setAccessible(true);
         field.set(target, value);
@@ -811,10 +919,37 @@ public final class SmsSpoofModule extends XposedModule {
                 current = current.getSuperclass();
             }
         }
-        throw new NoSuchFieldException(type.getName() + "." + name);
+        throw new NoSuchFieldException(name);
     }
 
     private static String asString(Object value) {
         return value == null ? null : value.toString();
+    }
+
+    private static String nullToEmpty(String value) {
+        return value == null ? "" : value;
+    }
+
+    private static final class SmsSnapshot {
+        long threadId;
+        String address;
+        String body;
+        long date;
+        long dateSent;
+    }
+
+    private static final class LocalSnapshot {
+        String senderId;
+        String selfId;
+        String conversationSenderId;
+        String conversationName;
+        String conversationDestination;
+        String lookupKey;
+        String latestMessageId;
+        long sentTimestamp;
+        long receivedTimestamp;
+        long contactId = -2L;
+        int referenceSubId = -1;
+        int status;
     }
 }
