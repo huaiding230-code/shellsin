@@ -49,21 +49,11 @@ public final class PhoneGeoDatabase {
 
     private PhoneGeoDatabase() {}
 
-    /**
-     * Returns the native result when it already contains a region. The local
-     * database is consulted only for an empty/country-only result.
-     */
     /** Returns true only when a mainland mobile number needs the supplemental lookup. */
     public static boolean needsSupplementalLookup(String number, String nativeDescription) {
         String nativeValue = nativeDescription == null ? "" : nativeDescription.trim();
         return isMainlandMobileNumber(number)
                 && (nativeValue.isEmpty() || isCountryOnly(nativeValue));
-    }
-
-    /** Returns true when the native geocoder already supplied a usable region. */
-    public static boolean hasUsableNativeLocation(String nativeDescription) {
-        String nativeValue = nativeDescription == null ? "" : nativeDescription.trim();
-        return !nativeValue.isEmpty() && !isCountryOnly(nativeValue);
     }
 
     public static String resolve(
