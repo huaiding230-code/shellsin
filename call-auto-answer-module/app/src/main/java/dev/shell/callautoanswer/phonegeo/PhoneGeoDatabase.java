@@ -14,6 +14,8 @@ import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * On-demand, read-only China mobile-number location fallback.
@@ -22,7 +24,6 @@ import java.util.Locale;
  */
 public final class PhoneGeoDatabase {
     private static final String TAG = "CallLogGeoDatabase";
-    private static final String MODULE_PACKAGE = "dev.shell.callautoanswer";
     private static final String ASSET_PATH = "phone_geo/phone.dat";
     private static final String DATABASE_DIRECTORY = "call_log_geo";
     private static final String DATABASE_FILE_NAME = "phone.dat";
@@ -47,7 +48,11 @@ public final class PhoneGeoDatabase {
      * database is consulted only for an empty/country-only result.
      */
     public static String resolve(
-            Context context, String number, String countryIso, String nativeDescription) {
+            Context context,
+            String number,
+            String countryIso,
+            String nativeDescription,
+            String moduleApkPath) {
         String nativeValue = nativeDescription == null ? "" : nativeDescription.trim();
         if (!nativeValue.isEmpty() && !isCountryOnly(nativeValue)) {
             return nativeValue;
@@ -61,7 +66,7 @@ public final class PhoneGeoDatabase {
         }
 
         try {
-            String localValue = lookup(context, number);
+            String localValue = lookup(context, number, moduleApkPath);
             return localValue == null || localValue.isEmpty() ?
                     (nativeValue.isEmpty() ? null : nativeValue) : localValue;
         } catch (Throwable error) {
@@ -114,8 +119,8 @@ public final class PhoneGeoDatabase {
         return true;
     }
 
-    private static String lookup(Context context, String number) throws IOException {
-        MappedByteBuffer data = getDatabase(context);
+    private static String lookup(Context context, String number, String moduleApkPath) throws IOException {
+        MappedByteBuffer data = getDatabase(context, moduleApkPath);
         int prefix = Integer.parseInt(number.substring(0, 7));
         int low = 0;
         int high = indexCount - 1;
@@ -137,7 +142,7 @@ public final class PhoneGeoDatabase {
         return null;
     }
 
-    private static MappedByteBuffer getDatabase(Context context) throws IOException {
+    private static MappedByteBuffer getDatabase(Context context, String moduleApkPath) throws IOException {
         MappedByteBuffer current = database;
         if (current != null) {
             return current;
@@ -149,7 +154,7 @@ public final class PhoneGeoDatabase {
                 return current;
             }
 
-            File file = ensureDatabaseFile(context);
+            File file = ensureDatabaseFile(context, moduleApkPath);
             try (RandomAccessFile randomAccessFile = new RandomAccessFile(file, "r");
                  FileChannel channel = randomAccessFile.getChannel()) {
                 if (channel.size() != DATABASE_LENGTH) {
@@ -177,7 +182,7 @@ public final class PhoneGeoDatabase {
         }
     }
 
-    private static File ensureDatabaseFile(Context context) throws IOException {
+    private static File ensureDatabaseFile(Context context, String moduleApkPath) throws IOException {
         File directory = new File(context.getFilesDir(), DATABASE_DIRECTORY);
         if (!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory()) {
             throw new IOException("Could not create phone database directory");
@@ -193,23 +198,26 @@ public final class PhoneGeoDatabase {
             throw new IOException("Could not remove stale phone database temporary file");
         }
 
-        Context moduleContext;
-        try {
-            moduleContext = context.createPackageContext(
-                    MODULE_PACKAGE, Context.CONTEXT_IGNORE_SECURITY);
-        } catch (Exception error) {
-            throw new IOException("Could not access the module's bundled phone database", error);
+        if (moduleApkPath == null || moduleApkPath.isEmpty()) {
+            throw new IOException("LSPosed did not provide the module APK path");
         }
 
-        try (InputStream input = moduleContext.getAssets().open(ASSET_PATH);
-             FileOutputStream output = new FileOutputStream(temporary)) {
-            byte[] buffer = new byte[16 * 1024];
-            int read;
-            while ((read = input.read(buffer)) != -1) {
-                output.write(buffer, 0, read);
+        try (ZipFile moduleApk = new ZipFile(moduleApkPath)) {
+            ZipEntry databaseEntry = moduleApk.getEntry("assets/" + ASSET_PATH);
+            if (databaseEntry == null || databaseEntry.getSize() != DATABASE_LENGTH) {
+                throw new IOException("Bundled phone database asset is missing or has an invalid size");
             }
-            output.flush();
-            output.getFD().sync();
+
+            try (InputStream input = moduleApk.getInputStream(databaseEntry);
+                 FileOutputStream output = new FileOutputStream(temporary)) {
+                byte[] buffer = new byte[16 * 1024];
+                int read;
+                while ((read = input.read(buffer)) != -1) {
+                    output.write(buffer, 0, read);
+                }
+                output.flush();
+                output.getFD().sync();
+            }
         } catch (IOException error) {
             temporary.delete();
             throw error;

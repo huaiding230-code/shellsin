@@ -45,9 +45,9 @@ public final class CallLogDisplayNumberHook {
     private static final String PREF_KEY_PREFIX = "row_";
     private static final int MENU_EDIT_DISPLAY_NUMBER = 0x06A1B001;
     private static final String HAS_OVERRIDES_KEY = "has_overrides";
-    private static final String GEO_NUMBER_KEY_PREFIX = "geo_v5_number_row_";
-    private static final String GEO_COUNTRY_KEY_PREFIX = "geo_v5_country_row_";
-    private static final String GEO_VALUE_KEY_PREFIX = "geo_v5_value_row_";
+    private static final String GEO_NUMBER_KEY_PREFIX = "geo_v6_number_row_";
+    private static final String GEO_COUNTRY_KEY_PREFIX = "geo_v6_country_row_";
+    private static final String GEO_VALUE_KEY_PREFIX = "geo_v6_value_row_";
     private static final String FEATURE_PREFS_NAME = "call_log_display_number_feature";
     private static final String FEATURE_ENABLED_KEY = "enabled";
     private static volatile CallLogDisplayNumberHook instance;
@@ -86,12 +86,14 @@ public final class CallLogDisplayNumberHook {
     }
 
     private final XposedModule module;
+    private final String moduleApkPath;
     private ClassLoader appClassLoader;
     private Class<?> holderClass;
     private Class<?> detailsClass;
 
     private CallLogDisplayNumberHook(XposedModule module) {
         this.module = module;
+        this.moduleApkPath = module.getModuleApplicationInfo().sourceDir;
     }
 
     public static void prepare(XposedModule module) {
@@ -363,7 +365,7 @@ public final class CallLogDisplayNumberHook {
                 // The local database is touched only when native lookup is empty or
                 // returns a country-only description. Successful native regions win.
                 String description = PhoneGeoDatabase.resolve(
-                        appContext, number, normalizedCountry, nativeDescription);
+                        appContext, number, normalizedCountry, nativeDescription, moduleApkPath);
                 if (description == null) {
                     description = "";
                 }

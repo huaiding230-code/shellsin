@@ -12,11 +12,11 @@
 ## 低功耗与存储
 
 - 数据文件不会在拨号器启动时复制或加载。
-- 第一次发生原生未命中时，才从模块 APK 的 `phone_geo/phone.dat` 复制到 Dialer 私有目录 `files/call_log_geo/phone.dat`。
+- 第一次发生原生未命中时，使用 LSPosed API 提供的模块 `ApplicationInfo.sourceDir`，直接从模块 APK 的 ZIP 资源 `assets/phone_geo/phone.dat` 复制到 Dialer 私有目录 `files/call_log_geo/phone.dat`；不再通过 Dialer 的 `createPackageContext()` 跨包查找模块。
 - 复制时校验版本、文件长度和索引区结构，然后以只读方式内存映射。
 - 当前 Dialer 进程只映射一次；后续查询直接复用映射并二分查找，不构建 HashMap、不使用 SQLite。
 - 不新增 Service、监听器、周期任务、WakeLock 或常驻线程。
-- 原有通话记录缓存升级到 `geo_v5`，不再让旧版空结果缓存挡住补充查询。
+- 原有通话记录缓存升级到 `geo_v6`，不再让旧版空结果缓存挡住补充查询。
 
 ## 数据源
 
