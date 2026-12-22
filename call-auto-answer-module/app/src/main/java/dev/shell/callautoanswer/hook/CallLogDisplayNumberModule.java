@@ -15,10 +15,7 @@ public final class CallLogDisplayNumberModule extends XposedModule {
         }
 
         try {
-            CallLogDisplayNumberHook.install(
-                    this,
-                    param.getClassLoader(),
-                    getModuleApplicationInfo().sourceDir);
+            CallLogDisplayNumberHook.install(this, param.getClassLoader());
         } catch (Throwable error) {
             Log.e("CallLogDisplayNumber",
                     "Failed to initialize call-log display editor", error);
