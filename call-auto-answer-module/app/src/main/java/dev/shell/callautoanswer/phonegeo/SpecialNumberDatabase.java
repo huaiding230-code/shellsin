@@ -42,23 +42,14 @@ public final class SpecialNumberDatabase {
     private SpecialNumberDatabase() {}
 
     /**
-     * Fast eligibility check for a national number that has already been normalized.
-     * Ordinary mobile numbers and area-coded landlines stay out of the special lookup.
+     * Skip ordinary 11-digit mainland mobile numbers. Keep 0-prefixed
+     * area-coded numbers eligible for exact matching in the special-number DB.
      */
     private static boolean mayContainNormalized(String normalized) {
         if (normalized == null) {
             return false;
         }
-
-        int length = normalized.length();
-
-        // Exclude ordinary Chinese landlines with a leading area-code prefix,
-        // and ordinary 11-digit mobile numbers before any database work.
-        if (length >= 10 && length <= 12 && normalized.charAt(0) == '0') {
-            return false;
-        }
-
-        return length != 11;
+        return normalized.length() != 11 || normalized.charAt(0) != '1';
     }
 
     /** Returns the known service/business label, or null when not indexed. */
