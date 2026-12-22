@@ -112,20 +112,9 @@ public final class SpecialNumberDatabase {
             return null;
         }
 
-        // Short service numbers may be stored by Android in E.164 form
-        // (for example +8610086). Strip China's country prefix before
-        // checking the local short-code digits; the 11-digit-only rule
-        // below cannot handle these short numbers.
-        String input = number.trim();
-        if (input.startsWith("+86")) {
-            input = input.substring(3);
-        } else if (input.startsWith("0086")) {
-            input = input.substring(4);
-        }
-
-        StringBuilder digits = new StringBuilder(input.length());
-        for (int i = 0; i < input.length(); i++) {
-            char c = input.charAt(i);
+        StringBuilder digits = new StringBuilder(number.length());
+        for (int i = 0; i < number.length(); i++) {
+            char c = number.charAt(i);
             if (c >= '0' && c <= '9') {
                 digits.append(c);
             } else if (c == '+' || c == '-' || c == '(' || c == ')'
