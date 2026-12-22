@@ -15,7 +15,13 @@ INDEX_RECORD_SIZE = KEY_WIDTH + 4
 
 
 def normalize(value: str) -> str:
-    digits = re.sub(r"[^0-9]", "", value or "")
+    source = (value or "").strip()
+    if source.startswith("+86"):
+        source = source[3:]
+    elif source.startswith("0086"):
+        source = source[4:]
+
+    digits = re.sub(r"[^0-9]", "", source)
     if digits.startswith("0086") and len(digits) > 12:
         digits = digits[4:]
     elif digits.startswith("86") and len(digits) > 11:
@@ -85,6 +91,16 @@ def build(source: Path, destination: Path):
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(output)
     verify(destination)
+
+    # Short service codes may be encountered in E.164 display form.
+    for formatted, expected_number in (
+        ("+86 10086", "10086"),
+        ("+86 12530", "12530"),
+        ("0086 10086", "10086"),
+        ("0086 12530", "12530"),
+    ):
+        if normalize(formatted) != expected_number:
+            raise ValueError(f"International short-code normalization failed: {formatted}")
 
     expected = {
         "12530": "中国移动(彩铃服务)",
