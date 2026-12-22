@@ -36,18 +36,23 @@ import io.github.libxposed.api.XposedModule;
 /**
  * One-shot SMS record editing for LineageOS Messaging.
  *
- * No message/list binding hooks, polling, timers, services or persistent workers.
- * The only hooks add the long-press menu item. A save performs one targeted provider
- * update and one targeted Messaging database transaction, then returns to idle.
+ * No polling, timers, services or persistent workers.
+ * The main-list overflow hook exposes the SMS Spoof switch. Conversation lifecycle and
+ * message action-mode hooks are installed only while that switch is enabled.
+ * A save performs one targeted provider update and one Messaging database transaction.
  */
 public final class SmsSpoofModule extends XposedModule {
     private static final String TAG = "SmsSpoof";
     private static final String TARGET_PACKAGE = "com.android.messaging";
+    private static final String MAIN_LIST_ACTIVITY =
+            "com.android.messaging.ui.conversationlist.ConversationListActivity";
     private static final String CONVERSATION_FRAGMENT =
             "com.android.messaging.ui.conversation.ConversationFragment";
+    private static final int MENU_TOGGLE_SMS_SPOOF = 0x06A1B004;
     private static final int MENU_SPOOF_MESSAGE = 0x06A1B003;
 
     private static final String PREFERENCES_NAME = "sms_spoof_original_records";
+    private static final String SPOOF_ENABLED = "sms_spoof_enabled";
     private static final String BACKUP_EXISTS = "backup_exists_";
     private static final String BACKUP_BODY = "backup_body_";
     private static final String BACKUP_ADDRESS = "backup_address_";
@@ -68,7 +73,12 @@ public final class SmsSpoofModule extends XposedModule {
             "backup_conversation_lookup_key_";
 
     private Object activeConversationFragment;
+    private HookHandle mainMenuCreateHook;
+    private HookHandle mainMenuSelectHook;
+    private HookHandle conversationResumeHook;
+    private HookHandle conversationPauseHook;
     private HookHandle actionModeCallbackHook;
+    private boolean conversationLifecycleHooksInstalled;
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
@@ -76,41 +86,141 @@ public final class SmsSpoofModule extends XposedModule {
             return;
         }
 
-        ClassLoader loader = param.getClassLoader();
         try {
-            Class<?> fragmentClass = Class.forName(
-                    CONVERSATION_FRAGMENT, false, loader);
-            installConversationLifecycleHooks(fragmentClass);
+            installMainMenuHooks(param.getClassLoader());
         } catch (Throwable error) {
-            Log.e(TAG, "Could not install SMS spoof menu hook", error);
+            Log.e(TAG, "Could not install SMS Spoof overflow-menu hook", error);
         }
     }
 
     /**
-     * Keep only the two lifecycle sentinels installed for this screen class.
-     * The actual message-menu hook exists only while a conversation is resumed.
+     * This small hook remains available so the user can turn the feature back on.
+     * The message/conversation hooks themselves remain absent while SMS Spoof is off.
      */
-    private void installConversationLifecycleHooks(Class<?> fragmentClass) throws Exception {
-        Method onResume = fragmentClass.getDeclaredMethod("onResume");
-        onResume.setAccessible(true);
-        hook(onResume)
-                .setId("sms-spoof-conversation-resume")
+    private void installMainMenuHooks(ClassLoader loader) throws Exception {
+        Class<?> activityClass = Class.forName(MAIN_LIST_ACTIVITY, false, loader);
+
+        Method createMenu = activityClass.getDeclaredMethod(
+                "onCreateOptionsMenu", Menu.class);
+        createMenu.setAccessible(true);
+        mainMenuCreateHook = hook(createMenu)
+                .setId("sms-spoof-main-overflow-menu")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object result = chain.proceed();
-                    activateConversation(chain.getThisObject());
+                    if (Boolean.TRUE.equals(result)) {
+                        Activity activity = (Activity) chain.getThisObject();
+                        boolean enabled = getPreferences(activity)
+                                .getBoolean(SPOOF_ENABLED, false);
+                        updateConversationHooks(enabled, activity.getClassLoader());
+                        addSmsSpoofToggleItem((Menu) chain.getArg(0), enabled);
+                    }
                     return result;
                 });
 
-        Method onPause = fragmentClass.getDeclaredMethod("onPause");
-        onPause.setAccessible(true);
-        hook(onPause)
-                .setId("sms-spoof-conversation-pause")
+        Method selectMenuItem = activityClass.getDeclaredMethod(
+                "onOptionsItemSelected", MenuItem.class);
+        selectMenuItem.setAccessible(true);
+        mainMenuSelectHook = hook(selectMenuItem)
+                .setId("sms-spoof-main-overflow-menu-select")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    deactivateConversation(chain.getThisObject());
+                    MenuItem item = (MenuItem) chain.getArg(0);
+                    if (item != null && item.getItemId() == MENU_TOGGLE_SMS_SPOOF) {
+                        Activity activity = (Activity) chain.getThisObject();
+                        SharedPreferences preferences = getPreferences(activity);
+                        boolean enabled = !preferences.getBoolean(SPOOF_ENABLED, false);
+                        preferences.edit().putBoolean(SPOOF_ENABLED, enabled).apply();
+                        item.setChecked(enabled);
+                        updateConversationHooks(enabled, activity.getClassLoader());
+                        activity.invalidateOptionsMenu();
+                        return true;
+                    }
                     return chain.proceed();
                 });
+    }
+
+    private void addSmsSpoofToggleItem(Menu menu, boolean enabled) {
+        MenuItem item = menu.findItem(MENU_TOGGLE_SMS_SPOOF);
+        if (item == null) {
+            // Existing menu order: Archived (200), Blocked contacts (300), Settings (400).
+            item = menu.add(Menu.NONE, MENU_TOGGLE_SMS_SPOOF, 350, "SMS Spoof");
+        }
+        item.setCheckable(true);
+        item.setChecked(enabled);
+        item.setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER);
+    }
+
+    /**
+     * Register the conversation hooks only when the menu switch is enabled.
+     * Turning the switch off removes the callback hook and both lifecycle hooks.
+     */
+    private synchronized void updateConversationHooks(boolean enabled, ClassLoader loader) {
+        if (!enabled) {
+            uninstallConversationHooks();
+            return;
+        }
+        if (conversationLifecycleHooksInstalled) {
+            return;
+        }
+
+        HookHandle resumeHandle = null;
+        HookHandle pauseHandle = null;
+        try {
+            Class<?> fragmentClass = Class.forName(
+                    CONVERSATION_FRAGMENT, false, loader);
+
+            Method onResume = fragmentClass.getDeclaredMethod("onResume");
+            onResume.setAccessible(true);
+            resumeHandle = hook(onResume)
+                    .setId("sms-spoof-conversation-resume")
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        activateConversation(chain.getThisObject());
+                        return result;
+                    });
+
+            Method onPause = fragmentClass.getDeclaredMethod("onPause");
+            onPause.setAccessible(true);
+            pauseHandle = hook(onPause)
+                    .setId("sms-spoof-conversation-pause")
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        deactivateConversation(chain.getThisObject());
+                        return chain.proceed();
+                    });
+
+            conversationResumeHook = resumeHandle;
+            conversationPauseHook = pauseHandle;
+            conversationLifecycleHooksInstalled = true;
+        } catch (Throwable error) {
+            if (resumeHandle != null) {
+                resumeHandle.unhook();
+            }
+            if (pauseHandle != null) {
+                pauseHandle.unhook();
+            }
+            Log.e(TAG, "Could not enable SMS Spoof conversation hooks", error);
+        }
+    }
+
+    private synchronized void uninstallConversationHooks() {
+        activeConversationFragment = null;
+
+        if (actionModeCallbackHook != null) {
+            actionModeCallbackHook.unhook();
+            actionModeCallbackHook = null;
+        }
+        if (conversationPauseHook != null) {
+            conversationPauseHook.unhook();
+            conversationPauseHook = null;
+        }
+        if (conversationResumeHook != null) {
+            conversationResumeHook.unhook();
+            conversationResumeHook = null;
+        }
+        conversationLifecycleHooksInstalled = false;
     }
 
     private synchronized void activateConversation(Object fragment) {
