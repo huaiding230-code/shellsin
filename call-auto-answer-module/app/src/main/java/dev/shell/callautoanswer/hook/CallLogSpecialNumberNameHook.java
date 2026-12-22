@@ -1,9 +1,11 @@
 package dev.shell.callautoanswer.hook;
 
 import android.content.Context;
+import android.text.TextUtils;
 import android.util.Log;
 import android.util.LruCache;
 import android.view.View;
+import android.widget.TextView;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -15,12 +17,11 @@ import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedModule;
 
 /**
- * Displays exact offline service-number names in the call-log primary name row.
+ * Shows exact offline service-number names in the final call-log name TextView.
  *
- * The database lookup runs only in Dialer's existing loadData worker thread.
- * The final name fields are applied at setPhoneCallDetails(), immediately before
- * the native helper writes the first-line TextView. No service, observer or polling
- * is started, and the second-line location/date text is left untouched.
+ * Lookup is performed on Dialer's existing loadData worker thread. Rendering
+ * reads only the in-memory cache and replaces the first-line TextView after
+ * Dialer's own setNameView() has written it. No service, observer or polling.
  */
 public final class CallLogSpecialNumberNameHook {
     private static final String TAG = "CallLogSpecialNumberName";
@@ -30,10 +31,14 @@ public final class CallLogSpecialNumberNameHook {
             "com.android.dialer.app.calllog.CallLogListItemViewHolder";
     private static final String TARGET_DETAILS =
             "com.android.dialer.calllogutils.PhoneCallDetails";
-    private static final String TARGET_LIST_ITEM_HELPER =
-            "com.android.dialer.app.calllog.CallLogListItemHelper";
+    private static final String TARGET_DETAILS_VIEWS =
+            "com.android.dialer.app.calllog.PhoneCallDetailsViews";
+    private static final String TARGET_DETAILS_HELPER =
+            "com.android.dialer.app.calllog.PhoneCallDetailsHelper";
 
-    private static final LruCache<Long, LabelValue> LABEL_CACHE = new LruCache<>(128);
+    // A short local cache: no database or file access occurs during UI rendering.
+    // Empty values cache exact misses and avoid repeating database lookups.
+    private static final LruCache<String, String> LABEL_CACHE = new LruCache<>(256);
     private static final AtomicBoolean ERROR_LOGGED = new AtomicBoolean(false);
 
     private final XposedModule module;
@@ -49,7 +54,7 @@ public final class CallLogSpecialNumberNameHook {
         try {
             hook.install(loader);
         } catch (Throwable error) {
-            Log.e(TAG, "Could not install first-line service-number name hooks", error);
+            Log.e(TAG, "Could not install final first-line service-number hook", error);
         }
     }
 
@@ -57,7 +62,8 @@ public final class CallLogSpecialNumberNameHook {
         Class<?> adapterClass = Class.forName(TARGET_ADAPTER, false, loader);
         Class<?> holderClass = Class.forName(TARGET_HOLDER, false, loader);
         Class<?> detailsClass = Class.forName(TARGET_DETAILS, false, loader);
-        Class<?> helperClass = Class.forName(TARGET_LIST_ITEM_HELPER, false, loader);
+        Class<?> detailsViewsClass = Class.forName(TARGET_DETAILS_VIEWS, false, loader);
+        Class<?> detailsHelperClass = Class.forName(TARGET_DETAILS_HELPER, false, loader);
 
         Method loadData = adapterClass.getDeclaredMethod(
                 "loadData", holderClass, long.class, detailsClass);
@@ -66,9 +72,6 @@ public final class CallLogSpecialNumberNameHook {
                 .setId("call-log-special-number-lookup-worker")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    long rowId = ((Number) chain.getArg(1)).longValue();
-                    LABEL_CACHE.remove(rowId);
-
                     Object result = chain.proceed();
                     if (!Boolean.TRUE.equals(result)) {
                         return result;
@@ -82,9 +85,7 @@ public final class CallLogSpecialNumberNameHook {
                             Context context = getHolderContext(holder);
                             String label = SpecialNumberDatabase.lookup(
                                     context, number, moduleApkPath);
-                            if (label != null && !label.isEmpty()) {
-                                LABEL_CACHE.put(rowId, new LabelValue(number, label));
-                            }
+                            LABEL_CACHE.put(number, TextUtils.isEmpty(label) ? "" : label);
                         }
                     } catch (Throwable error) {
                         logError("Could not look up service number on loadData worker", error);
@@ -92,32 +93,36 @@ public final class CallLogSpecialNumberNameHook {
                     return result;
                 });
 
-        Method setPhoneCallDetails = helperClass.getDeclaredMethod(
-                "setPhoneCallDetails", holderClass, detailsClass);
-        setPhoneCallDetails.setAccessible(true);
-        module.hook(setPhoneCallDetails)
-                .setId("call-log-special-number-primary-name-render")
+        // This is the exact final first-line write in LineageOS Dialer:
+        // PhoneCallDetailsHelper.setNameView() calls nameView.setText().
+        Method setNameView = detailsHelperClass.getDeclaredMethod(
+                "setNameView", detailsViewsClass, detailsClass);
+        setNameView.setAccessible(true);
+        module.hook(setNameView)
+                .setId("call-log-special-number-final-name-text")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
+                    Object result = chain.proceed();
                     try {
-                        Object holder = chain.getArg(0);
                         Object details = chain.getArg(1);
-                        long rowId = ((Number) getField(holder, "rowId")).longValue();
-                        LabelValue value = LABEL_CACHE.get(rowId);
-                        if (value != null
-                                && value.number.equals(toString(getField(details, "number")))) {
-                            // Both fields are set because getPreferredName() follows the
-                            // user's name display-order preference.
-                            setField(details, "namePrimary", value.label);
-                            setField(details, "nameAlternative", value.label);
+                        String number = toString(getField(details, "number"));
+                        String label = LABEL_CACHE.get(number);
+                        if (!TextUtils.isEmpty(label)) {
+                            Object detailsViews = chain.getArg(0);
+                            Object nameView = getField(detailsViews, "nameView");
+                            if (nameView instanceof TextView) {
+                                TextView textView = (TextView) nameView;
+                                textView.setText(label);
+                                textView.setTextDirection(View.TEXT_DIRECTION_INHERIT);
+                            }
                         }
                     } catch (Throwable error) {
-                        logError("Could not apply service number to first call-log line", error);
+                        logError("Could not set final service-number name TextView", error);
                     }
-                    return chain.proceed();
+                    return result;
                 });
 
-        Log.i(TAG, "Installed worker lookup and final first-line render hooks");
+        Log.i(TAG, "Installed final name TextView hook");
     }
 
     private static Context getHolderContext(Object holder) throws Exception {
@@ -141,12 +146,6 @@ public final class CallLogSpecialNumberNameHook {
         return field.get(target);
     }
 
-    private static void setField(Object target, String name, Object value) throws Exception {
-        Field field = findField(target.getClass(), name);
-        field.setAccessible(true);
-        field.set(target, value);
-    }
-
     private static Field findField(Class<?> type, String name) throws NoSuchFieldException {
         Class<?> current = type;
         while (current != null) {
@@ -157,15 +156,5 @@ public final class CallLogSpecialNumberNameHook {
             }
         }
         throw new NoSuchFieldException(type.getName() + "." + name);
-    }
-
-    private static final class LabelValue {
-        final String number;
-        final String label;
-
-        LabelValue(String number, String label) {
-            this.number = number;
-            this.label = label;
-        }
     }
 }
