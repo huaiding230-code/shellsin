@@ -103,47 +103,57 @@ public final class CallLogGeoFallbackHook {
         }
 
         String number = toString(getField(details, "number"));
-        boolean needsSpecialLookup = SpecialNumberDatabase.mayContain(number);
         String nativeDescription = toString(getField(details, "geocode"));
-        boolean needsGeoLookup =
-                PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription);
-        if (!needsSpecialLookup && !needsGeoLookup) {
+
+        // Priority 1: keep any usable result from Dialer's native geocoder.
+        // In this case neither supplemental database is consulted.
+        if (PhoneGeoDatabase.hasUsableNativeLocation(nativeDescription)) {
             return;
         }
 
-        Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
-        Context context = (Context) getField(phoneDetailsHelper, "context");
+        Context context = null;
+        boolean needsGeoLookup =
+                PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription);
+
+        // Priority 2: only when native lookup missed, try the ordinary
+        // mainland-mobile prefix database first.
+        if (needsGeoLookup) {
+            Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
+            context = (Context) getField(phoneDetailsHelper, "context");
+            if (context != null) {
+                String countryIso = toString(getField(details, "countryIso"));
+                String resolved = PhoneGeoDatabase.resolve(
+                        context,
+                        number,
+                        countryIso,
+                        nativeDescription,
+                        moduleApkPath);
+
+                if (!TextUtils.isEmpty(resolved) && !resolved.equals(nativeDescription)) {
+                    setField(details, "geocode", resolved);
+                    return;
+                }
+            }
+        }
+
+        // Priority 3: only after native and ordinary offline geo lookup miss,
+        // test whether this uncommon number could be a known service number.
+        if (!SpecialNumberDatabase.mayContain(number)) {
+            return;
+        }
+
+        if (context == null) {
+            Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
+            context = (Context) getField(phoneDetailsHelper, "context");
+        }
         if (context == null) {
             return;
         }
 
-        // Both labels are placed into the same native geocode field, so call
-        // log layout and rendering remain unchanged. A precise service-number
-        // match takes precedence over a broad geographic label.
-        if (needsSpecialLookup) {
-            String specialLabel = SpecialNumberDatabase.lookup(
-                    context, number, moduleApkPath);
-            if (!TextUtils.isEmpty(specialLabel)) {
-                setField(details, "geocode", specialLabel);
-                return;
-            }
-        }
-
-        if (!needsGeoLookup) {
-            return;
-        }
-
-        String countryIso = toString(getField(details, "countryIso"));
-        String resolved = PhoneGeoDatabase.resolve(
-                context,
-                number,
-                countryIso,
-                nativeDescription,
-                moduleApkPath);
-
-        // Keep the original native result if the supplemental database cannot resolve it.
-        if (!TextUtils.isEmpty(resolved) && !resolved.equals(nativeDescription)) {
-            setField(details, "geocode", resolved);
+        String specialLabel = SpecialNumberDatabase.lookup(
+                context, number, moduleApkPath);
+        if (!TextUtils.isEmpty(specialLabel)) {
+            setField(details, "geocode", specialLabel);
         }
     }
 

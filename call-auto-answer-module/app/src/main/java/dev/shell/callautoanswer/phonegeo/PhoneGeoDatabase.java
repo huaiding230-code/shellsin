@@ -60,6 +60,12 @@ public final class PhoneGeoDatabase {
                 && (nativeValue.isEmpty() || isCountryOnly(nativeValue));
     }
 
+    /** Returns true when the native geocoder already supplied a usable region. */
+    public static boolean hasUsableNativeLocation(String nativeDescription) {
+        String nativeValue = nativeDescription == null ? "" : nativeDescription.trim();
+        return !nativeValue.isEmpty() && !isCountryOnly(nativeValue);
+    }
+
     public static String resolve(
             Context context,
             String number,
