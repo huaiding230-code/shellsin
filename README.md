@@ -26,11 +26,12 @@
 | --- | --- |
 | 注入设置开关 | `com.android.dialer.app.settings.DialerSettingsActivity$PrefsFragment` 的 `onCreatePreferences(Bundle, String)` |
 | 同步开关显示状态 | `androidx.preference.SwitchPreferenceCompat` 的视图绑定过程 |
-| 处理来电 | `com.android.incallui.InCallServiceImpl.onCallAdded(Call)` |
+| 处理来电 | 独立入口 `CallAutoAnswerHook`：`com.android.incallui.InCallServiceImpl.onCallAdded(Call)` |
+| 编辑通话记录显示号码 | 独立入口 `CallLogDisplayNumberModule`：仅在通话记录菜单触发编辑；保存过覆盖值后，通话记录页可见时才恢复显示 |
 
 来电回调执行原始 Dialer 逻辑后，模块检查开关状态、电话状态和来电方向；全部符合条件时调用 `Call.answer(details.getVideoState())`。
 
-开关使用的偏好文件名为 `call_auto_answer`，键名为 `enabled`。数据通过目标电话应用的 `Context` 读写，不依赖 LSPosed Remote Preferences，也不需要独立模块服务。
+自动接听开关使用独立偏好文件 `call_auto_answer`，键名为 `enabled`。通话记录编辑使用另一独立入口、独立偏好文件 `call_log_display_number_overrides` 和独立数据缓存；两者不共享开关、数据或初始化代码。数据通过目标电话应用的 `Context` 读写，不依赖 LSPosed Remote Preferences，也不需要独立模块服务。
 
 ### 修改通话记录显示号码
 
@@ -48,7 +49,7 @@
 
 ## 后台行为
 
-模块没有自己的常驻 Service、Receiver、Job、Alarm 或电话状态轮询任务。它的代码由 LSPosed 随目标电话应用进程加载，并在设置页或来电回调等实际事件发生时执行；没有额外的定时唤醒机制。
+模块没有自己的常驻 Service、Receiver、Job、Alarm 或电话状态轮询任务。自动接听入口只响应设置页和真实来电回调。通话记录入口只在用户打开记录菜单时显示编辑项；它不再给每条记录绑定长按监听，也不在每条记录加载时读取 SharedPreferences。只有保存过自定义显示号码后，用户打开且当前可见的通话记录页才检查一次轻量标记并恢复自定义值；没有保存过任何修改时，不加载覆盖表、不安装逐行渲染钩子、不读取归属地数据库。第一次保存修改时才安装显示覆盖钩子，归属地查询结果按记录缓存。
 
 ## 兼容性
 
