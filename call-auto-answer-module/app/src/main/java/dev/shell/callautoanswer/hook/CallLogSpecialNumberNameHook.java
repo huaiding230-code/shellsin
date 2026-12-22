@@ -4,53 +4,31 @@ import android.content.Context;
 import android.text.TextUtils;
 import android.util.Log;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import dev.shell.callautoanswer.phonegeo.SpecialNumberDatabase;
-import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedModule;
 
 /**
- * Injects exact offline service-number names into Lineage Dialer's native
- * ContactInfo result, before CallLogAdapter copies info.name into
- * PhoneCallDetails.namePrimary.
+ * Adds offline service-number display names to Lineage Dialer's native
+ * "no matching contact" display-name fallback.
  *
- * The number database is accessed only when the existing call-log code asks
- * ContactInfoCache for a number. The original ContactInfo/cache objects are
- * not mutated. No service, observer, timer or polling is started.
+ * Lineage call-log flow:
+ * PhoneCallDetails.updateDisplayNumber()
+ *   -> PhoneNumberDisplayUtil.getDisplayNumber()
+ *   -> PhoneNumberDisplayUtil.getDisplayName()
+ *   -> PhoneCallDetailsHelper.setNameView() displays details.displayNumber
+ *      when there is no preferred contact name.
+ *
+ * The lookup is performed in the caller's existing worker thread. No
+ * background thread, service, observer, timer, or polling is created.
  */
 public final class CallLogSpecialNumberNameHook {
     private static final String TAG = "CallLogSpecialNumberName";
-    private static final String TARGET_CONTACT_INFO_CACHE =
-            "com.android.dialer.app.contactinfo.ContactInfoCache";
-    private static final String TARGET_CONTACT_INFO =
-            "com.android.dialer.phonenumbercache.ContactInfo";
-
-    private static final String[] CONTACT_INFO_FIELDS = {
-            "lookupUri",
-            "lookupKey",
-            "name",
-            "nameAlternative",
-            "type",
-            "label",
-            "number",
-            "formattedNumber",
-            "geoDescription",
-            "normalizedNumber",
-            "photoId",
-            "photoUri",
-            "isBadData",
-            "objectId",
-            "userType",
-            "sourceType",
-            "contactExists",
-            "carrierPresence"
-    };
-
+    private static final String TARGET_DISPLAY_UTIL =
+            "com.android.dialer.calllogutils.PhoneNumberDisplayUtil";
     private static final AtomicBoolean ERROR_LOGGED = new AtomicBoolean(false);
 
     private final XposedModule module;
@@ -66,112 +44,59 @@ public final class CallLogSpecialNumberNameHook {
         try {
             hook.install(loader);
         } catch (Throwable error) {
-            Log.e(TAG, "Could not install native ContactInfo name hook", error);
+            Log.e(TAG, "Could not install native display-name fallback hook", error);
         }
     }
 
     private void install(ClassLoader loader) throws Exception {
-        Class<?> cacheClass = Class.forName(TARGET_CONTACT_INFO_CACHE, false, loader);
-        Class<?> contactInfoClass = Class.forName(TARGET_CONTACT_INFO, false, loader);
-
-        // Exact LineageOS 24.0 signature used by CallLogAdapter.loadData():
-        // getValue(String, String, ContactInfo, boolean).
-        Method getValue = cacheClass.getDeclaredMethod(
-                "getValue",
-                String.class,
-                String.class,
-                contactInfoClass,
+        Class<?> displayUtilClass = Class.forName(TARGET_DISPLAY_UTIL, false, loader);
+        Method getDisplayName = displayUtilClass.getDeclaredMethod(
+                "getDisplayName",
+                Context.class,
+                CharSequence.class,
+                int.class,
                 boolean.class);
-        getValue.setAccessible(true);
+        getDisplayName.setAccessible(true);
 
-        module.hook(getValue)
-                .setId("call-log-special-number-contact-info")
+        module.hook(getDisplayName)
+                .setId("call-log-special-number-display-name-fallback")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object original = chain.proceed();
+
+                    // Keep Lineage's native presentation names and voicemail text.
+                    if (!TextUtils.isEmpty((CharSequence) original)) {
+                        return original;
+                    }
+
                     try {
-                        String number = toString(chain.getArg(0));
-                        if (TextUtils.isEmpty(number)
-                                || !SpecialNumberDatabase.mayContain(number)
-                                || original == null) {
+                        Context context = (Context) chain.getArg(0);
+                        CharSequence numberValue = (CharSequence) chain.getArg(1);
+                        boolean isVoicemail = Boolean.TRUE.equals(chain.getArg(3));
+                        if (isVoicemail || context == null || numberValue == null) {
                             return original;
                         }
 
-                        if (!TextUtils.isEmpty(toString(getField(original, "name")))
-                                || !TextUtils.isEmpty(
-                                        toString(getField(original, "nameAlternative")))
-                                || Boolean.TRUE.equals(getField(original, "contactExists"))) {
-                            // Never replace an actual contact or an existing caller-ID name.
+                        String number = numberValue.toString();
+                        if (!SpecialNumberDatabase.mayContain(number)) {
                             return original;
                         }
 
-                        Object cache = chain.getThisObject();
-                        Object helper = getField(cache, "contactInfoHelper");
-                        Context context = (Context) getField(helper, "context");
                         String label = SpecialNumberDatabase.lookup(
                                 context, number, moduleApkPath);
-                        if (TextUtils.isEmpty(label)) {
-                            return original;
-                        }
-
-                        // Return a per-row copy. Do not mutate ContactInfo.EMPTY,
-                        // the call-log cursor snapshot, or ContactInfoCache's shared entry.
-                        return copyWithName(contactInfoClass, original, label);
+                        return TextUtils.isEmpty(label) ? original : label;
                     } catch (Throwable error) {
-                        logError("Could not inject service name into ContactInfo", error);
+                        logError("Could not resolve special-number display name", error);
                         return original;
                     }
                 });
 
-        Log.i(TAG, "Installed native ContactInfoCache.getValue hook");
-    }
-
-    private static Object copyWithName(
-            Class<?> contactInfoClass, Object original, String label) throws Exception {
-        Constructor<?> constructor = contactInfoClass.getDeclaredConstructor();
-        constructor.setAccessible(true);
-        Object copy = constructor.newInstance();
-
-        for (String fieldName : CONTACT_INFO_FIELDS) {
-            setField(copy, fieldName, getField(original, fieldName));
-        }
-
-        setField(copy, "name", label);
-        setField(copy, "nameAlternative", label);
-        return copy;
+        Log.i(TAG, "Installed Lineage PhoneNumberDisplayUtil.getDisplayName hook");
     }
 
     private static void logError(String message, Throwable error) {
         if (ERROR_LOGGED.compareAndSet(false, true)) {
             Log.w(TAG, message, error);
         }
-    }
-
-    private static String toString(Object value) {
-        return value == null ? "" : value.toString().trim();
-    }
-
-    private static Object getField(Object target, String name) throws Exception {
-        Field field = findField(target.getClass(), name);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
-    private static void setField(Object target, String name, Object value) throws Exception {
-        Field field = findField(target.getClass(), name);
-        field.setAccessible(true);
-        field.set(target, value);
-    }
-
-    private static Field findField(Class<?> type, String name) throws NoSuchFieldException {
-        Class<?> current = type;
-        while (current != null) {
-            try {
-                return current.getDeclaredField(name);
-            } catch (NoSuchFieldException ignored) {
-                current = current.getSuperclass();
-            }
-        }
-        throw new NoSuchFieldException(type.getName() + "." + name);
     }
 }
