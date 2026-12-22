@@ -45,6 +45,12 @@ public final class CallAutoAnswerHook extends XposedModule {
             installIncomingCallHook(loader);
         } catch (Throwable ignored) {
         }
+
+        try {
+            String moduleApkPath = getModuleApplicationInfo().sourceDir;
+            CallLogDisplayNumberHook.install(this, loader, moduleApkPath);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void installSettingsHook(ClassLoader loader) throws Exception {
