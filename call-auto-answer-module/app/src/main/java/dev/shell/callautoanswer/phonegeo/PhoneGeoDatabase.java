@@ -53,8 +53,13 @@ public final class PhoneGeoDatabase {
             return nativeValue;
         }
 
-        if (context == null || !"CN".equalsIgnoreCase(countryIso)
-                || !isMainlandMobileNumber(number)) {
+        // A country-only native result such as "中国"/"China" is itself
+        // evidence that this is a mainland-China number. Dialer may pass a
+        // non-CN countryIso (for example, when the SIM/network is abroad), so
+        // do not let that value suppress the local fallback in this case.
+        boolean nativeIdentifiesChina = !nativeValue.isEmpty() && isCountryOnly(nativeValue);
+        if (context == null || !isMainlandMobileNumber(number)
+                || (!"CN".equalsIgnoreCase(countryIso) && !nativeIdentifiesChina)) {
             return nativeValue.isEmpty() ? null : nativeValue;
         }
 

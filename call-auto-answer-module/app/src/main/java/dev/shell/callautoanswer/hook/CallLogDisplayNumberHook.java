@@ -45,9 +45,9 @@ public final class CallLogDisplayNumberHook {
     private static final String PREF_KEY_PREFIX = "row_";
     private static final int MENU_EDIT_DISPLAY_NUMBER = 0x06A1B001;
     private static final String HAS_OVERRIDES_KEY = "has_overrides";
-    private static final String GEO_NUMBER_KEY_PREFIX = "geo_v3_number_row_";
-    private static final String GEO_COUNTRY_KEY_PREFIX = "geo_v3_country_row_";
-    private static final String GEO_VALUE_KEY_PREFIX = "geo_v3_value_row_";
+    private static final String GEO_NUMBER_KEY_PREFIX = "geo_v4_number_row_";
+    private static final String GEO_COUNTRY_KEY_PREFIX = "geo_v4_country_row_";
+    private static final String GEO_VALUE_KEY_PREFIX = "geo_v4_value_row_";
     private static final String FEATURE_PREFS_NAME = "call_log_display_number_feature";
     private static final String FEATURE_ENABLED_KEY = "enabled";
     private static volatile CallLogDisplayNumberHook instance;
