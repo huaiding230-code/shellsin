@@ -20,10 +20,12 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
+import java.util.Collections;
 import java.util.Date;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
@@ -57,6 +59,10 @@ public final class SmsSpoofModule extends XposedModule {
     private final Map<String, String> senderNumberOverrides = new ConcurrentHashMap<>();
     private final Map<String, String> conversationNumberOverrides = new ConcurrentHashMap<>();
     private final Set<Class<?>> hookedActionModeCallbacks = ConcurrentHashMap.newKeySet();
+    // Conversation-list rows show only the latest message; retain that row's message ID
+    // so setSnippet() can reapply the matching local override after layout changes.
+    private final Map<Object, String> listItemMessageIds =
+            Collections.synchronizedMap(new WeakHashMap<>());
     private volatile boolean overridesLoaded;
 
     private Class<?> conversationFragmentClass;
@@ -119,6 +125,35 @@ public final class SmsSpoofModule extends XposedModule {
                 .intercept(chain -> {
                     Object result = chain.proceed();
                     applyConversationListNumber(chain.getThisObject());
+                    return result;
+                });
+
+        Class<?> hostInterfaceClass = Class.forName(
+                CONVERSATION_LIST_ITEM + "$HostInterface",
+                false,
+                conversationListItemClass.getClassLoader());
+        Method bind = conversationListItemClass.getDeclaredMethod(
+                "bind", android.database.Cursor.class, hostInterfaceClass);
+        bind.setAccessible(true);
+        hook(bind)
+                .setId("sms-spoof-conversation-list-bind")
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    applyConversationListItem(
+                            chain.getThisObject(),
+                            (android.database.Cursor) chain.getArg(0));
+                    return result;
+                });
+
+        Method setSnippet = conversationListItemClass.getDeclaredMethod("setSnippet");
+        setSnippet.setAccessible(true);
+        hook(setSnippet)
+                .setId("sms-spoof-conversation-list-snippet")
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    applyConversationListSnippet(chain.getThisObject());
                     return result;
                 });
     }
@@ -441,6 +476,58 @@ public final class SmsSpoofModule extends XposedModule {
         }
     }
 
+    private void applyConversationListItem(Object itemView, android.database.Cursor cursor) {
+        try {
+            int messageIdColumn = cursor.getColumnIndex("message_id");
+            String messageId = messageIdColumn >= 0 ? cursor.getString(messageIdColumn) : null;
+            if (TextUtils.isEmpty(messageId)) {
+                listItemMessageIds.remove(itemView);
+            } else {
+                listItemMessageIds.put(itemView, messageId);
+            }
+
+            applyConversationListNumber(itemView);
+            if (!TextUtils.isEmpty(messageId)) {
+                applyConversationListSnippet(itemView);
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not apply SMS conversation-list item override", error);
+        }
+    }
+
+    private void applyConversationListSnippet(Object itemView) {
+        try {
+            String messageId = listItemMessageIds.get(itemView);
+            if (TextUtils.isEmpty(messageId)) {
+                return;
+            }
+
+            Context context = ((View) itemView).getContext();
+            ensureOverridesLoaded(context);
+            Object data = getField(itemView, "mData");
+
+            // A visible draft takes precedence over the last sent/received SMS preview.
+            boolean showDraft = Boolean.TRUE.equals(invokeNoArgs(data, "getShowDraft"));
+            if (!showDraft) {
+                String body = bodyOverrides.get(messageId);
+                if (body != null) {
+                    TextView snippet = (TextView) getField(itemView, "mSnippetTextView");
+                    snippet.setText(body);
+                    boolean isRead = Boolean.TRUE.equals(invokeNoArgs(data, "getIsRead"));
+                    snippet.setMaxLines(TextUtils.isEmpty(body) ? 0 : (isRead ? 1 : 3));
+                }
+            }
+
+            Long timestamp = timeOverrides.get(messageId);
+            if (timestamp != null) {
+                TextView timestampView = (TextView) getField(itemView, "mTimestampTextView");
+                timestampView.setText(formatConversationListTime(itemView, timestamp));
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not apply SMS conversation-list preview override", error);
+        }
+    }
+
     private void applyConversationListNumber(Object itemView) {
         try {
             Object data = getField(itemView, "mData");
@@ -621,6 +708,16 @@ public final class SmsSpoofModule extends XposedModule {
                 false,
                 messageView.getClass().getClassLoader());
         Method method = dates.getDeclaredMethod("getMessageTimeString", long.class);
+        return (CharSequence) method.invoke(null, timestamp);
+    }
+
+    private static CharSequence formatConversationListTime(Object itemView, long timestamp)
+            throws Exception {
+        Class<?> dates = Class.forName(
+                "com.android.messaging.util.Dates",
+                false,
+                itemView.getClass().getClassLoader());
+        Method method = dates.getDeclaredMethod("getConversationTimeString", long.class);
         return (CharSequence) method.invoke(null, timestamp);
     }
 
