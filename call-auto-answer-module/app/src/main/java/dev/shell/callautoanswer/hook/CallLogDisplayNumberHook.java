@@ -237,6 +237,11 @@ public final class CallLogDisplayNumberHook {
                 return TextUtils.isEmpty(storedDescription) ? null : storedDescription;
             }
 
+            OverrideValue activeOverride = overrides.get(rowId);
+            if (activeOverride == null || !number.equals(activeOverride.number)) {
+                return null;
+            }
+
             try {
                 Context appContext = context.getApplicationContext();
                 if (appContext == null) {
@@ -254,6 +259,12 @@ public final class CallLogDisplayNumberHook {
                         getGeoDescription.invoke(
                                 null, appContext, number, normalizedCountry);
                 String description = result == null ? "" : result.toString();
+
+                // A newer edit may have arrived while the offline lookup was running.
+                activeOverride = overrides.get(rowId);
+                if (activeOverride == null || !number.equals(activeOverride.number)) {
+                    return null;
+                }
 
                 // Store successful and empty results alike. Future row binds are cache-only.
                 geoCache.put(
@@ -556,14 +567,16 @@ public final class CallLogDisplayNumberHook {
                 .putBoolean(HAS_OVERRIDES_KEY, true)
                 .apply();
 
+        Log.d(TAG, "Saved edited call-log number: row=" + rowId);
+
         try {
             installLoadDataHook();
         } catch (Throwable error) {
             Log.e(TAG, "Could not activate call-log display override", error);
         }
 
-        // Rebind once. Dialer's loadData worker will resolve the edited number's geo
-        // before returning the row, then the number and location are rendered together.
+        // Refresh after the dialog closes. The new Dialer load task resolves geo
+        // before the row is rendered, and refreshRowNow cancels an older task.
         refreshRow(holder);
     }
 
@@ -618,9 +631,53 @@ public final class CallLogDisplayNumberHook {
     }
 
     private static void refreshRow(Object holder) {
+        final long expectedRowId = getRowId(holder);
         try {
-            Method getAdapter = holder.getClass().getMethod("getBindingAdapter");
-            Object adapter = getAdapter.invoke(holder);
+            Object itemViewObject = getField(holder, "itemView");
+            if (!(itemViewObject instanceof View)) {
+                refreshRowNow(holder, expectedRowId);
+                return;
+            }
+
+            // Run after the editor dialog has dismissed and RecyclerView has completed
+            // the current layout pass. This also avoids reading a transient NO_POSITION.
+            View itemView = (View) itemViewObject;
+            Runnable refresh = () -> refreshRowNow(holder, expectedRowId);
+            if (!itemView.post(refresh)) {
+                refresh.run();
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not schedule call-log row refresh", error);
+            refreshRowNow(holder, expectedRowId);
+        }
+    }
+
+    private static void refreshRowNow(Object holder, long expectedRowId) {
+        try {
+            if (expectedRowId <= 0 || getRowId(holder) != expectedRowId) {
+                Log.d(TAG, "Skipped refresh for recycled call-log holder");
+                return;
+            }
+
+            // A holder can be rebound without being recycled. Cancel its previous
+            // LoadDataTask explicitly so an older result cannot render over this edit.
+            Object pendingTask = getField(holder, "asyncTask");
+            if (pendingTask != null) {
+                try {
+                    Method cancel = pendingTask.getClass().getMethod("cancel");
+                    cancel.setAccessible(true);
+                    cancel.invoke(pendingTask);
+                } catch (Throwable error) {
+                    Log.w(TAG, "Could not cancel previous call-log load task", error);
+                }
+            }
+            setField(holder, "isLoaded", false);
+
+            Object adapter = null;
+            try {
+                adapter = holder.getClass().getMethod("getBindingAdapter").invoke(holder);
+            } catch (Throwable ignored) {
+            }
 
             int position = -1;
             for (String methodName :
@@ -638,21 +695,22 @@ public final class CallLogDisplayNumberHook {
 
             if (adapter != null) {
                 if (position >= 0) {
-                    Method notifyChanged =
-                            adapter.getClass().getMethod("notifyItemChanged", int.class);
-                    notifyChanged.invoke(adapter, position);
+                    adapter.getClass()
+                            .getMethod("notifyItemChanged", int.class)
+                            .invoke(adapter, position);
+                    Log.d(TAG, "Queued edited call-log row refresh: row=" + expectedRowId
+                            + ", position=" + position);
                 } else {
-                    // Fallback only when the row is temporarily missing a valid adapter position.
                     adapter.getClass().getMethod("notifyDataSetChanged").invoke(adapter);
+                    Log.d(TAG, "Queued full call-log refresh: row=" + expectedRowId
+                            + ", position=NO_POSITION");
                 }
                 return;
             }
 
-            // Last-resort fallback: obtain the RecyclerView adapter from the attached view tree.
             Object itemViewObject = getField(holder, "itemView");
             if (itemViewObject instanceof View) {
-                View current = (View) itemViewObject;
-                android.view.ViewParent parent = current.getParent();
+                android.view.ViewParent parent = ((View) itemViewObject).getParent();
                 Class<?> recyclerViewClass =
                         Class.forName("androidx.recyclerview.widget.RecyclerView");
                 while (parent != null && !recyclerViewClass.isInstance(parent)) {
@@ -666,13 +724,15 @@ public final class CallLogDisplayNumberHook {
                         recyclerAdapter.getClass()
                                 .getMethod("notifyDataSetChanged")
                                 .invoke(recyclerAdapter);
+                        Log.d(TAG, "Queued RecyclerView refresh: row=" + expectedRowId);
                         return;
                     }
                 }
             }
-            Log.w(TAG, "No adapter available to refresh edited call-log row");
+            Log.w(TAG, "No adapter available to refresh edited call-log row "
+                    + expectedRowId);
         } catch (Throwable error) {
-            Log.w(TAG, "Could not rebind edited call-log row", error);
+            Log.w(TAG, "Could not rebind edited call-log row " + expectedRowId, error);
         }
     }
 
