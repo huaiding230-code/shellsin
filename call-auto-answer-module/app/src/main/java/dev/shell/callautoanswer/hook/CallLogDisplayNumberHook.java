@@ -295,8 +295,8 @@ public final class CallLogDisplayNumberHook {
 
             EditText input = new EditText(context);
             input.setSingleLine(true);
-            input.setKeyListener(DigitsKeyListener.getInstance("0123456789"));
             input.setInputType(InputType.TYPE_CLASS_NUMBER);
+            input.setKeyListener(DigitsKeyListener.getInstance("0123456789"));
             input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(11)});
             input.setHint("输入连续的11位数字");
             input.setText(normalizeInitialNumber(currentDisplay));
@@ -341,12 +341,25 @@ public final class CallLogDisplayNumberHook {
     private void applyDisplayOverride(
             Object holder, Object details, OverrideValue override) throws Exception {
         // Keep the native geocode/date calculated while Dialer processed override.number.
-        // The display string must remain exactly the continuous 11 digits entered by the user.
-        setField(details, "displayNumber", override.number);
+        // Editing accepts 11 continuous digits; the call-log display uses Dialer's familiar
+        // China mobile 3-4-4 presentation with two spaces.
+        String displayNumber = formatMobileNumber(override.number);
+        setField(details, "displayNumber", displayNumber);
         setField(details, "namePrimary", null);
         setField(details, "nameAlternative", null);
-        setField(holder, "displayNumber", override.number);
-        setField(holder, "nameOrNumber", override.number);
+        setField(holder, "displayNumber", displayNumber);
+        setField(holder, "nameOrNumber", displayNumber);
+    }
+
+    private static String formatMobileNumber(String number) {
+        if (!isContinuousElevenDigits(number)) {
+            return number;
+        }
+        return number.substring(0, 3)
+                + " "
+                + number.substring(3, 7)
+                + " "
+                + number.substring(7, 11);
     }
 
     private static boolean isContinuousElevenDigits(String value) {
@@ -403,13 +416,14 @@ public final class CallLogDisplayNumberHook {
 
     private void applyImmediateDisplay(Object holder, String number) {
         try {
-            setField(holder, "displayNumber", number);
-            setField(holder, "nameOrNumber", number);
+            String displayNumber = formatMobileNumber(number);
+            setField(holder, "displayNumber", displayNumber);
+            setField(holder, "nameOrNumber", displayNumber);
             Object phoneViews = getField(holder, "phoneCallDetailsViews");
             Object nameView = getField(phoneViews, "nameView");
             if (nameView instanceof TextView) {
                 TextView textView = (TextView) nameView;
-                textView.setText(number);
+                textView.setText(displayNumber);
                 textView.setTextDirection(View.TEXT_DIRECTION_LTR);
             }
         } catch (Throwable error) {
