@@ -153,6 +153,8 @@ public final class CallLogDisplayNumberHook {
                             // cached geo, then restore the real number for all call actions.
                             setField(details, "number", override.number);
                             updateNativeCallLocationAndDate(adapter, details);
+                            postVisibleLocationUpdate(
+                                    holder, adapter, details, rowId, override.number);
                         } catch (Throwable error) {
                             Log.e(TAG, "Could not refresh edited call-log geo", error);
                         } finally {
@@ -247,6 +249,54 @@ public final class CallLogDisplayNumberHook {
             setField(details, "callLocationAndDate", locationAndDate);
         } catch (Throwable error) {
             Log.w(TAG, "Could not rebuild native call-log geo text", error);
+        }
+    }
+
+    private void postVisibleLocationUpdate(
+            Object holder, Object adapter, Object details, long rowId, String editedNumber) {
+        try {
+            Object itemViewObject = getField(holder, "itemView");
+            if (!(itemViewObject instanceof View)) {
+                return;
+            }
+
+            Object listItemHelper = getField(adapter, "callLogListItemHelper");
+            Object phoneCallDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
+            Object phoneCallDetailsViews = getField(holder, "phoneCallDetailsViews");
+            Method setDetailText =
+                    phoneCallDetailsHelper.getClass().getDeclaredMethod(
+                            "setDetailText", phoneCallDetailsViews.getClass(),
+                            Integer.class, detailsClass);
+            setDetailText.setAccessible(true);
+
+            int[] callTypes = (int[]) getField(details, "callTypes");
+            Integer callCount = callTypes != null && callTypes.length > 3
+                    ? callTypes.length : null;
+
+            View itemView = (View) itemViewObject;
+            boolean posted = itemView.post(() -> {
+                try {
+                    // A recycled holder must never receive another row's geo text.
+                    if (getRowId(holder) != rowId) {
+                        return;
+                    }
+                    OverrideValue current = overrides.get(rowId);
+                    if (current == null || !editedNumber.equals(current.number)) {
+                        return;
+                    }
+                    // Use Dialer's own renderer for the location/date line, including
+                    // grouped-call count and voicemail duration, but update only this TextView.
+                    setDetailText.invoke(
+                            phoneCallDetailsHelper, phoneCallDetailsViews, callCount, details);
+                } catch (Throwable error) {
+                    Log.w(TAG, "Could not update visible call-log geo text", error);
+                }
+            });
+            if (!posted) {
+                Log.w(TAG, "Visible call-log geo update was not queued");
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not schedule visible call-log geo update", error);
         }
     }
 
@@ -600,14 +650,57 @@ public final class CallLogDisplayNumberHook {
     private static void refreshRow(Object holder) {
         try {
             Method getAdapter = holder.getClass().getMethod("getBindingAdapter");
-            Method getPosition = holder.getClass().getMethod("getBindingAdapterPosition");
             Object adapter = getAdapter.invoke(holder);
-            int position = ((Number) getPosition.invoke(holder)).intValue();
-            if (adapter != null && position >= 0) {
-                Method notifyChanged =
-                        adapter.getClass().getMethod("notifyItemChanged", int.class);
-                notifyChanged.invoke(adapter, position);
+
+            int position = -1;
+            for (String methodName :
+                    new String[]{"getBindingAdapterPosition", "getAbsoluteAdapterPosition",
+                            "getAdapterPosition"}) {
+                try {
+                    Method getPosition = holder.getClass().getMethod(methodName);
+                    position = ((Number) getPosition.invoke(holder)).intValue();
+                    if (position >= 0) {
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
             }
+
+            if (adapter != null) {
+                if (position >= 0) {
+                    Method notifyChanged =
+                            adapter.getClass().getMethod("notifyItemChanged", int.class);
+                    notifyChanged.invoke(adapter, position);
+                } else {
+                    // Fallback only when the row is temporarily missing a valid adapter position.
+                    adapter.getClass().getMethod("notifyDataSetChanged").invoke(adapter);
+                }
+                return;
+            }
+
+            // Last-resort fallback: obtain the RecyclerView adapter from the attached view tree.
+            Object itemViewObject = getField(holder, "itemView");
+            if (itemViewObject instanceof View) {
+                View current = (View) itemViewObject;
+                android.view.ViewParent parent = current.getParent();
+                Class<?> recyclerViewClass =
+                        Class.forName("androidx.recyclerview.widget.RecyclerView");
+                while (parent != null && !recyclerViewClass.isInstance(parent)) {
+                    parent = parent instanceof View
+                            ? ((View) parent).getParent() : null;
+                }
+                if (parent != null) {
+                    Object recyclerAdapter =
+                            recyclerViewClass.getMethod("getAdapter").invoke(parent);
+                    if (recyclerAdapter != null) {
+                        recyclerAdapter.getClass()
+                                .getMethod("notifyDataSetChanged")
+                                .invoke(recyclerAdapter);
+                        return;
+                    }
+                }
+            }
+            Log.w(TAG, "No adapter available to refresh edited call-log row");
         } catch (Throwable error) {
             Log.w(TAG, "Could not rebind edited call-log row", error);
         }
