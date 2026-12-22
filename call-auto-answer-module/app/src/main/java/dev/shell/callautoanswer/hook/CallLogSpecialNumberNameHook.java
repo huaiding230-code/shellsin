@@ -78,10 +78,6 @@ public final class CallLogSpecialNumberNameHook {
                         }
 
                         String number = numberValue.toString();
-                        if (!SpecialNumberDatabase.mayContain(number)) {
-                            return original;
-                        }
-
                         String label = SpecialNumberDatabase.lookup(
                                 context, number, moduleApkPath);
                         return TextUtils.isEmpty(label) ? original : label;

@@ -44,23 +44,17 @@ public final class SpecialNumberDatabase {
     private SpecialNumberDatabase() {}
 
     /**
-     * Fast gate for the final fallback stage.
-     *
-     * Native geocoding and the regular phone.dat database handle geographic
-     * numbers first. Only numbers whose normalized national form is not an
-     * 11-digit mainland mobile number are eligible for exact special-number
-     * lookup. The database itself is not opened until lookup() is called.
+     * Fast eligibility check for a national number that has already been normalized.
+     * Ordinary mobile numbers and area-coded landlines stay out of the special lookup.
      */
-    public static boolean mayContain(String number) {
-        String normalized = normalize(number);
+    private static boolean mayContainNormalized(String normalized) {
         if (normalized == null) {
             return false;
         }
 
         int length = normalized.length();
 
-        // Exclude ordinary Chinese landline numbers with area codes such as
-        // 0310. They are geographic numbers, not service short codes.
+        // Exclude ordinary Chinese landline numbers with area codes such as 0310.
         // Keep 400/800 toll-free numbers eligible for special-number lookup.
         if (normalized.startsWith("0")
                 && !normalized.startsWith("400")
@@ -75,7 +69,7 @@ public final class SpecialNumberDatabase {
     /** Returns the known service/business label, or null when not indexed. */
     public static String lookup(Context context, String number, String moduleApkPath) {
         String normalized = normalize(number);
-        if (normalized == null || !mayContain(normalized) || context == null) {
+        if (!mayContainNormalized(normalized) || context == null) {
             return null;
         }
 
