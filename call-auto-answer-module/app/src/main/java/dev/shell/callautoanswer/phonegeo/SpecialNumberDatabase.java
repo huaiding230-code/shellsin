@@ -92,10 +92,11 @@ public final class SpecialNumberDatabase {
                 int middle = low + ((high - low) >>> 1);
                 int position = indexOffset + middle * INDEX_RECORD_SIZE;
                 int comparison = compareKey(data, position, normalized);
+                // The index is ascending; compareKey returns query versus stored key.
                 if (comparison < 0) {
-                    low = middle + 1;
-                } else if (comparison > 0) {
                     high = middle - 1;
+                } else if (comparison > 0) {
+                    low = middle + 1;
                 } else {
                     String label = readLabel(data, data.getInt(position + KEY_WIDTH));
                     RESULT_CACHE.put(normalized, label == null ? "" : label);
