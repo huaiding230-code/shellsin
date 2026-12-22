@@ -607,7 +607,6 @@ public final class SmsSpoofModule extends XposedModule {
                     participantId = restoreConversationSenderId;
                 } else {
                     participantId = getOrCreateSpoofParticipant(db, number, local.referenceSubId);
-                    updateParticipantDisplay(db, participantId, number);
                 }
                 if (TextUtils.isEmpty(participantId)) {
                     throw new IllegalStateException("无法恢复会话号码关联");
@@ -619,7 +618,7 @@ public final class SmsSpoofModule extends XposedModule {
                         new Class<?>[]{String.class, ContentValues.class, String.class,
                                 String[].class},
                         "messages", senderValues,
-                        "conversation_id=? AND message_status>=100",
+                        "conversation_id=? AND message_protocol=0 AND message_status>=100",
                         new String[]{conversationId});
 
                 replaceConversationParticipant(db, conversationId, participantId);
@@ -653,9 +652,6 @@ public final class SmsSpoofModule extends XposedModule {
                             new Class<?>[]{String.class, ContentValues.class, String.class,
                                     String[].class},
                             "messages", senderValues, "_id=?", new String[]{messageId});
-                    if (!restoring) {
-                        updateParticipantDisplay(db, senderId, number);
-                    }
                 }
             }
 
@@ -691,20 +687,6 @@ public final class SmsSpoofModule extends XposedModule {
                 "getOrCreateParticipantInTransaction", wrapperClass, participantClass);
         getOrCreate.setAccessible(true);
         return (String) getOrCreate.invoke(null, db, participant);
-    }
-
-    private void updateParticipantDisplay(Object db, String participantId, String number)
-            throws Exception {
-        ContentValues values = new ContentValues();
-        values.put("send_destination", number);
-        values.put("display_destination", number);
-        values.put("full_name", number);
-        values.put("first_name", number);
-        values.put("contact_id", -2L);
-        values.putNull("lookup_key");
-        invokeDb(db, "update",
-                new Class<?>[]{String.class, ContentValues.class, String.class, String[].class},
-                "participants", values, "_id=?", new String[]{participantId});
     }
 
     private String getParticipantNormalizedDestination(Object db, String participantId)
@@ -843,6 +825,13 @@ public final class SmsSpoofModule extends XposedModule {
             Class<?> provider = Class.forName(
                     "com.android.messaging.datamodel.MessagingContentProvider",
                     false, fragment.getClass().getClassLoader());
+            if (Boolean.TRUE.equals(getField(fragment, "mOneOnOne"))) {
+                Method participantsChanged = provider.getDeclaredMethod(
+                        "notifyParticipantsChanged", String.class);
+                participantsChanged.setAccessible(true);
+                participantsChanged.invoke(null, conversationId);
+            }
+
             Method messagesChanged = provider.getDeclaredMethod(
                     "notifyMessagesChanged", String.class);
             messagesChanged.setAccessible(true);
