@@ -4,6 +4,7 @@ import android.app.AlertDialog;
 import android.app.Application;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Process;
 import android.text.InputType;
 import android.text.method.DigitsKeyListener;
 import android.text.TextUtils;
@@ -580,6 +581,7 @@ public final class CallLogDisplayNumberHook {
             SharedPreferences preferences = getPreferences(context);
             // With no custom rows saved, do not load the row table or enable row rendering.
             if (!preferences.getBoolean(HAS_OVERRIDES_KEY, false)) {
+                uninstallFragmentRestoreHooks();
                 return;
             }
             Map<String, ?> all = preferences.getAll();
