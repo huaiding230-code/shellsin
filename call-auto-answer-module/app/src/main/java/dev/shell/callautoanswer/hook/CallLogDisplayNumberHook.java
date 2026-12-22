@@ -3,7 +3,9 @@ package dev.shell.callautoanswer.hook;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.text.InputFilter;
 import android.text.InputType;
+import android.text.method.DigitsKeyListener;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.ContextMenu;
@@ -97,26 +99,40 @@ public final class CallLogDisplayNumberHook {
                 .setId("call-log-display-number-load-data")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    Object result = chain.proceed();
-                    if (!Boolean.TRUE.equals(result) || overrides.isEmpty()) {
-                        return result;
+                    if (overrides.isEmpty()) {
+                        return chain.proceed();
                     }
 
                     Object holder = chain.getArg(0);
                     long rowId = ((Number) chain.getArg(1)).longValue();
                     OverrideValue override = overrides.get(rowId);
                     if (override == null) {
-                        return result;
+                        return chain.proceed();
                     }
 
+                    Object details = chain.getArg(2);
+                    Object originalNumber = null;
+                    Object result;
                     try {
-                        Object details = chain.getArg(2);
-                        applyDisplayOverride(holder, details, override);
+                        // Let Dialer's own contact/geo pipeline process the edited number.
+                        // The holder's real number remains untouched for call/SMS actions.
+                        originalNumber = getField(details, "number");
+                        setField(details, "number", override.number);
+                        result = chain.proceed();
+                    } finally {
+                        if (originalNumber != null) {
+                            setField(details, "number", originalNumber);
+                        }
+                    }
 
-                        // Keep Dialer's existing geocode/date data and normal rendering path.
-                        // Only displayNumber is replaced, with the exact user-entered string.
-                    } catch (Throwable error) {
-                        Log.e(TAG, "Could not apply display-number override", error);
+                    if (Boolean.TRUE.equals(result)) {
+                        try {
+                            // Keep the native geocode/date generated for the edited number.
+                            // Force only the visible number back to the exact 11 digits.
+                            applyDisplayOverride(holder, details, override);
+                        } catch (Throwable error) {
+                            Log.e(TAG, "Could not apply display-number override", error);
+                        }
                     }
                     return result;
                 });
@@ -279,30 +295,19 @@ public final class CallLogDisplayNumberHook {
 
             EditText input = new EditText(context);
             input.setSingleLine(true);
-            input.setInputType(InputType.TYPE_CLASS_PHONE);
-            input.setHint("输入要显示的号码");
-            input.setText(currentDisplay == null ? "" : currentDisplay);
+            input.setKeyListener(DigitsKeyListener.getInstance("0123456789"));
+            input.setInputType(InputType.TYPE_CLASS_NUMBER);
+            input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(11)});
+            input.setHint("输入连续的11位数字");
+            input.setText(normalizeInitialNumber(currentDisplay));
             input.setSelection(input.length());
 
             AlertDialog.Builder builder =
                     new AlertDialog.Builder(context)
                             .setTitle("修改通话记录显示号码")
-                            .setMessage(
-                                    "仅修改本机通话记录列表的显示号码和归属地。真实通话记录、回拨号码及通话操作保持不变。")
+                            .setMessage("仅修改本机通话记录列表中的号码显示，其他通话操作保持不变。")
                             .setView(input)
-                            .setPositiveButton(
-                                    "保存",
-                                    (dialog, which) -> {
-                                        String value = input.getText().toString().trim();
-                                        if (value.isEmpty()) {
-                                            clearOverride(context, rowId);
-                                        } else {
-                                            saveOverride(context, holder, rowId, value);
-                                        }
-                                        if (value.isEmpty()) {
-                                            refreshRow(holder);
-                                        }
-                                    })
+                            .setPositiveButton("保存", null)
                             .setNegativeButton("取消", null);
 
             if (!TextUtils.isEmpty(savedOverride)) {
@@ -313,7 +318,21 @@ public final class CallLogDisplayNumberHook {
                             refreshRow(holder);
                         });
             }
-            builder.show();
+
+            AlertDialog dialog = builder.create();
+            dialog.setOnShowListener(ignored -> {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+                    String value = input.getText().toString();
+                    if (!isContinuousElevenDigits(value)) {
+                        input.setError("请输入连续的11位数字，不要添加空格或符号");
+                        return;
+                    }
+
+                    saveOverride(context, holder, rowId, value);
+                    dialog.dismiss();
+                });
+            });
+            dialog.show();
         } catch (Throwable error) {
             Log.e(TAG, "Could not open display-number editor", error);
         }
@@ -321,12 +340,46 @@ public final class CallLogDisplayNumberHook {
 
     private void applyDisplayOverride(
             Object holder, Object details, OverrideValue override) throws Exception {
-        // Preserve the original Dialer geocode/date fields without querying or rewriting them.
+        // Keep the native geocode/date calculated while Dialer processed override.number.
+        // The display string must remain exactly the continuous 11 digits entered by the user.
         setField(details, "displayNumber", override.number);
         setField(details, "namePrimary", null);
         setField(details, "nameAlternative", null);
         setField(holder, "displayNumber", override.number);
         setField(holder, "nameOrNumber", override.number);
+    }
+
+    private static boolean isContinuousElevenDigits(String value) {
+        if (value == null || value.length() != 11) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String normalizeInitialNumber(String value) {
+        if (TextUtils.isEmpty(value)) {
+            return "";
+        }
+        StringBuilder digits = new StringBuilder(11);
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c >= '0' && c <= '9') {
+                digits.append(c);
+            }
+        }
+        String result = digits.toString();
+        if (result.startsWith("0086") && result.length() == 15) {
+            result = result.substring(4);
+        } else if (result.startsWith("86") && result.length() == 13) {
+            result = result.substring(2);
+        }
+        return isContinuousElevenDigits(result) ? result : "";
     }
 
     private void saveOverride(Context context, Object holder, long rowId, String number) {
