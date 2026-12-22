@@ -111,31 +111,34 @@ public final class CallLogDisplayNumberHook {
                     }
 
                     Object details = chain.getArg(2);
+                    Object adapter = chain.getThisObject();
                     Object originalNumber = null;
                     Object result;
                     try {
-                        // Let Dialer's own contact/geo pipeline process the edited number.
+                        // Let Dialer's own contact pipeline process the edited number.
                         // The holder's real number remains untouched for call/SMS actions.
                         originalNumber = getField(details, "number");
                         setField(details, "number", override.number);
-                        // Resolve geo for the edited number through Dialer's own offline geocoder.
-                        // Do this before loadData builds callLocationAndDate, and leave every
-                        // number/action field unchanged.
-                        updateNativeGeoDescription(holder, details, override.number);
                         result = chain.proceed();
+
+                        if (Boolean.TRUE.equals(result)) {
+                            try {
+                                // Apply the edited number after native contact matching so
+                                // stale contact names cannot suppress the edited number's geo.
+                                applyDisplayOverride(holder, details, override);
+                                // Resolve geo after native loadData: its cached contact result
+                                // may have overwritten an earlier geo lookup for this row.
+                                updateNativeGeoDescription(holder, details, override.number);
+                                // Rebuild the row's native geo + date text before render()
+                                // posts the completed result back to the main thread.
+                                updateNativeCallLocationAndDate(adapter, details);
+                            } catch (Throwable error) {
+                                Log.e(TAG, "Could not refresh edited call-log geo", error);
+                            }
+                        }
                     } finally {
                         if (originalNumber != null) {
                             setField(details, "number", originalNumber);
-                        }
-                    }
-
-                    if (Boolean.TRUE.equals(result)) {
-                        try {
-                            // Keep the native geocode/date generated for the edited number.
-                            // Force only the visible number back to the exact 11 digits.
-                            applyDisplayOverride(holder, details, override);
-                        } catch (Throwable error) {
-                            Log.e(TAG, "Could not apply display-number override", error);
                         }
                     }
                     return result;
@@ -164,6 +167,22 @@ public final class CallLogDisplayNumberHook {
             setField(details, "geocode", geoDescription);
         } catch (Throwable error) {
             Log.w(TAG, "Could not resolve geo for edited call-log number", error);
+        }
+    }
+
+    private void updateNativeCallLocationAndDate(Object adapter, Object details) {
+        try {
+            Object listItemHelper = getField(adapter, "callLogListItemHelper");
+            Object phoneCallDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
+            Method getCallLocationAndDate =
+                    phoneCallDetailsHelper.getClass().getDeclaredMethod(
+                            "getCallLocationAndDate", detailsClass);
+            getCallLocationAndDate.setAccessible(true);
+            CharSequence locationAndDate =
+                    (CharSequence) getCallLocationAndDate.invoke(phoneCallDetailsHelper, details);
+            setField(details, "callLocationAndDate", locationAndDate);
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not rebuild native call-log geo text", error);
         }
     }
 
