@@ -408,7 +408,7 @@ public final class SmsSpoofModule extends XposedModule {
                         .getDeclaredMethod("updateContentDescription");
                 updateDescription.setAccessible(true);
                 updateDescription.invoke(messageView);
-                messageView.requestLayout();
+                ((View) messageView).requestLayout();
             }
 
             Long timestamp = timeOverrides.get(messageId);
