@@ -37,3 +37,12 @@
 bash phone_geo/fetch_database.sh
 gradle :app:assembleDebug --no-daemon
 ```
+
+
+## 普通通话记录接入
+
+- 独立入口：`CallLogGeoFallbackModule`，与号码伪装编辑器、自动接听和短信伪装分开注册。
+- 接入点：LineageOS Dialer 的 `CallLogListItemHelper.updatePhoneCallDetails(PhoneCallDetails)`。该方法在工作线程中执行，且原生/联系人归属地已经完成填充，随后才计算列表的归属地与日期文本。
+- 原生已有省市信息时直接沿用；原生为空或只返回国家名称时，才对 11 位号码执行本地号段查询，并在计算显示文本前更新当前详情对象。
+- 不修改 Android 通话记录数据库，不新增 Service、监听器、定时任务或常驻线程。
+- 查询结果使用独立数据库组件内的 256 项进程内 LRU 缓存，避免列表重复绑定同一号码时反复二分查找。

@@ -2,6 +2,7 @@ package dev.shell.callautoanswer.phonegeo;
 
 import android.content.Context;
 import android.util.Log;
+import android.util.LruCache;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -14,6 +15,9 @@ import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -37,6 +41,8 @@ public final class PhoneGeoDatabase {
     private static final int MAX_RECORD_LENGTH = 128;
 
     private static final Object LOAD_LOCK = new Object();
+    private static final LruCache<String, String> RESULT_CACHE = new LruCache<>(256);
+    private static final Set<String> COUNTRY_NAMES = buildCountryNames();
     private static volatile MappedByteBuffer database;
     private static int indexOffset;
     private static int indexCount;
@@ -47,6 +53,13 @@ public final class PhoneGeoDatabase {
      * Returns the native result when it already contains a region. The local
      * database is consulted only for an empty/country-only result.
      */
+    /** Returns true only when a mainland mobile number needs the supplemental lookup. */
+    public static boolean needsSupplementalLookup(String number, String nativeDescription) {
+        String nativeValue = nativeDescription == null ? "" : nativeDescription.trim();
+        return isMainlandMobileNumber(number)
+                && (nativeValue.isEmpty() || isCountryOnly(nativeValue));
+    }
+
     public static String resolve(
             Context context,
             String number,
@@ -54,19 +67,25 @@ public final class PhoneGeoDatabase {
             String nativeDescription,
             String moduleApkPath) {
         String nativeValue = nativeDescription == null ? "" : nativeDescription.trim();
-        if (!nativeValue.isEmpty() && !isCountryOnly(nativeValue)) {
-            return nativeValue;
+        if (!needsSupplementalLookup(number, nativeValue)) {
+            return nativeValue.isEmpty() ? null : nativeValue;
+        }
+        if (context == null) {
+            return nativeValue.isEmpty() ? null : nativeValue;
         }
 
-        // A useful native province/city result was returned above. Any remaining
-        // 11-digit mobile-format number is eligible for the local China database;
-        // countryIso is only a parsing hint and must not suppress this fallback.
-        if (context == null || !isMainlandMobileNumber(number)) {
-            return nativeValue.isEmpty() ? null : nativeValue;
+        // Reuse prior supplemental results for this number within the Dialer process.
+        // Empty strings are cached too, so repeated row binds do not repeat failed searches.
+        String cached = RESULT_CACHE.get(number);
+        if (cached != null) {
+            return cached.isEmpty()
+                    ? (nativeValue.isEmpty() ? null : nativeValue)
+                    : cached;
         }
 
         try {
             String localValue = lookup(context, number, moduleApkPath);
+            RESULT_CACHE.put(number, localValue == null ? "" : localValue);
             return localValue == null || localValue.isEmpty() ?
                     (nativeValue.isEmpty() ? null : nativeValue) : localValue;
         } catch (Throwable error) {
@@ -75,35 +94,28 @@ public final class PhoneGeoDatabase {
         }
     }
 
-    private static boolean isCountryOnly(String value) {
-        if (value == null || value.isEmpty()) {
-            return false;
-        }
-
+    private static Set<String> buildCountryNames() {
+        Set<String> names = new HashSet<>();
+        names.add("中国");
+        names.add("中国大陆");
+        names.add("china");
+        names.add("people's republic of china");
+        names.add("prc");
         Locale displayLocale = Locale.getDefault();
-        if ("中国".equals(value)
-                || "中国大陆".equals(value)
-                || "China".equalsIgnoreCase(value)
-                || "People's Republic of China".equalsIgnoreCase(value)
-                || "PRC".equalsIgnoreCase(value)) {
-            return true;
-        }
-
-        // Libphonenumber returns a country name when it has no geographic
-        // prefix description. This can be any country selected by Dialer's
-        // parsing region (for example, "United States"), not only China.
-        // Treat every localized ISO country name as a miss so the local
-        // mainland-mobile database can resolve the edited 11-digit number.
         for (String region : Locale.getISOCountries()) {
-            String countryName = new Locale.Builder()
+            String name = new Locale.Builder()
                     .setRegion(region)
                     .build()
                     .getDisplayCountry(displayLocale);
-            if (!countryName.isEmpty() && value.equalsIgnoreCase(countryName)) {
-                return true;
+            if (!name.isEmpty()) {
+                names.add(name.toLowerCase(Locale.ROOT));
             }
         }
-        return false;
+        return Collections.unmodifiableSet(names);
+    }
+
+    private static boolean isCountryOnly(String value) {
+        return value != null && COUNTRY_NAMES.contains(value.trim().toLowerCase(Locale.ROOT));
     }
 
     private static boolean isMainlandMobileNumber(String number) {
