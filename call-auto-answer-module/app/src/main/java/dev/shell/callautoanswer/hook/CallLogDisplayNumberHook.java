@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 import dev.shell.callautoanswer.phonegeo.PhoneGeoDatabase;
+import dev.shell.callautoanswer.phonegeo.SpecialNumberDatabase;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedModule;
@@ -670,15 +671,24 @@ public final class CallLogDisplayNumberHook {
 
     private void applyDisplayOverride(
             Object holder, Object details, OverrideValue override) throws Exception {
-        // The row's location text is rebuilt separately from the cached geo result.
-        // Preserve 3-4-4 formatting for 11 digits and 2-4-4 for 10 digits.
-        // Other values are grouped from the right in fours; five digits or fewer stay intact.
-        String displayNumber = formatMobileNumber(override.number);
+        // Resolve the edited number through the same local special-number database used
+        // by the normal call-log display hook. A miss falls back to the formatted number.
+        String specialName = resolveSpecialNumberName(holder, override.number);
+        String displayNumber = TextUtils.isEmpty(specialName)
+                ? formatMobileNumber(override.number) : specialName;
         setField(details, "displayNumber", displayNumber);
         setField(details, "namePrimary", null);
         setField(details, "nameAlternative", null);
         setField(holder, "displayNumber", displayNumber);
         setField(holder, "nameOrNumber", displayNumber);
+    }
+
+    private String resolveSpecialNumberName(Object holder, String number) {
+        Context context = getHolderContext(holder);
+        if (context == null || TextUtils.isEmpty(number)) {
+            return null;
+        }
+        return SpecialNumberDatabase.lookup(context, number, moduleApkPath);
     }
 
     private static String formatMobileNumber(String number) {
@@ -814,13 +824,18 @@ public final class CallLogDisplayNumberHook {
 
         Thread lookupThread = new Thread(() -> {
             String description;
+            String specialName;
             try {
+                // Both local lookups run only after an explicit edit, on the existing
+                // low-priority worker. The special-number database caches hits and misses.
+                specialName = resolveSpecialNumberName(holder, number);
                 description = getCachedGeoDescription(context, rowId, number, countryIso);
                 if (description == null) {
                     description = "";
                 }
             } catch (Throwable error) {
-                Log.w(TAG, "Could not resolve edited-number geo for row " + rowId, error);
+                Log.w(TAG, "Could not resolve edited-number local data for row " + rowId, error);
+                specialName = null;
                 description = "";
             }
 
@@ -839,6 +854,7 @@ public final class CallLogDisplayNumberHook {
                     .apply();
 
             final String finalDescription = description;
+            final String finalSpecialName = specialName;
             itemView.post(() -> {
                 try {
                     if (getRowId(holder) != rowId) {
@@ -848,6 +864,7 @@ public final class CallLogDisplayNumberHook {
                     if (latest == null || !number.equals(latest.number)) {
                         return;
                     }
+                    applyImmediateDisplay(holder, number, finalSpecialName);
                     applyImmediateGeo(holder, finalDescription);
                     Log.d(TAG, "Updated visible call-log geo: row=" + rowId
                             + ", result length=" + finalDescription.length());
@@ -924,8 +941,13 @@ public final class CallLogDisplayNumberHook {
     }
 
     private void applyImmediateDisplay(Object holder, String number) {
+        applyImmediateDisplay(holder, number, null);
+    }
+
+    private void applyImmediateDisplay(Object holder, String number, String specialName) {
         try {
-            String displayNumber = formatMobileNumber(number);
+            String displayNumber = TextUtils.isEmpty(specialName)
+                    ? formatMobileNumber(number) : specialName;
             setField(holder, "displayNumber", displayNumber);
             setField(holder, "nameOrNumber", displayNumber);
             Object phoneViews = getField(holder, "phoneCallDetailsViews");
