@@ -217,8 +217,8 @@ public final class CallLogDisplayNumberHook {
             Context context, long rowId, String number, String countryIso) {
         String normalizedCountry = countryIso == null ? "" : countryIso;
 
-        // loadData is a Dialer worker-thread method. Keep lookup and cache publication
-        // inside this row's bind preparation so the number and geo are rendered together.
+        // Cache lookup first; run the native offline geocoder only on a cache miss.
+        // Callers run on Dialer's worker or the feature's low-priority lookup thread.
         synchronized (geoCache) {
             GeoCacheValue cached = geoCache.get(rowId);
             if (cached != null && cached.matches(number, normalizedCountry)) {
@@ -684,16 +684,11 @@ public final class CallLogDisplayNumberHook {
 
             // Publish the number and its completed geo result together. The UI number was
             // already changed synchronously above; subsequent binds now read this pair.
-            String numberKey = GEO_NUMBER_KEY_PREFIX + rowId;
-            String countryKey = GEO_COUNTRY_KEY_PREFIX + rowId;
-            String valueKey = GEO_VALUE_KEY_PREFIX + rowId;
-            geoCache.put(rowId, new GeoCacheValue(number, countryIso, description));
+            // getCachedGeoDescription has already committed the geo cache on a miss.
+            // Here only persist the display-number override after lookup completion.
             getPreferences(context).edit()
                     .putString(PREF_KEY_PREFIX + rowId, number)
                     .putBoolean(HAS_OVERRIDES_KEY, true)
-                    .putString(numberKey, number)
-                    .putString(countryKey, countryIso)
-                    .putString(valueKey, description)
                     .apply();
 
             final String finalDescription = description;
