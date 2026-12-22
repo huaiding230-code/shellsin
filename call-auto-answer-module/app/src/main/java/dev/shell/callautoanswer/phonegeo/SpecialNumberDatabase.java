@@ -120,6 +120,10 @@ public final class SpecialNumberDatabase {
         // The common case is already plain digits. Filter it directly so normal
         // mobile and area-coded landline numbers avoid a temporary StringBuilder.
         if (isAsciiDigits(input)) {
+            // Preserve support for unformatted numbers with an 86 country prefix.
+            if (input.startsWith("86") && input.length() > 11) {
+                input = input.substring(2);
+            }
             return input.length() <= KEY_WIDTH && mayContainNormalized(input)
                     ? input : null;
         }
