@@ -20,6 +20,7 @@ import java.lang.reflect.Method;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+import dev.shell.callautoanswer.phonegeo.PhoneGeoDatabase;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedModule;
@@ -44,9 +45,9 @@ public final class CallLogDisplayNumberHook {
     private static final String PREF_KEY_PREFIX = "row_";
     private static final int MENU_EDIT_DISPLAY_NUMBER = 0x06A1B001;
     private static final String HAS_OVERRIDES_KEY = "has_overrides";
-    private static final String GEO_NUMBER_KEY_PREFIX = "geo_v2_number_row_";
-    private static final String GEO_COUNTRY_KEY_PREFIX = "geo_v2_country_row_";
-    private static final String GEO_VALUE_KEY_PREFIX = "geo_v2_value_row_";
+    private static final String GEO_NUMBER_KEY_PREFIX = "geo_v3_number_row_";
+    private static final String GEO_COUNTRY_KEY_PREFIX = "geo_v3_country_row_";
+    private static final String GEO_VALUE_KEY_PREFIX = "geo_v3_value_row_";
     private static final String FEATURE_PREFS_NAME = "call_log_display_number_feature";
     private static final String FEATURE_ENABLED_KEY = "enabled";
     private static volatile CallLogDisplayNumberHook instance;
@@ -308,8 +309,8 @@ public final class CallLogDisplayNumberHook {
             Context context, long rowId, String number, String countryIso) {
         String normalizedCountry = countryIso == null ? "" : countryIso;
 
-        // Cache lookup first; run the native offline geocoder only on a cache miss.
-        // Callers run on Dialer's worker or the feature's low-priority lookup thread.
+        // Read the versioned local result cache first. On a miss, Dialer's native
+        // offline geocoder runs before the optional local database fallback.
         synchronized (geoCache) {
             GeoCacheValue cached = geoCache.get(rowId);
             if (cached != null && cached.matches(number, normalizedCountry)) {
@@ -341,18 +342,31 @@ public final class CallLogDisplayNumberHook {
                 if (appContext == null) {
                     appContext = context;
                 }
-                Class<?> helperClass =
-                        Class.forName(
-                                "com.android.dialer.phonenumberutil.PhoneNumberHelper",
-                                false,
-                                appClassLoader);
-                Method getGeoDescription =
-                        helperClass.getDeclaredMethod(
-                                "getGeoDescription", Context.class, String.class, String.class);
-                Object result =
-                        getGeoDescription.invoke(
-                                null, appContext, number, normalizedCountry);
-                String description = result == null ? "" : result.toString();
+                String nativeDescription = "";
+                try {
+                    Class<?> helperClass =
+                            Class.forName(
+                                    "com.android.dialer.phonenumberutil.PhoneNumberHelper",
+                                    false,
+                                    appClassLoader);
+                    Method getGeoDescription =
+                            helperClass.getDeclaredMethod(
+                                    "getGeoDescription", Context.class, String.class, String.class);
+                    Object result =
+                            getGeoDescription.invoke(
+                                    null, appContext, number, normalizedCountry);
+                    nativeDescription = result == null ? "" : result.toString();
+                } catch (Throwable nativeError) {
+                    Log.w(TAG, "Native offline geo lookup failed; trying local fallback", nativeError);
+                }
+
+                // The local database is touched only when native lookup is empty or
+                // returns a country-only description. Successful native regions win.
+                String description = PhoneGeoDatabase.resolve(
+                        appContext, number, normalizedCountry, nativeDescription);
+                if (description == null) {
+                    description = "";
+                }
 
                 // A newer edit may have arrived while the offline lookup was running.
                 activeOverride = overrides.get(rowId);

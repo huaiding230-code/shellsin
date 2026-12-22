@@ -20,6 +20,9 @@ jobs:
       - name: Checkout module source
         uses: actions/checkout@v7
 
+      - name: Prepare phone geo database asset
+        run: bash call-auto-answer-module/phone_geo/fetch_database.sh
+
       - name: Set up Java 21
         uses: actions/setup-java@v6
         with:
@@ -84,6 +87,10 @@ jobs:
 
           APK="app/build/outputs/apk/release/app-release.apk"
           test -s "$APK"
+          PHONE_DB_SIZE="$(unzip -p "$APK" assets/phone_geo/phone.dat | wc -c | tr -d '[:space:]')"
+          test "$PHONE_DB_SIZE" = "4665431"
+          unzip -p "$APK" assets/phone_geo/LICENSE | grep -Fq "MIT License"
+          unzip -p "$APK" assets/phone_geo/NOTICE.md | grep -Fq "kurisu994/phone_data"
           VERIFY_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$APK")"
           printf '%s\\n' "$VERIFY_OUTPUT"
           printf '%s\\n' "$VERIFY_OUTPUT" | grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true"
