@@ -658,7 +658,7 @@ public final class SmsSpoofModule extends XposedModule {
                 ContentValues conversationValues = new ContentValues();
                 conversationValues.put("name",
                         restoring ? nullToEmpty(restoreConversationName) : number);
-                conversationValues.put("other_participant_normalized_destination",
+                conversationValues.put("participant_normalized_destination",
                         restoring ? nullToEmpty(restoreConversationDestination)
                                 : getParticipantNormalizedDestination(db, participantId));
                 conversationValues.put("participant_contact_id",
@@ -817,7 +817,7 @@ public final class SmsSpoofModule extends XposedModule {
                         String.class, String.class, String.class},
                 "conversations",
                 new String[]{"sms_thread_id", "latest_message_id", "name",
-                        "other_participant_normalized_destination",
+                        "participant_normalized_destination",
                         "participant_contact_id", "participant_lookup_key"},
                 "_id=?", new String[]{conversationId}, null, null, null)) {
             if (cursor == null || !cursor.moveToFirst()) {
