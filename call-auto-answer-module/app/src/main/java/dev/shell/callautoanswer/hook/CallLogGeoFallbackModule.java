@@ -1,6 +1,5 @@
 package dev.shell.callautoanswer.hook;
 
-import android.util.Log;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -17,8 +16,7 @@ public final class CallLogGeoFallbackModule extends XposedModule {
         try {
             CallLogGeoFallbackHook.prepare(this);
         } catch (Throwable error) {
-            Log.e("CallLogGeoFallback",
-                    "Failed to initialize native call-log geo fallback", error);
+            
         }
     }
 }

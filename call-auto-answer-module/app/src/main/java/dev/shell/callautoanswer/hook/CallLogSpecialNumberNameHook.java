@@ -2,10 +2,8 @@ package dev.shell.callautoanswer.hook;
 
 import android.content.Context;
 import android.text.TextUtils;
-import android.util.Log;
 
 import java.lang.reflect.Method;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import dev.shell.callautoanswer.phonegeo.SpecialNumberDatabase;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
@@ -26,10 +24,8 @@ import io.github.libxposed.api.XposedModule;
  * background thread, service, observer, timer, or polling is created.
  */
 public final class CallLogSpecialNumberNameHook {
-    private static final String TAG = "CallLogSpecialNumberName";
     private static final String TARGET_DISPLAY_UTIL =
             "com.android.dialer.calllogutils.PhoneNumberDisplayUtil";
-    private static final AtomicBoolean ERROR_LOGGED = new AtomicBoolean(false);
 
     private final XposedModule module;
     private final String moduleApkPath;
@@ -44,7 +40,7 @@ public final class CallLogSpecialNumberNameHook {
         try {
             hook.install(loader);
         } catch (Throwable error) {
-            Log.e(TAG, "Could not install native display-name fallback hook", error);
+            
         }
     }
 
@@ -82,17 +78,11 @@ public final class CallLogSpecialNumberNameHook {
                                 context, number, moduleApkPath);
                         return TextUtils.isEmpty(label) ? original : label;
                     } catch (Throwable error) {
-                        logError("Could not resolve special-number display name", error);
                         return original;
                     }
                 });
 
-        Log.i(TAG, "Installed Lineage PhoneNumberDisplayUtil.getDisplayName hook");
+        
     }
 
-    private static void logError(String message, Throwable error) {
-        if (ERROR_LOGGED.compareAndSet(false, true)) {
-            Log.w(TAG, message, error);
-        }
-    }
 }

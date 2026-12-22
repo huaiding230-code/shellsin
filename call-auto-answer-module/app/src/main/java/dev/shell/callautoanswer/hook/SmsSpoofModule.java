@@ -12,7 +12,6 @@ import android.os.Process;
 import android.provider.Telephony;
 import android.text.InputType;
 import android.text.TextUtils;
-import android.util.Log;
 import android.view.ActionMode;
 import android.view.Menu;
 import android.view.MenuItem;
@@ -42,7 +41,6 @@ import io.github.libxposed.api.XposedModule;
  * A save performs one targeted provider update and one Messaging database transaction.
  */
 public final class SmsSpoofModule extends XposedModule {
-    private static final String TAG = "SmsSpoof";
     private static final String TARGET_PACKAGE = "com.android.messaging";
     private static final String MAIN_LIST_ACTIVITY =
             "com.android.messaging.ui.conversationlist.ConversationListActivity";
@@ -89,7 +87,7 @@ public final class SmsSpoofModule extends XposedModule {
         try {
             installMainMenuHooks(param.getClassLoader());
         } catch (Throwable error) {
-            Log.e(TAG, "Could not install SMS Spoof overflow-menu hook", error);
+            
         }
     }
 
@@ -201,7 +199,7 @@ public final class SmsSpoofModule extends XposedModule {
             if (pauseHandle != null) {
                 pauseHandle.unhook();
             }
-            Log.e(TAG, "Could not enable SMS Spoof conversation hooks", error);
+            
         }
     }
 
@@ -251,7 +249,7 @@ public final class SmsSpoofModule extends XposedModule {
                     });
         } catch (Throwable error) {
             activeConversationFragment = null;
-            Log.w(TAG, "Could not add SMS spoof action to message menu", error);
+            
         }
     }
 
@@ -321,7 +319,7 @@ public final class SmsSpoofModule extends XposedModule {
             showEditor(fragment, messageId, conversationId, smsUri, oneOnOne,
                     body == null ? "" : body, number == null ? "" : number, timestamp);
         } catch (Throwable error) {
-            Log.e(TAG, "Could not open SMS spoof editor", error);
+            
         }
     }
 
@@ -456,8 +454,7 @@ public final class SmsSpoofModule extends XposedModule {
                             Toast.LENGTH_SHORT).show();
                 });
             } catch (Throwable error) {
-                Log.e(TAG, restore ? "Could not restore SMS record" : "Could not save SMS record",
-                        error);
+                
                 activity.runOnUiThread(() -> {
                     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
                     if (restore && dialog.getButton(AlertDialog.BUTTON_NEUTRAL) != null) {
@@ -508,7 +505,7 @@ public final class SmsSpoofModule extends XposedModule {
                     updateTelephonyRecord(context.getContentResolver(), smsUri, changedSms,
                             oneOnOne, sms.address, sms.body, sms.date, sms.dateSent);
                 } catch (Throwable rollbackError) {
-                    Log.e(TAG, "Could not roll back Telephony SMS update", rollbackError);
+                    
                 }
             }
             throw error;
@@ -571,7 +568,7 @@ public final class SmsSpoofModule extends XposedModule {
                         oneOnOne, currentSms.address, currentSms.body,
                         currentSms.date, currentSms.dateSent);
             } catch (Throwable rollbackError) {
-                Log.e(TAG, "Could not roll back Telephony SMS restore", rollbackError);
+                
             }
             throw error;
         }
@@ -703,7 +700,7 @@ public final class SmsSpoofModule extends XposedModule {
                             current.address == null ? "" : current.address);
                     resolver.update(threadUri, rollback, null, null);
                 } catch (Throwable rollbackError) {
-                    Log.e(TAG, "Could not roll back conversation address", rollbackError);
+                    
                 }
             }
             throw error;
@@ -1016,7 +1013,7 @@ public final class SmsSpoofModule extends XposedModule {
             Uri metadataUri = (Uri) buildMetadataUri.invoke(null, conversationId);
             fragmentContext(fragment).getContentResolver().notifyChange(metadataUri, null);
         } catch (Throwable error) {
-            Log.w(TAG, "Could not notify Messaging after SMS update", error);
+            
         }
     }
 

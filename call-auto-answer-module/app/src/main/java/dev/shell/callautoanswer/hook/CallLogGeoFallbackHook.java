@@ -3,11 +3,9 @@ package dev.shell.callautoanswer.hook;
 import android.app.Application;
 import android.content.Context;
 import android.text.TextUtils;
-import android.util.Log;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import dev.shell.callautoanswer.phonegeo.PhoneGeoDatabase;
 import io.github.libxposed.api.XposedInterface;
@@ -22,13 +20,11 @@ import io.github.libxposed.api.XposedModule;
  * It does not depend on the display-number editor and never writes CallLog data.
  */
 public final class CallLogGeoFallbackHook {
-    private static final String TAG = "CallLogGeoFallback";
     private static final String TARGET_HELPER =
             "com.android.dialer.app.calllog.CallLogListItemHelper";
     private static final String TARGET_DETAILS =
             "com.android.dialer.calllogutils.PhoneCallDetails";
 
-    private static final AtomicBoolean ERROR_LOGGED = new AtomicBoolean(false);
 
     private final XposedModule module;
     private final String moduleApkPath;
@@ -44,7 +40,7 @@ public final class CallLogGeoFallbackHook {
         try {
             new CallLogGeoFallbackHook(module).installStartupHook();
         } catch (Throwable error) {
-            Log.e(TAG, "Could not prepare native call-log geo fallback", error);
+            
         }
     }
 
@@ -82,15 +78,12 @@ public final class CallLogGeoFallbackHook {
                         try {
                             applyFallback(chain.getThisObject(), chain.getArg(0));
                         } catch (Throwable error) {
-                            if (ERROR_LOGGED.compareAndSet(false, true)) {
-                                Log.w(TAG, "Could not resolve native call-log geo", error);
-                            }
                         }
                         return chain.proceed();
                     });
-            Log.i(TAG, "Installed worker-thread native call-log geo fallback");
+            
         } catch (Throwable error) {
-            Log.e(TAG, "Could not install native call-log geo fallback", error);
+            
         }
     }
 

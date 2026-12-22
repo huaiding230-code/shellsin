@@ -1,6 +1,5 @@
 package dev.shell.callautoanswer.hook;
 
-import android.util.Log;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -17,8 +16,7 @@ public final class CallLogSpecialNumberNameModule extends XposedModule {
         try {
             CallLogSpecialNumberNameHook.prepare(this, param.getClassLoader());
         } catch (Throwable error) {
-            Log.e("CallLogSpecialNumberName",
-                    "Failed to initialize first-line service-number names", error);
+            
         }
     }
 }

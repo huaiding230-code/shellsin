@@ -1,7 +1,6 @@
 package dev.shell.callautoanswer.phonegeo;
 
 import android.content.Context;
-import android.util.Log;
 import android.util.LruCache;
 
 import java.io.File;
@@ -25,7 +24,6 @@ import java.util.zip.ZipFile;
  * is created. Calls are made on Dialer's existing call-log worker thread.
  */
 public final class SpecialNumberDatabase {
-    private static final String TAG = "CallLogSpecialNumber";
     private static final String ASSET_PATH = "call_log_lookup/special_numbers.dat";
     private static final String DIRECTORY = "call_log_special_numbers";
     private static final String FILE_NAME = "special_numbers.dat";
@@ -101,7 +99,7 @@ public final class SpecialNumberDatabase {
             RESULT_CACHE.put(normalized, "");
             return null;
         } catch (Throwable error) {
-            Log.w(TAG, "Local special-number lookup failed", error);
+            
             return null;
         }
     }

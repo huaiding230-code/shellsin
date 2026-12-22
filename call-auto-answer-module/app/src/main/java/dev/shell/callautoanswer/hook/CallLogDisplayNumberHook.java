@@ -8,7 +8,6 @@ import android.os.Process;
 import android.text.InputType;
 import android.text.method.DigitsKeyListener;
 import android.text.TextUtils;
-import android.util.Log;
 import android.view.ContextMenu;
 import android.view.Menu;
 import android.view.View;
@@ -34,7 +33,6 @@ import io.github.libxposed.api.XposedModule;
  * overridden for the selected row.
  */
 public final class CallLogDisplayNumberHook {
-    private static final String TAG = "CallLogDisplayNumber";
     private static final String CALL_LOG_ADAPTER =
             "com.android.dialer.app.calllog.CallLogAdapter";
     private static final String CALL_LOG_VIEW_HOLDER =
@@ -103,7 +101,7 @@ public final class CallLogDisplayNumberHook {
             instance = hook;
             hook.installStartupGate();
         } catch (Throwable error) {
-            Log.e(TAG, "Failed to prepare call-log display-number feature", error);
+            
         }
     }
 
@@ -172,7 +170,7 @@ public final class CallLogDisplayNumberHook {
             }
         } catch (Throwable error) {
             deactivateFeature();
-            Log.e(TAG, "Could not activate call-log display-number feature", error);
+            
         }
     }
 
@@ -272,7 +270,7 @@ public final class CallLogDisplayNumberHook {
                             postVisibleLocationUpdate(
                                     holder, adapter, details, rowId, current.number);
                         } catch (Throwable error) {
-                            Log.e(TAG, "Could not prepare edited call-log row", error);
+                            
                         } finally {
                             if (originalNumber != null) {
                                 setField(details, "number", originalNumber);
@@ -318,7 +316,7 @@ public final class CallLogDisplayNumberHook {
 
             return getCachedGeoDescription(context, rowId, number, countryIso);
         } catch (Throwable error) {
-            Log.w(TAG, "Could not read call-log country or resolve edited geo", error);
+            
             return null;
         }
     }
@@ -375,7 +373,7 @@ public final class CallLogDisplayNumberHook {
                                     null, appContext, number, normalizedCountry);
                     nativeDescription = result == null ? "" : result.toString();
                 } catch (Throwable nativeError) {
-                    Log.w(TAG, "Native offline geo lookup failed; trying local fallback", nativeError);
+                    
                 }
 
                 // The local database is touched only when native lookup is empty or
@@ -402,11 +400,10 @@ public final class CallLogDisplayNumberHook {
                         .putString(valueKey, description)
                         .apply();
 
-                Log.d(TAG, "Resolved edited call-log geo for row " + rowId
-                        + ", result length=" + description.length());
+                
                 return TextUtils.isEmpty(description) ? null : description;
             } catch (Throwable error) {
-                Log.w(TAG, "Could not resolve edited call-log geo for row " + rowId, error);
+                
                 return null;
             }
         }
@@ -424,7 +421,7 @@ public final class CallLogDisplayNumberHook {
                     (CharSequence) getCallLocationAndDate.invoke(phoneCallDetailsHelper, details);
             setField(details, "callLocationAndDate", locationAndDate);
         } catch (Throwable error) {
-            Log.w(TAG, "Could not rebuild native call-log geo text", error);
+            
         }
     }
 
@@ -465,14 +462,14 @@ public final class CallLogDisplayNumberHook {
                     setDetailText.invoke(
                             phoneCallDetailsHelper, phoneCallDetailsViews, callCount, details);
                 } catch (Throwable error) {
-                    Log.w(TAG, "Could not update visible call-log geo text", error);
+                    
                 }
             });
             if (!posted) {
-                Log.w(TAG, "Visible call-log geo update was not queued");
+                
             }
         } catch (Throwable error) {
-            Log.w(TAG, "Could not schedule visible call-log geo update", error);
+            
         }
     }
 
@@ -568,7 +565,7 @@ public final class CallLogDisplayNumberHook {
                 activateFromStoredOverrides(context);
             }
         } catch (Throwable error) {
-            Log.w(TAG, "Could not restore saved call-log display cache", error);
+            
         }
     }
 
@@ -619,7 +616,7 @@ public final class CallLogDisplayNumberHook {
             }
         } catch (Throwable error) {
             // Keep the lazy restore hooks so a later visible resume can retry.
-            Log.e(TAG, "Could not activate saved call-log display overrides", error);
+            
         }
     }
 
@@ -691,7 +688,7 @@ public final class CallLogDisplayNumberHook {
             });
             dialog.show();
         } catch (Throwable error) {
-            Log.e(TAG, "Could not open display-number editor", error);
+            
         }
     }
 
@@ -808,7 +805,7 @@ public final class CallLogDisplayNumberHook {
         try {
             installLoadDataHook();
         } catch (Throwable error) {
-            Log.e(TAG, "Could not activate call-log display override", error);
+            
         }
 
         // Resolve the new number independently of RecyclerView rebinding.
@@ -844,7 +841,7 @@ public final class CallLogDisplayNumberHook {
             }
             itemView = (View) view;
         } catch (Throwable error) {
-            Log.w(TAG, "Could not prepare edited-number geo lookup", error);
+            
             return;
         }
 
@@ -865,7 +862,7 @@ public final class CallLogDisplayNumberHook {
                     description = "";
                 }
             } catch (Throwable error) {
-                Log.w(TAG, "Could not resolve edited-number local data for row " + rowId, error);
+                
                 specialName = null;
                 description = "";
             }
@@ -898,7 +895,7 @@ public final class CallLogDisplayNumberHook {
                     applyImmediateDisplay(holder, number, finalSpecialName);
                     applyImmediateGeo(holder, finalDescription);
                 } catch (Throwable error) {
-                    Log.w(TAG, "Could not update visible call-log geo for row " + rowId, error);
+                    
                 }
             });
         }, "CallLogEditedGeo");
@@ -987,7 +984,7 @@ public final class CallLogDisplayNumberHook {
                 textView.setTextDirection(View.TEXT_DIRECTION_LTR);
             }
         } catch (Throwable error) {
-            Log.w(TAG, "Could not update visible call-log number immediately", error);
+            
         }
     }
 
@@ -1097,9 +1094,9 @@ public final class CallLogDisplayNumberHook {
                     }
                 }
             }
-            Log.w(TAG, "No adapter available to refresh edited call-log row");
+            
         } catch (Throwable error) {
-            Log.w(TAG, "Could not rebind edited call-log row", error);
+            
         }
     }
 

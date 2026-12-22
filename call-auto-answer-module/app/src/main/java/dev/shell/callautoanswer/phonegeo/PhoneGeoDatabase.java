@@ -1,7 +1,6 @@
 package dev.shell.callautoanswer.phonegeo;
 
 import android.content.Context;
-import android.util.Log;
 import android.util.LruCache;
 
 import java.io.File;
@@ -27,7 +26,6 @@ import java.util.zip.ZipFile;
  * geocoder has missed, then memory-mapped and binary-searched for this process.
  */
 public final class PhoneGeoDatabase {
-    private static final String TAG = "CallLogGeoDatabase";
     private static final String ASSET_PATH = "phone_geo/phone.dat";
     private static final String DATABASE_DIRECTORY = "call_log_geo";
     private static final String DATABASE_FILE_NAME = "phone.dat";
@@ -85,7 +83,7 @@ public final class PhoneGeoDatabase {
             return localValue == null || localValue.isEmpty() ?
                     (nativeValue.isEmpty() ? null : nativeValue) : localValue;
         } catch (Throwable error) {
-            Log.w(TAG, "Local phone-number database lookup failed", error);
+            
             return nativeValue.isEmpty() ? null : nativeValue;
         }
     }

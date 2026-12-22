@@ -1,6 +1,5 @@
 package dev.shell.callautoanswer.hook;
 
-import android.util.Log;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -17,8 +16,7 @@ public final class CallLogDisplayNumberModule extends XposedModule {
         try {
             CallLogDisplayNumberHook.prepare(this);
         } catch (Throwable error) {
-            Log.e("CallLogDisplayNumber",
-                    "Failed to initialize call-log display editor", error);
+            
         }
     }
 }
