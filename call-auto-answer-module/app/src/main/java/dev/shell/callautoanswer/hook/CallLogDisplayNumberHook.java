@@ -18,6 +18,7 @@ import java.lang.reflect.Method;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedModule;
 
@@ -46,7 +47,7 @@ public final class CallLogDisplayNumberHook {
 
     private final Map<Long, OverrideValue> overrides = new ConcurrentHashMap<>();
     private volatile boolean overridesLoaded;
-    private volatile boolean loadDataHookInstalled;
+    private XposedInterface.HookHandle loadDataHookHandle;
 
     private static final class OverrideValue {
         final String number;
@@ -93,7 +94,7 @@ public final class CallLogDisplayNumberHook {
     }
 
     private synchronized void installLoadDataHook() throws Exception {
-        if (loadDataHookInstalled || overrides.isEmpty()) {
+        if (loadDataHookHandle != null || overrides.isEmpty()) {
             return;
         }
 
@@ -102,7 +103,7 @@ public final class CallLogDisplayNumberHook {
                 adapterClass.getDeclaredMethod("loadData", holderClass, long.class, detailsClass);
         loadData.setAccessible(true);
 
-        module.hook(loadData)
+        loadDataHookHandle = module.hook(loadData)
                 .setId("call-log-display-number-load-data")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -152,8 +153,7 @@ public final class CallLogDisplayNumberHook {
                     }
                     return result;
                 });
-
-        loadDataHookInstalled = true;
+;
     }
 
     private void installContextMenuHook() throws Exception {
@@ -425,7 +425,7 @@ public final class CallLogDisplayNumberHook {
         }
     }
 
-    private void clearOverride(Context context, long rowId) {
+    private synchronized void clearOverride(Context context, long rowId) {
         overrides.remove(rowId);
         SharedPreferences preferences = getPreferences(context);
         SharedPreferences.Editor editor = preferences.edit()
@@ -435,6 +435,12 @@ public final class CallLogDisplayNumberHook {
             editor.putBoolean(HAS_OVERRIDES_KEY, false);
         }
         editor.commit();
+
+        // Remove the per-row callback immediately when the last override is cleared.
+        if (overrides.isEmpty() && loadDataHookHandle != null) {
+            loadDataHookHandle.unhook();
+            loadDataHookHandle = null;
+        }
     }
 
     private static String getOverride(Context context, long rowId) {
