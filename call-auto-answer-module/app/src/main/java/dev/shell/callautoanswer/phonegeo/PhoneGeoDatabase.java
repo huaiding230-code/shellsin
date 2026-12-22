@@ -64,6 +64,28 @@ public final class PhoneGeoDatabase {
         if (!needsSupplementalLookup(number, nativeValue)) {
             return nativeValue.isEmpty() ? null : nativeValue;
         }
+        return resolveSupplemental(context, number, nativeValue, moduleApkPath);
+    }
+
+    /**
+     * Resolves a number after the caller has already confirmed that a supplemental
+     * lookup is needed. This avoids repeating the eligibility check in the geo hook.
+     */
+    public static String resolveEligible(
+            Context context,
+            String number,
+            String countryIso,
+            String nativeDescription,
+            String moduleApkPath) {
+        String nativeValue = nativeDescription == null ? "" : nativeDescription.trim();
+        return resolveSupplemental(context, number, nativeValue, moduleApkPath);
+    }
+
+    private static String resolveSupplemental(
+            Context context,
+            String number,
+            String nativeValue,
+            String moduleApkPath) {
         if (context == null) {
             return nativeValue.isEmpty() ? null : nativeValue;
         }

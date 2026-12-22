@@ -101,7 +101,7 @@ public final class CallLogGeoFallbackHook {
         }
 
         String countryIso = toString(getField(details, "countryIso"));
-        String resolved = PhoneGeoDatabase.resolve(
+        String resolved = PhoneGeoDatabase.resolveEligible(
                 context,
                 number,
                 countryIso,
