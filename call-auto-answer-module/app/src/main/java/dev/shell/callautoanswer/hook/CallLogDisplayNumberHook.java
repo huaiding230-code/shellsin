@@ -41,7 +41,6 @@ public final class CallLogDisplayNumberHook {
     private static final String PREFS_NAME = "call_log_display_number_overrides";
     private static final String PREF_KEY_PREFIX = "row_";
     private static final int MENU_EDIT_DISPLAY_NUMBER = 0x06A1B001;
-    private static final int MENU_RESET_DISPLAY_NUMBER = 0x06A1B002;
     private static final String LOCATION_KEY_PREFIX = "geo_";
     private static final String HAS_OVERRIDES_KEY = "has_overrides";
 
@@ -126,7 +125,7 @@ public final class CallLogDisplayNumberHook {
 
                     try {
                         Object details = chain.getArg(2);
-                        applyDisplayOverride(context, holder, details, rowId, override);
+                        applyDisplayOverride(holder, details, override);
 
                         // Re-run Dialer's formatter on its existing worker thread, using
                         // the custom number and cached location for this row only.
@@ -189,22 +188,6 @@ public final class CallLogDisplayNumberHook {
                                         return true;
                                     });
 
-                    if (overrides.containsKey(rowId)) {
-                        menu.add(
-                                        Menu.NONE,
-                                        MENU_RESET_DISPLAY_NUMBER,
-                                        Menu.NONE,
-                                        "恢复原号码")
-                                .setOnMenuItemClickListener(
-                                        item -> {
-                                            Context context = getHolderContext(holder);
-                                            if (context != null) {
-                                                clearOverride(context, rowId);
-                                                refreshRow(holder);
-                                            }
-                                            return true;
-                                        });
-                    }
                     return result;
                 });
     }
@@ -222,29 +205,49 @@ public final class CallLogDisplayNumberHook {
                 .setId("call-log-display-number-lazy-activate")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    Object fragment = chain.getThisObject();
-                    Context context = null;
-                    try {
-                        Method getContext = fragmentClass.getMethod("getContext");
-                        context = (Context) getContext.invoke(fragment);
-                    } catch (Throwable ignored) {
-                    }
-
-                    boolean visible = false;
-                    try {
-                        Method getUserVisibleHint = fragmentClass.getMethod("getUserVisibleHint");
-                        visible = Boolean.TRUE.equals(getUserVisibleHint.invoke(fragment));
-                    } catch (Throwable ignored) {
-                    }
-
-                    if (visible && context != null) {
-                        activateFromStoredOverrides(context);
-                    }
-                    // Only the visible call-log tab can restore saved overrides.
-                    // In a fresh install or before the first edit, a single boolean check
-                    // returns immediately; no row table or geo database is read.
+                    activateIfVisible(chain.getThisObject(), fragmentClass);
+                    // Restore values from local cache only; no number lookup happens here.
                     return chain.proceed();
                 });
+
+        // ViewPager can resume a tab while hidden and reveal it later without another onResume.
+        Method setUserVisibleHint =
+                fragmentClass.getMethod("setUserVisibleHint", boolean.class);
+        module.hook(setUserVisibleHint)
+                .setId("call-log-display-number-visible-cache-restore")
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    boolean visible = Boolean.TRUE.equals(chain.getArg(0));
+                    Object fragment = chain.getThisObject();
+                    Object result = chain.proceed();
+                    if (visible) {
+                        activateIfVisible(fragment, fragmentClass);
+                    }
+                    return result;
+                });
+    }
+
+    private void activateIfVisible(Object fragment, Class<?> fragmentClass) {
+        try {
+            Method getContext = fragmentClass.getMethod("getContext");
+            Context context = (Context) getContext.invoke(fragment);
+            if (context == null) {
+                return;
+            }
+
+            boolean visible = true;
+            try {
+                Method getUserVisibleHint = fragmentClass.getMethod("getUserVisibleHint");
+                visible = Boolean.TRUE.equals(getUserVisibleHint.invoke(fragment));
+            } catch (Throwable ignored) {
+            }
+
+            if (visible) {
+                activateFromStoredOverrides(context);
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not restore saved call-log display cache", error);
+        }
     }
 
     private synchronized void activateFromStoredOverrides(Context context) {
@@ -300,6 +303,10 @@ public final class CallLogDisplayNumberHook {
                 return;
             }
 
+            // Explicit menu selection restores persisted display values into the memory cache.
+            // This reads only saved values; it does not load the phone database.
+            activateFromStoredOverrides(context);
+
             String savedOverride = getOverride(context, rowId);
             String currentDisplay = savedOverride;
             if (TextUtils.isEmpty(currentDisplay)) {
@@ -329,7 +336,7 @@ public final class CallLogDisplayNumberHook {
                                         if (value.isEmpty()) {
                                             clearOverride(context, rowId);
                                         } else {
-                                            saveOverride(context, rowId, value);
+                                            saveOverride(context, holder, rowId, value);
                                         }
                                         refreshRow(holder);
                                     })
@@ -350,28 +357,13 @@ public final class CallLogDisplayNumberHook {
     }
 
     private void applyDisplayOverride(
-            Context context,
-            Object holder,
-            Object details,
-            long rowId,
-            OverrideValue override) throws Exception {
-        String countryIso = (String) getField(details, "countryIso");
-
-        if (!override.locationResolved) {
-            String location = PhoneGeoDatabase.lookup(moduleApkPath, override.number);
-            if (TextUtils.isEmpty(location)) {
-                location = lookupWithDialerGeocoder(context, override.number, countryIso);
-            }
-            override.location = location == null ? "" : location;
-            override.locationResolved = true;
-
-            getPreferences(context)
-                    .edit()
-                    .putString(LOCATION_KEY_PREFIX + rowId, override.location)
-                    .apply();
-        }
-
-        String location = TextUtils.isEmpty(override.location) ? null : override.location;
+            Object holder, Object details, OverrideValue override) throws Exception {
+        // List binding only reads the already-resolved location from the memory cache.
+        // Number-range database access is confined to the explicit Save action.
+        String location =
+                override.locationResolved && !TextUtils.isEmpty(override.location)
+                        ? override.location
+                        : null;
         setField(details, "displayNumber", override.number);
         setField(details, "geocode", location);
 
@@ -398,24 +390,37 @@ public final class CallLogDisplayNumberHook {
         }
     }
 
-    private void saveOverride(Context context, long rowId, String number) {
+    private void saveOverride(
+            Context context, Object holder, long rowId, String number) {
         OverrideValue old = overrides.get(rowId);
         boolean sameNumber = old != null && number.equals(old.number);
-        OverrideValue updated =
-                sameNumber
-                        ? old
-                        : new OverrideValue(number, null, false);
-        overrides.put(rowId, updated);
 
-        SharedPreferences.Editor editor =
-                getPreferences(context)
-                        .edit()
-                        .putString(PREF_KEY_PREFIX + rowId, number)
-                        .putBoolean(HAS_OVERRIDES_KEY, true);
-        if (!sameNumber) {
-            editor.remove(LOCATION_KEY_PREFIX + rowId);
+        String location;
+        if (sameNumber && old.locationResolved) {
+            location = old.location == null ? "" : old.location;
+        } else {
+            // The local number database is opened only after the user explicitly taps Save.
+            String countryIso = null;
+            try {
+                countryIso = (String) getField(holder, "countryIso");
+            } catch (Throwable ignored) {
+            }
+
+            location = PhoneGeoDatabase.lookup(moduleApkPath, number);
+            if (TextUtils.isEmpty(location)) {
+                location = lookupWithDialerGeocoder(context, number, countryIso);
+            }
+            location = location == null ? "" : location;
         }
-        editor.commit();
+
+        overrides.put(rowId, new OverrideValue(number, location, true));
+
+        getPreferences(context)
+                .edit()
+                .putString(PREF_KEY_PREFIX + rowId, number)
+                .putString(LOCATION_KEY_PREFIX + rowId, location)
+                .putBoolean(HAS_OVERRIDES_KEY, true)
+                .commit();
 
         try {
             installLoadDataHook();
