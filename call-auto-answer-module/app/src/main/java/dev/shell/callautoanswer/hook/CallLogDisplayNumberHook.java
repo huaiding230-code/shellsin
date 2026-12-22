@@ -412,6 +412,10 @@ public final class CallLogDisplayNumberHook {
         } catch (Throwable error) {
             Log.e(TAG, "Could not activate call-log display override", error);
         }
+
+        // Rebind asynchronously so Dialer recalculates its own geo for the edited number.
+        // The displayed 3-4-4 number has already been changed synchronously above.
+        refreshRow(holder);
     }
 
     private void applyImmediateDisplay(Object holder, String number) {
