@@ -309,9 +309,146 @@ public final class PhoneGeoDatabase {
         if (province.isEmpty()) {
             return null;
         }
-        if (city.isEmpty() || city.equals(province)) {
-            return province;
+        return formatNativeLocation(province, city);
+    }
+
+    /**
+     * Formats the supplemental database result using the same Chinese naming
+     * convention as libphonenumber's native zh/86 geocoder data:
+     * no separator, province suffixes, municipality names, and full
+     * autonomous-prefecture/league names where applicable.
+     */
+    private static String formatNativeLocation(String province, String city) {
+        String key = province + "|" + city;
+
+        // Direct-administered municipalities use the municipality name alone.
+        switch (province) {
+            case "北京":
+                return "北京市";
+            case "天津":
+                return "天津市";
+            case "上海":
+                return "上海市";
+            case "重庆":
+                if ("万州".equals(city)) return "重庆市万州区";
+                if ("涪陵".equals(city)) return "重庆市涪陵区";
+                if ("黔江".equals(city)) return "重庆市黔江区";
+                return "重庆市";
+            default:
+                break;
         }
-        return province + " " + city;
+
+        // Native libphonenumber geocoding omits the full "自治区" suffix
+        // for these five regions, so preserve its exact prefix convention.
+        String provincePrefix;
+        switch (province) {
+            case "内蒙古":
+            case "广西":
+            case "宁夏":
+            case "新疆":
+            case "西藏":
+                provincePrefix = province;
+                break;
+            default:
+                provincePrefix = province + "省";
+                break;
+        }
+
+        // Use the complete administrative names for autonomous prefectures,
+        // autonomous leagues, and legacy regional names represented by this dataset.
+        switch (key) {
+            case "云南|文山": return provincePrefix + "文山壮族苗族自治州";
+            case "云南|德宏": return provincePrefix + "德宏傣族景颇族自治州";
+            case "云南|怒江": return provincePrefix + "怒江傈僳族自治州";
+            case "云南|楚雄": return provincePrefix + "楚雄彝族自治州";
+            case "云南|红河": return provincePrefix + "红河哈尼族彝族自治州";
+            case "云南|西双版纳": return provincePrefix + "西双版纳傣族自治州";
+            case "云南|迪庆": return provincePrefix + "迪庆藏族自治州";
+
+            case "四川|凉山": return provincePrefix + "凉山彝族自治州";
+            case "四川|甘孜": return provincePrefix + "甘孜藏族自治州";
+            case "四川|阿坝": return provincePrefix + "阿坝藏族羌族自治州";
+
+            case "吉林|延吉":
+            case "吉林|延边":
+                return provincePrefix + "延边朝鲜族自治州";
+
+            case "甘肃|临夏": return provincePrefix + "临夏回族自治州";
+            case "甘肃|甘南": return provincePrefix + "甘南藏族自治州";
+
+            case "贵州|黔东南": return provincePrefix + "黔东南苗族侗族自治州";
+            case "贵州|黔南": return provincePrefix + "黔南布依族苗族自治州";
+            case "贵州|黔西南": return provincePrefix + "黔西南布依族苗族自治州";
+
+            case "青海|海西": return provincePrefix + "海西蒙古族藏族自治州";
+            case "青海|海北": return provincePrefix + "海北藏族自治州";
+            case "青海|海南": return provincePrefix + "海南藏族自治州";
+            case "青海|黄南": return provincePrefix + "黄南藏族自治州";
+            case "青海|果洛": return provincePrefix + "果洛藏族自治州";
+            case "青海|玉树": return provincePrefix + "玉树藏族自治州";
+
+            case "新疆|伊犁": return provincePrefix + "伊犁哈萨克自治州";
+            case "新疆|克孜勒苏":
+            case "新疆|克州":
+                return provincePrefix + "克孜勒苏柯尔克孜自治州";
+            case "新疆|博尔塔拉":
+            case "新疆|博州":
+                return provincePrefix + "博尔塔拉蒙古自治州";
+            case "新疆|巴音郭楞":
+            case "新疆|巴州":
+                return provincePrefix + "巴音郭楞蒙古自治州";
+            case "新疆|昌吉": return provincePrefix + "昌吉回族自治州";
+            case "新疆|吐鲁番": return provincePrefix + "吐鲁番地区";
+            case "新疆|和田": return provincePrefix + "和田地区";
+            case "新疆|喀什": return provincePrefix + "喀什地区";
+            case "新疆|塔城": return provincePrefix + "塔城地区";
+            case "新疆|阿勒泰": return provincePrefix + "阿勒泰地区";
+
+            case "内蒙古|兴安":
+            case "内蒙古|兴安盟":
+                return provincePrefix + "兴安盟";
+            case "内蒙古|锡林浩特":
+            case "内蒙古|锡林郭勒":
+            case "内蒙古|锡林郭勒盟":
+                return provincePrefix + "锡林郭勒盟";
+            case "内蒙古|阿拉善":
+            case "内蒙古|阿拉善盟":
+                return provincePrefix + "阿拉善盟";
+            case "内蒙古|临河":
+                return provincePrefix + "巴彦淖尔市";
+            case "内蒙古|海拉尔":
+                return provincePrefix + "呼伦贝尔市";
+            case "内蒙古|集宁":
+                return provincePrefix + "乌兰察布市";
+
+            case "湖北|恩施": return provincePrefix + "恩施土家族苗族自治州";
+            case "湖北|神农架": return provincePrefix + "神农架林区";
+
+            case "西藏|日喀则": return provincePrefix + "日喀则地区";
+            case "西藏|昌都": return provincePrefix + "昌都地区";
+            case "西藏|林芝": return provincePrefix + "林芝地区";
+            case "西藏|山南": return provincePrefix + "山南地区";
+            case "西藏|那曲": return provincePrefix + "那曲地区";
+            case "西藏|阿里": return provincePrefix + "阿里地区";
+
+            case "云南|思茅":
+                return provincePrefix + "普洱市";
+            default:
+                break;
+        }
+
+        if (city.isEmpty()) {
+            return provincePrefix;
+        }
+        if (city.endsWith("市")
+                || city.endsWith("州")
+                || city.endsWith("盟")
+                || city.endsWith("地区")
+                || city.endsWith("林区")
+                || city.endsWith("自治州")
+                || city.endsWith("自治")) {
+            return provincePrefix + city;
+        }
+        return provincePrefix + city + "市";
     }
 }
