@@ -3,6 +3,8 @@ package dev.shell.callautoanswer.hook;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.Log;
@@ -395,32 +397,67 @@ public final class CallLogDisplayNumberHook {
         OverrideValue old = overrides.get(rowId);
         boolean sameNumber = old != null && number.equals(old.number);
 
-        String location;
         if (sameNumber && old.locationResolved) {
-            location = old.location == null ? "" : old.location;
+            overrides.put(rowId, old);
+            getPreferences(context)
+                    .edit()
+                    .putString(PREF_KEY_PREFIX + rowId, number)
+                    .putString(
+                            LOCATION_KEY_PREFIX + rowId,
+                            old.location == null ? "" : old.location)
+                    .putBoolean(HAS_OVERRIDES_KEY, true)
+                    .commit();
         } else {
-            // The local number database is opened only after the user explicitly taps Save.
+            // Persist the edited number immediately. Geo lookup is a short one-shot task
+            // started only by this explicit Save action; it is never a service or scheduled job.
+            OverrideValue pending = new OverrideValue(number, null, false);
+            overrides.put(rowId, pending);
+            getPreferences(context)
+                    .edit()
+                    .putString(PREF_KEY_PREFIX + rowId, number)
+                    .remove(LOCATION_KEY_PREFIX + rowId)
+                    .putBoolean(HAS_OVERRIDES_KEY, true)
+                    .commit();
+
             String countryIso = null;
             try {
                 countryIso = (String) getField(holder, "countryIso");
             } catch (Throwable ignored) {
             }
+            final String savedCountryIso = countryIso;
+            final Context lookupContext = context.getApplicationContext() != null
+                    ? context.getApplicationContext()
+                    : context;
 
-            location = PhoneGeoDatabase.lookup(moduleApkPath, number);
-            if (TextUtils.isEmpty(location)) {
-                location = lookupWithDialerGeocoder(context, number, countryIso);
-            }
-            location = location == null ? "" : location;
+            Thread lookupThread = new Thread(() -> {
+                String location = PhoneGeoDatabase.lookup(moduleApkPath, number);
+                if (TextUtils.isEmpty(location)) {
+                    location = lookupWithDialerGeocoder(
+                            lookupContext, number, savedCountryIso);
+                }
+                final String resolvedLocation = location == null ? "" : location;
+
+                OverrideValue current = overrides.get(rowId);
+                if (current != pending || !number.equals(current.number)) {
+                    return;
+                }
+
+                current.location = resolvedLocation;
+                current.locationResolved = true;
+                getPreferences(lookupContext)
+                        .edit()
+                        .putString(LOCATION_KEY_PREFIX + rowId, resolvedLocation)
+                        .apply();
+
+                new Handler(Looper.getMainLooper()).post(() -> {
+                    // RecyclerView may have reused this holder while lookup was running.
+                    if (getRowId(holder) == rowId) {
+                        refreshRow(holder);
+                    }
+                });
+            }, "CallLogGeoLookup");
+            lookupThread.start();
         }
-
-        overrides.put(rowId, new OverrideValue(number, location, true));
-
-        getPreferences(context)
-                .edit()
-                .putString(PREF_KEY_PREFIX + rowId, number)
-                .putString(LOCATION_KEY_PREFIX + rowId, location)
-                .putBoolean(HAS_OVERRIDES_KEY, true)
-                .commit();
 
         try {
             installLoadDataHook();
