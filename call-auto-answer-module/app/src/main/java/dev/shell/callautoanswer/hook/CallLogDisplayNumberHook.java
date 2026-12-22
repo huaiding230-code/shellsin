@@ -4,7 +4,6 @@ import android.app.AlertDialog;
 import android.app.Application;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.text.InputFilter;
 import android.text.InputType;
 import android.text.method.DigitsKeyListener;
 import android.text.TextUtils;
@@ -624,8 +623,7 @@ public final class CallLogDisplayNumberHook {
             input.setSingleLine(true);
             input.setInputType(InputType.TYPE_CLASS_NUMBER);
             input.setKeyListener(DigitsKeyListener.getInstance("0123456789"));
-            input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(11)});
-            input.setHint("输入连续的11位数字");
+            input.setHint("输入号码（仅数字）");
             input.setText(normalizeInitialNumber(currentDisplay));
             input.setSelection(input.length());
 
@@ -650,8 +648,8 @@ public final class CallLogDisplayNumberHook {
             dialog.setOnShowListener(ignored -> {
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
                     String value = input.getText().toString();
-                    if (!isContinuousElevenDigits(value)) {
-                        input.setError("请输入连续的11位数字，不要添加空格或符号");
+                    if (!isDigitsOnly(value)) {
+                        input.setError("请输入数字号码，不要添加空格或符号");
                         return;
                     }
 
@@ -673,8 +671,8 @@ public final class CallLogDisplayNumberHook {
     private void applyDisplayOverride(
             Object holder, Object details, OverrideValue override) throws Exception {
         // The row's location text is rebuilt separately from the cached geo result.
-        // Editing accepts 11 continuous digits; the call-log display uses Dialer's familiar
-        // China mobile 3-4-4 presentation with two spaces.
+        // Preserve 3-4-4 formatting for 11 digits and 2-4-4 for 10 digits.
+        // Other values are grouped from the right in fours; five digits or fewer stay intact.
         String displayNumber = formatMobileNumber(override.number);
         setField(details, "displayNumber", displayNumber);
         setField(details, "namePrimary", null);
@@ -684,18 +682,22 @@ public final class CallLogDisplayNumberHook {
     }
 
     private static String formatMobileNumber(String number) {
-        if (!isContinuousElevenDigits(number)) {
+        if (TextUtils.isEmpty(number) || number.length() <= 5) {
             return number;
         }
-        return number.substring(0, 3)
-                + " "
-                + number.substring(3, 7)
-                + " "
-                + number.substring(7, 11);
+
+        int firstGroupLength = (number.length() - 1) % 4 + 1;
+        StringBuilder formatted = new StringBuilder(number.length() + 2);
+        formatted.append(number, 0, firstGroupLength);
+        for (int start = firstGroupLength; start < number.length(); start += 4) {
+            formatted.append(' ');
+            formatted.append(number, start, Math.min(start + 4, number.length()));
+        }
+        return formatted.toString();
     }
 
-    private static boolean isContinuousElevenDigits(String value) {
-        if (value == null || value.length() != 11) {
+    private static boolean isDigitsOnly(String value) {
+        if (TextUtils.isEmpty(value)) {
             return false;
         }
         for (int i = 0; i < value.length(); i++) {
@@ -711,7 +713,7 @@ public final class CallLogDisplayNumberHook {
         if (TextUtils.isEmpty(value)) {
             return "";
         }
-        StringBuilder digits = new StringBuilder(11);
+        StringBuilder digits = new StringBuilder(value.length());
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
             if (c >= '0' && c <= '9') {
@@ -724,7 +726,7 @@ public final class CallLogDisplayNumberHook {
         } else if (result.startsWith("86") && result.length() == 13) {
             result = result.substring(2);
         }
-        return isContinuousElevenDigits(result) ? result : "";
+        return result;
     }
 
     private void saveOverride(Context context, Object holder, long rowId, String number) {
