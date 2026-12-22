@@ -135,7 +135,9 @@ public final class CallLogDisplayNumberHook {
         boolean enabled = getFeaturePreferences(context)
                 .getBoolean(FEATURE_ENABLED_KEY, false);
         if (enabled) {
-            activateFeature(context.getClassLoader());
+            boolean hasStoredOverrides = getPreferences(context)
+                    .getBoolean(HAS_OVERRIDES_KEY, false);
+            activateFeature(context.getClassLoader(), hasStoredOverrides);
         }
     }
 
@@ -144,13 +146,15 @@ public final class CallLogDisplayNumberHook {
                 .putBoolean(FEATURE_ENABLED_KEY, enabled)
                 .apply();
         if (enabled) {
-            activateFeature(context.getClassLoader());
+            boolean hasStoredOverrides = getPreferences(context)
+                    .getBoolean(HAS_OVERRIDES_KEY, false);
+            activateFeature(context.getClassLoader(), hasStoredOverrides);
         } else {
             deactivateFeature();
         }
     }
 
-    private void activateFeature(ClassLoader loader) {
+    private void activateFeature(ClassLoader loader, boolean restoreStoredOverrides) {
         if (featureEnabled) {
             return;
         }
@@ -160,7 +164,11 @@ public final class CallLogDisplayNumberHook {
             holderClass = Class.forName(CALL_LOG_VIEW_HOLDER, false, loader);
             detailsClass = Class.forName(PHONE_CALL_DETAILS, false, loader);
             installContextMenuHook();
-            installFragmentResumeHook();
+            // Saved row overrides need one lazy restore. With no saved rows,
+            // avoid keeping fragment lifecycle hooks installed while the app runs.
+            if (restoreStoredOverrides) {
+                installFragmentResumeHook();
+            }
         } catch (Throwable error) {
             deactivateFeature();
             Log.e(TAG, "Could not activate call-log display-number feature", error);
@@ -189,6 +197,13 @@ public final class CallLogDisplayNumberHook {
         if (handle != null) {
             handle.unhook();
         }
+    }
+
+    private void uninstallFragmentRestoreHooks() {
+        unhook(fragmentResumeHookHandle);
+        fragmentResumeHookHandle = null;
+        unhook(visibleHintHookHandle);
+        visibleHintHookHandle = null;
     }
 
     private static SharedPreferences getFeaturePreferences(Context context) {
@@ -588,12 +603,21 @@ public final class CallLogDisplayNumberHook {
             }
         }
 
-        if (!overrides.isEmpty()) {
-            try {
-                installLoadDataHook();
-            } catch (Throwable error) {
-                Log.e(TAG, "Could not activate saved call-log display overrides", error);
+        if (overrides.isEmpty()) {
+            uninstallFragmentRestoreHooks();
+            return;
+        }
+
+        try {
+            installLoadDataHook();
+            // Once the persisted row map and its rendering hook are ready, no
+            // further fragment visibility callbacks are needed in this process.
+            if (loadDataHookHandle != null) {
+                uninstallFragmentRestoreHooks();
             }
+        } catch (Throwable error) {
+            // Keep the lazy restore hooks so a later visible resume can retry.
+            Log.e(TAG, "Could not activate saved call-log display overrides", error);
         }
     }
 
@@ -823,6 +847,11 @@ public final class CallLogDisplayNumberHook {
         }
 
         Thread lookupThread = new Thread(() -> {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+            } catch (Throwable ignored) {
+            }
+
             String description;
             String specialName;
             try {
@@ -866,8 +895,6 @@ public final class CallLogDisplayNumberHook {
                     }
                     applyImmediateDisplay(holder, number, finalSpecialName);
                     applyImmediateGeo(holder, finalDescription);
-                    Log.d(TAG, "Updated visible call-log geo: row=" + rowId
-                            + ", result length=" + finalDescription.length());
                 } catch (Throwable error) {
                     Log.w(TAG, "Could not update visible call-log geo for row " + rowId, error);
                 }
@@ -977,9 +1004,12 @@ public final class CallLogDisplayNumberHook {
         editor.commit();
 
         // Remove the per-row callback immediately when the last override is cleared.
-        if (overrides.isEmpty() && loadDataHookHandle != null) {
-            loadDataHookHandle.unhook();
-            loadDataHookHandle = null;
+        if (overrides.isEmpty()) {
+            uninstallFragmentRestoreHooks();
+            if (loadDataHookHandle != null) {
+                loadDataHookHandle.unhook();
+                loadDataHookHandle = null;
+            }
         }
     }
 
