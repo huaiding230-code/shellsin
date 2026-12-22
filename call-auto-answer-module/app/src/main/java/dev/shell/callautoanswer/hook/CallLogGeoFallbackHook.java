@@ -143,21 +143,9 @@ public final class CallLogGeoFallbackHook {
             return original;
         }
 
-        // A real native region always wins. Country-only results such as
-        // "中国" are not a region and allow the final exact-match fallback.
-        String nativeDescription = toString(getField(details, "geocode"));
-        if (PhoneGeoDatabase.hasUsableNativeLocation(nativeDescription)) {
-            return original;
-        }
-
-        // Preserve a real contact's chosen name and label. Unknown callers,
-        // including rows whose display name is just the number, can use the
-        // exact service-number label in the same second-line position.
-        String namePrimary = toString(getField(details, "namePrimary"));
-        if (!namePrimary.isEmpty() && !isSameDisplayedNumber(namePrimary, number)) {
-            return original;
-        }
-
+        // Exact service-number matches take precedence over generic geocoding
+        // and contact number-type labels. A short code may otherwise be assigned
+        // a country/carrier placeholder or hidden because a contact name exists.
         Context context = (Context) getField(helper, "context");
         if (context == null) {
             return original;
