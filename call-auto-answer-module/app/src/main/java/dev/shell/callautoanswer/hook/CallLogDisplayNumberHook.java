@@ -12,7 +12,6 @@ import android.view.ContextMenu;
 import android.view.Menu;
 import android.view.View;
 import android.widget.EditText;
-import android.widget.TextView;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -43,9 +42,9 @@ public final class CallLogDisplayNumberHook {
     private static final String PREF_KEY_PREFIX = "row_";
     private static final int MENU_EDIT_DISPLAY_NUMBER = 0x06A1B001;
     private static final String HAS_OVERRIDES_KEY = "has_overrides";
-    private static final String GEO_NUMBER_KEY_PREFIX = "geo_number_row_";
-    private static final String GEO_COUNTRY_KEY_PREFIX = "geo_country_row_";
-    private static final String GEO_VALUE_KEY_PREFIX = "geo_value_row_";
+    private static final String GEO_NUMBER_KEY_PREFIX = "geo_v2_number_row_";
+    private static final String GEO_COUNTRY_KEY_PREFIX = "geo_v2_country_row_";
+    private static final String GEO_VALUE_KEY_PREFIX = "geo_v2_value_row_";
 
     private final Map<Long, OverrideValue> overrides = new ConcurrentHashMap<>();
     private final Map<Long, GeoCacheValue> geoCache = new ConcurrentHashMap<>();
@@ -137,26 +136,30 @@ public final class CallLogDisplayNumberHook {
                     if (Boolean.TRUE.equals(result)) {
                         Object originalNumber = null;
                         try {
-                            // Keep Dialer's normal contact lookup on the real call-log number.
-                            // The edited number is used only for display and its cached geo text.
-                            originalNumber = getField(details, "number");
-                            applyDisplayOverride(holder, details, override);
+                            // Use the latest override in case the user saved again while this
+                            // worker was loading the call-log row.
+                            OverrideValue current = overrides.get(rowId);
+                            if (current == null) {
+                                return result;
+                            }
 
-                            // Resolve the edited number only on a cache miss. Rebinding this row
-                            // afterwards reads the stored result and does not invoke the geocoder.
+                            originalNumber = getField(details, "number");
+                            applyDisplayOverride(holder, details, current);
+
+                            // loadData runs on Dialer's worker thread. Resolve geo here, before
+                            // the row is returned for UI binding, so number and location appear
+                            // together in the same native bind operation.
                             String geoDescription =
                                     getCachedNativeGeoDescription(
-                                            holder, details, rowId, override.number);
+                                            holder, details, rowId, current.number);
                             setField(details, "geocode", geoDescription);
 
-                            // Rebuild the visible location/date using the edited number and the
-                            // cached geo, then restore the real number for all call actions.
-                            setField(details, "number", override.number);
+                            // Build the native location/date text with the edited number, then
+                            // restore the real number before Dialer binds call actions.
+                            setField(details, "number", current.number);
                             updateNativeCallLocationAndDate(adapter, details);
-                            postVisibleLocationUpdate(
-                                    holder, adapter, details, rowId, override.number);
                         } catch (Throwable error) {
-                            Log.e(TAG, "Could not refresh edited call-log geo", error);
+                            Log.e(TAG, "Could not prepare edited call-log row", error);
                         } finally {
                             if (originalNumber != null) {
                                 setField(details, "number", originalNumber);
@@ -185,54 +188,35 @@ public final class CallLogDisplayNumberHook {
     private String getCachedGeoDescription(
             Context context, long rowId, String number, String countryIso) {
         String normalizedCountry = countryIso == null ? "" : countryIso;
-        GeoCacheValue cached = geoCache.get(rowId);
-        if (cached != null && cached.matches(number, normalizedCountry)) {
-            return TextUtils.isEmpty(cached.description) ? null : cached.description;
-        }
 
-        // Binding is cache-only. A miss never invokes the offline geocoder here.
-        SharedPreferences preferences = getPreferences(context);
-        String storedNumber = preferences.getString(GEO_NUMBER_KEY_PREFIX + rowId, null);
-        String storedCountry = preferences.getString(GEO_COUNTRY_KEY_PREFIX + rowId, "");
-        if (!number.equals(storedNumber) || !normalizedCountry.equals(storedCountry)) {
-            return null;
-        }
+        // loadData is a Dialer worker-thread method. Keep lookup and cache publication
+        // inside this row's bind preparation so the number and geo are rendered together.
+        synchronized (geoCache) {
+            GeoCacheValue cached = geoCache.get(rowId);
+            if (cached != null && cached.matches(number, normalizedCountry)) {
+                return TextUtils.isEmpty(cached.description) ? null : cached.description;
+            }
 
-        String storedDescription =
-                preferences.getString(GEO_VALUE_KEY_PREFIX + rowId, "");
-        geoCache.put(
-                rowId, new GeoCacheValue(number, normalizedCountry, storedDescription));
-        return TextUtils.isEmpty(storedDescription) ? null : storedDescription;
-    }
+            SharedPreferences preferences = getPreferences(context);
+            String numberKey = GEO_NUMBER_KEY_PREFIX + rowId;
+            String countryKey = GEO_COUNTRY_KEY_PREFIX + rowId;
+            String valueKey = GEO_VALUE_KEY_PREFIX + rowId;
 
-    private boolean hasCachedGeoValue(
-            Context context, long rowId, String number, String countryIso) {
-        String normalizedCountry = countryIso == null ? "" : countryIso;
-        GeoCacheValue cached = geoCache.get(rowId);
-        if (cached != null && cached.matches(number, normalizedCountry)) {
-            return true;
-        }
-        SharedPreferences preferences = getPreferences(context);
-        return number.equals(
-                        preferences.getString(GEO_NUMBER_KEY_PREFIX + rowId, null))
-                && normalizedCountry.equals(
-                        preferences.getString(GEO_COUNTRY_KEY_PREFIX + rowId, ""));
-    }
+            String storedNumber = preferences.getString(numberKey, null);
+            String storedCountry = preferences.getString(countryKey, "");
+            if (number.equals(storedNumber) && normalizedCountry.equals(storedCountry)) {
+                String storedDescription = preferences.getString(valueKey, "");
+                geoCache.put(
+                        rowId,
+                        new GeoCacheValue(number, normalizedCountry, storedDescription));
+                return TextUtils.isEmpty(storedDescription) ? null : storedDescription;
+            }
 
-    private void lookupGeoAndCache(
-            Context context, Object holder, long rowId, String number, String countryIso) {
-        Context appContext = context.getApplicationContext();
-        if (appContext == null) {
-            appContext = context;
-        }
-        final Context lookupContext = appContext;
-        final String normalizedCountry = countryIso == null ? "" : countryIso;
-
-        // This one-shot worker is started only by an explicit Save action.
-        // The call-log bind path itself never performs a geo lookup.
-        Thread worker = new Thread(() -> {
-            final String description;
             try {
+                Context appContext = context.getApplicationContext();
+                if (appContext == null) {
+                    appContext = context;
+                }
                 Class<?> helperClass =
                         Class.forName(
                                 "com.android.dialer.phonenumberutil.PhoneNumberHelper",
@@ -243,61 +227,44 @@ public final class CallLogDisplayNumberHook {
                                 "getGeoDescription", Context.class, String.class, String.class);
                 Object result =
                         getGeoDescription.invoke(
-                                null, lookupContext, number, normalizedCountry);
-                description = result == null ? "" : result.toString();
-            } catch (Throwable error) {
-                Log.w(TAG, "Could not query edited number geo", error);
-                return;
-            }
+                                null, appContext, number, normalizedCountry);
+                String description = result == null ? "" : result.toString();
 
-            OverrideValue current = overrides.get(rowId);
-            if (current == null || !number.equals(current.number)) {
-                return;
-            }
-
-            // Publish the complete number/country/geo tuple only after both the display
-            // number update and this lookup have completed.
-            synchronized (geoCache) {
-                current = overrides.get(rowId);
-                if (current == null || !number.equals(current.number)) {
-                    return;
-                }
-                GeoCacheValue value =
-                        new GeoCacheValue(number, normalizedCountry, description);
-                geoCache.put(rowId, value);
-                getPreferences(lookupContext).edit()
-                        .putString(GEO_NUMBER_KEY_PREFIX + rowId, number)
-                        .putString(GEO_COUNTRY_KEY_PREFIX + rowId, normalizedCountry)
-                        .putString(GEO_VALUE_KEY_PREFIX + rowId, description)
+                // Store successful and empty results alike. Future row binds are cache-only.
+                geoCache.put(
+                        rowId,
+                        new GeoCacheValue(number, normalizedCountry, description));
+                preferences.edit()
+                        .putString(numberKey, number)
+                        .putString(countryKey, normalizedCountry)
+                        .putString(valueKey, description)
                         .apply();
-            }
 
-            // Only after the complete tuple is cached do we rebind this row.
-            Object itemViewObject;
-            try {
-                itemViewObject = getField(holder, "itemView");
+                Log.d(TAG, "Resolved edited call-log geo for row " + rowId
+                        + ", result length=" + description.length());
+                return TextUtils.isEmpty(description) ? null : description;
             } catch (Throwable error) {
-                Log.w(TAG, "Could not obtain call-log row after geo lookup", error);
-                return;
+                Log.w(TAG, "Could not resolve edited call-log geo for row " + rowId, error);
+                return null;
             }
-            if (itemViewObject instanceof View) {
-                View itemView = (View) itemViewObject;
-                itemView.post(() -> {
-                    try {
-                        if (getRowId(holder) == rowId) {
-                            OverrideValue latest = overrides.get(rowId);
-                            if (latest != null && number.equals(latest.number)) {
-                                refreshRow(holder);
-                            }
-                        }
-                    } catch (Throwable error) {
-                        Log.w(TAG, "Could not bind completed call-log geo cache", error);
-                    }
-                });
+        }
+    }
+
+    private String getCachedNativeGeoDescription(
+            Object holder, Object details, long rowId, String number) {
+        try {
+            Context context = getHolderContext(holder);
+            if (context == null) {
+                return null;
             }
-        }, "CallLogEditedNumberGeo");
-        worker.setDaemon(true);
-        worker.start();
+            // Use the ISO from this exact PhoneCallDetails row, not the holder's
+            // potentially stale country value from a previous RecyclerView binding.
+            String countryIso = (String) getField(details, "countryIso");
+            return getCachedGeoDescription(context, rowId, number, countryIso);
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not read call-log country or resolve edited geo", error);
+            return null;
+        }
     }
 
     private void updateNativeCallLocationAndDate(Object adapter, Object details) {
@@ -313,54 +280,6 @@ public final class CallLogDisplayNumberHook {
             setField(details, "callLocationAndDate", locationAndDate);
         } catch (Throwable error) {
             Log.w(TAG, "Could not rebuild native call-log geo text", error);
-        }
-    }
-
-    private void postVisibleLocationUpdate(
-            Object holder, Object adapter, Object details, long rowId, String editedNumber) {
-        try {
-            Object itemViewObject = getField(holder, "itemView");
-            if (!(itemViewObject instanceof View)) {
-                return;
-            }
-
-            Object listItemHelper = getField(adapter, "callLogListItemHelper");
-            Object phoneCallDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
-            Object phoneCallDetailsViews = getField(holder, "phoneCallDetailsViews");
-            Method setDetailText =
-                    phoneCallDetailsHelper.getClass().getDeclaredMethod(
-                            "setDetailText", phoneCallDetailsViews.getClass(),
-                            Integer.class, detailsClass);
-            setDetailText.setAccessible(true);
-
-            int[] callTypes = (int[]) getField(details, "callTypes");
-            Integer callCount = callTypes != null && callTypes.length > 3
-                    ? callTypes.length : null;
-
-            View itemView = (View) itemViewObject;
-            boolean posted = itemView.post(() -> {
-                try {
-                    // A recycled holder must never receive another row's geo text.
-                    if (getRowId(holder) != rowId) {
-                        return;
-                    }
-                    OverrideValue current = overrides.get(rowId);
-                    if (current == null || !editedNumber.equals(current.number)) {
-                        return;
-                    }
-                    // Use Dialer's own renderer for the location/date line, including
-                    // grouped-call count and voicemail duration, but update only this TextView.
-                    setDetailText.invoke(
-                            phoneCallDetailsHelper, phoneCallDetailsViews, callCount, details);
-                } catch (Throwable error) {
-                    Log.w(TAG, "Could not update visible call-log geo text", error);
-                }
-            });
-            if (!posted) {
-                Log.w(TAG, "Visible call-log geo update was not queued");
-            }
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not schedule visible call-log geo update", error);
         }
     }
 
@@ -622,11 +541,9 @@ public final class CallLogDisplayNumberHook {
     }
 
     private void saveOverride(Context context, Object holder, long rowId, String number) {
-        // Publish the chosen override so an older in-flight lookup cannot overwrite it.
         overrides.put(rowId, new OverrideValue(number));
 
-        SharedPreferences preferences = getPreferences(context);
-        preferences.edit()
+        getPreferences(context).edit()
                 .putString(PREF_KEY_PREFIX + rowId, number)
                 .putBoolean(HAS_OVERRIDES_KEY, true)
                 .apply();
@@ -637,49 +554,9 @@ public final class CallLogDisplayNumberHook {
             Log.e(TAG, "Could not activate call-log display override", error);
         }
 
-        String countryIso = "";
-        try {
-            Object value = getField(holder, "countryIso");
-            countryIso = value == null ? "" : value.toString();
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not read call-log country ISO", error);
-        }
-
-        // A matching cached tuple needs no second task.
-        if (hasCachedGeoValue(context, rowId, number, countryIso)) {
-            applyImmediateDisplay(holder, number);
-            refreshRow(holder);
-            return;
-        }
-
-        // Discard the previous tuple. Start the offline lookup first so it can run
-        // concurrently with the immediate number TextView update below.
-        geoCache.remove(rowId);
-        preferences.edit()
-                .remove(GEO_NUMBER_KEY_PREFIX + rowId)
-                .remove(GEO_COUNTRY_KEY_PREFIX + rowId)
-                .remove(GEO_VALUE_KEY_PREFIX + rowId)
-                .apply();
-
-        lookupGeoAndCache(context, holder, rowId, number, countryIso);
-        applyImmediateDisplay(holder, number);
-    }
-
-    private void applyImmediateDisplay(Object holder, String number) {
-        try {
-            String displayNumber = formatMobileNumber(number);
-            setField(holder, "displayNumber", displayNumber);
-            setField(holder, "nameOrNumber", displayNumber);
-            Object phoneViews = getField(holder, "phoneCallDetailsViews");
-            Object nameView = getField(phoneViews, "nameView");
-            if (nameView instanceof TextView) {
-                TextView textView = (TextView) nameView;
-                textView.setText(displayNumber);
-                textView.setTextDirection(View.TEXT_DIRECTION_LTR);
-            }
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not update visible call-log number immediately", error);
-        }
+        // Rebind once. Dialer's loadData worker will resolve the edited number's geo
+        // before returning the row, then the number and location are rendered together.
+        refreshRow(holder);
     }
 
     private synchronized void clearOverride(Context context, long rowId) {
