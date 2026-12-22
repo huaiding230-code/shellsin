@@ -450,9 +450,9 @@ public final class SmsSpoofModule extends XposedModule {
 
         try {
             updateMessagingDatabase(messageId, conversationId, oneOnOne, oldBody,
-                    oldLocalReceived, oldAddress, oldSenderId, currentLocal, true,
+                    oldLocalReceived, oldAddress, oldSenderId, currentLocal, true, loader,
                     oldLocalSent, oldConversationSenderId, oldConversationName,
-                    oldConversationDestination, oldContactId, oldLookupKey, loader);
+                    oldConversationDestination, oldContactId, oldLookupKey);
         } catch (Throwable error) {
             try {
                 SmsSnapshot changedSms = readSmsSnapshot(
