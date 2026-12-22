@@ -39,8 +39,7 @@ public final class PhoneGeoDatabase {
     private static final int MAX_RECORD_LENGTH = 128;
 
     private static final Object LOAD_LOCK = new Object();
-    private static final LruCache<String, String> RESULT_CACHE = new LruCache<>(256);
-    private static final Set<String> COUNTRY_NAMES = buildCountryNames();
+    private static final LruCache<Integer, String> RESULT_CACHE = new LruCache<>(256);
     private static volatile MappedByteBuffer database;
     private static int indexOffset;
     private static int indexCount;
@@ -90,9 +89,13 @@ public final class PhoneGeoDatabase {
             return nativeValue.isEmpty() ? null : nativeValue;
         }
 
-        // Reuse prior supplemental results for this number within the Dialer process.
-        // Empty strings are cached too, so repeated row binds do not repeat failed searches.
-        String cached = RESULT_CACHE.get(number);
+        // The database index is keyed by the first seven digits, so numbers in the
+        // same prefix share one cached result. Empty values cache misses as well.
+        int prefix = getSevenDigitPrefix(number);
+        if (prefix < 0) {
+            return nativeValue.isEmpty() ? null : nativeValue;
+        }
+        String cached = RESULT_CACHE.get(prefix);
         if (cached != null) {
             return cached.isEmpty()
                     ? (nativeValue.isEmpty() ? null : nativeValue)
@@ -100,14 +103,18 @@ public final class PhoneGeoDatabase {
         }
 
         try {
-            String localValue = lookup(context, number, moduleApkPath);
-            RESULT_CACHE.put(number, localValue == null ? "" : localValue);
+            String localValue = lookup(context, prefix, moduleApkPath);
+            RESULT_CACHE.put(prefix, localValue == null ? "" : localValue);
             return localValue == null || localValue.isEmpty() ?
                     (nativeValue.isEmpty() ? null : nativeValue) : localValue;
         } catch (Throwable error) {
             
             return nativeValue.isEmpty() ? null : nativeValue;
         }
+    }
+
+    private static final class CountryNamesHolder {
+        static final Set<String> NAMES = buildCountryNames();
     }
 
     private static Set<String> buildCountryNames() {
@@ -131,7 +138,8 @@ public final class PhoneGeoDatabase {
     }
 
     private static boolean isCountryOnly(String value) {
-        return value != null && COUNTRY_NAMES.contains(value.trim().toLowerCase(Locale.ROOT));
+        return value != null
+                && CountryNamesHolder.NAMES.contains(value.trim().toLowerCase(Locale.ROOT));
     }
 
     private static boolean isMainlandMobileNumber(String number) {
@@ -147,9 +155,24 @@ public final class PhoneGeoDatabase {
         return true;
     }
 
-    private static String lookup(Context context, String number, String moduleApkPath) throws IOException {
+    private static int getSevenDigitPrefix(String number) {
+        if (number == null || number.length() < 7) {
+            return -1;
+        }
+        int prefix = 0;
+        for (int i = 0; i < 7; i++) {
+            char digit = number.charAt(i);
+            if (digit < '0' || digit > '9') {
+                return -1;
+            }
+            prefix = prefix * 10 + (digit - '0');
+        }
+        return prefix;
+    }
+
+    private static String lookup(Context context, int prefix, String moduleApkPath)
+            throws IOException {
         MappedByteBuffer data = getDatabase(context, moduleApkPath);
-        int prefix = Integer.parseInt(number.substring(0, 7));
         int low = 0;
         int high = indexCount - 1;
 

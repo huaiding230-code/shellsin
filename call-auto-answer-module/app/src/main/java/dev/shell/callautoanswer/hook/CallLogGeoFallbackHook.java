@@ -31,6 +31,13 @@ public final class CallLogGeoFallbackHook {
     private XposedInterface.HookHandle startupHookHandle;
     private XposedInterface.HookHandle geoHookHandle;
 
+    private volatile boolean cachedFieldsReady;
+    private Field numberField;
+    private Field geocodeField;
+    private Field countryIsoField;
+    private Field phoneCallDetailsHelperField;
+    private Field phoneCallDetailsContextField;
+
     private CallLogGeoFallbackHook(XposedModule module) {
         this.module = module;
         this.moduleApkPath = module.getModuleApplicationInfo().sourceDir;
@@ -88,19 +95,24 @@ public final class CallLogGeoFallbackHook {
     }
 
     private void applyFallback(Object listItemHelper, Object details) throws Exception {
-        String number = toString(getField(details, "number"));
-        String nativeDescription = toString(getField(details, "geocode"));
+        if (!ensureCachedFields(listItemHelper, details)) {
+            return;
+        }
+
+        String number = toString(numberField.get(details));
+        String nativeDescription = toString(geocodeField.get(details));
         if (!PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription)) {
             return;
         }
 
-        Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
-        Context context = (Context) getField(phoneDetailsHelper, "context");
+        Object phoneDetailsHelper = phoneCallDetailsHelperField.get(listItemHelper);
+        Context context = phoneDetailsHelper == null
+                ? null : (Context) phoneCallDetailsContextField.get(phoneDetailsHelper);
         if (context == null) {
             return;
         }
 
-        String countryIso = toString(getField(details, "countryIso"));
+        String countryIso = toString(countryIsoField.get(details));
         String resolved = PhoneGeoDatabase.resolveEligible(
                 context,
                 number,
@@ -110,7 +122,39 @@ public final class CallLogGeoFallbackHook {
 
         // Keep the original native result if the supplemental database cannot resolve it.
         if (!TextUtils.isEmpty(resolved) && !resolved.equals(nativeDescription)) {
-            setField(details, "geocode", resolved);
+            geocodeField.set(details, resolved);
+        }
+    }
+
+    private boolean ensureCachedFields(Object listItemHelper, Object details) throws Exception {
+        if (cachedFieldsReady) {
+            return true;
+        }
+
+        synchronized (this) {
+            if (cachedFieldsReady) {
+                return true;
+            }
+
+            Field resolvedNumberField = findField(details.getClass(), "number");
+            Field resolvedGeocodeField = findField(details.getClass(), "geocode");
+            Field resolvedCountryIsoField = findField(details.getClass(), "countryIso");
+            Field resolvedHelperField =
+                    findField(listItemHelper.getClass(), "phoneCallDetailsHelper");
+            Object phoneDetailsHelper = resolvedHelperField.get(listItemHelper);
+            if (phoneDetailsHelper == null) {
+                return false;
+            }
+            Field resolvedContextField =
+                    findField(phoneDetailsHelper.getClass(), "context");
+
+            numberField = resolvedNumberField;
+            geocodeField = resolvedGeocodeField;
+            countryIsoField = resolvedCountryIsoField;
+            phoneCallDetailsHelperField = resolvedHelperField;
+            phoneCallDetailsContextField = resolvedContextField;
+            cachedFieldsReady = true;
+            return true;
         }
     }
 
@@ -118,23 +162,13 @@ public final class CallLogGeoFallbackHook {
         return value == null ? "" : value.toString().trim();
     }
 
-    private static Object getField(Object target, String name) throws Exception {
-        Field field = findField(target.getClass(), name);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
-    private static void setField(Object target, String name, Object value) throws Exception {
-        Field field = findField(target.getClass(), name);
-        field.setAccessible(true);
-        field.set(target, value);
-    }
-
     private static Field findField(Class<?> type, String name) throws NoSuchFieldException {
         Class<?> current = type;
         while (current != null) {
             try {
-                return current.getDeclaredField(name);
+                Field field = current.getDeclaredField(name);
+                field.setAccessible(true);
+                return field;
             } catch (NoSuchFieldException ignored) {
                 current = current.getSuperclass();
             }
