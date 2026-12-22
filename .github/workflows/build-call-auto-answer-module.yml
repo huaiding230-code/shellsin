@@ -50,9 +50,6 @@ jobs:
           test -x "$SDK_ROOT/build-tools/37.0.0/apksigner"
           test -x "$SDK_ROOT/build-tools/37.0.0/aapt"
 
-      - name: Prepare offline phone-location database
-        run: bash call-auto-answer-module/scripts/prepare-phone-data.sh
-
       - name: Build signed LSPosed module
         env:
           LAUNCHER9_KEYSTORE_BASE64: ${{ secrets.LAUNCHER9_KEYSTORE_BASE64 }}
