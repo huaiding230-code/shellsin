@@ -103,11 +103,14 @@ public final class CallLogGeoFallbackHook {
             String specialLabel = SpecialNumberDatabase.lookup(
                     context, number, moduleApkPath);
             if (!TextUtils.isEmpty(specialLabel)) {
-                setField(details, "geocode", specialLabel);
-                if (!TextUtils.isEmpty(toString(getField(details, "namePrimary")))) {
-                    setField(details, "numberType", Phone.TYPE_CUSTOM);
-                    setField(details, "numberLabel", specialLabel);
-                }
+                // A service/provider name is a number-type label, not a
+                // geographic location. Use Dialer's native custom-label path:
+                // with geocode empty, getCallTypeOrLocation() displays
+                // Phone.getTypeLabel(TYPE_CUSTOM, numberLabel) on line two.
+                setField(details, "geocode", "");
+                setField(details, "numberType", Phone.TYPE_CUSTOM);
+                setField(details, "numberLabel", specialLabel);
+                setField(holder, "numberType", specialLabel);
                 return true;
             }
         }
