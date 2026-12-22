@@ -138,15 +138,19 @@ public final class CallLogGeoFallbackHook {
             return original;
         }
 
-        String number = toString(getField(details, "number"));
-        if (!SpecialNumberDatabase.mayContain(number)) {
+        // A real native region always wins. Country-only results such as
+        // "中国" are not a region and allow the final exact-match fallback.
+        // Return before even checking the special-number candidate prefixes.
+        String nativeDescription = toString(getField(details, "geocode"));
+        if (PhoneGeoDatabase.hasUsableNativeLocation(nativeDescription)) {
             return original;
         }
 
-        // A real native region always wins. Country-only results such as
-        // "中国" are not a region and allow the final exact-match fallback.
-        String nativeDescription = toString(getField(details, "geocode"));
-        if (PhoneGeoDatabase.hasUsableNativeLocation(nativeDescription)) {
+        String number = toString(getField(details, "number"));
+        // This is only a lightweight number-shape/prefix gate. The special
+        // database is opened and searched only if this uncommon candidate
+        // test passes; ordinary 11-digit mobile numbers stop here.
+        if (!SpecialNumberDatabase.mayContain(number)) {
             return original;
         }
 
