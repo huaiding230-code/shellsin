@@ -247,11 +247,10 @@ public final class SmsSpoofModule extends XposedModule {
             }
 
             Long savedTime = timeOverrides.get(messageId);
-            long originalTime = ((Number) invokeNoArgs(messageData, "getSentTimeStamp")).longValue();
-            if (originalTime <= 0) {
-                originalTime = ((Number) invokeNoArgs(messageData, "getReceivedTimeStamp"))
-                        .longValue();
-            }
+            // The Messaging bubble displays getFormattedReceivedTimeStamp(), so use
+            // that exact timestamp as the editor's initial displayed time.
+            long originalTime = ((Number) invokeNoArgs(messageData, "getReceivedTimeStamp"))
+                    .longValue();
             long currentTime = savedTime == null ? originalTime : savedTime;
 
             showEditor(
@@ -392,8 +391,24 @@ public final class SmsSpoofModule extends XposedModule {
                     setField(messageView, "mMessageTextHasLinks", Boolean.TRUE.equals(linked));
                 } catch (Throwable ignored) {
                 }
-                messageView.getClass().getMethod("setContentDescription", CharSequence.class)
-                        .invoke(messageView, body);
+
+                // A formerly empty SMS can become visible, and clearing its body must not
+                // leave an empty bubble unless it still contains status/time metadata.
+                View textAndInfo = (View) getField(messageView, "mMessageTextAndInfoView");
+                View status = (View) getField(messageView, "mStatusTextView");
+                View subject = (View) getField(messageView, "mSubjectView");
+                View title = (View) getField(messageView, "mMessageTitleLayout");
+                boolean visible = !TextUtils.isEmpty(body)
+                        || status.getVisibility() == View.VISIBLE
+                        || subject.getVisibility() == View.VISIBLE
+                        || title.getVisibility() == View.VISIBLE;
+                textAndInfo.setVisibility(visible ? View.VISIBLE : View.GONE);
+
+                Method updateDescription = messageView.getClass()
+                        .getDeclaredMethod("updateContentDescription");
+                updateDescription.setAccessible(true);
+                updateDescription.invoke(messageView);
+                messageView.requestLayout();
             }
 
             Long timestamp = timeOverrides.get(messageId);
