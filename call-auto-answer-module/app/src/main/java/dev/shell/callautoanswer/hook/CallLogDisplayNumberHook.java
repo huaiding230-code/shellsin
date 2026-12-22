@@ -183,57 +183,121 @@ public final class CallLogDisplayNumberHook {
     }
 
     private String getCachedGeoDescription(
-            Context context, long rowId, String number, String countryIso) throws Exception {
+            Context context, long rowId, String number, String countryIso) {
         String normalizedCountry = countryIso == null ? "" : countryIso;
         GeoCacheValue cached = geoCache.get(rowId);
         if (cached != null && cached.matches(number, normalizedCountry)) {
             return TextUtils.isEmpty(cached.description) ? null : cached.description;
         }
 
-        // Serialize misses so simultaneous binds cannot run duplicate offline lookups.
-        synchronized (geoCache) {
-            cached = geoCache.get(rowId);
-            if (cached != null && cached.matches(number, normalizedCountry)) {
-                return TextUtils.isEmpty(cached.description) ? null : cached.description;
-            }
-
-            SharedPreferences preferences = getPreferences(context);
-            String numberKey = GEO_NUMBER_KEY_PREFIX + rowId;
-            String countryKey = GEO_COUNTRY_KEY_PREFIX + rowId;
-            String valueKey = GEO_VALUE_KEY_PREFIX + rowId;
-
-            String storedNumber = preferences.getString(numberKey, null);
-            String storedCountry = preferences.getString(countryKey, "");
-            if (number.equals(storedNumber) && normalizedCountry.equals(storedCountry)) {
-                String storedDescription = preferences.getString(valueKey, "");
-                geoCache.put(
-                        rowId,
-                        new GeoCacheValue(number, normalizedCountry, storedDescription));
-                return TextUtils.isEmpty(storedDescription) ? null : storedDescription;
-            }
-
-            // The offline geocoder runs once for a new row/number/country combination.
-            // Empty results are cached too, preventing repeated work for unknown numbers.
-            Class<?> helperClass =
-                    Class.forName(
-                            "com.android.dialer.phonenumberutil.PhoneNumberHelper",
-                            false,
-                            appClassLoader);
-            Method getGeoDescription =
-                    helperClass.getDeclaredMethod(
-                            "getGeoDescription", Context.class, String.class, String.class);
-            Object result = getGeoDescription.invoke(null, context, number, normalizedCountry);
-            String description = result == null ? "" : result.toString();
-
-            geoCache.put(
-                    rowId, new GeoCacheValue(number, normalizedCountry, description));
-            preferences.edit()
-                    .putString(numberKey, number)
-                    .putString(countryKey, normalizedCountry)
-                    .putString(valueKey, description)
-                    .apply();
-            return TextUtils.isEmpty(description) ? null : description;
+        // Binding is cache-only. A miss never invokes the offline geocoder here.
+        SharedPreferences preferences = getPreferences(context);
+        String storedNumber = preferences.getString(GEO_NUMBER_KEY_PREFIX + rowId, null);
+        String storedCountry = preferences.getString(GEO_COUNTRY_KEY_PREFIX + rowId, "");
+        if (!number.equals(storedNumber) || !normalizedCountry.equals(storedCountry)) {
+            return null;
         }
+
+        String storedDescription =
+                preferences.getString(GEO_VALUE_KEY_PREFIX + rowId, "");
+        geoCache.put(
+                rowId, new GeoCacheValue(number, normalizedCountry, storedDescription));
+        return TextUtils.isEmpty(storedDescription) ? null : storedDescription;
+    }
+
+    private boolean hasCachedGeoValue(
+            Context context, long rowId, String number, String countryIso) {
+        String normalizedCountry = countryIso == null ? "" : countryIso;
+        GeoCacheValue cached = geoCache.get(rowId);
+        if (cached != null && cached.matches(number, normalizedCountry)) {
+            return true;
+        }
+        SharedPreferences preferences = getPreferences(context);
+        return number.equals(
+                        preferences.getString(GEO_NUMBER_KEY_PREFIX + rowId, null))
+                && normalizedCountry.equals(
+                        preferences.getString(GEO_COUNTRY_KEY_PREFIX + rowId, ""));
+    }
+
+    private void lookupGeoAndCache(
+            Context context, Object holder, long rowId, String number, String countryIso) {
+        Context appContext = context.getApplicationContext();
+        if (appContext == null) {
+            appContext = context;
+        }
+        final Context lookupContext = appContext;
+        final String normalizedCountry = countryIso == null ? "" : countryIso;
+
+        // This one-shot worker is started only by an explicit Save action.
+        // The call-log bind path itself never performs a geo lookup.
+        Thread worker = new Thread(() -> {
+            final String description;
+            try {
+                Class<?> helperClass =
+                        Class.forName(
+                                "com.android.dialer.phonenumberutil.PhoneNumberHelper",
+                                false,
+                                appClassLoader);
+                Method getGeoDescription =
+                        helperClass.getDeclaredMethod(
+                                "getGeoDescription", Context.class, String.class, String.class);
+                Object result =
+                        getGeoDescription.invoke(
+                                null, lookupContext, number, normalizedCountry);
+                description = result == null ? "" : result.toString();
+            } catch (Throwable error) {
+                Log.w(TAG, "Could not query edited number geo", error);
+                return;
+            }
+
+            OverrideValue current = overrides.get(rowId);
+            if (current == null || !number.equals(current.number)) {
+                return;
+            }
+
+            // Publish the complete number/country/geo tuple only after both the display
+            // number update and this lookup have completed.
+            synchronized (geoCache) {
+                current = overrides.get(rowId);
+                if (current == null || !number.equals(current.number)) {
+                    return;
+                }
+                GeoCacheValue value =
+                        new GeoCacheValue(number, normalizedCountry, description);
+                geoCache.put(rowId, value);
+                getPreferences(lookupContext).edit()
+                        .putString(GEO_NUMBER_KEY_PREFIX + rowId, number)
+                        .putString(GEO_COUNTRY_KEY_PREFIX + rowId, normalizedCountry)
+                        .putString(GEO_VALUE_KEY_PREFIX + rowId, description)
+                        .apply();
+            }
+
+            // Only after the complete tuple is cached do we rebind this row.
+            Object itemViewObject;
+            try {
+                itemViewObject = getField(holder, "itemView");
+            } catch (Throwable error) {
+                Log.w(TAG, "Could not obtain call-log row after geo lookup", error);
+                return;
+            }
+            if (itemViewObject instanceof View) {
+                View itemView = (View) itemViewObject;
+                itemView.post(() -> {
+                    try {
+                        if (getRowId(holder) == rowId) {
+                            OverrideValue latest = overrides.get(rowId);
+                            if (latest != null && number.equals(latest.number)) {
+                                refreshRow(holder);
+                            }
+                        }
+                    } catch (Throwable error) {
+                        Log.w(TAG, "Could not bind completed call-log geo cache", error);
+                    }
+                });
+            }
+        }, "CallLogEditedNumberGeo");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private void updateNativeCallLocationAndDate(Object adapter, Object details) {
@@ -558,13 +622,12 @@ public final class CallLogDisplayNumberHook {
     }
 
     private void saveOverride(Context context, Object holder, long rowId, String number) {
-        // Publish to the in-memory cache and update the visible row before disk or hook work.
+        // Task 1: publish and display the edited number immediately.
         overrides.put(rowId, new OverrideValue(number));
         applyImmediateDisplay(holder, number);
 
-        // apply() updates SharedPreferences memory immediately and writes to disk asynchronously.
-        getPreferences(context)
-                .edit()
+        SharedPreferences preferences = getPreferences(context);
+        preferences.edit()
                 .putString(PREF_KEY_PREFIX + rowId, number)
                 .putBoolean(HAS_OVERRIDES_KEY, true)
                 .apply();
@@ -575,9 +638,30 @@ public final class CallLogDisplayNumberHook {
             Log.e(TAG, "Could not activate call-log display override", error);
         }
 
-        // Rebind once to populate or read the edited number's cached geo result.
-        // Later rebinds use the cache and do not invoke the offline geocoder.
-        refreshRow(holder);
+        String countryIso = "";
+        try {
+            Object value = getField(holder, "countryIso");
+            countryIso = value == null ? "" : value.toString();
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not read call-log country ISO", error);
+        }
+
+        // A matching cached tuple needs no second task; bind it directly.
+        if (hasCachedGeoValue(context, rowId, number, countryIso)) {
+            refreshRow(holder);
+            return;
+        }
+
+        // Invalidate only this row's old geo tuple, then run the new lookup in parallel
+        // with the already completed immediate number display update.
+        geoCache.remove(rowId);
+        preferences.edit()
+                .remove(GEO_NUMBER_KEY_PREFIX + rowId)
+                .remove(GEO_COUNTRY_KEY_PREFIX + rowId)
+                .remove(GEO_VALUE_KEY_PREFIX + rowId)
+                .apply();
+
+        lookupGeoAndCache(context, holder, rowId, number, countryIso);
     }
 
     private void applyImmediateDisplay(Object holder, String number) {
