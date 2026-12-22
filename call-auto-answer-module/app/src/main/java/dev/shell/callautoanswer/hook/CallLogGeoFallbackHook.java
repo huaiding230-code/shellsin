@@ -97,53 +97,54 @@ public final class CallLogGeoFallbackHook {
     }
 
     private void applyFallback(Object listItemHelper, Object details) throws Exception {
-        // Match the existing offline geo-database policy: contact rows and
-        // usable native regions are left untouched. All fallback labels are
-        // written to PhoneCallDetails.geocode before the native display logic.
+        String number = toString(getField(details, "number"));
+        String nativeDescription = toString(getField(details, "geocode"));
+
+        // Exact service-number matches must be checked before the native geo
+        // and contact early exits. Short codes such as 12530 can otherwise
+        // inherit a generic native description and never reach this database.
+        Context context = null;
+        if (SpecialNumberDatabase.mayContain(number)) {
+            Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
+            context = (Context) getField(phoneDetailsHelper, "context");
+            if (context != null) {
+                String specialLabel = SpecialNumberDatabase.lookup(
+                        context, number, moduleApkPath);
+                if (!TextUtils.isEmpty(specialLabel)) {
+                    setField(details, "geocode", specialLabel);
+                    return;
+                }
+            }
+        }
+
+        // Keep the existing ordinary geo-database policy unchanged.
         if (!TextUtils.isEmpty(toString(getField(details, "namePrimary")))) {
             return;
         }
-
-        String number = toString(getField(details, "number"));
-        String nativeDescription = toString(getField(details, "geocode"));
         if (PhoneGeoDatabase.hasUsableNativeLocation(nativeDescription)) {
             return;
         }
 
-        boolean needsSpecialLookup = SpecialNumberDatabase.mayContain(number);
-        boolean needsGeoLookup =
-                PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription);
-        if (!needsSpecialLookup && !needsGeoLookup) {
+        if (!PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription)) {
             return;
         }
 
-        Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
-        Context context = (Context) getField(phoneDetailsHelper, "context");
+        if (context == null) {
+            Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
+            context = (Context) getField(phoneDetailsHelper, "context");
+        }
         if (context == null) {
             return;
         }
 
-        // Special numbers use the same fallback stage and geocode field as
-        // the regular offline database. Exact matches are cached by the index.
-        if (needsSpecialLookup) {
-            String specialLabel = SpecialNumberDatabase.lookup(
-                    context, number, moduleApkPath);
-            if (!TextUtils.isEmpty(specialLabel)) {
-                setField(details, "geocode", specialLabel);
-                return;
-            }
-        }
-
-        if (needsGeoLookup) {
-            String resolved = PhoneGeoDatabase.resolve(
-                    context,
-                    number,
-                    toString(getField(details, "countryIso")),
-                    nativeDescription,
-                    moduleApkPath);
-            if (!TextUtils.isEmpty(resolved) && !resolved.equals(nativeDescription)) {
-                setField(details, "geocode", resolved);
-            }
+        String resolved = PhoneGeoDatabase.resolve(
+                context,
+                number,
+                toString(getField(details, "countryIso")),
+                nativeDescription,
+                moduleApkPath);
+        if (!TextUtils.isEmpty(resolved) && !resolved.equals(nativeDescription)) {
+            setField(details, "geocode", resolved);
         }
     }
 
