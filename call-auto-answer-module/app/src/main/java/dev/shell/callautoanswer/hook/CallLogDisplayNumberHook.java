@@ -622,9 +622,8 @@ public final class CallLogDisplayNumberHook {
     }
 
     private void saveOverride(Context context, Object holder, long rowId, String number) {
-        // Task 1: publish and display the edited number immediately.
+        // Publish the chosen override so an older in-flight lookup cannot overwrite it.
         overrides.put(rowId, new OverrideValue(number));
-        applyImmediateDisplay(holder, number);
 
         SharedPreferences preferences = getPreferences(context);
         preferences.edit()
@@ -646,14 +645,15 @@ public final class CallLogDisplayNumberHook {
             Log.w(TAG, "Could not read call-log country ISO", error);
         }
 
-        // A matching cached tuple needs no second task; bind it directly.
+        // A matching cached tuple needs no second task.
         if (hasCachedGeoValue(context, rowId, number, countryIso)) {
+            applyImmediateDisplay(holder, number);
             refreshRow(holder);
             return;
         }
 
-        // Invalidate only this row's old geo tuple, then run the new lookup in parallel
-        // with the already completed immediate number display update.
+        // Discard the previous tuple. Start the offline lookup first so it can run
+        // concurrently with the immediate number TextView update below.
         geoCache.remove(rowId);
         preferences.edit()
                 .remove(GEO_NUMBER_KEY_PREFIX + rowId)
@@ -662,6 +662,7 @@ public final class CallLogDisplayNumberHook {
                 .apply();
 
         lookupGeoAndCache(context, holder, rowId, number, countryIso);
+        applyImmediateDisplay(holder, number);
     }
 
     private void applyImmediateDisplay(Object holder, String number) {
