@@ -153,9 +153,9 @@ public final class SmsSpoofModule extends XposedModule {
             String messageId = asString(invokeNoArgs(messageData, "getMessageId"));
             String conversationId = asString(invokeNoArgs(messageData, "getConversationId"));
             String smsUri = asString(invokeNoArgs(messageData, "getSmsMessageUri"));
-            int protocol = ((Number) invokeNoArgs(messageData, "getProtocol")).intValue();
+            boolean isSms = Boolean.TRUE.equals(invokeNoArgs(messageData, "getIsSms"));
             if (TextUtils.isEmpty(messageId) || TextUtils.isEmpty(conversationId)
-                    || TextUtils.isEmpty(smsUri) || protocol != 0) {
+                    || TextUtils.isEmpty(smsUri) || !isSms) {
                 Toast.makeText(fragmentContext(fragment),
                         "只支持已存储的 SMS 短信", Toast.LENGTH_SHORT).show();
                 return;
@@ -360,8 +360,10 @@ public final class SmsSpoofModule extends XposedModule {
         } catch (Throwable error) {
             if (providerChanged) {
                 try {
-                    updateTelephonyRecord(context.getContentResolver(), smsUri, sms, oneOnOne,
-                            sms.address, sms.body, sms.date, sms.dateSent);
+                    SmsSnapshot changedSms = readSmsSnapshot(
+                            context.getContentResolver(), smsUri);
+                    updateTelephonyRecord(context.getContentResolver(), smsUri, changedSms,
+                            oneOnOne, sms.address, sms.body, sms.date, sms.dateSent);
                 } catch (Throwable rollbackError) {
                     Log.e(TAG, "Could not roll back Telephony SMS update", rollbackError);
                 }
@@ -416,7 +418,9 @@ public final class SmsSpoofModule extends XposedModule {
                     oldConversationDestination, oldContactId, oldLookupKey);
         } catch (Throwable error) {
             try {
-                updateTelephonyRecord(context.getContentResolver(), smsUri, currentSms,
+                SmsSnapshot changedSms = readSmsSnapshot(
+                        context.getContentResolver(), smsUri);
+                updateTelephonyRecord(context.getContentResolver(), smsUri, changedSms,
                         oneOnOne, currentSms.address, currentSms.body,
                         currentSms.date, currentSms.dateSent);
             } catch (Throwable rollbackError) {
