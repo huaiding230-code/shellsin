@@ -8,7 +8,6 @@ import android.text.TextUtils;
 import android.util.Log;
 import android.view.ContextMenu;
 import android.view.Menu;
-import android.view.MenuItem;
 import android.view.View;
 import android.widget.EditText;
 
@@ -35,8 +34,6 @@ public final class CallLogDisplayNumberHook {
             "com.android.dialer.app.calllog.CallLogAdapter";
     private static final String CALL_LOG_VIEW_HOLDER =
             "com.android.dialer.app.calllog.CallLogListItemViewHolder";
-    private static final String CALL_LOG_ITEM_HELPER =
-            "com.android.dialer.app.calllog.CallLogListItemHelper";
     private static final String PHONE_CALL_DETAILS =
             "com.android.dialer.calllogutils.PhoneCallDetails";
 
@@ -234,10 +231,19 @@ public final class CallLogDisplayNumberHook {
                     } catch (Throwable ignored) {
                     }
 
-                    if (context != null) {
+                    boolean visible = false;
+                    try {
+                        Method getUserVisibleHint = fragmentClass.getMethod("getUserVisibleHint");
+                        visible = Boolean.TRUE.equals(getUserVisibleHint.invoke(fragment));
+                    } catch (Throwable ignored) {
+                    }
+
+                    if (visible && context != null) {
                         activateFromStoredOverrides(context);
                     }
-                    // Activate before Dialer's onResume refreshes and binds the call-log rows.
+                    // Only the visible call-log tab can restore saved overrides.
+                    // In a fresh install or before the first edit, a single boolean check
+                    // returns immediately; no row table or geo database is read.
                     return chain.proceed();
                 });
     }
