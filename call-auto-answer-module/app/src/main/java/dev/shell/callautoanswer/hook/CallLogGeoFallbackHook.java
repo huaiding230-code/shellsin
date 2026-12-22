@@ -2,6 +2,7 @@ package dev.shell.callautoanswer.hook;
 
 import android.app.Application;
 import android.content.Context;
+import android.provider.ContactsContract.CommonDataKinds.Phone;
 import android.text.TextUtils;
 import android.util.Log;
 
@@ -112,6 +113,14 @@ public final class CallLogGeoFallbackHook {
                         context, number, moduleApkPath);
                 if (!TextUtils.isEmpty(specialLabel)) {
                     setField(details, "geocode", specialLabel);
+
+                    // Lineage hides geocode when ContactInfoCache supplies a
+                    // primary name. Route this exact service label through the
+                    // native custom-number-type branch in that case.
+                    if (!TextUtils.isEmpty(toString(getField(details, "namePrimary")))) {
+                        setField(details, "numberType", Phone.TYPE_CUSTOM);
+                        setField(details, "numberLabel", specialLabel);
+                    }
                     return;
                 }
             }
