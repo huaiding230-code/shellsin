@@ -53,13 +53,10 @@ public final class PhoneGeoDatabase {
             return nativeValue;
         }
 
-        // A country-only native result such as "中国"/"China" is itself
-        // evidence that this is a mainland-China number. Dialer may pass a
-        // non-CN countryIso (for example, when the SIM/network is abroad), so
-        // do not let that value suppress the local fallback in this case.
-        boolean nativeIdentifiesChina = !nativeValue.isEmpty() && isCountryOnly(nativeValue);
-        if (context == null || !isMainlandMobileNumber(number)
-                || (!"CN".equalsIgnoreCase(countryIso) && !nativeIdentifiesChina)) {
+        // A useful native province/city result was returned above. Any remaining
+        // 11-digit mobile-format number is eligible for the local China database;
+        // countryIso is only a parsing hint and must not suppress this fallback.
+        if (context == null || !isMainlandMobileNumber(number)) {
             return nativeValue.isEmpty() ? null : nativeValue;
         }
 
@@ -74,15 +71,34 @@ public final class PhoneGeoDatabase {
     }
 
     private static boolean isCountryOnly(String value) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+
         Locale displayLocale = Locale.getDefault();
-        String localizedCountry = new Locale.Builder().setRegion("CN").build()
-                .getDisplayCountry(displayLocale);
-        return value.equalsIgnoreCase(localizedCountry)
-                || "中国".equals(value)
+        if ("中国".equals(value)
                 || "中国大陆".equals(value)
                 || "China".equalsIgnoreCase(value)
                 || "People's Republic of China".equalsIgnoreCase(value)
-                || "PRC".equalsIgnoreCase(value);
+                || "PRC".equalsIgnoreCase(value)) {
+            return true;
+        }
+
+        // Libphonenumber returns a country name when it has no geographic
+        // prefix description. This can be any country selected by Dialer's
+        // parsing region (for example, "United States"), not only China.
+        // Treat every localized ISO country name as a miss so the local
+        // mainland-mobile database can resolve the edited 11-digit number.
+        for (String region : Locale.getISOCountries()) {
+            String countryName = new Locale.Builder()
+                    .setRegion(region)
+                    .build()
+                    .getDisplayCountry(displayLocale);
+            if (!countryName.isEmpty() && value.equalsIgnoreCase(countryName)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isMainlandMobileNumber(String number) {
