@@ -85,25 +85,17 @@ public final class CallLogDisplayNumberHook {
     }
 
     private final XposedModule module;
-    private final ClassLoader appClassLoader;
-    private final Class<?> holderClass;
-    private final Class<?> detailsClass;
+    private ClassLoader appClassLoader;
+    private Class<?> holderClass;
+    private Class<?> detailsClass;
 
-    private CallLogDisplayNumberHook(
-            XposedModule module, ClassLoader appClassLoader,
-            Class<?> holderClass, Class<?> detailsClass) {
+    private CallLogDisplayNumberHook(XposedModule module) {
         this.module = module;
-        this.appClassLoader = appClassLoader;
-        this.holderClass = holderClass;
-        this.detailsClass = detailsClass;
     }
 
-    public static void prepare(XposedModule module, ClassLoader loader) {
+    public static void prepare(XposedModule module) {
         try {
-            Class<?> holder = Class.forName(CALL_LOG_VIEW_HOLDER, false, loader);
-            Class<?> details = Class.forName(PHONE_CALL_DETAILS, false, loader);
-            CallLogDisplayNumberHook hook =
-                    new CallLogDisplayNumberHook(module, loader, holder, details);
+            CallLogDisplayNumberHook hook = new CallLogDisplayNumberHook(module);
             instance = hook;
             hook.installStartupGate();
         } catch (Throwable error) {
@@ -140,7 +132,7 @@ public final class CallLogDisplayNumberHook {
         boolean enabled = getFeaturePreferences(context)
                 .getBoolean(FEATURE_ENABLED_KEY, false);
         if (enabled) {
-            activateFeature();
+            activateFeature(context.getClassLoader());
         }
     }
 
@@ -149,18 +141,21 @@ public final class CallLogDisplayNumberHook {
                 .putBoolean(FEATURE_ENABLED_KEY, enabled)
                 .apply();
         if (enabled) {
-            activateFeature();
+            activateFeature(context.getClassLoader());
         } else {
             deactivateFeature();
         }
     }
 
-    private void activateFeature() {
+    private void activateFeature(ClassLoader loader) {
         if (featureEnabled) {
             return;
         }
         featureEnabled = true;
         try {
+            appClassLoader = loader;
+            holderClass = Class.forName(CALL_LOG_VIEW_HOLDER, false, loader);
+            detailsClass = Class.forName(PHONE_CALL_DETAILS, false, loader);
             installContextMenuHook();
             installFragmentResumeHook();
         } catch (Throwable error) {
@@ -182,6 +177,9 @@ public final class CallLogDisplayNumberHook {
         overrides.clear();
         geoCache.clear();
         overridesLoaded = false;
+        holderClass = null;
+        detailsClass = null;
+        appClassLoader = null;
     }
 
     private static void unhook(XposedInterface.HookHandle handle) {
