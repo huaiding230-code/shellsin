@@ -43,8 +43,12 @@ public final class CallLogDisplayNumberHook {
     private static final String PREF_KEY_PREFIX = "row_";
     private static final int MENU_EDIT_DISPLAY_NUMBER = 0x06A1B001;
     private static final String HAS_OVERRIDES_KEY = "has_overrides";
+    private static final String GEO_NUMBER_KEY_PREFIX = "geo_number_row_";
+    private static final String GEO_COUNTRY_KEY_PREFIX = "geo_country_row_";
+    private static final String GEO_VALUE_KEY_PREFIX = "geo_value_row_";
 
     private final Map<Long, OverrideValue> overrides = new ConcurrentHashMap<>();
+    private final Map<Long, GeoCacheValue> geoCache = new ConcurrentHashMap<>();
     private volatile boolean overridesLoaded;
     private XposedInterface.HookHandle loadDataHookHandle;
 
@@ -52,6 +56,22 @@ public final class CallLogDisplayNumberHook {
         final String number;
         OverrideValue(String number) {
             this.number = number;
+        }
+    }
+
+    private static final class GeoCacheValue {
+        final String number;
+        final String countryIso;
+        final String description;
+
+        GeoCacheValue(String number, String countryIso, String description) {
+            this.number = number;
+            this.countryIso = countryIso;
+            this.description = description;
+        }
+
+        boolean matches(String number, String countryIso) {
+            return this.number.equals(number) && this.countryIso.equals(countryIso);
         }
     }
 
@@ -112,47 +132,86 @@ public final class CallLogDisplayNumberHook {
 
                     Object details = chain.getArg(2);
                     Object adapter = chain.getThisObject();
-                    Object originalNumber = null;
-                    Object result;
-                    try {
-                        // Let Dialer's own contact pipeline process the edited number.
-                        // The holder's real number remains untouched for call/SMS actions.
-                        originalNumber = getField(details, "number");
-                        setField(details, "number", override.number);
-                        result = chain.proceed();
+                    Object result = chain.proceed();
 
-                        if (Boolean.TRUE.equals(result)) {
-                            try {
-                                // Apply the edited number after native contact matching so
-                                // stale contact names cannot suppress the edited number's geo.
-                                applyDisplayOverride(holder, details, override);
-                                // Resolve geo after native loadData: its cached contact result
-                                // may have overwritten an earlier geo lookup for this row.
-                                updateNativeGeoDescription(holder, details, override.number);
-                                // Rebuild the row's native geo + date text before render()
-                                // posts the completed result back to the main thread.
-                                updateNativeCallLocationAndDate(adapter, details);
-                            } catch (Throwable error) {
-                                Log.e(TAG, "Could not refresh edited call-log geo", error);
+                    if (Boolean.TRUE.equals(result)) {
+                        Object originalNumber = null;
+                        try {
+                            // Keep Dialer's normal contact lookup on the real call-log number.
+                            // The edited number is used only for display and its cached geo text.
+                            originalNumber = getField(details, "number");
+                            applyDisplayOverride(holder, details, override);
+
+                            // Resolve the edited number only on a cache miss. Rebinding this row
+                            // afterwards reads the stored result and does not invoke the geocoder.
+                            String geoDescription =
+                                    getCachedNativeGeoDescription(
+                                            holder, details, rowId, override.number);
+                            setField(details, "geocode", geoDescription);
+
+                            // Rebuild the visible location/date using the edited number and the
+                            // cached geo, then restore the real number for all call actions.
+                            setField(details, "number", override.number);
+                            updateNativeCallLocationAndDate(adapter, details);
+                        } catch (Throwable error) {
+                            Log.e(TAG, "Could not refresh edited call-log geo", error);
+                        } finally {
+                            if (originalNumber != null) {
+                                setField(details, "number", originalNumber);
                             }
-                        }
-                    } finally {
-                        if (originalNumber != null) {
-                            setField(details, "number", originalNumber);
                         }
                     }
                     return result;
                 });
     }
 
-    private void updateNativeGeoDescription(
-            Object holder, Object details, String number) {
+    private String getCachedNativeGeoDescription(
+            Object holder, Object details, long rowId, String number) {
         try {
             Context context = getHolderContext(holder);
             if (context == null) {
-                return;
+                return null;
             }
             String countryIso = (String) getField(details, "countryIso");
+            return getCachedGeoDescription(context, rowId, number, countryIso);
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not read cached geo for edited call-log number", error);
+            return null;
+        }
+    }
+
+    private String getCachedGeoDescription(
+            Context context, long rowId, String number, String countryIso) throws Exception {
+        String normalizedCountry = countryIso == null ? "" : countryIso;
+        GeoCacheValue cached = geoCache.get(rowId);
+        if (cached != null && cached.matches(number, normalizedCountry)) {
+            return TextUtils.isEmpty(cached.description) ? null : cached.description;
+        }
+
+        // Serialize misses so simultaneous binds cannot run duplicate offline lookups.
+        synchronized (geoCache) {
+            cached = geoCache.get(rowId);
+            if (cached != null && cached.matches(number, normalizedCountry)) {
+                return TextUtils.isEmpty(cached.description) ? null : cached.description;
+            }
+
+            SharedPreferences preferences = getPreferences(context);
+            String numberKey = GEO_NUMBER_KEY_PREFIX + rowId;
+            String countryKey = GEO_COUNTRY_KEY_PREFIX + rowId;
+            String valueKey = GEO_VALUE_KEY_PREFIX + rowId;
+
+            String storedNumber = preferences.getString(numberKey, null);
+            String storedCountry = preferences.getString(countryKey, "");
+            if (number.equals(storedNumber) && normalizedCountry.equals(storedCountry)) {
+                String storedDescription = preferences.getString(valueKey, "");
+                geoCache.put(
+                        rowId,
+                        new GeoCacheValue(number, normalizedCountry, storedDescription));
+                return TextUtils.isEmpty(storedDescription) ? null : storedDescription;
+            }
+
+            // The offline geocoder runs once for a new row/number/country combination.
+            // Empty results are cached too, preventing repeated work for unknown numbers.
             Class<?> helperClass =
                     Class.forName(
                             "com.android.dialer.phonenumberutil.PhoneNumberHelper",
@@ -161,12 +220,17 @@ public final class CallLogDisplayNumberHook {
             Method getGeoDescription =
                     helperClass.getDeclaredMethod(
                             "getGeoDescription", Context.class, String.class, String.class);
-            Object geoDescription =
-                    getGeoDescription.invoke(null, context, number, countryIso);
-            // Clear the original number's geo when the edited number has no geo result.
-            setField(details, "geocode", geoDescription);
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not resolve geo for edited call-log number", error);
+            Object result = getGeoDescription.invoke(null, context, number, normalizedCountry);
+            String description = result == null ? "" : result.toString();
+
+            geoCache.put(
+                    rowId, new GeoCacheValue(number, normalizedCountry, description));
+            preferences.edit()
+                    .putString(numberKey, number)
+                    .putString(countryKey, normalizedCountry)
+                    .putString(valueKey, description)
+                    .apply();
+            return TextUtils.isEmpty(description) ? null : description;
         }
     }
 
@@ -388,7 +452,7 @@ public final class CallLogDisplayNumberHook {
 
     private void applyDisplayOverride(
             Object holder, Object details, OverrideValue override) throws Exception {
-        // Keep the native geocode/date calculated while Dialer processed override.number.
+        // The row's location text is rebuilt separately from the cached geo result.
         // Editing accepts 11 continuous digits; the call-log display uses Dialer's familiar
         // China mobile 3-4-4 presentation with two spaces.
         String displayNumber = formatMobileNumber(override.number);
@@ -461,8 +525,8 @@ public final class CallLogDisplayNumberHook {
             Log.e(TAG, "Could not activate call-log display override", error);
         }
 
-        // Rebind asynchronously so Dialer recalculates its own geo for the edited number.
-        // The displayed 3-4-4 number has already been changed synchronously above.
+        // Rebind once to populate or read the edited number's cached geo result.
+        // Later rebinds use the cache and do not invoke the offline geocoder.
         refreshRow(holder);
     }
 
@@ -486,8 +550,12 @@ public final class CallLogDisplayNumberHook {
     private synchronized void clearOverride(Context context, long rowId) {
         overrides.remove(rowId);
         SharedPreferences preferences = getPreferences(context);
+        geoCache.remove(rowId);
         SharedPreferences.Editor editor = preferences.edit()
-                .remove(PREF_KEY_PREFIX + rowId);
+                .remove(PREF_KEY_PREFIX + rowId)
+                .remove(GEO_NUMBER_KEY_PREFIX + rowId)
+                .remove(GEO_COUNTRY_KEY_PREFIX + rowId)
+                .remove(GEO_VALUE_KEY_PREFIX + rowId);
         if (overrides.isEmpty()) {
             editor.putBoolean(HAS_OVERRIDES_KEY, false);
         }
