@@ -383,24 +383,22 @@ public final class CallLogDisplayNumberHook {
     }
 
     private void saveOverride(Context context, Object holder, long rowId, String number) {
-        OverrideValue override = new OverrideValue(number);
-        overrides.put(rowId, override);
+        // Publish to the in-memory cache and update the visible row before disk or hook work.
+        overrides.put(rowId, new OverrideValue(number));
+        applyImmediateDisplay(holder, number);
 
-        // Persist only the exact display string. Native Dialer geocode remains untouched.
+        // apply() updates SharedPreferences memory immediately and writes to disk asynchronously.
         getPreferences(context)
                 .edit()
                 .putString(PREF_KEY_PREFIX + rowId, number)
                 .putBoolean(HAS_OVERRIDES_KEY, true)
-                .commit();
+                .apply();
 
         try {
             installLoadDataHook();
         } catch (Throwable error) {
             Log.e(TAG, "Could not activate call-log display override", error);
         }
-
-        // Update the visible row synchronously. Do not wait for another async loadData pass.
-        applyImmediateDisplay(holder, number);
     }
 
     private void applyImmediateDisplay(Object holder, String number) {
