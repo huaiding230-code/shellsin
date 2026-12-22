@@ -30,6 +30,7 @@ import java.util.Date;
 import java.util.Locale;
 
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
+import io.github.libxposed.api.XposedInterface.HookHandle;
 import io.github.libxposed.api.XposedModule;
 
 /**
@@ -66,7 +67,8 @@ public final class SmsSpoofModule extends XposedModule {
     private static final String BACKUP_CONVERSATION_LOOKUP_KEY =
             "backup_conversation_lookup_key_";
 
-    private boolean actionModeCallbackHookInstalled;
+    private Object activeConversationFragment;
+    private HookHandle actionModeCallbackHook;
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
@@ -78,52 +80,81 @@ public final class SmsSpoofModule extends XposedModule {
         try {
             Class<?> fragmentClass = Class.forName(
                     CONVERSATION_FRAGMENT, false, loader);
-            installConversationFragmentHook(fragmentClass);
+            installConversationLifecycleHooks(fragmentClass);
         } catch (Throwable error) {
             Log.e(TAG, "Could not install SMS spoof menu hook", error);
         }
     }
 
-    private void installConversationFragmentHook(Class<?> fragmentClass) throws Exception {
-        Method onCreate = fragmentClass.getDeclaredMethod(
-                "onCreate", android.os.Bundle.class);
-        onCreate.setAccessible(true);
-
-        hook(onCreate)
-                .setId("sms-spoof-action-mode-entry")
+    /**
+     * Keep only the two lifecycle sentinels installed for this screen class.
+     * The actual message-menu hook exists only while a conversation is resumed.
+     */
+    private void installConversationLifecycleHooks(Class<?> fragmentClass) throws Exception {
+        Method onResume = fragmentClass.getDeclaredMethod("onResume");
+        onResume.setAccessible(true);
+        hook(onResume)
+                .setId("sms-spoof-conversation-resume")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object result = chain.proceed();
-                    installMessageActionModeItem(chain.getThisObject());
+                    activateConversation(chain.getThisObject());
                     return result;
+                });
+
+        Method onPause = fragmentClass.getDeclaredMethod("onPause");
+        onPause.setAccessible(true);
+        hook(onPause)
+                .setId("sms-spoof-conversation-pause")
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    deactivateConversation(chain.getThisObject());
+                    return chain.proceed();
                 });
     }
 
-    private synchronized void installMessageActionModeItem(Object fragment) {
+    private synchronized void activateConversation(Object fragment) {
+        activeConversationFragment = fragment;
+        if (actionModeCallbackHook != null) {
+            return;
+        }
+
         try {
-            if (actionModeCallbackHookInstalled) {
-                return;
-            }
             Object callback = getField(fragment, "mMessageActionModeCallback");
             Class<?> callbackClass = callback.getClass();
-
             Method onCreate = callbackClass.getDeclaredMethod(
                     "onCreateActionMode", ActionMode.class, Menu.class);
             onCreate.setAccessible(true);
-            hook(onCreate)
+
+            actionModeCallbackHook = hook(onCreate)
                     .setId("sms-spoof-message-action-item")
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         Object result = chain.proceed();
                         if (Boolean.TRUE.equals(result)) {
                             Object owner = getEnclosingFragment(chain.getThisObject());
-                            addSpoofMenuItem(owner, (Menu) chain.getArg(1));
+                            if (owner == activeConversationFragment) {
+                                addSpoofMenuItem(owner, (Menu) chain.getArg(1));
+                            }
                         }
                         return result;
                     });
-            actionModeCallbackHookInstalled = true;
         } catch (Throwable error) {
+            activeConversationFragment = null;
             Log.w(TAG, "Could not add SMS spoof action to message menu", error);
+        }
+    }
+
+    private synchronized void deactivateConversation(Object fragment) {
+        if (activeConversationFragment != fragment) {
+            return;
+        }
+
+        activeConversationFragment = null;
+        HookHandle handle = actionModeCallbackHook;
+        actionModeCallbackHook = null;
+        if (handle != null) {
+            handle.unhook();
         }
     }
 
