@@ -70,6 +70,7 @@ public final class SmsSpoofModule extends XposedModule {
             "backup_conversation_lookup_key_";
 
     private final Set<Class<?>> hookedActionModeCallbacks = ConcurrentHashMap.newKeySet();
+    private ClassLoader targetClassLoader;
     private Class<?> conversationFragmentClass;
 
     @Override
@@ -78,9 +79,10 @@ public final class SmsSpoofModule extends XposedModule {
             return;
         }
 
+        targetClassLoader = param.getClassLoader();
         try {
             conversationFragmentClass = Class.forName(
-                    CONVERSATION_FRAGMENT, false, param.getClassLoader());
+                    CONVERSATION_FRAGMENT, false, targetClassLoader);
             installConversationFragmentHook();
         } catch (Throwable error) {
             Log.e(TAG, "Could not install SMS spoof menu hook", error);
@@ -603,7 +605,8 @@ public final class SmsSpoofModule extends XposedModule {
             long restoreContactId,
             String restoreLookupKey) throws Exception {
         Object db = getMessagingDatabase();
-        Class<?> dbClass = Class.forName("com.android.messaging.datamodel.DatabaseWrapper");
+        Class<?> dbClass = Class.forName(
+                "com.android.messaging.datamodel.DatabaseWrapper", false, targetClassLoader);
         Method begin = dbClass.getMethod("beginTransaction");
         Method successful = dbClass.getMethod("setTransactionSuccessful");
         Method end = dbClass.getMethod("endTransaction");
@@ -758,7 +761,9 @@ public final class SmsSpoofModule extends XposedModule {
     }
 
     private Object getMessagingDatabase() throws Exception {
-        Class<?> dataModel = Class.forName("com.android.messaging.datamodel.DataModel");
+        // Resolve host-app classes with Messaging's own loader, not the module loader.
+        Class<?> dataModel = Class.forName(
+                "com.android.messaging.datamodel.DataModel", false, targetClassLoader);
         Object model = dataModel.getMethod("get").invoke(null);
         return dataModel.getMethod("getDatabase").invoke(model);
     }
