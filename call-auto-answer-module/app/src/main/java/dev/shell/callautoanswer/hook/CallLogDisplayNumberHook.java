@@ -508,7 +508,7 @@ public final class CallLogDisplayNumberHook {
                 currentDisplay = (String) getField(holder, "number");
             }
 
-            final boolean[] rowChanged = new boolean[]{false};
+            final boolean[] refreshAfterDismiss = new boolean[]{false};
 
             EditText input = new EditText(context);
             input.setSingleLine(true);
@@ -532,7 +532,7 @@ public final class CallLogDisplayNumberHook {
                         "恢复原号码",
                         (dialog, which) -> {
                             clearOverride(context, rowId);
-                            rowChanged[0] = true;
+                            refreshAfterDismiss[0] = true;
                         });
             }
 
@@ -546,12 +546,11 @@ public final class CallLogDisplayNumberHook {
                     }
 
                     saveOverride(context, holder, rowId, value);
-                    rowChanged[0] = true;
                     dialog.dismiss();
                 });
             });
             dialog.setOnDismissListener(ignored -> {
-                if (rowChanged[0]) {
+                if (refreshAfterDismiss[0]) {
                     refreshRow(holder);
                 }
             });
@@ -619,22 +618,167 @@ public final class CallLogDisplayNumberHook {
     }
 
     private void saveOverride(Context context, Object holder, long rowId, String number) {
-        // Publish the edit in memory and update the currently visible number immediately.
+        // Update the currently visible number synchronously.
         overrides.put(rowId, new OverrideValue(number));
         applyImmediateDisplay(holder, number);
-
-        getPreferences(context).edit()
-                .putString(PREF_KEY_PREFIX + rowId, number)
-                .putBoolean(HAS_OVERRIDES_KEY, true)
-                .apply();
-
-        Log.d(TAG, "Saved edited call-log number: row=" + rowId);
 
         try {
             installLoadDataHook();
         } catch (Throwable error) {
             Log.e(TAG, "Could not activate call-log display override", error);
         }
+
+        // Resolve the new number independently of RecyclerView rebinding.
+        resolveGeoAndUpdateVisibleRow(context, holder, rowId, number);
+    }
+
+    private void resolveGeoAndUpdateVisibleRow(
+            Context context, Object holder, long rowId, String number) {
+        final String countryIso;
+        final View itemView;
+        try {
+            Object value = getField(holder, "countryIso");
+            String resolvedCountry = value == null ? "" : value.toString();
+            if (TextUtils.isEmpty(resolvedCountry)) {
+                Class<?> helperClass =
+                        Class.forName(
+                                "com.android.dialer.phonenumberutil.PhoneNumberHelper",
+                                false,
+                                appClassLoader);
+                Class<?> accountHandleClass = Class.forName("android.telecom.PhoneAccountHandle");
+                Method getCurrentCountryIso =
+                        helperClass.getDeclaredMethod(
+                                "getCurrentCountryIso", Context.class, accountHandleClass);
+                getCurrentCountryIso.setAccessible(true);
+                Object accountHandle = getField(holder, "accountHandle");
+                Object resolved = getCurrentCountryIso.invoke(null, context, accountHandle);
+                resolvedCountry = resolved == null ? "" : resolved.toString();
+            }
+            countryIso = resolvedCountry;
+            Object view = getField(holder, "itemView");
+            if (!(view instanceof View)) {
+                return;
+            }
+            itemView = (View) view;
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not prepare edited-number geo lookup", error);
+            return;
+        }
+
+        Thread lookupThread = new Thread(() -> {
+            String description;
+            try {
+                description = getCachedGeoDescription(context, rowId, number, countryIso);
+                if (description == null) {
+                    description = "";
+                }
+            } catch (Throwable error) {
+                Log.w(TAG, "Could not resolve edited-number geo for row " + rowId, error);
+                description = "";
+            }
+
+            OverrideValue current = overrides.get(rowId);
+            if (current == null || !number.equals(current.number)) {
+                return;
+            }
+
+            // Publish the number and its completed geo result together. The UI number was
+            // already changed synchronously above; subsequent binds now read this pair.
+            String numberKey = GEO_NUMBER_KEY_PREFIX + rowId;
+            String countryKey = GEO_COUNTRY_KEY_PREFIX + rowId;
+            String valueKey = GEO_VALUE_KEY_PREFIX + rowId;
+            geoCache.put(rowId, new GeoCacheValue(number, countryIso, description));
+            getPreferences(context).edit()
+                    .putString(PREF_KEY_PREFIX + rowId, number)
+                    .putBoolean(HAS_OVERRIDES_KEY, true)
+                    .putString(numberKey, number)
+                    .putString(countryKey, countryIso)
+                    .putString(valueKey, description)
+                    .apply();
+
+            final String finalDescription = description;
+            itemView.post(() -> {
+                try {
+                    if (getRowId(holder) != rowId) {
+                        return;
+                    }
+                    OverrideValue latest = overrides.get(rowId);
+                    if (latest == null || !number.equals(latest.number)) {
+                        return;
+                    }
+                    applyImmediateGeo(holder, finalDescription);
+                    Log.d(TAG, "Updated visible call-log geo: row=" + rowId
+                            + ", result length=" + finalDescription.length());
+                } catch (Throwable error) {
+                    Log.w(TAG, "Could not update visible call-log geo for row " + rowId, error);
+                }
+            });
+        }, "CallLogEditedGeo");
+        lookupThread.setPriority(Thread.MIN_PRIORITY);
+        lookupThread.start();
+    }
+
+    private void applyImmediateGeo(Object holder, String description) throws Exception {
+        if (Boolean.TRUE.equals(getField(holder, "isSpam"))
+                || Boolean.TRUE.equals(getField(holder, "isBlocked"))) {
+            return;
+        }
+
+        Object phoneViews = getField(holder, "phoneCallDetailsViews");
+        Object locationView = getField(phoneViews, "callLocationAndDate");
+        if (!(locationView instanceof TextView)) {
+            return;
+        }
+
+        TextView textView = (TextView) locationView;
+        String currentText = textView.getText() == null ? "" : textView.getText().toString();
+        Object oldValue = getField(holder, "callTypeOrLocation");
+        String oldLocation = oldValue == null ? "" : oldValue.toString();
+
+        if (!TextUtils.isEmpty(oldLocation)) {
+            int index = currentText.indexOf(oldLocation);
+            if (index >= 0) {
+                if (TextUtils.isEmpty(description)) {
+                    int end = index + oldLocation.length();
+                    if (currentText.startsWith(", ", end)) {
+                        end += 2;
+                    } else if (index >= 2 && currentText.substring(index - 2, index).equals(", ")) {
+                        index -= 2;
+                    }
+                    currentText = currentText.substring(0, index) + currentText.substring(end);
+                } else {
+                    currentText = currentText.substring(0, index)
+                            + description
+                            + currentText.substring(index + oldLocation.length());
+                }
+            } else if (!TextUtils.isEmpty(description)
+                    && !currentText.contains(description)) {
+                currentText = insertGeoBeforeDate(holder, currentText, description);
+            }
+        } else if (!TextUtils.isEmpty(description) && !currentText.contains(description)) {
+            currentText = insertGeoBeforeDate(holder, currentText, description);
+        }
+
+        textView.setText(currentText);
+        setField(holder, "callTypeOrLocation", description);
+    }
+
+    private static String insertGeoBeforeDate(Object holder, String currentText, String description) {
+        int insertionPoint = 0;
+        try {
+            Object callIds = getField(holder, "callIds");
+            if (callIds instanceof long[] && ((long[]) callIds).length > 3) {
+                int separator = currentText.indexOf(", ");
+                if (separator >= 0) {
+                    insertionPoint = separator + 2;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        String prefix = currentText.substring(0, insertionPoint);
+        String suffix = currentText.substring(insertionPoint);
+        return prefix + description + (TextUtils.isEmpty(suffix) ? "" : ", " + suffix);
     }
 
     private void applyImmediateDisplay(Object holder, String number) {
