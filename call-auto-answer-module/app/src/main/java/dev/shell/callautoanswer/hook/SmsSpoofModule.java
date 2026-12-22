@@ -307,7 +307,7 @@ public final class SmsSpoofModule extends XposedModule {
                             oneOnOne, body, number, timestamp);
                 }
                 activity.runOnUiThread(() -> {
-                    notifyConversationChanged(fragment, conversationId);
+                    notifyConversationChanged(fragment, conversationId, oneOnOne);
                     dialog.dismiss();
                     Toast.makeText(activity,
                             restore ? "已恢复原始短信" : "已保存到短信记录",
@@ -820,12 +820,13 @@ public final class SmsSpoofModule extends XposedModule {
         return snapshot;
     }
 
-    private void notifyConversationChanged(Object fragment, String conversationId) {
+    private void notifyConversationChanged(
+            Object fragment, String conversationId, boolean oneOnOne) {
         try {
             Class<?> provider = Class.forName(
                     "com.android.messaging.datamodel.MessagingContentProvider",
                     false, fragment.getClass().getClassLoader());
-            if (Boolean.TRUE.equals(getField(fragment, "mOneOnOne"))) {
+            if (oneOnOne) {
                 Method participantsChanged = provider.getDeclaredMethod(
                         "notifyParticipantsChanged", String.class);
                 participantsChanged.setAccessible(true);
