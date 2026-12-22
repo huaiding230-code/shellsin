@@ -659,9 +659,9 @@ public final class SmsSpoofModule extends XposedModule {
                 }
             }
 
-            if (TextUtils.equals(local.latestMessageId, messageId)) {
-                updateConversationMetadata(db, conversationId, messageId, timestamp);
-            }
+            // Recompute the current latest message instead of assuming the edited
+            // message remains latest after its timestamp has changed.
+            updateConversationMetadata(db, conversationId);
 
             successful.invoke(db);
         } finally {
@@ -731,20 +731,19 @@ public final class SmsSpoofModule extends XposedModule {
                 "conversation_participants", null, values);
     }
 
-    private void updateConversationMetadata(
-            Object db, String conversationId, String messageId, long timestamp) throws Exception {
+    private void updateConversationMetadata(Object db, String conversationId)
+            throws Exception {
         ClassLoader loader = db.getClass().getClassLoader();
         Class<?> operations = Class.forName(
                 "com.android.messaging.datamodel.BugleDatabaseOperations", false, loader);
         Class<?> wrapperClass = Class.forName(
                 "com.android.messaging.datamodel.DatabaseWrapper", false, loader);
-        Method update = operations.getDeclaredMethod(
-                "updateConversationMetadataInTransaction",
-                wrapperClass, String.class, String.class, long.class,
-                boolean.class, String.class, boolean.class);
-        update.setAccessible(true);
-        // Preserve the archive state while recomputing the latest-message preview.
-        update.invoke(null, db, conversationId, messageId, timestamp, true, null, false);
+        Method refresh = operations.getDeclaredMethod(
+                "refreshConversationMetadataInTransaction",
+                wrapperClass, String.class, boolean.class, boolean.class);
+        refresh.setAccessible(true);
+        // The helper uses the indexed latest-message query and preserves archive state.
+        refresh.invoke(null, db, conversationId, false, true);
     }
 
     private Object getMessagingDatabase() throws Exception {
