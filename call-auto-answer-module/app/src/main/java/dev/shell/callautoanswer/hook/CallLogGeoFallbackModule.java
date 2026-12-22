@@ -4,7 +4,7 @@ import android.util.Log;
 
 import io.github.libxposed.api.XposedModule;
 
-/** Independent entry point for fallback geo lookups on ordinary call-log rows. */
+/** Independent entry point for offline call-log geo fallback. */
 public final class CallLogGeoFallbackModule extends XposedModule {
     private static final String TARGET_PACKAGE = "com.android.dialer";
 
@@ -15,10 +15,10 @@ public final class CallLogGeoFallbackModule extends XposedModule {
         }
 
         try {
-            CallLogGeoFallbackHook.prepare(this);
+            CallLogGeoFallbackHook.prepare(this, param.getClassLoader());
         } catch (Throwable error) {
             Log.e("CallLogGeoFallback",
-                    "Failed to initialize native call-log geo fallback", error);
+                    "Failed to initialize call-log geo fallback", error);
         }
     }
 }
