@@ -498,16 +498,18 @@ public final class SmsSpoofModule extends XposedModule {
             long date,
             long dateSent) {
         String safeAddress = address == null ? "" : address;
+        Uri threadUri = Uri.withAppendedPath(
+                Telephony.Sms.Conversations.CONTENT_URI,
+                Long.toString(current.threadId));
+        boolean threadAddressChanged = false;
         if (oneOnOne && !TextUtils.equals(current.address, safeAddress)) {
             ContentValues addressValues = new ContentValues();
             addressValues.put(Telephony.Sms.ADDRESS, safeAddress);
-            Uri threadUri = Uri.withAppendedPath(
-                    Telephony.Sms.Conversations.CONTENT_URI,
-                    Long.toString(current.threadId));
-            int changed = resolver.update(threadUri, addressValues, null, null);
-            if (changed <= 0) {
+            int threadCount = resolver.update(threadUri, addressValues, null, null);
+            if (threadCount <= 0) {
                 throw new IllegalStateException("系统短信库没有更新会话号码");
             }
+            threadAddressChanged = true;
         }
 
         ContentValues values = new ContentValues();
@@ -517,9 +519,25 @@ public final class SmsSpoofModule extends XposedModule {
         if (!oneOnOne && !TextUtils.equals(current.address, safeAddress)) {
             values.put(Telephony.Sms.ADDRESS, safeAddress);
         }
-        int changed = resolver.update(smsUri, values, null, null);
-        if (changed <= 0) {
-            throw new IllegalStateException("系统短信库没有更新选中的短信");
+        try {
+            int messageCount = resolver.update(smsUri, values, null, null);
+            if (messageCount <= 0) {
+                throw new IllegalStateException("系统短信库没有更新选中的短信");
+            }
+        } catch (RuntimeException error) {
+            // A one-to-one address update touches the whole thread. Undo it if the
+            // selected message update fails, so a failed save leaves no partial edit.
+            if (threadAddressChanged) {
+                try {
+                    ContentValues rollback = new ContentValues();
+                    rollback.put(Telephony.Sms.ADDRESS,
+                            current.address == null ? "" : current.address);
+                    resolver.update(threadUri, rollback, null, null);
+                } catch (Throwable rollbackError) {
+                    Log.e(TAG, "Could not roll back conversation address", rollbackError);
+                }
+            }
+            throw error;
         }
     }
 
