@@ -686,6 +686,14 @@ public final class CallLogDisplayNumberHook {
             return number;
         }
 
+        // Domestic area-code calls are displayed as area code + one space + local number.
+        // The three-digit prefixes are the major-city codes; other domestic area codes
+        // use four digits including the leading long-distance prefix '0'.
+        int areaCodeLength = getDomesticAreaCodeLength(number);
+        if (areaCodeLength > 0 && number.length() - areaCodeLength >= 4) {
+            return number.substring(0, areaCodeLength) + " " + number.substring(areaCodeLength);
+        }
+
         int firstGroupLength = (number.length() - 1) % 4 + 1;
         StringBuilder formatted = new StringBuilder(number.length() + 2);
         formatted.append(number, 0, firstGroupLength);
@@ -694,6 +702,30 @@ public final class CallLogDisplayNumberHook {
             formatted.append(number, start, Math.min(start + 4, number.length()));
         }
         return formatted.toString();
+    }
+
+    private static int getDomesticAreaCodeLength(String number) {
+        if (number.length() < 7 || number.charAt(0) != '0') {
+            return 0;
+        }
+
+        String prefix = number.substring(0, 3);
+        switch (prefix) {
+            case "010":
+            case "020":
+            case "021":
+            case "022":
+            case "023":
+            case "024":
+            case "025":
+            case "027":
+            case "028":
+            case "029":
+                return 3;
+            default:
+                char secondDigit = number.charAt(1);
+                return secondDigit >= '3' && secondDigit <= '9' ? 4 : 0;
+        }
     }
 
     private static boolean isDigitsOnly(String value) {
