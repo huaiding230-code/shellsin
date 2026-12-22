@@ -58,6 +58,8 @@ public final class SmsSpoofModule extends XposedModule {
     private static final String BACKUP_LOCAL_RECEIVED = "backup_local_received_";
     private static final String BACKUP_SENDER_ID = "backup_sender_id_";
     private static final String BACKUP_THREAD_ID = "backup_thread_id_";
+    private static final String BACKUP_CONVERSATION_ID = "backup_conversation_id_";
+    private static final String BACKUP_CONVERSATION_ADDRESS = "backup_conversation_address_";
     private static final String BACKUP_CONVERSATION_SENDER_ID = "backup_conversation_sender_id_";
     private static final String BACKUP_CONVERSATION_NAME = "backup_conversation_name_";
     private static final String BACKUP_CONVERSATION_DESTINATION =
@@ -388,7 +390,10 @@ public final class SmsSpoofModule extends XposedModule {
         LocalSnapshot currentLocal = readLocalSnapshot(messageId, conversationId);
 
         String oldBody = preferences.getString(BACKUP_BODY + messageId, "");
-        String oldAddress = preferences.getString(BACKUP_ADDRESS + messageId, "");
+        String oldAddress = oneOnOne
+                ? preferences.getString(BACKUP_CONVERSATION_ADDRESS + conversationId,
+                        preferences.getString(BACKUP_ADDRESS + messageId, ""))
+                : preferences.getString(BACKUP_ADDRESS + messageId, "");
         long oldDate = preferences.getLong(BACKUP_DATE + messageId, currentSms.date);
         long oldDateSent = preferences.getLong(
                 BACKUP_DATE_SENT + messageId, currentSms.dateSent);
@@ -438,15 +443,34 @@ public final class SmsSpoofModule extends XposedModule {
                 .remove(BACKUP_LOCAL_SENT + messageId)
                 .remove(BACKUP_LOCAL_RECEIVED + messageId)
                 .remove(BACKUP_SENDER_ID + messageId)
-                .remove(BACKUP_THREAD_ID + messageId);
-        if (oneOnOne) {
-            editor.remove(BACKUP_CONVERSATION_SENDER_ID + conversationId)
+                .remove(BACKUP_THREAD_ID + messageId)
+                .remove(BACKUP_CONVERSATION_ID + messageId);
+        if (oneOnOne && !hasOtherConversationBackups(preferences, messageId, conversationId)) {
+            editor.remove(BACKUP_CONVERSATION_ADDRESS + conversationId)
+                    .remove(BACKUP_CONVERSATION_SENDER_ID + conversationId)
                     .remove(BACKUP_CONVERSATION_NAME + conversationId)
                     .remove(BACKUP_CONVERSATION_DESTINATION + conversationId)
                     .remove(BACKUP_CONVERSATION_CONTACT_ID + conversationId)
                     .remove(BACKUP_CONVERSATION_LOOKUP_KEY + conversationId);
         }
         editor.apply();
+    }
+
+    private boolean hasOtherConversationBackups(
+            SharedPreferences preferences, String currentMessageId, String conversationId) {
+        String prefix = BACKUP_CONVERSATION_ID;
+        for (String key : preferences.getAll().keySet()) {
+            if (!key.startsWith(prefix)) {
+                continue;
+            }
+            String otherMessageId = key.substring(prefix.length());
+            if (!currentMessageId.equals(otherMessageId)
+                    && conversationId.equals(preferences.getString(key, null))
+                    && preferences.getBoolean(BACKUP_EXISTS + otherMessageId, false)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void saveOriginalSnapshot(
@@ -467,9 +491,14 @@ public final class SmsSpoofModule extends XposedModule {
                         local.senderId == null ? "" : local.senderId)
                 .putLong(BACKUP_THREAD_ID + messageId, sms.threadId);
 
+        if (oneOnOne) {
+            editor.putString(BACKUP_CONVERSATION_ID + messageId, conversationId);
+        }
         if (oneOnOne
                 && !preferences.contains(BACKUP_CONVERSATION_SENDER_ID + conversationId)) {
-            editor.putString(BACKUP_CONVERSATION_SENDER_ID + conversationId,
+            editor.putString(BACKUP_CONVERSATION_ADDRESS + conversationId,
+                            sms.address == null ? "" : sms.address)
+                    .putString(BACKUP_CONVERSATION_SENDER_ID + conversationId,
                             local.conversationSenderId == null ? "" : local.conversationSenderId)
                     .putString(BACKUP_CONVERSATION_NAME + conversationId,
                             local.conversationName == null ? "" : local.conversationName)
