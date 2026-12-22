@@ -177,10 +177,35 @@ public final class CallLogDisplayNumberHook {
             if (context == null) {
                 return null;
             }
+
             String countryIso = (String) getField(details, "countryIso");
+            if (TextUtils.isEmpty(countryIso) && getRowId(holder) == rowId) {
+                Object holderCountryIso = getField(holder, "countryIso");
+                countryIso = holderCountryIso == null ? "" : holderCountryIso.toString();
+            }
+
+            // The call-log cursor normally supplies countryIso. If it is absent,
+            // use Dialer's own network/locale fallback for this phone account.
+            if (TextUtils.isEmpty(countryIso)) {
+                Class<?> helperClass =
+                        Class.forName(
+                                "com.android.dialer.phonenumberutil.PhoneNumberHelper",
+                                false,
+                                appClassLoader);
+                Class<?> accountHandleClass =
+                        Class.forName("android.telecom.PhoneAccountHandle");
+                Method getCurrentCountryIso =
+                        helperClass.getDeclaredMethod(
+                                "getCurrentCountryIso", Context.class, accountHandleClass);
+                Object accountHandle = getField(details, "accountHandle");
+                Object resolved =
+                        getCurrentCountryIso.invoke(null, context, accountHandle);
+                countryIso = resolved == null ? "" : resolved.toString();
+            }
+
             return getCachedGeoDescription(context, rowId, number, countryIso);
         } catch (Throwable error) {
-            Log.w(TAG, "Could not read cached geo for edited call-log number", error);
+            Log.w(TAG, "Could not read call-log country or resolve edited geo", error);
             return null;
         }
     }
@@ -247,23 +272,6 @@ public final class CallLogDisplayNumberHook {
                 Log.w(TAG, "Could not resolve edited call-log geo for row " + rowId, error);
                 return null;
             }
-        }
-    }
-
-    private String getCachedNativeGeoDescription(
-            Object holder, Object details, long rowId, String number) {
-        try {
-            Context context = getHolderContext(holder);
-            if (context == null) {
-                return null;
-            }
-            // Use the ISO from this exact PhoneCallDetails row, not the holder's
-            // potentially stale country value from a previous RecyclerView binding.
-            String countryIso = (String) getField(details, "countryIso");
-            return getCachedGeoDescription(context, rowId, number, countryIso);
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not read call-log country or resolve edited geo", error);
-            return null;
         }
     }
 
