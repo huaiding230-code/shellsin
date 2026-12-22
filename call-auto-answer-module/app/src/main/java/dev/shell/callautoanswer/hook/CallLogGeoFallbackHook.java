@@ -94,113 +94,26 @@ public final class CallLogGeoFallbackHook {
             Log.e(TAG, "Could not install native call-log geo fallback", error);
         }
 
-        installSpecialNumberDisplayHook(loader);
-    }
-
-    private void installSpecialNumberDisplayHook(ClassLoader loader) {
-        try {
-            Class<?> helperClass = Class.forName(
-                    "com.android.dialer.app.calllog.PhoneCallDetailsHelper", false, loader);
-            Class<?> detailsClass = Class.forName(TARGET_DETAILS, false, loader);
-            Method getCallTypeOrLocation = helperClass.getDeclaredMethod(
-                    "getCallTypeOrLocation", detailsClass);
-            getCallTypeOrLocation.setAccessible(true);
-
-            module.hook(getCallTypeOrLocation)
-                    .setId("call-log-special-number-display")
-                    .setExceptionMode(ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        Object original = chain.proceed();
-                        try {
-                            return resolveSpecialNumberDisplay(
-                                    chain.getThisObject(), chain.getArg(0), original);
-                        } catch (Throwable error) {
-                            if (ERROR_LOGGED.compareAndSet(false, true)) {
-                                Log.w(TAG, "Could not resolve call-log service label", error);
-                            }
-                            return original;
-                        }
-                    });
-            Log.i(TAG, "Installed call-log service-number display fallback");
-        } catch (Throwable error) {
-            Log.e(TAG, "Could not install call-log service-number display fallback", error);
-        }
-    }
-
-    private Object resolveSpecialNumberDisplay(Object helper, Object details, Object original)
-            throws Exception {
-        if (details == null) {
-            return original;
-        }
-
-        if (Boolean.TRUE.equals(getField(details, "isSpam"))
-                || Boolean.TRUE.equals(getField(details, "isBlocked"))) {
-            return original;
-        }
-
-        String number = toString(getField(details, "number"));
-        if (!SpecialNumberDatabase.mayContain(number)) {
-            return original;
-        }
-
-        // Exact service-number matches take precedence over generic geocoding
-        // and contact number-type labels. A short code may otherwise be assigned
-        // a country/carrier placeholder or hidden because a contact name exists.
-        Context context = (Context) getField(helper, "context");
-        if (context == null) {
-            return original;
-        }
-
-        String specialLabel = SpecialNumberDatabase.lookup(
-                context, number, moduleApkPath);
-        return TextUtils.isEmpty(specialLabel) ? original : specialLabel;
-    }
-
-    private static boolean isSameDisplayedNumber(String displayedName, String number) {
-        String displayedDigits = digitsOnly(displayedName);
-        String numberDigits = digitsOnly(number);
-        if (displayedDigits.startsWith("0086")) {
-            displayedDigits = displayedDigits.substring(4);
-        } else if (displayedDigits.startsWith("86")) {
-            displayedDigits = displayedDigits.substring(2);
-        }
-        if (numberDigits.startsWith("0086")) {
-            numberDigits = numberDigits.substring(4);
-        } else if (numberDigits.startsWith("86")) {
-            numberDigits = numberDigits.substring(2);
-        }
-        return !displayedDigits.isEmpty() && displayedDigits.equals(numberDigits);
-    }
-
-    private static String digitsOnly(String value) {
-        StringBuilder digits = new StringBuilder(value == null ? 0 : value.length());
-        if (value != null) {
-            for (int i = 0; i < value.length(); i++) {
-                char c = value.charAt(i);
-                if (c >= '0' && c <= '9') {
-                    digits.append(c);
-                }
-            }
-        }
-        return digits.toString();
     }
 
     private void applyFallback(Object listItemHelper, Object details) throws Exception {
-        // Contacts already have their own name and number label. Avoid doing
-        // any extra ordinary geo lookup for those rows.
+        // Match the existing offline geo-database policy: contact rows and
+        // usable native regions are left untouched. All fallback labels are
+        // written to PhoneCallDetails.geocode before the native display logic.
         if (!TextUtils.isEmpty(toString(getField(details, "namePrimary")))) {
             return;
         }
 
         String number = toString(getField(details, "number"));
         String nativeDescription = toString(getField(details, "geocode"));
-
-        // Native region first. The ordinary offline mobile prefix database is
-        // only consulted for empty/country-only native results.
         if (PhoneGeoDatabase.hasUsableNativeLocation(nativeDescription)) {
             return;
         }
-        if (!PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription)) {
+
+        boolean needsSpecialLookup = SpecialNumberDatabase.mayContain(number);
+        boolean needsGeoLookup =
+                PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription);
+        if (!needsSpecialLookup && !needsGeoLookup) {
             return;
         }
 
@@ -210,14 +123,27 @@ public final class CallLogGeoFallbackHook {
             return;
         }
 
-        String resolved = PhoneGeoDatabase.resolve(
-                context,
-                number,
-                toString(getField(details, "countryIso")),
-                nativeDescription,
-                moduleApkPath);
-        if (!TextUtils.isEmpty(resolved) && !resolved.equals(nativeDescription)) {
-            setField(details, "geocode", resolved);
+        // Special numbers use the same fallback stage and geocode field as
+        // the regular offline database. Exact matches are cached by the index.
+        if (needsSpecialLookup) {
+            String specialLabel = SpecialNumberDatabase.lookup(
+                    context, number, moduleApkPath);
+            if (!TextUtils.isEmpty(specialLabel)) {
+                setField(details, "geocode", specialLabel);
+                return;
+            }
+        }
+
+        if (needsGeoLookup) {
+            String resolved = PhoneGeoDatabase.resolve(
+                    context,
+                    number,
+                    toString(getField(details, "countryIso")),
+                    nativeDescription,
+                    moduleApkPath);
+            if (!TextUtils.isEmpty(resolved) && !resolved.equals(nativeDescription)) {
+                setField(details, "geocode", resolved);
+            }
         }
     }
 
