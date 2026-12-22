@@ -657,6 +657,21 @@ public final class SmsSpoofModule extends XposedModule {
                 Method invalidate = host.getClass().getMethod("invalidateActionBar");
                 invalidate.invoke(host);
             }
+
+            // The conversation list can remain bound while this fragment is open.
+            // Notify its loader after saving so the list row is rebound and the same
+            // message-ID-based body/time overrides are applied to its preview.
+            String conversationId = asString(getField(fragment, "mConversationId"));
+            if (!TextUtils.isEmpty(conversationId)) {
+                Class<?> provider = Class.forName(
+                        "com.android.messaging.datamodel.MessagingContentProvider",
+                        false,
+                        fragment.getClass().getClassLoader());
+                Method notifyMessagesChanged = provider.getDeclaredMethod(
+                        "notifyMessagesChanged", String.class);
+                notifyMessagesChanged.setAccessible(true);
+                notifyMessagesChanged.invoke(null, conversationId);
+            }
         } catch (Throwable error) {
             Log.w(TAG, "Could not refresh SMS spoofed views", error);
         }
