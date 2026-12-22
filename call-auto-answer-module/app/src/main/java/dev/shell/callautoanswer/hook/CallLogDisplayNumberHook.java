@@ -16,6 +16,8 @@ import dev.shell.callautoanswer.data.PhoneGeoDatabase;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedModule;
@@ -42,6 +44,23 @@ public final class CallLogDisplayNumberHook {
     private static final String PREF_KEY_PREFIX = "row_";
     private static final int MENU_EDIT_DISPLAY_NUMBER = 0x06A1B001;
     private static final int MENU_RESET_DISPLAY_NUMBER = 0x06A1B002;
+    private static final String LOCATION_KEY_PREFIX = "geo_";
+
+    private final Map<Long, OverrideValue> overrides = new ConcurrentHashMap<>();
+    private volatile boolean overridesLoaded;
+    private volatile boolean loadDataHookInstalled;
+
+    private static final class OverrideValue {
+        final String number;
+        volatile String location;
+        volatile boolean locationResolved;
+
+        OverrideValue(String number, String location, boolean locationResolved) {
+            this.number = number;
+            this.location = location;
+            this.locationResolved = locationResolved;
+        }
+    }
 
     private final XposedModule module;
     private final ClassLoader appClassLoader;
@@ -65,15 +84,21 @@ public final class CallLogDisplayNumberHook {
             Class<?> details = Class.forName(PHONE_CALL_DETAILS, false, loader);
             CallLogDisplayNumberHook hook =
                     new CallLogDisplayNumberHook(module, loader, moduleApkPath, holder, details);
-            hook.installLoadDataHook();
+
+            // Dormant event hooks only. No call-log row scanning or database access occurs here.
+            // The row-render hook is added only after at least one display override exists.
             hook.installContextMenuHook();
-            hook.installLongPressHook();
+            hook.installFragmentResumeHook();
         } catch (Throwable error) {
             Log.e(TAG, "Failed to initialize call-log display-number feature", error);
         }
     }
 
-    private void installLoadDataHook() throws Exception {
+    private synchronized void installLoadDataHook() throws Exception {
+        if (loadDataHookInstalled || overrides.isEmpty()) {
+            return;
+        }
+
         Class<?> adapterClass = Class.forName(CALL_LOG_ADAPTER, false, appClassLoader);
         Method loadData =
                 adapterClass.getDeclaredMethod("loadData", holderClass, long.class, detailsClass);
@@ -84,29 +109,28 @@ public final class CallLogDisplayNumberHook {
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object result = chain.proceed();
-                    if (!Boolean.TRUE.equals(result)) {
+                    if (!Boolean.TRUE.equals(result) || overrides.isEmpty()) {
                         return result;
                     }
 
                     Object holder = chain.getArg(0);
                     long rowId = ((Number) chain.getArg(1)).longValue();
-                    Object details = chain.getArg(2);
+                    OverrideValue override = overrides.get(rowId);
+                    if (override == null) {
+                        return result;
+                    }
+
                     Context context = getHolderContext(holder);
                     if (context == null) {
                         return result;
                     }
 
-                    String override = getOverride(context, rowId);
-                    if (TextUtils.isEmpty(override)) {
-                        return result;
-                    }
-
                     try {
-                        applyDisplayOverride(context, holder, details, override);
+                        Object details = chain.getArg(2);
+                        applyDisplayOverride(context, holder, details, rowId, override);
 
-                        // The original loadData() already calculated this string using the
-                        // real number. Re-run the existing formatter after changing only the
-                        // display fields, on the same worker thread.
+                        // Re-run Dialer's formatter on its existing worker thread, using
+                        // the custom number and cached location for this row only.
                         Object helper = getField(chain.getThisObject(), "callLogListItemHelper");
                         Method updateDetails =
                                 helper.getClass().getMethod("updatePhoneCallDetails", detailsClass);
@@ -122,14 +146,16 @@ public final class CallLogDisplayNumberHook {
                                         ? marker
                                         : marker + " · " + locationAndDate);
 
-                        // displayNumber is the view-only value. number remains the original
-                        // CallLog number used by call, copy, SMS and block/report actions.
-                        setField(holder, "displayNumber", override);
+                        // displayNumber is presentation-only. The real number field remains
+                        // untouched for callback, copy, SMS and block/report actions.
+                        setField(holder, "displayNumber", override.number);
                     } catch (Throwable error) {
                         Log.e(TAG, "Could not apply display-number override", error);
                     }
                     return result;
                 });
+
+        loadDataHookInstalled = true;
     }
 
     private void installContextMenuHook() throws Exception {
@@ -166,8 +192,7 @@ public final class CallLogDisplayNumberHook {
                                         return true;
                                     });
 
-                    Context context = getHolderContext(holder);
-                    if (context != null && !TextUtils.isEmpty(getOverride(context, rowId))) {
+                    if (overrides.containsKey(rowId)) {
                         menu.add(
                                         Menu.NONE,
                                         MENU_RESET_DISPLAY_NUMBER,
@@ -175,8 +200,11 @@ public final class CallLogDisplayNumberHook {
                                         "恢复原号码")
                                 .setOnMenuItemClickListener(
                                         item -> {
-                                            clearOverride(context, rowId);
-                                            refreshRow(holder);
+                                            Context context = getHolderContext(holder);
+                                            if (context != null) {
+                                                clearOverride(context, rowId);
+                                                refreshRow(holder);
+                                            }
                                             return true;
                                         });
                     }
@@ -184,33 +212,73 @@ public final class CallLogDisplayNumberHook {
                 });
     }
 
-    private void installLongPressHook() throws Exception {
-        Class<?> helperClass = Class.forName(CALL_LOG_ITEM_HELPER, false, appClassLoader);
-        Method setPhoneCallDetails =
-                helperClass.getDeclaredMethod("setPhoneCallDetails", holderClass, detailsClass);
-        setPhoneCallDetails.setAccessible(true);
+    private void installFragmentResumeHook() throws Exception {
+        Class<?> fragmentClass =
+                Class.forName(
+                        "com.android.dialer.app.calllog.CallLogFragment",
+                        false,
+                        appClassLoader);
+        Method onResume = fragmentClass.getDeclaredMethod("onResume");
+        onResume.setAccessible(true);
 
-        module.hook(setPhoneCallDetails)
-                .setId("call-log-display-number-long-press")
+        module.hook(onResume)
+                .setId("call-log-display-number-lazy-activate")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    Object result = chain.proceed();
-                    Object holder = chain.getArg(0);
+                    Object fragment = chain.getThisObject();
+                    Context context = null;
                     try {
-                        Object phoneViews = getField(holder, "phoneCallDetailsViews");
-                        Object nameView = getField(phoneViews, "nameView");
-                        if (nameView instanceof View) {
-                            ((View) nameView).setOnLongClickListener(
-                                    view -> {
-                                        showEditor(holder);
-                                        return true;
-                                    });
-                        }
-                    } catch (Throwable error) {
-                        Log.e(TAG, "Could not attach number-editor gesture", error);
+                        Method getContext = fragmentClass.getMethod("getContext");
+                        context = (Context) getContext.invoke(fragment);
+                    } catch (Throwable ignored) {
                     }
-                    return result;
+
+                    if (context != null) {
+                        activateFromStoredOverrides(context);
+                    }
+                    // Activate before Dialer's onResume refreshes and binds the call-log rows.
+                    return chain.proceed();
                 });
+    }
+
+    private synchronized void activateFromStoredOverrides(Context context) {
+        if (!overridesLoaded) {
+            overridesLoaded = true;
+            Map<String, ?> all = getPreferences(context).getAll();
+            for (Map.Entry<String, ?> entry : all.entrySet()) {
+                String key = entry.getKey();
+                Object value = entry.getValue();
+                if (!key.startsWith(PREF_KEY_PREFIX) || !(value instanceof String)) {
+                    continue;
+                }
+
+                try {
+                    long rowId = Long.parseLong(key.substring(PREF_KEY_PREFIX.length()));
+                    String number = (String) value;
+                    if (rowId <= 0 || TextUtils.isEmpty(number)) {
+                        continue;
+                    }
+
+                    String locationKey = LOCATION_KEY_PREFIX + rowId;
+                    boolean locationResolved = all.containsKey(locationKey);
+                    String location = locationResolved
+                            ? getPreferences(context).getString(locationKey, "")
+                            : null;
+                    overrides.put(
+                            rowId,
+                            new OverrideValue(number, location, locationResolved));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+
+        if (!overrides.isEmpty()) {
+            try {
+                installLoadDataHook();
+            } catch (Throwable error) {
+                Log.e(TAG, "Could not activate saved call-log display overrides", error);
+            }
+        }
     }
 
     private void showEditor(Object holder) {
@@ -271,22 +339,35 @@ public final class CallLogDisplayNumberHook {
     }
 
     private void applyDisplayOverride(
-            Context context, Object holder, Object details, String override) throws Exception {
+            Context context,
+            Object holder,
+            Object details,
+            long rowId,
+            OverrideValue override) throws Exception {
         String countryIso = (String) getField(details, "countryIso");
 
-        String location = PhoneGeoDatabase.lookup(moduleApkPath, override);
-        if (TextUtils.isEmpty(location)) {
-            location = lookupWithDialerGeocoder(context, override, countryIso);
+        if (!override.locationResolved) {
+            String location = PhoneGeoDatabase.lookup(moduleApkPath, override.number);
+            if (TextUtils.isEmpty(location)) {
+                location = lookupWithDialerGeocoder(context, override.number, countryIso);
+            }
+            override.location = location == null ? "" : location;
+            override.locationResolved = true;
+
+            getPreferences(context)
+                    .edit()
+                    .putString(LOCATION_KEY_PREFIX + rowId, override.location)
+                    .apply();
         }
 
-        setField(details, "displayNumber", override);
+        String location = TextUtils.isEmpty(override.location) ? null : override.location;
+        setField(details, "displayNumber", override.number);
         setField(details, "geocode", location);
 
-        // When a custom display number is selected, show that number instead of a matched
-        // contact name in this one call-log row. Contact data and the real number remain intact.
+        // Only the list presentation is changed. Contact data and the real number stay intact.
         setField(details, "namePrimary", null);
         setField(details, "nameAlternative", null);
-        setField(holder, "displayNumber", override);
+        setField(holder, "displayNumber", override.number);
     }
 
     private String lookupWithDialerGeocoder(Context context, String number, String countryIso) {
@@ -306,15 +387,36 @@ public final class CallLogDisplayNumberHook {
         }
     }
 
-    private static void saveOverride(Context context, long rowId, String number) {
-        getPreferences(context)
-                .edit()
-                .putString(PREF_KEY_PREFIX + rowId, number)
-                .commit();
+    private void saveOverride(Context context, long rowId, String number) {
+        OverrideValue old = overrides.get(rowId);
+        boolean sameNumber = old != null && number.equals(old.number);
+        OverrideValue updated =
+                sameNumber
+                        ? old
+                        : new OverrideValue(number, null, false);
+        overrides.put(rowId, updated);
+
+        SharedPreferences.Editor editor =
+                getPreferences(context).edit().putString(PREF_KEY_PREFIX + rowId, number);
+        if (!sameNumber) {
+            editor.remove(LOCATION_KEY_PREFIX + rowId);
+        }
+        editor.commit();
+
+        try {
+            installLoadDataHook();
+        } catch (Throwable error) {
+            Log.e(TAG, "Could not activate call-log display override", error);
+        }
     }
 
-    private static void clearOverride(Context context, long rowId) {
-        getPreferences(context).edit().remove(PREF_KEY_PREFIX + rowId).commit();
+    private void clearOverride(Context context, long rowId) {
+        overrides.remove(rowId);
+        getPreferences(context)
+                .edit()
+                .remove(PREF_KEY_PREFIX + rowId)
+                .remove(LOCATION_KEY_PREFIX + rowId)
+                .commit();
     }
 
     private static String getOverride(Context context, long rowId) {
