@@ -1,9 +1,9 @@
 package dev.shell.callautoanswer.hook;
 
+import android.app.Application;
 import android.content.Context;
 import android.text.TextUtils;
 import android.util.Log;
-import android.view.View;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -15,17 +15,16 @@ import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedModule;
 
 /**
- * Independent offline geo fallback for call-log rows.
+ * Independent native call-log geo fallback.
  *
- * Runs after Dialer's complete loadData path has populated native geo and
- * ContactInfo, but before the row is returned to the UI for rendering.
+ * Hooks Dialer's worker-thread PhoneCallDetails preparation, after native and
+ * contact geo data have been populated but before the display line is built.
+ * It does not depend on the display-number editor and never writes CallLog data.
  */
 public final class CallLogGeoFallbackHook {
     private static final String TAG = "CallLogGeoFallback";
-    private static final String TARGET_ADAPTER =
-            "com.android.dialer.app.calllog.CallLogAdapter";
-    private static final String TARGET_HOLDER =
-            "com.android.dialer.app.calllog.CallLogListItemViewHolder";
+    private static final String TARGET_HELPER =
+            "com.android.dialer.app.calllog.CallLogListItemHelper";
     private static final String TARGET_DETAILS =
             "com.android.dialer.calllogutils.PhoneCallDetails";
 
@@ -33,101 +32,93 @@ public final class CallLogGeoFallbackHook {
 
     private final XposedModule module;
     private final String moduleApkPath;
-    private XposedInterface.HookHandle loadDataHookHandle;
+    private XposedInterface.HookHandle startupHookHandle;
+    private XposedInterface.HookHandle geoHookHandle;
 
     private CallLogGeoFallbackHook(XposedModule module) {
         this.module = module;
         this.moduleApkPath = module.getModuleApplicationInfo().sourceDir;
     }
 
-    public static void prepare(XposedModule module, ClassLoader loader) {
-        CallLogGeoFallbackHook hook = new CallLogGeoFallbackHook(module);
+    public static void prepare(XposedModule module) {
         try {
-            hook.installLoadDataHook(loader);
+            new CallLogGeoFallbackHook(module).installStartupHook();
         } catch (Throwable error) {
-            Log.e(TAG, "Could not prepare call-log geo fallback", error);
+            Log.e(TAG, "Could not prepare native call-log geo fallback", error);
         }
     }
 
-    private void installLoadDataHook(ClassLoader loader) throws Exception {
-        Class<?> adapterClass = Class.forName(TARGET_ADAPTER, false, loader);
-        Class<?> holderClass = Class.forName(TARGET_HOLDER, false, loader);
-        Class<?> detailsClass = Class.forName(TARGET_DETAILS, false, loader);
-        Method loadData = adapterClass.getDeclaredMethod(
-                "loadData", holderClass, long.class, detailsClass);
-        loadData.setAccessible(true);
-
-        loadDataHookHandle = module.hook(loadData)
-                .setId("call-log-native-geo-fallback")
+    private void installStartupHook() throws Exception {
+        Method attach = Application.class.getDeclaredMethod("attach", Context.class);
+        startupHookHandle = module.hook(attach)
+                .setId("call-log-native-geo-fallback-startup")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object result = chain.proceed();
-                    if (!Boolean.TRUE.equals(result)) {
-                        return result;
-                    }
+                    Context context = (Context) chain.getArg(0);
+                    installGeoHook(context.getClassLoader());
 
-                    try {
-                        Object holder = chain.getArg(0);
-                        Object details = chain.getArg(2);
-                        if (applyFallback(holder, details)) {
-                            // loadData already ran Dialer's native updater.
-                            // Rebuild its normal location/date text only when
-                            // the fallback actually changed geocode or type.
-                            Object adapter = chain.getThisObject();
-                            Object listItemHelper = getField(adapter, "callLogListItemHelper");
-                            Method updateDetails = listItemHelper.getClass().getDeclaredMethod(
-                                    "updatePhoneCallDetails", detailsClass);
-                            updateDetails.setAccessible(true);
-                            updateDetails.invoke(listItemHelper, details);
-                        }
-                    } catch (Throwable error) {
-                        if (ERROR_LOGGED.compareAndSet(false, true)) {
-                            Log.w(TAG, "Could not resolve offline call-log geo", error);
-                        }
+                    XposedInterface.HookHandle handle = startupHookHandle;
+                    startupHookHandle = null;
+                    if (handle != null) {
+                        handle.unhook();
                     }
                     return result;
                 });
-
-        Log.i(TAG, "Installed post-loadData call-log geo fallback");
     }
 
-    private boolean applyFallback(Object holder, Object details) throws Exception {
+    private void installGeoHook(ClassLoader loader) {
+        try {
+            Class<?> helperClass = Class.forName(TARGET_HELPER, false, loader);
+            Class<?> detailsClass = Class.forName(TARGET_DETAILS, false, loader);
+            Method updateDetails = helperClass.getDeclaredMethod(
+                    "updatePhoneCallDetails", detailsClass);
+            updateDetails.setAccessible(true);
+
+            geoHookHandle = module.hook(updateDetails)
+                    .setId("call-log-native-geo-fallback")
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        try {
+                            applyFallback(chain.getThisObject(), chain.getArg(0));
+                        } catch (Throwable error) {
+                            if (ERROR_LOGGED.compareAndSet(false, true)) {
+                                Log.w(TAG, "Could not resolve native call-log geo", error);
+                            }
+                        }
+                        return chain.proceed();
+                    });
+            Log.i(TAG, "Installed worker-thread native call-log geo fallback");
+        } catch (Throwable error) {
+            Log.e(TAG, "Could not install native call-log geo fallback", error);
+        }
+    }
+
+    private void applyFallback(Object listItemHelper, Object details) throws Exception {
         String number = toString(getField(details, "number"));
         String nativeDescription = toString(getField(details, "geocode"));
-
-        // Preserve the established ordinary phone.dat behavior exactly:
-        // no contact rows, and no override of a useful native region.
-        if (!TextUtils.isEmpty(toString(getField(details, "namePrimary")))) {
-            return false;
-        }
-        if (PhoneGeoDatabase.hasUsableNativeLocation(nativeDescription)) {
-            return false;
-        }
         if (!PhoneGeoDatabase.needsSupplementalLookup(number, nativeDescription)) {
-            return false;
+            return;
         }
 
-        Context context = getHolderContext(holder);
+        Object phoneDetailsHelper = getField(listItemHelper, "phoneCallDetailsHelper");
+        Context context = (Context) getField(phoneDetailsHelper, "context");
         if (context == null) {
-            return false;
+            return;
         }
 
+        String countryIso = toString(getField(details, "countryIso"));
         String resolved = PhoneGeoDatabase.resolve(
                 context,
                 number,
-                toString(getField(details, "countryIso")),
+                countryIso,
                 nativeDescription,
                 moduleApkPath);
+
+        // Keep the original native result if the supplemental database cannot resolve it.
         if (!TextUtils.isEmpty(resolved) && !resolved.equals(nativeDescription)) {
             setField(details, "geocode", resolved);
-            return true;
         }
-        return false;
-    }
-
-    private static Context getHolderContext(Object holder) throws Exception {
-        Object itemView = getField(holder, "itemView");
-        return itemView instanceof View ? ((View) itemView).getContext() : null;
     }
 
     private static String toString(Object value) {
