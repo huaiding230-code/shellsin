@@ -49,7 +49,7 @@ public final class PhoneGeoDatabase {
         }
 
         PhoneGeoDatabase database = getInstance(moduleApkPath);
-        return database == null ? null : database.find(prefix);
+        return database == null ? null : database.find(Integer.parseInt(prefix));
     }
 
     private static PhoneGeoDatabase getInstance(String moduleApkPath) {
