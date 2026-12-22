@@ -1,7 +1,6 @@
 package dev.shell.callautoanswer.hook;
 
 import android.content.Context;
-import android.provider.ContactsContract.CommonDataKinds.Phone;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.View;
@@ -30,11 +29,15 @@ public final class CallLogGeoFallbackHook {
             "com.android.dialer.app.calllog.CallLogListItemViewHolder";
     private static final String TARGET_DETAILS =
             "com.android.dialer.calllogutils.PhoneCallDetails";
+    private static final String TARGET_DETAILS_HELPER =
+            "com.android.dialer.app.calllog.PhoneCallDetailsHelper";
 
     private static final AtomicBoolean ERROR_LOGGED = new AtomicBoolean(false);
+    private static final AtomicBoolean SPECIAL_MATCH_LOGGED = new AtomicBoolean(false);
 
     private final XposedModule module;
     private final String moduleApkPath;
+    private XposedInterface.HookHandle specialNumberLabelHookHandle;
     private XposedInterface.HookHandle loadDataHookHandle;
 
     private CallLogGeoFallbackHook(XposedModule module) {
@@ -43,11 +46,62 @@ public final class CallLogGeoFallbackHook {
     }
 
     public static void prepare(XposedModule module, ClassLoader loader) {
+        CallLogGeoFallbackHook hook = new CallLogGeoFallbackHook(module);
         try {
-            new CallLogGeoFallbackHook(module).installLoadDataHook(loader);
+            hook.installSpecialNumberLabelHook(loader);
+        } catch (Throwable error) {
+            Log.e(TAG, "Could not install special-number label hook", error);
+        }
+        try {
+            hook.installLoadDataHook(loader);
         } catch (Throwable error) {
             Log.e(TAG, "Could not prepare call-log geo fallback", error);
         }
+    }
+
+    /**
+     * Override the final native text-generation result for exact service-number
+     * matches. This is the method that produces the second-line label shown in
+     * the call log, so the name is not routed through geocode or contact fields.
+     */
+    private void installSpecialNumberLabelHook(ClassLoader loader) throws Exception {
+        Class<?> helperClass = Class.forName(TARGET_DETAILS_HELPER, false, loader);
+        Class<?> detailsClass = Class.forName(TARGET_DETAILS, false, loader);
+        Method getCallTypeOrLocation = helperClass.getDeclaredMethod(
+                "getCallTypeOrLocation", detailsClass);
+        getCallTypeOrLocation.setAccessible(true);
+
+        specialNumberLabelHookHandle = module.hook(getCallTypeOrLocation)
+                .setId("call-log-special-number-label")
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object nativeLabel = chain.proceed();
+                    try {
+                        Object details = chain.getArg(0);
+                        String number = toString(getField(details, "number"));
+                        if (!SpecialNumberDatabase.mayContain(number)) {
+                            return nativeLabel;
+                        }
+
+                        Object helper = chain.getThisObject();
+                        Context context = (Context) getField(helper, "context");
+                        String specialLabel = SpecialNumberDatabase.lookup(
+                                context, number, moduleApkPath);
+                        if (!TextUtils.isEmpty(specialLabel)) {
+                            if (SPECIAL_MATCH_LOGGED.compareAndSet(false, true)) {
+                                Log.i(TAG, "Applied service label for exact number " + number);
+                            }
+                            return specialLabel;
+                        }
+                    } catch (Throwable error) {
+                        if (ERROR_LOGGED.compareAndSet(false, true)) {
+                            Log.w(TAG, "Could not resolve special call-log label", error);
+                        }
+                    }
+                    return nativeLabel;
+                });
+
+        Log.i(TAG, "Installed native special-number label hook");
     }
 
     private void installLoadDataHook(ClassLoader loader) throws Exception {
@@ -95,25 +149,6 @@ public final class CallLogGeoFallbackHook {
     private boolean applyFallback(Object holder, Object details) throws Exception {
         String number = toString(getField(details, "number"));
         String nativeDescription = toString(getField(details, "geocode"));
-
-        // Exact service-code matches are checked first, independent of native
-        // country-only results and ContactInfo's primary-name field.
-        if (SpecialNumberDatabase.mayContain(number)) {
-            Context context = getHolderContext(holder);
-            String specialLabel = SpecialNumberDatabase.lookup(
-                    context, number, moduleApkPath);
-            if (!TextUtils.isEmpty(specialLabel)) {
-                // A service/provider name is a number-type label, not a
-                // geographic location. Use Dialer's native custom-label path:
-                // with geocode empty, getCallTypeOrLocation() displays
-                // Phone.getTypeLabel(TYPE_CUSTOM, numberLabel) on line two.
-                setField(details, "geocode", "");
-                setField(details, "numberType", Phone.TYPE_CUSTOM);
-                setField(details, "numberLabel", specialLabel);
-                setField(holder, "numberType", specialLabel);
-                return true;
-            }
-        }
 
         // Preserve the established ordinary phone.dat behavior exactly:
         // no contact rows, and no override of a useful native region.
