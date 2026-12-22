@@ -45,6 +45,7 @@ public final class CallLogDisplayNumberHook {
     private static final int MENU_EDIT_DISPLAY_NUMBER = 0x06A1B001;
     private static final int MENU_RESET_DISPLAY_NUMBER = 0x06A1B002;
     private static final String LOCATION_KEY_PREFIX = "geo_";
+    private static final String HAS_OVERRIDES_KEY = "has_overrides";
 
     private final Map<Long, OverrideValue> overrides = new ConcurrentHashMap<>();
     private volatile boolean overridesLoaded;
@@ -244,7 +245,12 @@ public final class CallLogDisplayNumberHook {
     private synchronized void activateFromStoredOverrides(Context context) {
         if (!overridesLoaded) {
             overridesLoaded = true;
-            Map<String, ?> all = getPreferences(context).getAll();
+            SharedPreferences preferences = getPreferences(context);
+            // With no custom rows saved, do not load the row table or enable row rendering.
+            if (!preferences.getBoolean(HAS_OVERRIDES_KEY, false)) {
+                return;
+            }
+            Map<String, ?> all = preferences.getAll();
             for (Map.Entry<String, ?> entry : all.entrySet()) {
                 String key = entry.getKey();
                 Object value = entry.getValue();
@@ -397,7 +403,10 @@ public final class CallLogDisplayNumberHook {
         overrides.put(rowId, updated);
 
         SharedPreferences.Editor editor =
-                getPreferences(context).edit().putString(PREF_KEY_PREFIX + rowId, number);
+                getPreferences(context)
+                        .edit()
+                        .putString(PREF_KEY_PREFIX + rowId, number)
+                        .putBoolean(HAS_OVERRIDES_KEY, true);
         if (!sameNumber) {
             editor.remove(LOCATION_KEY_PREFIX + rowId);
         }
@@ -412,11 +421,14 @@ public final class CallLogDisplayNumberHook {
 
     private void clearOverride(Context context, long rowId) {
         overrides.remove(rowId);
-        getPreferences(context)
-                .edit()
+        SharedPreferences preferences = getPreferences(context);
+        SharedPreferences.Editor editor = preferences.edit()
                 .remove(PREF_KEY_PREFIX + rowId)
-                .remove(LOCATION_KEY_PREFIX + rowId)
-                .commit();
+                .remove(LOCATION_KEY_PREFIX + rowId);
+        if (overrides.isEmpty()) {
+            editor.putBoolean(HAS_OVERRIDES_KEY, false);
+        }
+        editor.commit();
     }
 
     private static String getOverride(Context context, long rowId) {
