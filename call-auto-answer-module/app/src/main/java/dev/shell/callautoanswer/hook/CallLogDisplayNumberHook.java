@@ -153,7 +153,6 @@ public final class CallLogDisplayNumberHook {
                     }
                     return result;
                 });
-;
     }
 
     private void installContextMenuHook() throws Exception {
