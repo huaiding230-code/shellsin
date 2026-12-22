@@ -28,8 +28,6 @@ import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedModule;
@@ -57,7 +55,6 @@ public final class SmsSpoofModule extends XposedModule {
     private static final String BACKUP_LOCAL_SENT = "backup_local_sent_";
     private static final String BACKUP_LOCAL_RECEIVED = "backup_local_received_";
     private static final String BACKUP_SENDER_ID = "backup_sender_id_";
-    private static final String BACKUP_THREAD_ID = "backup_thread_id_";
     private static final String BACKUP_CONVERSATION_ID = "backup_conversation_id_";
     private static final String BACKUP_CONVERSATION_ADDRESS = "backup_conversation_address_";
     private static final String BACKUP_CONVERSATION_SENDER_ID = "backup_conversation_sender_id_";
@@ -69,9 +66,7 @@ public final class SmsSpoofModule extends XposedModule {
     private static final String BACKUP_CONVERSATION_LOOKUP_KEY =
             "backup_conversation_lookup_key_";
 
-    private final Set<Class<?>> hookedActionModeCallbacks = ConcurrentHashMap.newKeySet();
-    private ClassLoader targetClassLoader;
-    private Class<?> conversationFragmentClass;
+    private boolean actionModeCallbackHookInstalled;
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
@@ -79,18 +74,18 @@ public final class SmsSpoofModule extends XposedModule {
             return;
         }
 
-        targetClassLoader = param.getClassLoader();
+        ClassLoader loader = param.getClassLoader();
         try {
-            conversationFragmentClass = Class.forName(
-                    CONVERSATION_FRAGMENT, false, targetClassLoader);
-            installConversationFragmentHook();
+            Class<?> fragmentClass = Class.forName(
+                    CONVERSATION_FRAGMENT, false, loader);
+            installConversationFragmentHook(fragmentClass);
         } catch (Throwable error) {
             Log.e(TAG, "Could not install SMS spoof menu hook", error);
         }
     }
 
-    private void installConversationFragmentHook() throws Exception {
-        Method onCreate = conversationFragmentClass.getDeclaredMethod(
+    private void installConversationFragmentHook(Class<?> fragmentClass) throws Exception {
+        Method onCreate = fragmentClass.getDeclaredMethod(
                 "onCreate", android.os.Bundle.class);
         onCreate.setAccessible(true);
 
@@ -104,13 +99,13 @@ public final class SmsSpoofModule extends XposedModule {
                 });
     }
 
-    private void installMessageActionModeItem(Object fragment) {
+    private synchronized void installMessageActionModeItem(Object fragment) {
         try {
-            Object callback = getField(fragment, "mMessageActionModeCallback");
-            Class<?> callbackClass = callback.getClass();
-            if (!hookedActionModeCallbacks.add(callbackClass)) {
+            if (actionModeCallbackHookInstalled) {
                 return;
             }
+            Object callback = getField(fragment, "mMessageActionModeCallback");
+            Class<?> callbackClass = callback.getClass();
 
             Method onCreate = callbackClass.getDeclaredMethod(
                     "onCreateActionMode", ActionMode.class, Menu.class);
@@ -126,6 +121,7 @@ public final class SmsSpoofModule extends XposedModule {
                         }
                         return result;
                     });
+            actionModeCallbackHookInstalled = true;
         } catch (Throwable error) {
             Log.w(TAG, "Could not add SMS spoof action to message menu", error);
         }
@@ -303,12 +299,13 @@ public final class SmsSpoofModule extends XposedModule {
         Thread worker = new Thread(() -> {
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                ClassLoader loader = fragment.getClass().getClassLoader();
                 if (restore) {
                     restoreOriginalRecord(activity, messageId, conversationId, smsUri,
-                            oneOnOne);
+                            oneOnOne, loader);
                 } else {
                     saveEditedRecord(activity, messageId, conversationId, smsUri,
-                            oneOnOne, body, number, timestamp);
+                            oneOnOne, body, number, timestamp, loader);
                 }
                 activity.runOnUiThread(() -> {
                     notifyConversationChanged(fragment, conversationId, oneOnOne);
@@ -343,10 +340,11 @@ public final class SmsSpoofModule extends XposedModule {
             boolean oneOnOne,
             String body,
             String number,
-            long timestamp) throws Exception {
+            long timestamp,
+            ClassLoader loader) throws Exception {
         Uri smsUri = Uri.parse(smsUriString);
         SmsSnapshot sms = readSmsSnapshot(context.getContentResolver(), smsUri);
-        LocalSnapshot local = readLocalSnapshot(messageId, conversationId);
+        LocalSnapshot local = readLocalSnapshot(messageId, conversationId, loader);
 
         SharedPreferences preferences = getPreferences(context);
         if (!preferences.getBoolean(BACKUP_EXISTS + messageId, false)) {
@@ -360,7 +358,7 @@ public final class SmsSpoofModule extends XposedModule {
             providerChanged = true;
 
             updateMessagingDatabase(messageId, conversationId, oneOnOne, body, timestamp,
-                    number, null, local, false);
+                    number, null, local, false, loader);
         } catch (Throwable error) {
             if (providerChanged) {
                 try {
@@ -381,7 +379,8 @@ public final class SmsSpoofModule extends XposedModule {
             String messageId,
             String conversationId,
             String smsUriString,
-            boolean oneOnOne) throws Exception {
+            boolean oneOnOne,
+            ClassLoader loader) throws Exception {
         SharedPreferences preferences = getPreferences(context);
         if (!preferences.getBoolean(BACKUP_EXISTS + messageId, false)) {
             throw new IllegalStateException("没有可恢复的原始记录");
@@ -389,7 +388,7 @@ public final class SmsSpoofModule extends XposedModule {
 
         Uri smsUri = Uri.parse(smsUriString);
         SmsSnapshot currentSms = readSmsSnapshot(context.getContentResolver(), smsUri);
-        LocalSnapshot currentLocal = readLocalSnapshot(messageId, conversationId);
+        LocalSnapshot currentLocal = readLocalSnapshot(messageId, conversationId, loader);
 
         String oldBody = preferences.getString(BACKUP_BODY + messageId, "");
         String oldAddress = oneOnOne
@@ -422,7 +421,7 @@ public final class SmsSpoofModule extends XposedModule {
             updateMessagingDatabase(messageId, conversationId, oneOnOne, oldBody,
                     oldLocalReceived, oldAddress, oldSenderId, currentLocal, true,
                     oldLocalSent, oldConversationSenderId, oldConversationName,
-                    oldConversationDestination, oldContactId, oldLookupKey);
+                    oldConversationDestination, oldContactId, oldLookupKey, loader);
         } catch (Throwable error) {
             try {
                 SmsSnapshot changedSms = readSmsSnapshot(
@@ -445,7 +444,6 @@ public final class SmsSpoofModule extends XposedModule {
                 .remove(BACKUP_LOCAL_SENT + messageId)
                 .remove(BACKUP_LOCAL_RECEIVED + messageId)
                 .remove(BACKUP_SENDER_ID + messageId)
-                .remove(BACKUP_THREAD_ID + messageId)
                 .remove(BACKUP_CONVERSATION_ID + messageId);
         if (oneOnOne && !hasOtherConversationBackups(preferences, messageId, conversationId)) {
             editor.remove(BACKUP_CONVERSATION_ADDRESS + conversationId)
@@ -490,8 +488,7 @@ public final class SmsSpoofModule extends XposedModule {
                 .putLong(BACKUP_LOCAL_SENT + messageId, local.sentTimestamp)
                 .putLong(BACKUP_LOCAL_RECEIVED + messageId, local.receivedTimestamp)
                 .putString(BACKUP_SENDER_ID + messageId,
-                        local.senderId == null ? "" : local.senderId)
-                .putLong(BACKUP_THREAD_ID + messageId, sms.threadId);
+                        local.senderId == null ? "" : local.senderId);
 
         if (oneOnOne) {
             editor.putString(BACKUP_CONVERSATION_ID + messageId, conversationId);
@@ -581,9 +578,10 @@ public final class SmsSpoofModule extends XposedModule {
             String number,
             String restoreSenderId,
             LocalSnapshot local,
-            boolean restoring) throws Exception {
+            boolean restoring,
+            ClassLoader loader) throws Exception {
         updateMessagingDatabase(messageId, conversationId, oneOnOne, body, timestamp,
-                number, restoreSenderId, local, restoring,
+                number, restoreSenderId, local, restoring, loader,
                 local.sentTimestamp, local.conversationSenderId, local.conversationName,
                 local.conversationDestination, local.contactId, local.lookupKey);
     }
@@ -598,15 +596,15 @@ public final class SmsSpoofModule extends XposedModule {
             String restoreSenderId,
             LocalSnapshot local,
             boolean restoring,
+            ClassLoader loader,
             long restoreSentTimestamp,
             String restoreConversationSenderId,
             String restoreConversationName,
             String restoreConversationDestination,
             long restoreContactId,
             String restoreLookupKey) throws Exception {
-        Object db = getMessagingDatabase();
-        Class<?> dbClass = Class.forName(
-                "com.android.messaging.datamodel.DatabaseWrapper", false, targetClassLoader);
+        Object db = getMessagingDatabase(loader);
+        Class<?> dbClass = db.getClass();
         Method begin = dbClass.getMethod("beginTransaction");
         Method successful = dbClass.getMethod("setTransactionSuccessful");
         Method end = dbClass.getMethod("endTransaction");
@@ -760,10 +758,10 @@ public final class SmsSpoofModule extends XposedModule {
         refresh.invoke(null, db, conversationId, false, true);
     }
 
-    private Object getMessagingDatabase() throws Exception {
+    private Object getMessagingDatabase(ClassLoader loader) throws Exception {
         // Resolve host-app classes with Messaging's own loader, not the module loader.
         Class<?> dataModel = Class.forName(
-                "com.android.messaging.datamodel.DataModel", false, targetClassLoader);
+                "com.android.messaging.datamodel.DataModel", false, loader);
         Object model = dataModel.getMethod("get").invoke(null);
         return dataModel.getMethod("getDatabase").invoke(model);
     }
@@ -790,9 +788,9 @@ public final class SmsSpoofModule extends XposedModule {
         }
     }
 
-    private LocalSnapshot readLocalSnapshot(String messageId, String conversationId)
-            throws Exception {
-        Object db = getMessagingDatabase();
+    private LocalSnapshot readLocalSnapshot(
+            String messageId, String conversationId, ClassLoader loader) throws Exception {
+        Object db = getMessagingDatabase(loader);
         LocalSnapshot snapshot = new LocalSnapshot();
 
         try (Cursor cursor = (Cursor) invokeDb(db, "query",
@@ -800,7 +798,7 @@ public final class SmsSpoofModule extends XposedModule {
                         String.class, String.class, String.class},
                 "messages",
                 new String[]{"sender_id", "self_id", "sent_timestamp",
-                        "received_timestamp", "message_status"},
+                        "received_timestamp"},
                 "_id=?", new String[]{messageId}, null, null, null)) {
             if (cursor == null || !cursor.moveToFirst()) {
                 throw new IllegalStateException("找不到 Messaging 本地短信记录");
@@ -809,25 +807,22 @@ public final class SmsSpoofModule extends XposedModule {
             snapshot.selfId = cursor.getString(1);
             snapshot.sentTimestamp = cursor.getLong(2);
             snapshot.receivedTimestamp = cursor.getLong(3);
-            snapshot.status = cursor.getInt(4);
         }
 
         try (Cursor cursor = (Cursor) invokeDb(db, "query",
                 new Class<?>[]{String.class, String[].class, String.class, String[].class,
                         String.class, String.class, String.class},
                 "conversations",
-                new String[]{"sms_thread_id", "latest_message_id", "name",
-                        "participant_normalized_destination",
+                new String[]{"name", "participant_normalized_destination",
                         "participant_contact_id", "participant_lookup_key"},
                 "_id=?", new String[]{conversationId}, null, null, null)) {
             if (cursor == null || !cursor.moveToFirst()) {
                 throw new IllegalStateException("找不到短信会话记录");
             }
-            snapshot.latestMessageId = cursor.getString(1);
-            snapshot.conversationName = cursor.getString(2);
-            snapshot.conversationDestination = cursor.getString(3);
-            snapshot.contactId = cursor.getLong(4);
-            snapshot.lookupKey = cursor.getString(5);
+            snapshot.conversationName = cursor.getString(0);
+            snapshot.conversationDestination = cursor.getString(1);
+            snapshot.contactId = cursor.getLong(2);
+            snapshot.lookupKey = cursor.getString(3);
         }
 
         try (Cursor cursor = (Cursor) invokeDb(db, "query",
@@ -872,10 +867,13 @@ public final class SmsSpoofModule extends XposedModule {
             messagesChanged.setAccessible(true);
             messagesChanged.invoke(null, conversationId);
 
-            Method metadataChanged = provider.getDeclaredMethod(
-                    "notifyConversationMetadataChanged", String.class);
-            metadataChanged.setAccessible(true);
-            metadataChanged.invoke(null, conversationId);
+            // notifyMessagesChanged already refreshes the conversation list and its widget.
+            // Notify only the detail URI here to avoid a second list/widget refresh.
+            Method buildMetadataUri = provider.getDeclaredMethod(
+                    "buildConversationMetadataUri", String.class);
+            buildMetadataUri.setAccessible(true);
+            Uri metadataUri = (Uri) buildMetadataUri.invoke(null, conversationId);
+            fragmentContext(fragment).getContentResolver().notifyChange(metadataUri, null);
         } catch (Throwable error) {
             Log.w(TAG, "Could not notify Messaging after SMS update", error);
         }
@@ -990,11 +988,9 @@ public final class SmsSpoofModule extends XposedModule {
         String conversationName;
         String conversationDestination;
         String lookupKey;
-        String latestMessageId;
         long sentTimestamp;
         long receivedTimestamp;
         long contactId = -2L;
         int referenceSubId = -1;
-        int status;
     }
 }
