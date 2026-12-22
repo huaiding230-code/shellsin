@@ -26,6 +26,8 @@ public final class CallAutoAnswerHook extends XposedModule {
     private static final String INCALL_SERVICE = "com.android.incallui.InCallServiceImpl";
     private static final String PREFERENCE_FILE = "call_auto_answer";
     private static final String PREFERENCE_ENABLED = "enabled";
+    private static final String CALL_LOG_PREFERENCE_FILE = "call_log_display_number_feature";
+    private static final String CALL_LOG_PREFERENCE_ENABLED = "enabled";
 
     private WeakReference<Object> autoAnswerPreference = new WeakReference<>(null);
     private WeakReference<Object> autoAnswerScreen = new WeakReference<>(null);
@@ -105,10 +107,46 @@ public final class CallAutoAnswerHook extends XposedModule {
         findSingleArgumentMethod(
                 preferenceClass, listenerClass, void.class).invoke(preference, listener);
 
+        Object callLogPreference = switchClass.getConstructor(Context.class, AttributeSet.class)
+                .newInstance(context, null);
+        switchClass.getMethod("setTitle", CharSequence.class)
+                .invoke(callLogPreference, "CL Spoof");
+        switchClass.getMethod("setSummary", CharSequence.class)
+                .invoke(callLogPreference, new Object[]{null});
+        switchClass.getMethod("setPersistent", boolean.class)
+                .invoke(callLogPreference, false);
+        switchClass.getMethod("setKey", String.class)
+                .invoke(callLogPreference, "cl_spoof_enabled");
+
+        SharedPreferences callLogSettings = getCallLogSettings(context);
+        switchClass.getMethod("setChecked", boolean.class)
+                .invoke(callLogPreference,
+                        callLogSettings.getBoolean(CALL_LOG_PREFERENCE_ENABLED, false));
+        Object callLogListener = Proxy.newProxyInstance(
+                loader,
+                new Class<?>[]{listenerClass},
+                (proxy, method, args) -> {
+                    if (args != null && args.length == 2 && args[1] instanceof Boolean) {
+                        boolean enabled = (Boolean) args[1];
+                        CallLogDisplayNumberHook.setEnabled(context, enabled);
+                        return true;
+                    }
+                    if ("equals".equals(method.getName())) return proxy == args[0];
+                    if ("hashCode".equals(method.getName())) {
+                        return System.identityHashCode(proxy);
+                    }
+                    if ("toString".equals(method.getName())) return "CallLogSpoofPreferenceListener";
+                    return true;
+                });
+        findSingleArgumentMethod(
+                preferenceClass, listenerClass, void.class)
+                .invoke(callLogPreference, callLogListener);
+
         autoAnswerPreference = new WeakReference<>(preference);
         autoAnswerScreen = new WeakReference<>(screen);
         autoAnswerContext = new WeakReference<>(context);
         findAddPreference(groupClass, preferenceClass).invoke(screen, preference);
+        findAddPreference(groupClass, preferenceClass).invoke(screen, callLogPreference);
     }
 
     private void installPreferenceBindHook(ClassLoader loader) throws Exception {
@@ -149,14 +187,13 @@ public final class CallAutoAnswerHook extends XposedModule {
 
         TextView title = itemView.findViewById(android.R.id.title);
         if (title != null) {
-            title.setText("自动接听");
+            title.setText("AutoAns");
             title.setVisibility(View.VISIBLE);
         }
 
         TextView summary = itemView.findViewById(android.R.id.summary);
         if (summary != null) {
-            summary.setText("来电响铃后立即自动接听");
-            summary.setVisibility(View.VISIBLE);
+            summary.setVisibility(View.GONE);
         }
 
         CompoundButton switchView = findCompoundButton(itemView);
@@ -192,6 +229,13 @@ public final class CallAutoAnswerHook extends XposedModule {
         Context app = context.getApplicationContext();
         if (app == null) app = context;
         return app.getSharedPreferences(PREFERENCE_FILE, Context.MODE_PRIVATE);
+    }
+
+    private static SharedPreferences getCallLogSettings(Context context) {
+        Context app = context.getApplicationContext();
+        if (app == null) app = context;
+        return app.getSharedPreferences(
+                CALL_LOG_PREFERENCE_FILE, Context.MODE_PRIVATE);
     }
 
     private static Method findSingleArgumentMethod(

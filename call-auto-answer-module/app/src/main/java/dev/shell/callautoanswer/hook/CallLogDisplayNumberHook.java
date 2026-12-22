@@ -1,6 +1,7 @@
 package dev.shell.callautoanswer.hook;
 
 import android.app.AlertDialog;
+import android.app.Application;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.text.InputFilter;
@@ -46,11 +47,19 @@ public final class CallLogDisplayNumberHook {
     private static final String GEO_NUMBER_KEY_PREFIX = "geo_v2_number_row_";
     private static final String GEO_COUNTRY_KEY_PREFIX = "geo_v2_country_row_";
     private static final String GEO_VALUE_KEY_PREFIX = "geo_v2_value_row_";
+    private static final String FEATURE_PREFS_NAME = "call_log_display_number_feature";
+    private static final String FEATURE_ENABLED_KEY = "enabled";
+    private static volatile CallLogDisplayNumberHook instance;
 
     private final Map<Long, OverrideValue> overrides = new ConcurrentHashMap<>();
     private final Map<Long, GeoCacheValue> geoCache = new ConcurrentHashMap<>();
     private volatile boolean overridesLoaded;
     private XposedInterface.HookHandle loadDataHookHandle;
+    private XposedInterface.HookHandle startupGateHookHandle;
+    private XposedInterface.HookHandle contextMenuHookHandle;
+    private XposedInterface.HookHandle fragmentResumeHookHandle;
+    private XposedInterface.HookHandle visibleHintHookHandle;
+    private volatile boolean featureEnabled;
 
     private static final class OverrideValue {
         final String number;
@@ -89,24 +98,108 @@ public final class CallLogDisplayNumberHook {
         this.detailsClass = detailsClass;
     }
 
-    public static void install(XposedModule module, ClassLoader loader) {
+    public static void prepare(XposedModule module, ClassLoader loader) {
         try {
             Class<?> holder = Class.forName(CALL_LOG_VIEW_HOLDER, false, loader);
             Class<?> details = Class.forName(PHONE_CALL_DETAILS, false, loader);
             CallLogDisplayNumberHook hook =
                     new CallLogDisplayNumberHook(module, loader, holder, details);
-
-            // Dormant event hooks only. No call-log row scanning or database access occurs here.
-            // The row-render hook is added only after at least one display override exists.
-            hook.installContextMenuHook();
-            hook.installFragmentResumeHook();
+            instance = hook;
+            hook.installStartupGate();
         } catch (Throwable error) {
-            Log.e(TAG, "Failed to initialize call-log display-number feature", error);
+            Log.e(TAG, "Failed to prepare call-log display-number feature", error);
         }
     }
 
+    public static void setEnabled(Context context, boolean enabled) {
+        CallLogDisplayNumberHook current = instance;
+        if (current != null) {
+            current.updateFeatureEnabled(context, enabled);
+        }
+    }
+
+    private void installStartupGate() throws Exception {
+        Method attach = Application.class.getDeclaredMethod("attach", Context.class);
+        startupGateHookHandle = module.hook(attach)
+                .setId("call-log-display-number-startup-gate")
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    Context context = (Context) chain.getArg(0);
+                    initializeFeatureFromPreferences(context);
+                    XposedInterface.HookHandle handle = startupGateHookHandle;
+                    startupGateHookHandle = null;
+                    if (handle != null) {
+                        handle.unhook();
+                    }
+                    return result;
+                });
+    }
+
+    private synchronized void initializeFeatureFromPreferences(Context context) {
+        boolean enabled = getFeaturePreferences(context)
+                .getBoolean(FEATURE_ENABLED_KEY, false);
+        if (enabled) {
+            activateFeature();
+        }
+    }
+
+    private synchronized void updateFeatureEnabled(Context context, boolean enabled) {
+        getFeaturePreferences(context).edit()
+                .putBoolean(FEATURE_ENABLED_KEY, enabled)
+                .apply();
+        if (enabled) {
+            activateFeature();
+        } else {
+            deactivateFeature();
+        }
+    }
+
+    private void activateFeature() {
+        if (featureEnabled) {
+            return;
+        }
+        featureEnabled = true;
+        try {
+            installContextMenuHook();
+            installFragmentResumeHook();
+        } catch (Throwable error) {
+            deactivateFeature();
+            Log.e(TAG, "Could not activate call-log display-number feature", error);
+        }
+    }
+
+    private synchronized void deactivateFeature() {
+        featureEnabled = false;
+        unhook(contextMenuHookHandle);
+        contextMenuHookHandle = null;
+        unhook(fragmentResumeHookHandle);
+        fragmentResumeHookHandle = null;
+        unhook(visibleHintHookHandle);
+        visibleHintHookHandle = null;
+        unhook(loadDataHookHandle);
+        loadDataHookHandle = null;
+        overrides.clear();
+        geoCache.clear();
+        overridesLoaded = false;
+    }
+
+    private static void unhook(XposedInterface.HookHandle handle) {
+        if (handle != null) {
+            handle.unhook();
+        }
+    }
+
+    private static SharedPreferences getFeaturePreferences(Context context) {
+        Context app = context.getApplicationContext();
+        if (app == null) {
+            app = context;
+        }
+        return app.getSharedPreferences(FEATURE_PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
     private synchronized void installLoadDataHook() throws Exception {
-        if (loadDataHookHandle != null || overrides.isEmpty()) {
+        if (!featureEnabled || loadDataHookHandle != null || overrides.isEmpty()) {
             return;
         }
 
@@ -362,7 +455,7 @@ public final class CallLogDisplayNumberHook {
                         ContextMenu.ContextMenuInfo.class);
         createMenu.setAccessible(true);
 
-        module.hook(createMenu)
+        contextMenuHookHandle = module.hook(createMenu)
                 .setId("call-log-display-number-context-menu")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -400,7 +493,7 @@ public final class CallLogDisplayNumberHook {
         Method onResume = fragmentClass.getDeclaredMethod("onResume");
         onResume.setAccessible(true);
 
-        module.hook(onResume)
+        fragmentResumeHookHandle = module.hook(onResume)
                 .setId("call-log-display-number-lazy-activate")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -412,7 +505,7 @@ public final class CallLogDisplayNumberHook {
         // ViewPager can resume a tab while hidden and reveal it later without another onResume.
         Method setUserVisibleHint =
                 fragmentClass.getMethod("setUserVisibleHint", boolean.class);
-        module.hook(setUserVisibleHint)
+        visibleHintHookHandle = module.hook(setUserVisibleHint)
                 .setId("call-log-display-number-visible-cache-restore")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -450,6 +543,9 @@ public final class CallLogDisplayNumberHook {
     }
 
     private synchronized void activateFromStoredOverrides(Context context) {
+        if (!featureEnabled) {
+            return;
+        }
         if (!overridesLoaded) {
             overridesLoaded = true;
             SharedPreferences preferences = getPreferences(context);
@@ -618,6 +714,9 @@ public final class CallLogDisplayNumberHook {
     }
 
     private void saveOverride(Context context, Object holder, long rowId, String number) {
+        if (!featureEnabled) {
+            return;
+        }
         // Update the currently visible number synchronously.
         overrides.put(rowId, new OverrideValue(number));
         applyImmediateDisplay(holder, number);

@@ -2,12 +2,14 @@ package dev.shell.callautoanswer.hook;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Application;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.Process;
 import android.provider.Telephony;
 import android.text.InputType;
@@ -48,6 +50,11 @@ public final class SmsSpoofModule extends XposedModule {
     private static final int MENU_SPOOF_MESSAGE = 0x06A1B003;
 
     private static final String PREFERENCES_NAME = "sms_spoof_original_records";
+    private static final String FEATURE_PREFS_NAME = "sms_spoof_feature";
+    private static final String FEATURE_ENABLED_KEY = "enabled";
+    private static volatile SmsSpoofModule instance;
+    private static final String SETTINGS_FRAGMENT =
+            "com.android.messaging.ui.appsettings.ApplicationSettingsActivity$ApplicationSettingsFragment";
     private static final String BACKUP_EXISTS = "backup_exists_";
     private static final String BACKUP_BODY = "backup_body_";
     private static final String BACKUP_ADDRESS = "backup_address_";
@@ -69,6 +76,13 @@ public final class SmsSpoofModule extends XposedModule {
 
     private Object activeConversationFragment;
     private HookHandle actionModeCallbackHook;
+    private HookHandle startupGateHookHandle;
+    private HookHandle settingsHookHandle;
+    private HookHandle conversationResumeHookHandle;
+    private HookHandle conversationPauseHookHandle;
+    private volatile boolean featureEnabled;
+    private java.lang.ref.WeakReference<Object> settingsScreen =
+            new java.lang.ref.WeakReference<>(null);
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
@@ -76,44 +90,231 @@ public final class SmsSpoofModule extends XposedModule {
             return;
         }
 
+        instance = this;
         ClassLoader loader = param.getClassLoader();
         try {
-            Class<?> fragmentClass = Class.forName(
-                    CONVERSATION_FRAGMENT, false, loader);
-            installConversationLifecycleHooks(fragmentClass);
+            installSettingsHook(loader);
         } catch (Throwable error) {
-            Log.e(TAG, "Could not install SMS spoof menu hook", error);
+            Log.e(TAG, "Could not install SMS spoof setting", error);
+        }
+        try {
+            installStartupGate();
+        } catch (Throwable error) {
+            Log.e(TAG, "Could not install SMS spoof startup gate", error);
+        }
+    }
+
+    private void installSettingsHook(ClassLoader loader) throws Exception {
+        Class<?> fragmentClass = Class.forName(SETTINGS_FRAGMENT, false, loader);
+        Method onCreatePreferences = fragmentClass.getDeclaredMethod(
+                "onCreatePreferences", Bundle.class, String.class);
+        onCreatePreferences.setAccessible(true);
+        settingsHookHandle = hook(onCreatePreferences)
+                .setId("sms-spoof-settings-entry")
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    addSmsSpoofPreference(chain.getThisObject());
+                    return result;
+                });
+    }
+
+    private void addSmsSpoofPreference(Object fragment) throws Exception {
+        ClassLoader loader = fragment.getClass().getClassLoader();
+        Class<?> fragmentClass = Class.forName(
+                "androidx.preference.PreferenceFragmentCompat", false, loader);
+        Context context = (Context) fragmentClass.getMethod("getContext").invoke(fragment);
+        Object screen = fragmentClass.getMethod("getPreferenceScreen").invoke(fragment);
+        if (context == null || screen == null || settingsScreen.get() == screen) {
+            return;
+        }
+
+        Class<?> switchClass = Class.forName(
+                "androidx.preference.SwitchPreferenceCompat", true, loader);
+        Class<?> preferenceClass = Class.forName(
+                "androidx.preference.Preference", false, loader);
+        Class<?> groupClass = Class.forName(
+                "androidx.preference.PreferenceGroup", false, loader);
+        Class<?> listenerClass = Class.forName(
+                "androidx.preference.Preference$OnPreferenceChangeListener", false, loader);
+
+        Object preference = switchClass.getConstructor(Context.class,
+                android.util.AttributeSet.class).newInstance(context, null);
+        switchClass.getMethod("setTitle", CharSequence.class).invoke(preference, "SMS Spoof");
+        switchClass.getMethod("setSummary", CharSequence.class)
+                .invoke(preference, new Object[]{null});
+        switchClass.getMethod("setPersistent", boolean.class).invoke(preference, false);
+        switchClass.getMethod("setKey", String.class).invoke(preference, "sms_spoof_enabled");
+        SharedPreferences settings = getFeaturePreferences(context);
+        switchClass.getMethod("setChecked", boolean.class)
+                .invoke(preference, settings.getBoolean(FEATURE_ENABLED_KEY, false));
+
+        Object listener = java.lang.reflect.Proxy.newProxyInstance(
+                loader,
+                new Class<?>[]{listenerClass},
+                (proxy, method, args) -> {
+                    if (args != null && args.length == 2 && args[1] instanceof Boolean) {
+                        setEnabled(context, (Boolean) args[1]);
+                        return true;
+                    }
+                    if ("equals".equals(method.getName())) return proxy == args[0];
+                    if ("hashCode".equals(method.getName())) {
+                        return System.identityHashCode(proxy);
+                    }
+                    if ("toString".equals(method.getName())) return "SmsSpoofPreferenceListener";
+                    return true;
+                });
+        findSingleArgumentMethod(preferenceClass, listenerClass, void.class)
+                .invoke(preference, listener);
+        findAddPreference(groupClass, preferenceClass).invoke(screen, preference);
+        settingsScreen = new java.lang.ref.WeakReference<>(screen);
+    }
+
+    private static Method findSingleArgumentMethod(
+            Class<?> owner, Class<?> parameter, Class<?> returnType)
+            throws NoSuchMethodException {
+        for (Method method : owner.getMethods()) {
+            Class<?>[] parameters = method.getParameterTypes();
+            if (java.lang.reflect.Modifier.isPublic(method.getModifiers())
+                    && method.getReturnType() == returnType
+                    && parameters.length == 1 && parameters[0] == parameter) {
+                return method;
+            }
+        }
+        throw new NoSuchMethodException();
+    }
+
+    private static Method findAddPreference(Class<?> group, Class<?> preference)
+            throws NoSuchMethodException {
+        for (Method method : group.getMethods()) {
+            Class<?>[] parameters = method.getParameterTypes();
+            if (java.lang.reflect.Modifier.isPublic(method.getModifiers())
+                    && method.getReturnType() == boolean.class
+                    && parameters.length == 1 && parameters[0] == preference) {
+                return method;
+            }
+        }
+        throw new NoSuchMethodException();
+    }
+
+    private void installStartupGate() throws Exception {
+        Method attach = Application.class.getDeclaredMethod("attach", Context.class);
+        startupGateHookHandle = hook(attach)
+                .setId("sms-spoof-startup-gate")
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    Context context = (Context) chain.getArg(0);
+                    boolean enabled = getFeaturePreferences(context)
+                            .getBoolean(FEATURE_ENABLED_KEY, false);
+                    if (enabled) {
+                        activateFeature(context);
+                    }
+                    HookHandle handle = startupGateHookHandle;
+                    startupGateHookHandle = null;
+                    if (handle != null) {
+                        handle.unhook();
+                    }
+                    return result;
+                });
+    }
+
+    private static SharedPreferences getFeaturePreferences(Context context) {
+        Context app = context.getApplicationContext();
+        if (app == null) {
+            app = context;
+        }
+        return app.getSharedPreferences(FEATURE_PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static void setEnabled(Context context, boolean enabled) {
+        SmsSpoofModule current = instance;
+        if (current != null) {
+            current.updateFeatureEnabled(context, enabled);
+        }
+    }
+
+    private synchronized void updateFeatureEnabled(Context context, boolean enabled) {
+        getFeaturePreferences(context).edit()
+                .putBoolean(FEATURE_ENABLED_KEY, enabled)
+                .apply();
+        if (enabled) {
+            activateFeature(context);
+        } else {
+            deactivateFeature();
+        }
+    }
+
+    private synchronized void activateFeature(Context context) {
+        if (featureEnabled) {
+            return;
+        }
+        try {
+            Class<?> fragmentClass = Class.forName(
+                    CONVERSATION_FRAGMENT, false, context.getClassLoader());
+            installConversationLifecycleHooks(fragmentClass);
+            featureEnabled = true;
+        } catch (Throwable error) {
+            deactivateFeature();
+            Log.e(TAG, "Could not activate SMS spoof feature", error);
+        }
+    }
+
+    private synchronized void deactivateFeature() {
+        featureEnabled = false;
+        activeConversationFragment = null;
+        HookHandle actionHandle = actionModeCallbackHook;
+        actionModeCallbackHook = null;
+        if (actionHandle != null) {
+            actionHandle.unhook();
+        }
+        HookHandle resumeHandle = conversationResumeHookHandle;
+        conversationResumeHookHandle = null;
+        if (resumeHandle != null) {
+            resumeHandle.unhook();
+        }
+        HookHandle pauseHandle = conversationPauseHookHandle;
+        conversationPauseHookHandle = null;
+        if (pauseHandle != null) {
+            pauseHandle.unhook();
         }
     }
 
     /**
-     * Keep only the two lifecycle sentinels installed for this screen class.
-     * The actual message-menu hook exists only while a conversation is resumed.
+     * Keep the lifecycle sentinels only while the feature is enabled.
+     * The message-menu hook exists only while a conversation is resumed.
      */
     private void installConversationLifecycleHooks(Class<?> fragmentClass) throws Exception {
         Method onResume = fragmentClass.getDeclaredMethod("onResume");
         onResume.setAccessible(true);
-        hook(onResume)
+        conversationResumeHookHandle = hook(onResume)
                 .setId("sms-spoof-conversation-resume")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object result = chain.proceed();
-                    activateConversation(chain.getThisObject());
+                    if (featureEnabled) {
+                        activateConversation(chain.getThisObject());
+                    }
                     return result;
                 });
 
         Method onPause = fragmentClass.getDeclaredMethod("onPause");
         onPause.setAccessible(true);
-        hook(onPause)
+        conversationPauseHookHandle = hook(onPause)
                 .setId("sms-spoof-conversation-pause")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    deactivateConversation(chain.getThisObject());
+                    if (featureEnabled) {
+                        deactivateConversation(chain.getThisObject());
+                    }
                     return chain.proceed();
                 });
     }
 
     private synchronized void activateConversation(Object fragment) {
+        if (!featureEnabled) {
+            return;
+        }
         activeConversationFragment = fragment;
         if (actionModeCallbackHook != null) {
             return;
