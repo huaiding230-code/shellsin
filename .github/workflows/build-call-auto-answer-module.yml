@@ -112,6 +112,7 @@ jobs:
 
           unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.CallAutoAnswerHook'
           unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.CallLogDisplayNumberModule'
+          unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.CallLogSpecialNumberNameModule'
           unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.SmsSpoofModule'
           unzip -p "$APK" META-INF/xposed/scope.list | grep -Fxq 'com.android.dialer'
           unzip -p "$APK" META-INF/xposed/scope.list | grep -Fxq 'com.android.messaging'

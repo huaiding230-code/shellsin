@@ -10,7 +10,6 @@ import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import dev.shell.callautoanswer.phonegeo.PhoneGeoDatabase;
-import dev.shell.callautoanswer.phonegeo.SpecialNumberDatabase;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedModule;
@@ -29,14 +28,11 @@ public final class CallLogGeoFallbackHook {
             "com.android.dialer.app.calllog.CallLogListItemViewHolder";
     private static final String TARGET_DETAILS =
             "com.android.dialer.calllogutils.PhoneCallDetails";
-    private static final String TARGET_LIST_ITEM_HELPER =
-            "com.android.dialer.app.calllog.CallLogListItemHelper";
 
     private static final AtomicBoolean ERROR_LOGGED = new AtomicBoolean(false);
 
     private final XposedModule module;
     private final String moduleApkPath;
-    private XposedInterface.HookHandle specialNumberNameHookHandle;
     private XposedInterface.HookHandle loadDataHookHandle;
 
     private CallLogGeoFallbackHook(XposedModule module) {
@@ -47,58 +43,10 @@ public final class CallLogGeoFallbackHook {
     public static void prepare(XposedModule module, ClassLoader loader) {
         CallLogGeoFallbackHook hook = new CallLogGeoFallbackHook(module);
         try {
-            hook.installSpecialNumberLabelHook(loader);
-        } catch (Throwable error) {
-            Log.e(TAG, "Could not install special-number label hook", error);
-        }
-        try {
             hook.installLoadDataHook(loader);
         } catch (Throwable error) {
             Log.e(TAG, "Could not prepare call-log geo fallback", error);
         }
-    }
-
-    /**
-     * Set the native primary-name fields for exact service-number matches
-     * before Dialer builds the call-log row text and accessibility description.
-     */
-    private void installSpecialNumberLabelHook(ClassLoader loader) throws Exception {
-        Class<?> helperClass = Class.forName(TARGET_LIST_ITEM_HELPER, false, loader);
-        Class<?> detailsClass = Class.forName(TARGET_DETAILS, false, loader);
-        Method updatePhoneCallDetails = helperClass.getDeclaredMethod(
-                "updatePhoneCallDetails", detailsClass);
-        updatePhoneCallDetails.setAccessible(true);
-
-        specialNumberNameHookHandle = module.hook(updatePhoneCallDetails)
-                .setId("call-log-special-number-primary-name")
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .intercept(chain -> {
-                    try {
-                        Object details = chain.getArg(0);
-                        String number = toString(getField(details, "number"));
-                        if (SpecialNumberDatabase.mayContain(number)) {
-                            Object listItemHelper = chain.getThisObject();
-                            Object detailsHelper = getField(
-                                    listItemHelper, "phoneCallDetailsHelper");
-                            Context context = (Context) getField(detailsHelper, "context");
-                            String specialLabel = SpecialNumberDatabase.lookup(
-                                    context, number, moduleApkPath);
-                            if (!TextUtils.isEmpty(specialLabel)) {
-                                // getPreferredName() may choose either field according
-                                // to the user's contact-name display-order preference.
-                                setField(details, "namePrimary", specialLabel);
-                                setField(details, "nameAlternative", specialLabel);
-                            }
-                        }
-                    } catch (Throwable error) {
-                        if (ERROR_LOGGED.compareAndSet(false, true)) {
-                            Log.w(TAG, "Could not resolve special call-log name", error);
-                        }
-                    }
-                    return chain.proceed();
-                });
-
-        Log.i(TAG, "Installed first-line special-number name hook");
     }
 
     private void installLoadDataHook(ClassLoader loader) throws Exception {
