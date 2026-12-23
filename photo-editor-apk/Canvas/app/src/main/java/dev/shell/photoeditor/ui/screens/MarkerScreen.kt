@@ -19,6 +19,7 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -33,7 +34,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import dev.shell.photoeditor.ext.applyMosaic
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import dev.shell.photoeditor.R
 import dev.shell.photoeditor.models.Action
 import dev.shell.photoeditor.ui.composables.ActionButton
@@ -130,6 +136,42 @@ private fun StrokeScreen(
     var strokes by remember { mutableStateOf(emptyList<PendingStroke>()) }
     var undoneStrokes by remember { mutableStateOf(emptyList<PendingStroke>()) }
 
+    // Render the actual mosaic pixels while the finger moves; never show a white marker preview.
+    val mosaicPreview by produceState<ImageBitmap?>(
+        initialValue = null,
+        imageBitmap,
+        strokes,
+        imagePoints,
+        isDrawing,
+        showColorPalette,
+    ) {
+        if (showColorPalette) {
+            value = null
+        } else {
+            value = withContext(Dispatchers.Default) {
+                var preview = imageBitmap
+                var hasMosaic = false
+
+                strokes.forEach { stroke ->
+                    val action = stroke.action as? Action.Drawing.Mosaic ?: return@forEach
+                    preview = preview.applyMosaic(action.points, action.brushSize, action.blockSize)
+                    hasMosaic = true
+                }
+
+                if (isDrawing && imagePoints.isNotEmpty()) {
+                    preview = preview.applyMosaic(
+                        points = imagePoints,
+                        brushSize = strokeWidth,
+                        blockSize = 24,
+                    )
+                    hasMosaic = true
+                }
+
+                if (hasMosaic) preview else null
+            }
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
@@ -223,16 +265,34 @@ private fun StrokeScreen(
                     }
                 }
 
-                clipRect(
-                    imageInformation?.imageViewRect?.left ?: 0f,
-                    imageInformation?.imageViewRect?.top ?: 0f,
-                    imageInformation?.imageViewRect?.right ?: size.width,
-                    imageInformation?.imageViewRect?.bottom ?: size.height,
-                ) {
-                    strokes.forEach {
-                        drawStroke(it.previewPoints, it.color)
+                if (showColorPalette) {
+                    clipRect(
+                        imageInformation?.imageViewRect?.left ?: 0f,
+                        imageInformation?.imageViewRect?.top ?: 0f,
+                        imageInformation?.imageViewRect?.right ?: size.width,
+                        imageInformation?.imageViewRect?.bottom ?: size.height,
+                    ) {
+                        strokes.forEach {
+                            drawStroke(it.previewPoints, it.color)
+                        }
+                        drawStroke(previewPoints, activeStrokeColor)
                     }
-                    drawStroke(previewPoints, activeStrokeColor)
+                } else {
+                    val preview = mosaicPreview
+                    val imageRect = imageInformation?.imageViewRect
+                    if (preview != null && imageRect != null) {
+                        drawImage(
+                            image = preview,
+                            dstOffset = IntOffset(
+                                imageRect.left.roundToInt(),
+                                imageRect.top.roundToInt(),
+                            ),
+                            dstSize = IntSize(
+                                imageRect.width.roundToInt(),
+                                imageRect.height.roundToInt(),
+                            ),
+                        )
+                    }
                 }
             }
         }
