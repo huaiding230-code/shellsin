@@ -289,6 +289,9 @@ public final class MainActivity extends Activity {
         if (mImportingIcon) return;
 
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        // Always use Android's system document picker; third-party file managers such as MT
+        // Manager must not take over this image-selection request.
+        intent.setPackage("com.android.documentsui");
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("image/*");
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
