@@ -192,19 +192,20 @@ Artifact 默认保留 14 天。下载后可使用校验文件核对 APK 完整�
 
 ## 项目结构
 
-`.`
-`├── .github/workflows/build-call-auto-answer-module.yml`
-`└── call-auto-answer-module/`
-`    ├── app/src/main/`
-`    │   ├── java/dev/shell/`
-`    │   │   ├── callautoanswer/       # 电话、短信和 Trebuchet 桌面 Hook`
-`    │   │   └── calendarlunar/        # Etar 农历与节假日 Hook`
-`    │   ├── assets/licenses/          # 第三方库许可证`
-`    │   └── resources/META-INF/xposed/ # LSPosed 入口和作用域`
-`    ├── phone_geo/                   # 中国大陆手机号归属地数据准备脚本`
-`    ├── phone_lookup/                # 特服号码数据与只读索引生成脚本`
-`    └── Gradle 构建文件`
-``
+```
+.
+├── .github/workflows/build-call-auto-answer-module.yml
+└── call-auto-answer-module/
+    ├── app/src/main/
+    │   ├── java/dev/shell/
+    │   │   ├── callautoanswer/       # 电话、短信和 Trebuchet 桌面 Hook
+    │   │   └── calendarlunar/        # Etar 农历与节假日 Hook
+    │   ├── assets/licenses/          # 第三方库许可证
+    │   └── resources/META-INF/xposed/ # LSPosed 入口和作用域
+    ├── phone_geo/                   # 中国大陆手机号归属地数据准备脚本
+    ├── phone_lookup/                # 特服号码数据与只读索引生成脚本
+    └── Gradle 构建文件
+```
 
 ## 问题反馈
 
