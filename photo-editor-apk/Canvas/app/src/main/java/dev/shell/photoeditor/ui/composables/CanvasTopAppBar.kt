@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.SaveAs
 import androidx.compose.material.icons.outlined.Share
@@ -58,6 +59,7 @@ fun CanvasTopAppBar(
     onShare: () -> Unit,
     hasHistory: Boolean,
     onShowHistory: () -> Unit,
+    onExtractText: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     TopAppBar(
@@ -87,6 +89,13 @@ fun CanvasTopAppBar(
         actions = {
             when (currentScreen) {
                 is Screen.Home -> {
+                    val extractDescription = stringResource(R.string.extract_text)
+                    ToolbarTooltip(extractDescription, TooltipAnchorPosition.Below) {
+                        IconButton(onClick = onExtractText) {
+                            Icon(Icons.Filled.TextFields, contentDescription = extractDescription)
+                        }
+                    }
+
                     val historyDescription = stringResource(R.string.history)
                     ToolbarTooltip(historyDescription, TooltipAnchorPosition.Below) {
                         IconButton(
