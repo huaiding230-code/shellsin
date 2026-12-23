@@ -662,17 +662,17 @@ public final class MainActivity extends Activity {
         if (entry == null) return;
 
         final Bundle snapshot;
-        final String oldLabel;
         final String oldIcon;
         final String newIconFile = mNewIconFile;
         final String base = configBase(entry);
         final ArrayList<String> removeKeys = new ArrayList<>();
         try {
             snapshot = getReadyOverrideSnapshot();
-            oldLabel = getLocalOverrideValue(snapshot, "label:" + base);
             oldIcon = getLocalOverrideValue(snapshot, "icon:" + base);
-            if (oldLabel != null) removeKeys.add("label:" + base);
-            if (oldIcon != null) removeKeys.add("icon:" + base);
+            // Also invalidate the launcher-owned IconDB entry when an older
+            // standalone module left a cached icon/name but no settings were migrated.
+            removeKeys.add("label:" + base);
+            removeKeys.add("icon:" + base);
         } catch (Throwable error) {
             Toast.makeText(this, "恢复失败", Toast.LENGTH_LONG).show();
             return;

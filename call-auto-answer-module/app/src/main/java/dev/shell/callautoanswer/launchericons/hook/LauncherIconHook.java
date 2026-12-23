@@ -76,7 +76,7 @@ public final class LauncherIconHook extends XposedModule {
     private static final String HOST_OVERRIDE_INITIALIZED = "__initialized";
     private static final Uri LOCAL_OVERRIDES_URI =
             Uri.parse("content://" + LOCAL_ICON_AUTHORITY + "/overrides");
-    private static final String MODULE_PACKAGE = "dev.shell.callautoanswer.launchericons";
+    private static final String MODULE_PACKAGE = "dev.shell.callautoanswer";
     private static final String MODULE_ACTIVITY =
             "dev.shell.callautoanswer.launchericons.MainActivity";
 
@@ -503,26 +503,19 @@ public final class LauncherIconHook extends XposedModule {
         Class<?> popupContainerWithArrowClass = Class.forName(
                 "com.android.launcher3.popup.PopupContainerWithArrow", false, classLoader);
 
-        boolean rendererInstalled = false;
+        // Install exactly one renderer. On current Trebuchet builds the Compose
+        // popup is preferred; the legacy renderer is only a compatibility fallback.
+        // Hooking both paths can inject two identical Edit items into one popup.
         try {
             installComposeEditMenuHook(classLoader, popupContainerClass,
                     popupContainerWithArrowClass);
-            rendererInstalled = true;
+            return;
         } catch (Throwable error) {
-            log(Log.WARN, TAG, "Compose popup hook is unavailable", error);
+            log(Log.WARN, TAG, "Compose popup hook is unavailable; trying legacy popup", error);
         }
 
-        try {
-            installLegacyEditMenuHooks(classLoader, popupContainerClass,
-                    popupContainerWithArrowClass);
-            rendererInstalled = true;
-        } catch (Throwable error) {
-            log(Log.WARN, TAG, "Legacy popup hook is unavailable", error);
-        }
-
-        if (!rendererInstalled) {
-            throw new IllegalStateException("No supported app-icon popup renderer could be hooked");
-        }
+        installLegacyEditMenuHooks(classLoader, popupContainerClass,
+                popupContainerWithArrowClass);
     }
 
     private int resolveEditIconResId(Context context) {
