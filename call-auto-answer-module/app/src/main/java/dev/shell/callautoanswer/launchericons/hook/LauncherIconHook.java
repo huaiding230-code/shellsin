@@ -171,7 +171,7 @@ public final class LauncherIconHook extends XposedModule {
      * Import the legacy Provider store only from an explicit editor callback. Normal launcher
      * startup and icon cache generation never start the editor's Provider process.
      */
-    private void ensureEditorOverrideStoreLoaded(Context context) {
+    private void ensureEditorOverrideStoreLoaded(Context context) throws Exception {
         ensureLocalOverridesLoaded(context);
         if (context == null || context.getSharedPreferences(
                 HOST_OVERRIDE_PREFS, Context.MODE_PRIVATE)
@@ -332,7 +332,13 @@ public final class LauncherIconHook extends XposedModule {
             releaseEditorSessionState();
             return;
         }
-        ensureEditorOverrideStoreLoaded(context);
+        try {
+            ensureEditorOverrideStoreLoaded(context);
+        } catch (Exception error) {
+            log(Log.ERROR, TAG, "Unable to load existing launcher icon overrides", error);
+            releaseEditorSessionState();
+            return;
+        }
 
         String base = user.hashCode() + ":" + component.flattenToString();
         ArrayList<String> keys = result.getStringArrayList(
