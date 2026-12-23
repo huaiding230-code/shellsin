@@ -109,7 +109,7 @@ fun MosaicScreen(
     initialColor = Color.White.copy(alpha = 0.55f),
     strokeWidth = 56f,
     createAction = { points, _ ->
-        Action.Drawing.Mosaic(points = points, brushSize = 56f, blockSize = 18)
+        Action.Drawing.Mosaic(points = points, brushSize = 56f, blockSize = 24)
     },
     onAddAction = onAddAction,
     onCancel = onCancel,
@@ -138,7 +138,7 @@ private fun StrokeScreen(
 
     // Render the actual mosaic pixels while the finger moves; never show a white marker preview.
     val mosaicPreview by produceState<ImageBitmap?>(
-        initialValue = null,
+        null,
         imageBitmap,
         strokes,
         imagePoints,

@@ -92,7 +92,6 @@ fun CanvasApp(
 
         var chineseResult: VisionText? = null
         var latinResult: VisionText? = null
-        var failureCount = 0
         var completedCount = 0
 
         fun finishOneRecognizer() {
@@ -112,7 +111,7 @@ fun CanvasApp(
 
         chineseRecognizer.process(inputImage)
             .addOnSuccessListener { chineseResult = it }
-            .addOnFailureListener { failureCount++ }
+            .addOnFailureListener { }
             .addOnCompleteListener { finishOneRecognizer() }
 
         latinRecognizer.process(inputImage)

@@ -8,15 +8,12 @@ package dev.shell.photoeditor.ext
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.RectF
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntOffset
 import kotlin.math.ceil
 import kotlin.math.floor
-import kotlin.math.max
-import kotlin.math.min
 
 /**
  * Applies a pixelated mosaic only inside a rounded brush stroke.
@@ -107,7 +104,7 @@ fun ImageBitmap.applyMosaic(
     output.setPixels(outputPixels, 0, regionWidth, left, top, regionWidth, regionHeight)
 
     mask.recycle()
-    lowResolution.recycle()
+    if (lowResolution !== source) lowResolution.recycle()
     return output.asImageBitmap()
 }
 
