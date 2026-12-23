@@ -116,7 +116,7 @@ fun CanvasApp(
 
         latinRecognizer.process(inputImage)
             .addOnSuccessListener { latinResult = it }
-            .addOnFailureListener { failureCount++ }
+            .addOnFailureListener { }
             .addOnCompleteListener { finishOneRecognizer() }
     }
 
