@@ -8,14 +8,20 @@ package dev.shell.photoeditor.ui
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.google.mlkit.vision.text.Text as VisionText
 import androidx.compose.ui.graphics.asAndroidBitmap
 import dev.shell.photoeditor.R
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -34,6 +40,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.dp
+import android.graphics.Rect
+import kotlin.math.max
+import kotlin.math.min
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.HistorySheet
@@ -70,16 +80,45 @@ fun CanvasApp(
     fun extractText() {
         val bitmap = finalResultBitmap?.asAndroidBitmap() ?: return
         if (ocrLoading) return
+
         ocrLoading = true
         ocrError = false
-        val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
-        recognizer.process(InputImage.fromBitmap(bitmap, 0))
-            .addOnSuccessListener { result -> ocrText = result.text }
-            .addOnFailureListener { ocrError = true }
-            .addOnCompleteListener {
-                recognizer.close()
-                ocrLoading = false
-            }
+
+        val inputImage = InputImage.fromBitmap(bitmap, 0)
+        val chineseRecognizer = TextRecognition.getClient(
+            ChineseTextRecognizerOptions.Builder().build()
+        )
+        val latinRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+
+        var chineseResult: VisionText? = null
+        var latinResult: VisionText? = null
+        var failureCount = 0
+        var completedCount = 0
+
+        fun finishOneRecognizer() {
+            completedCount++
+            if (completedCount != 2) return
+
+            val chinese = chineseResult
+            val latin = latinResult
+            val merged = formatOcrLines(chinese, latin)
+
+            ocrText = merged
+            ocrError = chinese == null && latin == null
+            chineseRecognizer.close()
+            latinRecognizer.close()
+            ocrLoading = false
+        }
+
+        chineseRecognizer.process(inputImage)
+            .addOnSuccessListener { chineseResult = it }
+            .addOnFailureListener { failureCount++ }
+            .addOnCompleteListener { finishOneRecognizer() }
+
+        latinRecognizer.process(inputImage)
+            .addOnSuccessListener { latinResult = it }
+            .addOnFailureListener { failureCount++ }
+            .addOnCompleteListener { finishOneRecognizer() }
     }
 
     var currentCategory by remember { mutableStateOf<EditMode.Category?>(null) }
@@ -142,7 +181,15 @@ fun CanvasApp(
                 AlertDialog(
                     onDismissRequest = { ocrText = null; ocrError = false },
                     title = { Text(stringResource(R.string.ocr_result)) },
-                    text = { SelectionContainer { Text(resultText) } },
+                    text = {
+                        Column(
+                            modifier = Modifier
+                                .heightIn(max = 420.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            SelectionContainer { Text(resultText) }
+                        }
+                    },
                     confirmButton = {
                         TextButton(onClick = {
                             clipboardManager.setText(AnnotatedString(resultText))
@@ -165,6 +212,86 @@ fun CanvasApp(
                     onDismissRequest = { showHistory = false },
                 )
             }
+        }
+    }
+}
+
+
+private data class RecognizedLine(
+    val text: String,
+    val bounds: Rect,
+    val cjkCharacters: Int,
+)
+
+private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
+    val candidates = mutableListOf<RecognizedLine>()
+
+    fun collect(result: VisionText?) {
+        result?.textBlocks?.forEach { block ->
+            block.lines.forEach { line ->
+                val text = line.text.replace(Regex("[\\t ]+"), " ").trim()
+                val bounds = line.boundingBox
+                if (text.isNotEmpty() && bounds != null) {
+                    val cjkCount = text.count {
+                        it.code in 0x3400..0x4DBF ||
+                            it.code in 0x4E00..0x9FFF ||
+                            it.code in 0xF900..0xFAFF
+                    }
+                    candidates += RecognizedLine(text, Rect(bounds), cjkCount)
+                }
+            }
+        }
+    }
+
+    collect(chinese)
+    collect(latin)
+
+    if (candidates.isEmpty()) return ""
+
+    fun overlapRatio(first: Rect, second: Rect): Float {
+        val left = max(first.left, second.left)
+        val top = max(first.top, second.top)
+        val right = min(first.right, second.right)
+        val bottom = min(first.bottom, second.bottom)
+        if (right <= left || bottom <= top) return 0f
+
+        val intersection = (right - left).toFloat() * (bottom - top)
+        val firstArea = max(1, first.width()) * max(1, first.height())
+        val secondArea = max(1, second.width()) * max(1, second.height())
+        return intersection / min(firstArea, secondArea).toFloat()
+    }
+
+    fun quality(line: RecognizedLine): Int {
+        val usefulCharacters = line.text.count { it.isLetterOrDigit() }
+        return line.cjkCharacters * 100 + usefulCharacters * 2 + line.text.length
+    }
+
+    // Both script models often find the same line. Keep the Chinese model's CJK output,
+    // otherwise prefer the Latin model's spelling and digit recognition.
+    val uniqueLines = mutableListOf<RecognizedLine>()
+    candidates.sortedWith(compareBy({ it.bounds.top }, { it.bounds.left })).forEach { candidate ->
+        val duplicateIndex = uniqueLines.indexOfFirst {
+            overlapRatio(it.bounds, candidate.bounds) >= 0.62f
+        }
+        if (duplicateIndex < 0) {
+            uniqueLines += candidate
+        } else if (quality(candidate) > quality(uniqueLines[duplicateIndex])) {
+            uniqueLines[duplicateIndex] = candidate
+        }
+    }
+
+    val ordered = uniqueLines.sortedWith(compareBy({ it.bounds.top }, { it.bounds.left }))
+    return buildString {
+        var previous: RecognizedLine? = null
+        ordered.forEach { line ->
+            val last = previous
+            if (last != null) {
+                val verticalGap = line.bounds.top - last.bounds.bottom
+                val lineHeight = max(last.bounds.height(), line.bounds.height())
+                append(if (verticalGap > lineHeight * 0.75f) "\\n\\n" else "\\n")
+            }
+            append(line.text)
+            previous = line
         }
     }
 }
