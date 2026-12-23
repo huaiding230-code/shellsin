@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.os.ResultReceiver;
 import android.os.UserHandle;
 import android.view.Gravity;
@@ -55,7 +56,10 @@ public final class MainActivity extends Activity {
             "dev.shell.callautoanswer.launchericons.EDIT_LABEL";
     private static final String EXTRA_EDITOR_RESULT_RECEIVER =
             "dev.shell.callautoanswer.launchericons.EDITOR_RESULT_RECEIVER";
+    private static final String EXTRA_LAUNCHER_USER_ID =
+            "dev.shell.callautoanswer.launchericons.LAUNCHER_USER_ID";
     private static final int RESULT_EDITOR_CHANGED = 1;
+    private static final int RESULT_EDITOR_FINISHED = 3;
     private static final int RESULT_EDITOR_URI_GRANTS = 2;
     private static final String EXTRA_EDITOR_URI_GRANTS =
             "dev.shell.callautoanswer.launchericons.EDITOR_URI_GRANTS";
@@ -99,6 +103,12 @@ public final class MainActivity extends Activity {
 
         mEditorResultReceiver = intent.getParcelableExtra(
                 EXTRA_EDITOR_RESULT_RECEIVER, ResultReceiver.class);
+        int launcherUserId = intent.getIntExtra(EXTRA_LAUNCHER_USER_ID, -1);
+        if (launcherUserId >= 0
+                && Process.myUserHandle().getIdentifier() != launcherUserId) {
+            finish();
+            return;
+        }
         mPendingEditComponent = intent.getStringExtra(EXTRA_EDIT_COMPONENT);
         mPendingEditLabel = intent.getStringExtra(EXTRA_EDIT_LABEL);
         mPendingEditUser = intent.getParcelableExtra(EXTRA_EDIT_USER, UserHandle.class);
@@ -144,7 +154,9 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         mDestroyed = true;
+        ResultReceiver receiver = mEditorResultReceiver;
         mEditorResultReceiver = null;
+        if (receiver != null) receiver.send(RESULT_EDITOR_FINISHED, null);
         if (mPreviewBitmap != null && !mPreviewBitmap.isRecycled()) {
             mPreviewBitmap.recycle();
             mPreviewBitmap = null;
@@ -718,7 +730,7 @@ public final class MainActivity extends Activity {
     }
 
     private static String configBase(AppEntry entry) {
-        return entry.user.hashCode() + ":" + entry.component.flattenToString();
+        return entry.user.getIdentifier() + ":" + entry.component.flattenToString();
     }
 
     private int dp(int value) {

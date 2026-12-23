@@ -23,6 +23,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ResultReceiver;
+import android.os.Process;
 import android.os.UserHandle;
 import android.net.Uri;
 import android.util.Log;
@@ -69,7 +70,10 @@ public final class LauncherIconHook extends XposedModule {
     private static final String EXTRA_EDIT_LABEL = "dev.shell.callautoanswer.launchericons.EDIT_LABEL";
     private static final String EXTRA_EDITOR_RESULT_RECEIVER =
             "dev.shell.callautoanswer.launchericons.EDITOR_RESULT_RECEIVER";
+    private static final String EXTRA_LAUNCHER_USER_ID =
+            "dev.shell.callautoanswer.launchericons.LAUNCHER_USER_ID";
     private static final int RESULT_EDITOR_CHANGED = 1;
+    private static final int RESULT_EDITOR_FINISHED = 3;
     private static final int RESULT_EDITOR_URI_GRANTS = 2;
     private static final String EXTRA_EDITOR_URI_GRANTS =
             "dev.shell.callautoanswer.launchericons.EDITOR_URI_GRANTS";
@@ -259,22 +263,32 @@ public final class LauncherIconHook extends XposedModule {
     }
 
     private void applyEditorOverrideChanges(Bundle result) {
-        if (result == null) return;
+        if (result == null) {
+            releaseEditorSessionState();
+            return;
+        }
 
         String flattened = result.getString(EXTRA_EDIT_COMPONENT);
         UserHandle user = result.getParcelable(EXTRA_EDIT_USER, UserHandle.class);
-        if (flattened == null || flattened.isEmpty() || user == null) return;
+        if (flattened == null || flattened.isEmpty() || user == null) {
+            releaseEditorSessionState();
+            return;
+        }
         ComponentName component = ComponentName.unflattenFromString(flattened);
-        if (component == null) return;
+        if (component == null) {
+            releaseEditorSessionState();
+            return;
+        }
 
         Context context = mLauncherApplicationContext;
         if (context == null) {
             log(Log.WARN, TAG, "Cannot apply editor result without launcher context");
+            releaseEditorSessionState();
             return;
         }
         ensureLocalOverridesLoaded(context);
 
-        String base = user.hashCode() + ":" + component.flattenToString();
+        String base = user.getIdentifier() + ":" + component.flattenToString();
         ArrayList<String> keys = result.getStringArrayList(
                 dev.shell.callautoanswer.launchericons.LocalIconProvider.EXTRA_KEYS);
         ArrayList<String> values = result.getStringArrayList(
@@ -338,7 +352,10 @@ public final class LauncherIconHook extends XposedModule {
 
         // An explicit editor save/reset may need to reapply an unchanged stored value
         // after an app update has replaced the native IconDB row.
-        if (!forceRefresh) return;
+        if (!forceRefresh) {
+            releaseEditorSessionState();
+            return;
+        }
 
         if (!changedKeys.isEmpty()) {
             persistHostOverrideDelta(
@@ -346,10 +363,10 @@ public final class LauncherIconHook extends XposedModule {
         }
 
         if (iconChanged && previousIcon != null) {
-            String cacheKey = user.hashCode() + ":" + previousIcon;
+            String cacheKey = user.getIdentifier() + ":" + previousIcon;
             mIconBitmapCache.remove(cacheKey);
             mMonochromeLayerCache.remove(cacheKey);
-            File hostCache = getHostIconCacheFile(context, user.hashCode(), previousIcon);
+            File hostCache = getHostIconCacheFile(context, user.getIdentifier(), previousIcon);
             if (hostCache != null) hostCache.delete();
         }
 
@@ -415,7 +432,7 @@ public final class LauncherIconHook extends XposedModule {
         ensureLocalOverridesLoaded(context);
         if (mOverrideValues.isEmpty()) return null;
 
-        String key = user.hashCode() + ":" + component.flattenToString();
+        String key = user.getIdentifier() + ":" + component.flattenToString();
         String label = mOverrideValues.get("label:" + key);
         return label == null || label.trim().isEmpty() ? null : label;
     }
@@ -468,6 +485,21 @@ public final class LauncherIconHook extends XposedModule {
         synchronized (mCacheHookLock) {
             unhookCacheGenerationHooksLocked();
         }
+    }
+
+    /**
+     * Releases all temporary state used by one editor session. After the IconDB/model update
+     * completes, normal icon and label reads are served by Launcher3's own memory and IconDB.
+     */
+    private void releaseEditorSessionState() {
+        deactivateCacheGenerationHooks();
+        mIconBitmapCache.evictAll();
+        mMonochromeLayerCache.evictAll();
+        synchronized (mOverrideLock) {
+            mOverrideValues.clear();
+            mLocalOverridesReady.set(false);
+        }
+        mLauncherApplicationContext = null;
     }
 
     private void unhookCacheGenerationHooksLocked() {
@@ -841,7 +873,8 @@ public final class LauncherIconHook extends XposedModule {
 
     private void launchModuleEditor(PopupIdentity identity) {
         Context appContext = identity.context.getApplicationContext();
-        mLauncherApplicationContext = appContext != null ? appContext : identity.context;
+        final Context launcherContext = appContext != null ? appContext : identity.context;
+        mLauncherApplicationContext = launcherContext;
 
         Intent intent = new Intent();
         intent.setClassName(MODULE_PACKAGE, MODULE_ACTIVITY);
@@ -858,16 +891,20 @@ public final class LauncherIconHook extends XposedModule {
             @Override
             protected void onReceiveResult(int resultCode, Bundle resultData) {
                 if (resultCode == RESULT_EDITOR_URI_GRANTS) {
-                    persistEditorUriGrants(identity.context, resultData);
+                    persistEditorUriGrants(launcherContext, resultData);
                 } else if (resultCode == RESULT_EDITOR_CHANGED) {
                     applyEditorOverrideChanges(resultData);
+                } else if (resultCode == RESULT_EDITOR_FINISHED) {
+                    releaseEditorSessionState();
                 }
             }
         };
         intent.putExtra(EXTRA_EDITOR_RESULT_RECEIVER, resultReceiver);
+        intent.putExtra(EXTRA_LAUNCHER_USER_ID, Process.myUserHandle().getIdentifier());
         ActivityOptions options = ActivityOptions.makeBasic()
                 .setShareIdentityEnabled(true);
-        identity.context.startActivity(intent, options.toBundle());
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        launcherContext.startActivity(intent, options.toBundle());
     }
 
     private static final class PopupIdentity {
@@ -908,7 +945,7 @@ public final class LauncherIconHook extends XposedModule {
         ensureLocalOverridesLoaded(context);
         if (mOverrideValues.isEmpty()) return null;
 
-        String key = user.hashCode() + ":" + component.flattenToString();
+        String key = user.getIdentifier() + ":" + component.flattenToString();
         String iconFile = mOverrideValues.get("icon:" + key);
         if (iconFile == null || iconFile.isEmpty()) return null;
         Bitmap bitmap = loadLocalIconBitmap(context, iconFile, user);
@@ -918,7 +955,7 @@ public final class LauncherIconHook extends XposedModule {
         }
 
         Drawable replacement = buildCustomAdaptiveIconDrawable(
-                context, bitmap, user.hashCode() + ":" + iconFile);
+                context, bitmap, user.getIdentifier() + ":" + iconFile);
         return replacement;
     }
 
@@ -1055,7 +1092,7 @@ public final class LauncherIconHook extends XposedModule {
             return null;
         }
 
-        String cacheKey = user.hashCode() + ":" + fileName;
+        String cacheKey = user.getIdentifier() + ":" + fileName;
         Bitmap cached = mIconBitmapCache.get(cacheKey);
         if (cached != null && !cached.isRecycled()) {
             return cached;
@@ -1064,7 +1101,7 @@ public final class LauncherIconHook extends XposedModule {
             mIconBitmapCache.remove(cacheKey);
         }
 
-        File hostCache = getHostIconCacheFile(context, user.hashCode(), fileName);
+        File hostCache = getHostIconCacheFile(context, user.getIdentifier(), fileName);
         if (hostCache != null && hostCache.isFile()) {
             Bitmap diskBitmap = BitmapFactory.decodeFile(hostCache.getAbsolutePath());
             if (diskBitmap != null) {
@@ -1146,7 +1183,10 @@ public final class LauncherIconHook extends XposedModule {
     private void refreshComponent(
             ComponentName component, UserHandle user, boolean rebuildIcon) {
         ClassLoader classLoader = mTargetClassLoader;
-        if (classLoader == null || component == null || user == null) return;
+        if (classLoader == null || component == null || user == null) {
+            releaseEditorSessionState();
+            return;
+        }
 
         try {
             Context context = mLauncherApplicationContext;
@@ -1181,7 +1221,7 @@ public final class LauncherIconHook extends XposedModule {
                             } catch (Throwable error) {
                                 log(Log.ERROR, TAG, "Unable to refresh the edited launcher item", error);
                             } finally {
-                                deactivateCacheGenerationHooks();
+                                releaseEditorSessionState();
                             }
                             return null;
                         }
@@ -1196,7 +1236,7 @@ public final class LauncherIconHook extends XposedModule {
                     });
             enqueue.invoke(model, task);
         } catch (Throwable error) {
-            if (rebuildIcon) deactivateCacheGenerationHooks();
+            releaseEditorSessionState();
             log(Log.ERROR, TAG, "Unable to enqueue the single-component launcher refresh", error);
         }
     }
@@ -1266,7 +1306,7 @@ public final class LauncherIconHook extends XposedModule {
             }
         } else {
             // A name-only edit must keep the existing icon bytes (including legacy custom icons).
-            String overrideKey = user.hashCode() + ":" + component.flattenToString();
+            String overrideKey = user.getIdentifier() + ":" + component.flattenToString();
             String customLabel = mOverrideValues.get("label:" + overrideKey);
             CharSequence labelToPersist = customLabel == null || customLabel.trim().isEmpty()
                     ? resolvedActivity.getLabel() : customLabel;
