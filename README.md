@@ -1,8 +1,8 @@
-# 来电与日历扩展（LSPosed）
+# 来电与系统扩展（LSPosed）
 
-一个面向 LineageOS 24.0 的 LSPosed 模块，包含相互独立的电话、短信和日历功能：来电自动接听、通话记录显示号码编辑、短信记录伪装，以及 Etar 日历的农历与节假日显示。
+一个面向 LineageOS 24.0 的 LSPosed 模块，包含相互独立的电话、短信、日历和桌面功能：来电自动接听、通话记录显示号码编辑、短信记录伪装、Etar 日历农历与节假日显示，以及 Trebuchet 桌面图标与名称编辑。
 
-模块不替换系统电话、短信或日历应用。各功能在自己的目标进程中独立工作，不共享开关、数据或后台任务。
+模块不替换系统电话、短信或日历应用。各功能在自己的目标进程中独立工作，不共享开关、数据或后台任务。桌面编辑只在系统桌面进程加载，不会让电话、短信或日历进程加载桌面 Hook。
 
 ## 功能
 
@@ -43,6 +43,14 @@
 - 使用离线 `cn.6tail:lunar:1.7.9` 计算并缓存结果，假期数据内置至 2027 年。
 - 只 Hook Etar 原有农历显示接口，不替换系统日历 APK，不修改日历数据库，也不连接网络或农历 ContentProvider。
 
+### 桌面图标与名称编辑
+
+- 在 Trebuchet 桌面长按应用图标，使用原有编辑菜单中的“编辑”入口。
+- 可修改该应用的显示名称和图标；保存后只刷新对应应用图标，不重载整个桌面图标列表。
+- 名称和图标映射保存在模块自己的本地 Provider 中，图标文件保存在模块私有目录；桌面进程只在用户保存或恢复时读取配置。
+- 图标来源和名称缓存 Hook 仅在一次明确的保存/恢复刷新期间临时安装，刷新后立即解除；不设置常驻监听器、定时器、Service 或后台任务。
+- 本次合并不迁移独立版桌面模块的旧配置和图片，首次使用需要重新设置。
+
 ## 工作方式
 
 模块由 LSPosed 加载，目标包名为：
@@ -52,6 +60,7 @@
 | LineageOS 系统电话 | `com.android.dialer` | 自动接听、通话记录显示号码编辑 |
 | LineageOS 系统短信 | `com.android.messaging` | 短信记录正文、号码和时间伪装 |
 | LineageOS 日历 Etar | `org.lineageos.etar` | 农历、节日、节气、休息和补班标记 |
+| LineageOS Trebuchet | `com.android.launcher3` | 桌面图标和名称编辑 |
 
 主要 Hook 点：
 
@@ -63,6 +72,7 @@
 | 编辑通话记录显示号码 | 独立入口 `CallLogDisplayNumberModule`：通话记录号码区域的上下文菜单与 `CallLogAdapter.loadData(...)` |
 | 伪装短信记录 | 独立入口 `SmsSpoofModule`：`ConversationMessageView.bind(Cursor, boolean, String)`、消息长按操作菜单、`ConversationFragment.updateActionBar(ActionBar)` 和会话列表标题绑定 |
 | 日历农历 | 独立入口 `CalendarLunarHook`：`LunarUtils.showLunar()`、`LunarUtils.get(...)` 和厂商农历加载入口 |
+| 桌面图标与名称 | 独立入口 `LauncherIconHook`：Trebuchet 长按菜单、指定应用图标/名称缓存生成和单项刷新 |
 
 来电回调执行原始 Dialer 逻辑后，模块检查开关状态、电话状态和来电方向；全部符合条件时调用 `Call.answer(details.getVideoState())`。
 
@@ -114,7 +124,7 @@
 
 短信伪装不执行后台查询，也不启动线程。覆盖映射在短信进程中首次需要时从本地偏好加载一次；后续消息绑定只执行消息 ID 的内存映射查找。保存或恢复操作只更新本地偏好和当前可见界面。
 
-日历功能只在 Etar 进程中安装 Hook，日期与假期数据全部本地计算，最多缓存 512 条日期结果和 6 年假期数据；不创建 Service、定时器、轮询、ContentObserver、WakeLock 或自建常驻线程。
+日历功能只在 Etar 进程中安装 Hook，日期与假期数据全部本地计算，最多缓存 512 条日期结果和 6 年假期数据；不创建 Service、定时器、轮询、ContentObserver、WakeLock 或自建常驻线程。\n\n桌面功能只在 `com.android.launcher3` 进程执行。长按菜单入口保留原有工作方式；图标源和名称缓存 Hook 仅在用户保存或恢复某个项目时短暂启用，完成单项缓存刷新后解除。桌面编辑数据与电话、短信、日历数据完全分开。
 
 ## 兼容性
 
@@ -124,20 +134,22 @@
 | 电话应用 | LineageOS Dialer，包名 `com.android.dialer` |
 | 短信应用 | LineageOS Messaging，包名 `com.android.messaging` |
 | 日历 | LineageOS Etar，包名 `org.lineageos.etar` |
+| 桌面 | LineageOS Trebuchet，包名 `com.android.launcher3` |
 | Hook 框架 | LSPosed，Modern API |
 | API 元数据 | 最低 API 101，目标 API 102 |
 | ABI | 由 Android Gradle Plugin 按设备构建配置生成 |
 
-模块依赖 LineageOS 24.0 Dialer、Messaging 和 Etar 中的类名、方法签名及界面结构。其他 ROM、第三方拨号器/短信应用、替换日历或修改过实现的系统应用不保证兼容，即使它们使用相同包名也不代表 Hook 点一致。
+模块依赖 LineageOS 24.0 Dialer、Messaging、Etar 和 Trebuchet 中的类名、方法签名及界面结构。其他 ROM、第三方拨号器/短信应用、替换日历或桌面，以及修改过实现的系统应用不保证兼容，即使它们使用相同包名也不代表 Hook 点一致。
 
 ## 安装与启用
 
 1. 安装构建得到的 `Call-AutoAnswer-LSPosed.apk`。
 2. 在 LSPosed 管理器的模块列表中启用“来电与日历扩展”。
-3. 确认作用域包含系统电话应用（`com.android.dialer`）、系统短信应用（`com.android.messaging`）和系统日历（`org.lineageos.etar`）。
-4. 如果之前安装过独立版“日历农历补充”，先在 LSPosed 中停用并卸载它，避免同一组 Etar Hook 重复执行。
-5. 按 LSPosed 的提示重启目标应用或重启系统，使模块在三个目标应用的新进程中加载。
-6. 打开系统电话应用 → 设置 → 自动接听，将开关打开。通话记录与短信伪装功能不需要额外开关，长按相应记录即可使用。
+3. 确认作用域包含系统电话（`com.android.dialer`）、系统短信（`com.android.messaging`）、Etar 日历（`org.lineageos.etar`）和 Trebuchet 桌面（`com.android.launcher3`）。
+4. 如果之前安装过独立版桌面图标模块，先在 LSPosed 中停用并卸载，避免桌面 Hook 重复执行。
+5. 如果之前安装过独立版“日历农历补充”，先在 LSPosed 中停用并卸载它，避免同一组 Etar Hook 重复执行。
+6. 按 LSPosed 的提示重启目标应用或重启系统，使模块在四个目标进程的新进程中加载。
+7. 打开系统电话应用 → 设置 → 自动接听，将开关打开。通话记录与短信伪装、桌面图标编辑功能不需要额外开关，长按相应项目即可使用。
 
 自动接听开关关闭时不会自动接听。需要停止模块时，可在 LSPosed 中停用模块；卸载前也应先停用。
 
@@ -181,7 +193,7 @@ Release 构建配置了独立签名。正式 Release APK 由仓库中的 GitHub 
 
 1. 配置 JDK 21、Gradle 9.9.4 和 Android SDK 37。
 2. 使用 Release 签名配置构建 APK。
-3. 验证 APK 签名、包名、版本信息、农历库许可证及 LSPosed 模块元数据，包括六个独立入口和三个目标包的作用域。
+3. 验证 APK 签名、包名、版本信息、农历库许可证及 LSPosed 模块元数据，包括七个独立入口和四个目标包的作用域。
 4. 生成 `SHA256SUMS.txt`，并将 APK 与校验文件上传为 `Call-AutoAnswer-LSPosed` Artifact。
 
 Artifact 默认保留 14 天。下载后可使用校验文件核对 APK 完整性。
@@ -194,7 +206,7 @@ Artifact 默认保留 14 天。下载后可使用校验文件核对 APK 完整�
 └── call-auto-answer-module/
     ├── app/src/main/
     │   ├── java/dev/shell/
-    │   │   ├── callautoanswer/       # 电话与短信功能
+    │   │   ├── callautoanswer/       # 电话、短信和桌面功能（各自独立 Hook）
     │   │   └── calendarlunar/        # 日历功能，独立 Hook 和数据类
     │   ├── assets/licenses/lunar-java-LICENSE.txt
     │   └── resources/META-INF/xposed/
