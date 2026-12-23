@@ -7,6 +7,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.database.CursorWrapper;
 import android.net.Uri;
 import android.os.Process;
 import android.provider.Telephony;
@@ -25,7 +26,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
@@ -71,12 +75,19 @@ public final class SmsSpoofModule extends XposedModule {
             "backup_conversation_lookup_key_";
 
     private Object activeConversationFragment;
+    private Object activeConversationListFragment;
+    private Object pendingListFullRefreshFragment;
+    private Object suppressListFullRefreshFragment;
     private HookHandle mainMenuCreateHook;
     private HookHandle mainMenuSelectHook;
     private HookHandle conversationResumeHook;
     private HookHandle conversationPauseHook;
+    private HookHandle listResumeHook;
+    private HookHandle listDestroyHook;
+    private HookHandle listUpdateUiHook;
     private HookHandle actionModeCallbackHook;
     private boolean conversationLifecycleHooksInstalled;
+    private boolean conversationListHooksInstalled;
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
@@ -111,6 +122,9 @@ public final class SmsSpoofModule extends XposedModule {
                         boolean enabled = getPreferences(activity)
                                 .getBoolean(SPOOF_ENABLED, false);
                         updateConversationHooks(enabled, activity.getClassLoader());
+                        if (enabled) {
+                            rememberMainConversationList(activity);
+                        }
                         addSmsSpoofToggleItem((Menu) chain.getArg(0), enabled);
                     }
                     return result;
@@ -131,6 +145,9 @@ public final class SmsSpoofModule extends XposedModule {
                         preferences.edit().putBoolean(SPOOF_ENABLED, enabled).apply();
                         item.setChecked(enabled);
                         updateConversationHooks(enabled, activity.getClassLoader());
+                        if (enabled) {
+                            rememberMainConversationList(activity);
+                        }
                         activity.invalidateOptionsMenu();
                         return true;
                     }
@@ -159,6 +176,7 @@ public final class SmsSpoofModule extends XposedModule {
             return;
         }
         if (conversationLifecycleHooksInstalled) {
+            installConversationListHooks(loader);
             return;
         }
 
@@ -192,6 +210,7 @@ public final class SmsSpoofModule extends XposedModule {
             conversationResumeHook = resumeHandle;
             conversationPauseHook = pauseHandle;
             conversationLifecycleHooksInstalled = true;
+            installConversationListHooks(loader);
         } catch (Throwable error) {
             if (resumeHandle != null) {
                 resumeHandle.unhook();
@@ -203,8 +222,157 @@ public final class SmsSpoofModule extends XposedModule {
         }
     }
 
+
+    /**
+     * Track the main conversation list only while SMS Spoof is enabled.
+     * The list's own cursor stays in memory while a conversation is open, allowing
+     * one row to be rebound when the user returns without reloading the list.
+     */
+    private synchronized void installConversationListHooks(ClassLoader loader) {
+        if (conversationListHooksInstalled) {
+            return;
+        }
+
+        HookHandle resumeHandle = null;
+        HookHandle destroyHandle = null;
+        HookHandle updateUiHandle = null;
+        try {
+            Class<?> listFragmentClass = Class.forName(
+                    "com.android.messaging.ui.conversationlist.ConversationListFragment",
+                    false, loader);
+
+            Method onResume = listFragmentClass.getDeclaredMethod("onResume");
+            onResume.setAccessible(true);
+            resumeHandle = hook(onResume)
+                    .setId("sms-spoof-list-resume")
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object fragment = chain.getThisObject();
+                        boolean mainList = isMainConversationListFragment(fragment);
+                        boolean suppressRefresh = mainList
+                                && pendingListFullRefreshFragment == fragment;
+                        if (suppressRefresh) {
+                            pendingListFullRefreshFragment = null;
+                            suppressListFullRefreshFragment = fragment;
+                        }
+                        try {
+                            Object result = chain.proceed();
+                            if (mainList) {
+                                activeConversationListFragment = fragment;
+                            }
+                            return result;
+                        } finally {
+                            if (suppressRefresh
+                                    && suppressListFullRefreshFragment == fragment) {
+                                suppressListFullRefreshFragment = null;
+                            }
+                        }
+                    });
+
+            Method updateUi = listFragmentClass.getDeclaredMethod("updateUi");
+            updateUi.setAccessible(true);
+            updateUiHandle = hook(updateUi)
+                    .setId("sms-spoof-list-targeted-refresh")
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        if (chain.getThisObject() == suppressListFullRefreshFragment) {
+                            return null;
+                        }
+                        return chain.proceed();
+                    });
+
+            Method onDestroy = listFragmentClass.getDeclaredMethod("onDestroy");
+            onDestroy.setAccessible(true);
+            destroyHandle = hook(onDestroy)
+                    .setId("sms-spoof-list-destroy")
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object fragment = chain.getThisObject();
+                        Object result = chain.proceed();
+                        if (activeConversationListFragment == fragment) {
+                            activeConversationListFragment = null;
+                        }
+                        if (pendingListFullRefreshFragment == fragment) {
+                            pendingListFullRefreshFragment = null;
+                        }
+                        if (suppressListFullRefreshFragment == fragment) {
+                            suppressListFullRefreshFragment = null;
+                        }
+                        return result;
+                    });
+
+            listResumeHook = resumeHandle;
+            listDestroyHook = destroyHandle;
+            listUpdateUiHook = updateUiHandle;
+            conversationListHooksInstalled = true;
+        } catch (Throwable error) {
+            if (resumeHandle != null) {
+                resumeHandle.unhook();
+            }
+            if (destroyHandle != null) {
+                destroyHandle.unhook();
+            }
+            if (updateUiHandle != null) {
+                updateUiHandle.unhook();
+            }
+        }
+    }
+
+    private synchronized void uninstallConversationListHooks() {
+        activeConversationListFragment = null;
+        pendingListFullRefreshFragment = null;
+        suppressListFullRefreshFragment = null;
+
+        if (listUpdateUiHook != null) {
+            listUpdateUiHook.unhook();
+            listUpdateUiHook = null;
+        }
+        if (listDestroyHook != null) {
+            listDestroyHook.unhook();
+            listDestroyHook = null;
+        }
+        if (listResumeHook != null) {
+            listResumeHook.unhook();
+            listResumeHook = null;
+        }
+        conversationListHooksInstalled = false;
+    }
+
+    private void rememberMainConversationList(Activity activity) {
+        if (activity == null || !MAIN_LIST_ACTIVITY.equals(activity.getClass().getName())) {
+            return;
+        }
+        try {
+            Object fragmentManager = invokeNoArgs(activity, "getSupportFragmentManager");
+            Object fragments = invokeNoArgs(fragmentManager, "getFragments");
+            if (fragments instanceof List<?>) {
+                for (Object fragment : (List<?>) fragments) {
+                    if (fragment != null && isMainConversationListFragment(fragment)) {
+                        activeConversationListFragment = fragment;
+                        return;
+                    }
+                }
+            }
+        } catch (Throwable error) {
+        }
+    }
+
+    private boolean isMainConversationListFragment(Object fragment) {
+        if (fragment == null) {
+            return false;
+        }
+        try {
+            Object activity = invokeNoArgs(fragment, "getActivity");
+            return activity != null
+                    && MAIN_LIST_ACTIVITY.equals(activity.getClass().getName());
+        } catch (Throwable error) {
+            return false;
+        }
+    }
+
     private synchronized void uninstallConversationHooks() {
         activeConversationFragment = null;
+        uninstallConversationListHooks();
 
         if (actionModeCallbackHook != null) {
             actionModeCallbackHook.unhook();
@@ -990,9 +1158,13 @@ public final class SmsSpoofModule extends XposedModule {
     private void notifyConversationChanged(
             Object fragment, String conversationId, boolean oneOnOne) {
         try {
+            Context context = fragmentContext(fragment);
+            ContentResolver resolver = context.getContentResolver();
+            ClassLoader loader = fragment.getClass().getClassLoader();
             Class<?> provider = Class.forName(
                     "com.android.messaging.datamodel.MessagingContentProvider",
-                    false, fragment.getClass().getClassLoader());
+                    false, loader);
+
             if (oneOnOne) {
                 Method participantsChanged = provider.getDeclaredMethod(
                         "notifyParticipantsChanged", String.class);
@@ -1000,20 +1172,124 @@ public final class SmsSpoofModule extends XposedModule {
                 participantsChanged.invoke(null, conversationId);
             }
 
-            Method messagesChanged = provider.getDeclaredMethod(
-                    "notifyMessagesChanged", String.class);
-            messagesChanged.setAccessible(true);
-            messagesChanged.invoke(null, conversationId);
+            // Notify only this conversation's message cursor. Do not call
+            // notifyMessagesChanged(), because it also notifies CONVERSATIONS_URI
+            // and reloads the entire conversation list.
+            Method buildMessagesUri = provider.getDeclaredMethod(
+                    "buildConversationMessagesUri", String.class);
+            buildMessagesUri.setAccessible(true);
+            Uri messagesUri = (Uri) buildMessagesUri.invoke(null, conversationId);
+            resolver.notifyChange(messagesUri, null);
 
-            // notifyMessagesChanged already refreshes the conversation list and its widget.
-            // Notify only the detail URI here to avoid a second list/widget refresh.
+            // Refresh only the widget bound to this conversation.
+            Class<?> widgetProvider = Class.forName(
+                    "com.android.messaging.widget.WidgetConversationProvider",
+                    false, loader);
+            Method notifyWidget = widgetProvider.getDeclaredMethod(
+                    "notifyMessagesChanged", Context.class, String.class);
+            notifyWidget.setAccessible(true);
+            notifyWidget.invoke(null, context, conversationId);
+
+            // Read the one updated metadata row. Bind it directly to the open conversation
+            // and overlay that row in the main list cursor; no list-wide URI notification.
             Method buildMetadataUri = provider.getDeclaredMethod(
                     "buildConversationMetadataUri", String.class);
             buildMetadataUri.setAccessible(true);
             Uri metadataUri = (Uri) buildMetadataUri.invoke(null, conversationId);
-            fragmentContext(fragment).getContentResolver().notifyChange(metadataUri, null);
+
+            Class<?> itemDataClass = Class.forName(
+                    "com.android.messaging.datamodel.data.ConversationListItemData",
+                    false, loader);
+            Field projectionField = itemDataClass.getDeclaredField("PROJECTION");
+            projectionField.setAccessible(true);
+            String[] projection = (String[]) projectionField.get(null);
+
+            try (Cursor metadataCursor = resolver.query(
+                    metadataUri, projection, null, null, null)) {
+                if (metadataCursor == null || !metadataCursor.moveToFirst()) {
+                    return;
+                }
+
+                refreshOpenConversationMetadata(fragment, conversationId, metadataCursor);
+                ConversationRow row = ConversationRow.fromCursor(metadataCursor);
+                refreshConversationListRow(conversationId, row);
+            }
         } catch (Throwable error) {
-            
+        }
+    }
+
+    private void refreshOpenConversationMetadata(
+            Object fragment, String conversationId, Cursor metadataCursor) {
+        try {
+            Object binding = getField(fragment, "mBinding");
+            Object data = invokeNoArgs(binding, "getData");
+            if (!TextUtils.equals(conversationId,
+                    asString(invokeNoArgs(data, "getConversationId")))) {
+                return;
+            }
+
+            Object metadata = getField(data, "mConversationMetadata");
+            Method bind = metadata.getClass().getMethod("bind", Cursor.class);
+            bind.setAccessible(true);
+            bind.invoke(metadata, metadataCursor);
+
+            Object listeners = getField(data, "mListeners");
+            Method updated = listeners.getClass().getMethod(
+                    "onConversationMetadataUpdated", data.getClass());
+            updated.setAccessible(true);
+            updated.invoke(listeners, data);
+        } catch (Throwable error) {
+        }
+    }
+
+    private void refreshConversationListRow(String conversationId, ConversationRow row) {
+        Object listFragment = activeConversationListFragment;
+        if (listFragment == null || !isMainConversationListFragment(listFragment)) {
+            return;
+        }
+
+        try {
+            Object adapter = getField(listFragment, "mAdapter");
+            Object currentCursor = invokeNoArgs(adapter, "getCursor");
+            if (!(currentCursor instanceof Cursor)) {
+                return;
+            }
+
+            RowOverlayCursor displayCursor;
+            if (currentCursor instanceof RowOverlayCursor) {
+                displayCursor = (RowOverlayCursor) currentCursor;
+            } else {
+                displayCursor = new RowOverlayCursor((Cursor) currentCursor);
+            }
+
+            int[] positions = displayCursor.updateConversation(conversationId, row);
+            if (positions == null) {
+                return;
+            }
+
+            if (displayCursor != currentCursor) {
+                Field cursorField = findField(adapter.getClass(), "mCursor");
+                cursorField.setAccessible(true);
+                cursorField.set(adapter, displayCursor);
+            }
+
+            int oldPosition = positions[0];
+            int newPosition = positions[1];
+            if (oldPosition != newPosition) {
+                Method moved = adapter.getClass().getMethod(
+                        "notifyItemMoved", int.class, int.class);
+                moved.invoke(adapter, oldPosition, newPosition);
+            }
+            Method changed = adapter.getClass().getMethod("notifyItemChanged", int.class);
+            changed.invoke(adapter, newPosition);
+
+            // ConversationListFragment calls notifyDataSetChanged() in onResume().
+            // The row update has already been queued above, so suppress only that
+            // redundant full-list rebind when returning from this conversation.
+            if (!Boolean.TRUE.equals(invokeNoArgs(listFragment, "isResumed"))) {
+                pendingListFullRefreshFragment = listFragment;
+            }
+        } catch (Throwable error) {
         }
     }
 
@@ -1109,6 +1385,342 @@ public final class SmsSpoofModule extends XposedModule {
 
     private static String nullToEmpty(String value) {
         return value == null ? "" : value;
+    }
+
+
+    private static final class ConversationRow {
+        final Object[] values;
+        final int[] types;
+        final String[] columns;
+        final long timestamp;
+
+        private ConversationRow(
+                Object[] values, int[] types, String[] columns, long timestamp) {
+            this.values = values;
+            this.types = types;
+            this.columns = columns;
+            this.timestamp = timestamp;
+        }
+
+        static ConversationRow fromCursor(Cursor cursor) {
+            int count = cursor.getColumnCount();
+            Object[] values = new Object[count];
+            int[] types = new int[count];
+            for (int i = 0; i < count; i++) {
+                int type = cursor.getType(i);
+                types[i] = type;
+                switch (type) {
+                    case Cursor.FIELD_TYPE_INTEGER:
+                        values[i] = cursor.getLong(i);
+                        break;
+                    case Cursor.FIELD_TYPE_FLOAT:
+                        values[i] = cursor.getDouble(i);
+                        break;
+                    case Cursor.FIELD_TYPE_STRING:
+                        values[i] = cursor.getString(i);
+                        break;
+                    case Cursor.FIELD_TYPE_BLOB:
+                        values[i] = cursor.getBlob(i);
+                        break;
+                    default:
+                        values[i] = null;
+                        break;
+                }
+            }
+            int timestampColumn = cursor.getColumnIndexOrThrow("sort_timestamp");
+            return new ConversationRow(
+                    values, types, cursor.getColumnNames(), cursor.getLong(timestampColumn));
+        }
+    }
+
+    /**
+     * Keeps the Messaging list's existing cursor, but replaces one row's projected values.
+     * The position map moves only that conversation when its sort timestamp changes.
+     */
+    private static final class RowOverlayCursor extends CursorWrapper {
+        private final Cursor baseCursor;
+        private final int idColumn;
+        private final int timestampColumn;
+        private final HashMap<Integer, ConversationRow> overlays = new HashMap<>();
+        private int[] orderedBasePositions;
+        private int logicalPosition = -1;
+
+        RowOverlayCursor(Cursor cursor) {
+            super(cursor);
+            baseCursor = cursor;
+            idColumn = cursor.getColumnIndexOrThrow("_id");
+            timestampColumn = cursor.getColumnIndexOrThrow("sort_timestamp");
+            int count = cursor.getCount();
+            orderedBasePositions = new int[count];
+            for (int i = 0; i < count; i++) {
+                orderedBasePositions[i] = i;
+            }
+        }
+
+        int[] updateConversation(String conversationId, ConversationRow row) {
+            if (!java.util.Arrays.equals(getColumnNames(), row.columns)) {
+                return null;
+            }
+
+            int preservedBasePosition = baseCursor.getPosition();
+            int basePosition = findBasePosition(conversationId);
+            if (basePosition < 0) {
+                baseCursor.moveToPosition(preservedBasePosition);
+                return null;
+            }
+
+            int oldPosition = indexOf(orderedBasePositions, basePosition);
+            if (oldPosition < 0) {
+                baseCursor.moveToPosition(preservedBasePosition);
+                return null;
+            }
+
+            long oldTimestamp = timestampAtBasePosition(basePosition);
+            overlays.put(basePosition, row);
+
+            if (oldTimestamp != row.timestamp) {
+                ArrayList<Integer> remaining = new ArrayList<>(orderedBasePositions.length - 1);
+                for (int position : orderedBasePositions) {
+                    if (position != basePosition) {
+                        remaining.add(position);
+                    }
+                }
+
+                int insertionPosition = 0;
+                while (insertionPosition < remaining.size()
+                        && timestampAtBasePosition(remaining.get(insertionPosition))
+                                >= row.timestamp) {
+                    insertionPosition++;
+                }
+                remaining.add(insertionPosition, basePosition);
+
+                int[] reordered = new int[remaining.size()];
+                for (int i = 0; i < remaining.size(); i++) {
+                    reordered[i] = remaining.get(i);
+                }
+                orderedBasePositions = reordered;
+            }
+
+            int newPosition = indexOf(orderedBasePositions, basePosition);
+            if (preservedBasePosition >= 0
+                    && preservedBasePosition < orderedBasePositions.length) {
+                logicalPosition = indexOf(orderedBasePositions, preservedBasePosition);
+            } else {
+                logicalPosition = preservedBasePosition;
+            }
+            baseCursor.moveToPosition(preservedBasePosition);
+            return new int[]{oldPosition, newPosition};
+        }
+
+        private int findBasePosition(String conversationId) {
+            int originalPosition = baseCursor.getPosition();
+            int idIndex = idColumn;
+            try {
+                for (int i = 0; i < baseCursor.getCount(); i++) {
+                    if (!baseCursor.moveToPosition(i)) {
+                        break;
+                    }
+                    if (TextUtils.equals(conversationId, baseCursor.getString(idIndex))) {
+                        return i;
+                    }
+                }
+                return -1;
+            } finally {
+                baseCursor.moveToPosition(originalPosition);
+            }
+        }
+
+        private long timestampAtBasePosition(int basePosition) {
+            ConversationRow overlay = overlays.get(basePosition);
+            if (overlay != null) {
+                return overlay.timestamp;
+            }
+            int originalPosition = baseCursor.getPosition();
+            try {
+                if (baseCursor.moveToPosition(basePosition)) {
+                    return baseCursor.getLong(timestampColumn);
+                }
+                return 0L;
+            } finally {
+                baseCursor.moveToPosition(originalPosition);
+            }
+        }
+
+        private static int indexOf(int[] values, int target) {
+            for (int i = 0; i < values.length; i++) {
+                if (values[i] == target) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private ConversationRow currentOverlay() {
+            if (logicalPosition < 0 || logicalPosition >= orderedBasePositions.length) {
+                return null;
+            }
+            return overlays.get(orderedBasePositions[logicalPosition]);
+        }
+
+        private Object overlayValue(int columnIndex) {
+            ConversationRow row = currentOverlay();
+            return row == null ? null : row.values[columnIndex];
+        }
+
+        @Override
+        public int getPosition() {
+            return logicalPosition;
+        }
+
+        @Override
+        public boolean moveToPosition(int position) {
+            if (position < 0) {
+                baseCursor.moveToPosition(-1);
+                logicalPosition = -1;
+                return false;
+            }
+            if (position >= orderedBasePositions.length) {
+                baseCursor.moveToPosition(orderedBasePositions.length);
+                logicalPosition = orderedBasePositions.length;
+                return false;
+            }
+            boolean moved = baseCursor.moveToPosition(orderedBasePositions[position]);
+            logicalPosition = moved ? position : orderedBasePositions.length;
+            return moved;
+        }
+
+        @Override
+        public boolean moveToFirst() {
+            return moveToPosition(0);
+        }
+
+        @Override
+        public boolean moveToLast() {
+            return moveToPosition(getCount() - 1);
+        }
+
+        @Override
+        public boolean moveToNext() {
+            return moveToPosition(logicalPosition + 1);
+        }
+
+        @Override
+        public boolean moveToPrevious() {
+            return moveToPosition(logicalPosition - 1);
+        }
+
+        @Override
+        public boolean move(int offset) {
+            return moveToPosition(logicalPosition + offset);
+        }
+
+        @Override
+        public boolean isBeforeFirst() {
+            return logicalPosition < 0;
+        }
+
+        @Override
+        public boolean isAfterLast() {
+            return logicalPosition >= getCount();
+        }
+
+        @Override
+        public boolean isFirst() {
+            return getCount() > 0 && logicalPosition == 0;
+        }
+
+        @Override
+        public boolean isLast() {
+            return getCount() > 0 && logicalPosition == getCount() - 1;
+        }
+
+        @Override
+        public String getString(int columnIndex) {
+            ConversationRow row = currentOverlay();
+            if (row == null) {
+                return baseCursor.getString(columnIndex);
+            }
+            Object value = row.values[columnIndex];
+            return value == null ? null : String.valueOf(value);
+        }
+
+        @Override
+        public short getShort(int columnIndex) {
+            Object value = overlayValue(columnIndex);
+            if (currentOverlay() == null) {
+                return baseCursor.getShort(columnIndex);
+            }
+            return value instanceof Number
+                    ? ((Number) value).shortValue()
+                    : value == null ? 0 : Short.parseShort(value.toString());
+        }
+
+        @Override
+        public int getInt(int columnIndex) {
+            Object value = overlayValue(columnIndex);
+            if (currentOverlay() == null) {
+                return baseCursor.getInt(columnIndex);
+            }
+            return value instanceof Number
+                    ? ((Number) value).intValue()
+                    : value == null ? 0 : Integer.parseInt(value.toString());
+        }
+
+        @Override
+        public long getLong(int columnIndex) {
+            Object value = overlayValue(columnIndex);
+            if (currentOverlay() == null) {
+                return baseCursor.getLong(columnIndex);
+            }
+            return value instanceof Number
+                    ? ((Number) value).longValue()
+                    : value == null ? 0L : Long.parseLong(value.toString());
+        }
+
+        @Override
+        public float getFloat(int columnIndex) {
+            Object value = overlayValue(columnIndex);
+            if (currentOverlay() == null) {
+                return baseCursor.getFloat(columnIndex);
+            }
+            return value instanceof Number
+                    ? ((Number) value).floatValue()
+                    : value == null ? 0f : Float.parseFloat(value.toString());
+        }
+
+        @Override
+        public double getDouble(int columnIndex) {
+            Object value = overlayValue(columnIndex);
+            if (currentOverlay() == null) {
+                return baseCursor.getDouble(columnIndex);
+            }
+            return value instanceof Number
+                    ? ((Number) value).doubleValue()
+                    : value == null ? 0d : Double.parseDouble(value.toString());
+        }
+
+        @Override
+        public byte[] getBlob(int columnIndex) {
+            ConversationRow row = currentOverlay();
+            if (row == null) {
+                return baseCursor.getBlob(columnIndex);
+            }
+            Object value = row.values[columnIndex];
+            return value instanceof byte[] ? (byte[]) value : null;
+        }
+
+        @Override
+        public int getType(int columnIndex) {
+            ConversationRow row = currentOverlay();
+            return row == null ? baseCursor.getType(columnIndex) : row.types[columnIndex];
+        }
+
+        @Override
+        public boolean isNull(int columnIndex) {
+            ConversationRow row = currentOverlay();
+            return row == null ? baseCursor.isNull(columnIndex)
+                    : row.types[columnIndex] == Cursor.FIELD_TYPE_NULL;
+        }
     }
 
     private static final class SmsSnapshot {
