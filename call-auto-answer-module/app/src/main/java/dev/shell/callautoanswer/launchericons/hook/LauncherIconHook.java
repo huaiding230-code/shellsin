@@ -2,6 +2,8 @@ package dev.shell.callautoanswer.launchericons.hook;
 
 import android.app.ActivityOptions;
 import android.content.ComponentName;
+import android.content.ContentValues;
+import android.database.Cursor;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ComponentInfo;
@@ -286,6 +288,7 @@ public final class LauncherIconHook extends XposedModule {
         ArrayList<String> changedRemovals = new ArrayList<>();
         String previousIcon = null;
         boolean iconChanged = false;
+        boolean iconRefreshRequired = false;
         boolean forceRefresh = false;
 
         synchronized (mOverrideLock) {
@@ -295,6 +298,7 @@ public final class LauncherIconHook extends XposedModule {
                         continue;
                     }
                     forceRefresh = true;
+                    if (("icon:" + base).equals(key)) iconRefreshRequired = true;
                     if (mOverrideValues.containsKey(key)) {
                         String previous = mOverrideValues.remove(key);
                         changedKeys.add(key);
@@ -316,6 +320,7 @@ public final class LauncherIconHook extends XposedModule {
                         continue;
                     }
                     forceRefresh = true;
+                    if (("icon:" + base).equals(key)) iconRefreshRequired = true;
                     String previous = mOverrideValues.get(key);
                     if (!Objects.equals(previous, value)) {
                         mOverrideValues.put(key, value);
@@ -349,7 +354,7 @@ public final class LauncherIconHook extends XposedModule {
         }
 
         // One component only; do not invalidate every activity in the package.
-        refreshComponent(component, user);
+        refreshComponent(component, user, iconRefreshRequired);
     }
 
     private void persistHostOverrideDelta(
@@ -1138,14 +1143,15 @@ public final class LauncherIconHook extends XposedModule {
         }
     }
 
-    private void refreshComponent(ComponentName component, UserHandle user) {
+    private void refreshComponent(
+            ComponentName component, UserHandle user, boolean rebuildIcon) {
         ClassLoader classLoader = mTargetClassLoader;
         if (classLoader == null || component == null || user == null) return;
 
         try {
             Context context = mLauncherApplicationContext;
             if (context == null) throw new IllegalStateException("Launcher context is unavailable");
-            activateCacheGenerationHooks(component, user, classLoader);
+            if (rebuildIcon) activateCacheGenerationHooks(component, user, classLoader);
 
             Class<?> appStateClass = Class.forName(
                     "com.android.launcher3.LauncherAppState", true, classLoader);
@@ -1171,7 +1177,7 @@ public final class LauncherIconHook extends XposedModule {
                             try {
                                 refreshSingleComponent(
                                         appState, args[0], args[1], args[2],
-                                        component, user, classLoader);
+                                        component, user, classLoader, rebuildIcon);
                             } catch (Throwable error) {
                                 log(Log.ERROR, TAG, "Unable to refresh the edited launcher item", error);
                             } finally {
@@ -1190,7 +1196,7 @@ public final class LauncherIconHook extends XposedModule {
                     });
             enqueue.invoke(model, task);
         } catch (Throwable error) {
-            deactivateCacheGenerationHooks();
+            if (rebuildIcon) deactivateCacheGenerationHooks();
             log(Log.ERROR, TAG, "Unable to enqueue the single-component launcher refresh", error);
         }
     }
@@ -1202,7 +1208,8 @@ public final class LauncherIconHook extends XposedModule {
             Object allApps,
             ComponentName component,
             UserHandle user,
-            ClassLoader classLoader) throws Exception {
+            ClassLoader classLoader,
+            boolean rebuildIcon) throws Exception {
         Object iconCache = appState.getClass().getMethod("getIconCache").invoke(appState);
         Class<?> itemInfoWithIconClass = Class.forName(
                 "com.android.launcher3.model.data.ItemInfoWithIcon", false, classLoader);
@@ -1249,14 +1256,21 @@ public final class LauncherIconHook extends XposedModule {
             // ITEM_TYPE_APPLICATION is zero in Launcher3's model.
         }
 
-        // Rebuild and persist only this component's processed icon and label in Launcher IconDB.
-        // The following workspace/app-drawer lookups then consume the newly persisted native row.
-        invalidateSingleIconCacheEntry(iconCache, component, user);
-        try {
-            rebuildPersistentIconCacheEntry(iconCache, resolvedActivity, user, classLoader);
-        } finally {
-            // No icon or label hook remains active for subsequent Launcher cache work.
-            deactivateCacheGenerationHooks();
+        if (rebuildIcon) {
+            // An icon change/reset rebuilds the normal Launcher3 cache entry for this component.
+            invalidateSingleIconCacheEntry(iconCache, component, user);
+            try {
+                rebuildPersistentIconCacheEntry(iconCache, resolvedActivity, user, classLoader);
+            } finally {
+                deactivateCacheGenerationHooks();
+            }
+        } else {
+            // A name-only edit must keep the existing icon bytes (including legacy custom icons).
+            String overrideKey = user.hashCode() + ":" + component.flattenToString();
+            String customLabel = mOverrideValues.get("label:" + overrideKey);
+            CharSequence labelToPersist = customLabel == null || customLabel.trim().isEmpty()
+                    ? resolvedActivity.getLabel() : customLabel;
+            updatePersistentIconLabel(iconCache, component, user, labelToPersist);
         }
 
         Class<?> function1Class = Class.forName(
@@ -1379,6 +1393,98 @@ public final class LauncherIconHook extends XposedModule {
         Method addIconToDb = baseCacheClass.getMethod(
                 "addIconToDBAndMemCache", Object.class, cachingLogicClass, long.class);
         addIconToDb.invoke(iconCache, activity, activityLogic, userSerial);
+    }
+
+    /**
+     * Updates only the label in the existing IconDB row, preserving the exact cached icon data.
+     * This is required for legacy custom icons which may exist in Launcher3's IconDB but have
+     * no corresponding icon file in this module's local settings.
+     */
+    private void updatePersistentIconLabel(
+            Object iconCache, ComponentName component, UserHandle user, CharSequence label)
+            throws Exception {
+        if (label == null) label = component.getPackageName();
+
+        synchronized (iconCache) {
+            Class<?> baseCacheClass = iconCache.getClass().getSuperclass();
+            if (baseCacheClass == null) {
+                throw new NoSuchFieldException("IconCache has no BaseIconCache superclass");
+            }
+
+            Field dbField = baseCacheClass.getDeclaredField("iconDb");
+            dbField.setAccessible(true);
+            Object iconDb = dbField.get(iconCache);
+            if (iconDb == null) throw new IllegalStateException("IconDB is null");
+
+            long userSerial = ((Number) iconCache.getClass()
+                    .getMethod("getSerialNumberForUser", UserHandle.class)
+                    .invoke(iconCache, user)).longValue();
+            String componentColumn = (String) baseCacheClass
+                    .getField("COLUMN_COMPONENT").get(null);
+            String userColumn = (String) baseCacheClass
+                    .getField("COLUMN_USER").get(null);
+            String selection = componentColumn + " = ? AND " + userColumn + " = ?";
+            String[] selectionArgs = new String[] {
+                    component.flattenToString(), Long.toString(userSerial)
+            };
+
+            Method query = iconDb.getClass().getMethod(
+                    "query", String[].class, String.class, String[].class);
+            Cursor cursor = (Cursor) query.invoke(
+                    iconDb, new Object[] {null, selection, selectionArgs});
+            if (cursor == null) throw new IllegalStateException("IconDB query returned null");
+
+            ContentValues row = new ContentValues();
+            boolean found = false;
+            try {
+                if (!cursor.moveToFirst()) {
+                    throw new IllegalStateException(
+                            "Existing IconDB row is missing for " + component.flattenToString());
+                }
+                int labelIndex = cursor.getColumnIndex("label");
+                if (labelIndex < 0) labelIndex = cursor.getColumnIndex("title");
+                if (labelIndex < 0) {
+                    throw new NoSuchFieldException("IconDB label/title column is unavailable");
+                }
+
+                String[] columns = cursor.getColumnNames();
+                for (int i = 0; i < columns.length; i++) {
+                    String column = columns[i];
+                    if (column == null || "rowid".equalsIgnoreCase(column)) continue;
+                    if (i == labelIndex) {
+                        row.put(column, label.toString());
+                        continue;
+                    }
+                    switch (cursor.getType(i)) {
+                        case Cursor.FIELD_TYPE_NULL:
+                            row.putNull(column);
+                            break;
+                        case Cursor.FIELD_TYPE_INTEGER:
+                            row.put(column, cursor.getLong(i));
+                            break;
+                        case Cursor.FIELD_TYPE_FLOAT:
+                            row.put(column, cursor.getDouble(i));
+                            break;
+                        case Cursor.FIELD_TYPE_BLOB:
+                            row.put(column, cursor.getBlob(i));
+                            break;
+                        default:
+                            row.put(column, cursor.getString(i));
+                            break;
+                    }
+                }
+                found = true;
+            } finally {
+                cursor.close();
+            }
+
+            if (!found) throw new IllegalStateException("Unable to read existing IconDB row");
+            iconDb.getClass().getMethod("insertOrReplace", ContentValues.class)
+                    .invoke(iconDb, row);
+            // Drop only the in-memory lookup entry. The persistent icon bitmap is untouched.
+            iconCache.getClass().getMethod("remove", ComponentName.class, UserHandle.class)
+                    .invoke(iconCache, component, user);
+        }
     }
 
     private void invalidateSingleIconCacheEntry(
