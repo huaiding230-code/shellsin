@@ -19,7 +19,7 @@ public final class CalendarLunarData {
     private static final int FORMAT_MULTI_FESTIVAL = 0x00008;
     private static final int FORMAT_ANIMAL = 0x00010;
 
-    private static final int MONTH_GRID_FESTIVAL_LINE_CODE_POINTS = 4;
+    private static final int MONTH_GRID_FESTIVAL_LINE_CODE_POINTS = 5;
     private static final int MAX_INFO_CACHE = 512;
     private static final int MAX_HOLIDAY_YEAR_CACHE = 6;
 
