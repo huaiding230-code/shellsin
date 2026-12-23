@@ -190,6 +190,7 @@ public final class LauncherIconHook extends XposedModule {
             if (snapshot.getBoolean(
                     dev.shell.callautoanswer.launchericons.LocalIconProvider.EXTRA_INITIALIZED,
                     false)) {
+                cacheLegacyIconFiles(context, snapshot);
                 replaceOverrideSnapshot(snapshot);
             } else {
                 persistHostOverrideSnapshot(context);
@@ -405,6 +406,19 @@ public final class LauncherIconHook extends XposedModule {
             mMonochromeLayerCache.remove(cacheKey);
             File hostCache = getHostIconCacheFile(context, user.hashCode(), previousIcon);
             if (hostCache != null) hostCache.delete();
+        }
+
+        // Copy the selected image into Launcher3's private storage before the editor process
+        // exits. Later cache rebuilds must not need the editor's ContentProvider.
+        if (iconRefreshRequired) {
+            String currentIcon = mOverrideValues.get("icon:" + base);
+            if (currentIcon != null) {
+                try {
+                    cacheLocalIconBitmap(context, currentIcon, user);
+                } catch (Throwable error) {
+                    log(Log.ERROR, TAG, "Unable to copy the edited icon into Launcher storage", error);
+                }
+            }
         }
 
         // One component only; do not invalidate every activity in the package.
@@ -862,8 +876,7 @@ public final class LauncherIconHook extends XposedModule {
         }
 
         // The Binder callback exists only for this editor session.
-        ResultReceiver resultReceiver = new ResultReceiver(
-                new Handler(Looper.getMainLooper())) {
+        ResultReceiver resultReceiver = new ResultReceiver(null) {
             @Override
             protected void onReceiveResult(int resultCode, Bundle resultData) {
                 if (resultCode == RESULT_EDITOR_URI_GRANTS) {
@@ -1058,8 +1071,11 @@ public final class LauncherIconHook extends XposedModule {
         throw new NoSuchFieldException("Unable to locate Launcher3 IconCache context");
     }
 
-    private Bitmap loadLocalIconBitmap(Context context, String fileName, UserHandle user)
-            throws Exception {
+    /**
+     * Normal cache regeneration reads only Launcher3-owned memory/disk data. It never starts
+     * the editor process or opens an editor-owned content URI.
+     */
+    private Bitmap loadLocalIconBitmap(Context context, String fileName, UserHandle user) {
         if (context == null || fileName == null
                 || !fileName.matches("icon_[0-9a-f]{32}\\.png")) {
             return null;
@@ -1067,22 +1083,28 @@ public final class LauncherIconHook extends XposedModule {
 
         String cacheKey = user.hashCode() + ":" + fileName;
         Bitmap cached = mIconBitmapCache.get(cacheKey);
-        if (cached != null && !cached.isRecycled()) {
-            return cached;
-        }
-        if (cached != null) {
-            mIconBitmapCache.remove(cacheKey);
-        }
+        if (cached != null && !cached.isRecycled()) return cached;
+        if (cached != null) mIconBitmapCache.remove(cacheKey);
 
         File hostCache = getHostIconCacheFile(context, user.hashCode(), fileName);
-        if (hostCache != null && hostCache.isFile()) {
-            Bitmap diskBitmap = BitmapFactory.decodeFile(hostCache.getAbsolutePath());
-            if (diskBitmap != null) {
-                mIconBitmapCache.put(cacheKey, diskBitmap);
-                return diskBitmap;
-            }
+        if (hostCache == null || !hostCache.isFile()) return null;
+
+        Bitmap diskBitmap = BitmapFactory.decodeFile(hostCache.getAbsolutePath());
+        if (diskBitmap == null) {
             hostCache.delete();
+            return null;
         }
+        mIconBitmapCache.put(cacheKey, diskBitmap);
+        return diskBitmap;
+    }
+
+    /**
+     * One-time transfer performed only while an explicit editor callback is active.
+     * Once copied, all later icon reads are served from Launcher3's own private files.
+     */
+    private void cacheLocalIconBitmap(Context context, String fileName, UserHandle user)
+            throws Exception {
+        if (loadLocalIconBitmap(context, fileName, user) != null) return;
 
         Uri uri = new Uri.Builder()
                 .scheme("content")
@@ -1090,16 +1112,41 @@ public final class LauncherIconHook extends XposedModule {
                 .appendPath("icons")
                 .appendPath(fileName)
                 .build();
-
         Bitmap bitmap = decodeLocalIcon(context, uri);
-        if (bitmap == null) return null;
-
-        persistHostIconCache(hostCache, bitmap);
-        Bitmap existing = mIconBitmapCache.put(cacheKey, bitmap);
-        if (existing != null && !existing.isRecycled()) {
-            return existing;
+        if (bitmap == null) {
+            throw new FileNotFoundException("Unable to read edited icon " + fileName);
         }
-        return bitmap;
+
+        File hostCache = getHostIconCacheFile(context, user.hashCode(), fileName);
+        persistHostIconCache(hostCache, bitmap);
+        if (hostCache == null || !hostCache.isFile()) {
+            throw new IOException("Unable to persist edited icon in Launcher storage");
+        }
+        mIconBitmapCache.put(user.hashCode() + ":" + fileName, bitmap);
+    }
+
+    private void cacheLegacyIconFiles(Context context, Bundle snapshot) throws Exception {
+        ArrayList<String> keys = snapshot.getStringArrayList(
+                dev.shell.callautoanswer.launchericons.LocalIconProvider.EXTRA_KEYS);
+        ArrayList<String> values = snapshot.getStringArrayList(
+                dev.shell.callautoanswer.launchericons.LocalIconProvider.EXTRA_VALUES);
+        if (keys == null || values == null) return;
+
+        for (int i = 0; i < Math.min(keys.size(), values.size()); i++) {
+            String key = keys.get(i);
+            String iconFile = values.get(i);
+            if (key == null || !key.startsWith("icon:") || iconFile == null) continue;
+
+            String identity = key.substring("icon:".length());
+            int separator = identity.indexOf(':');
+            if (separator <= 0) continue;
+            try {
+                UserHandle user = UserHandle.of(Integer.parseInt(identity.substring(0, separator)));
+                cacheLocalIconBitmap(context, iconFile, user);
+            } catch (NumberFormatException ignored) {
+                // Ignore malformed legacy keys; they cannot identify a Launcher user.
+            }
+        }
     }
 
     private File getHostIconCacheFile(Context context, int userHash, String fileName) {
