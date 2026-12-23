@@ -108,7 +108,7 @@ public final class LauncherIconHook extends XposedModule {
     // Mark components whose custom Drawable entered Trebuchet's native source-icon pipeline.
     private volatile ClassLoader mTargetClassLoader;
     private volatile Context mLauncherApplicationContext;
-    private HookHandle mLauncherContextHookHandle;
+    private volatile HookHandle mLauncherContextHookHandle;
     private HookHandle mIconLabelHookHandle;
     private HookHandle mIconSourceHookHandle;
 
@@ -884,7 +884,8 @@ public final class LauncherIconHook extends XposedModule {
         }
 
         // The Binder callback exists only for this editor session.
-        ResultReceiver resultReceiver = new ResultReceiver(null) {
+        ResultReceiver resultReceiver = new ResultReceiver(
+                new Handler(Looper.getMainLooper())) {
             @Override
             protected void onReceiveResult(int resultCode, Bundle resultData) {
                 if (resultCode == RESULT_EDITOR_URI_GRANTS) {
