@@ -144,6 +144,13 @@ sealed interface Action {
         data class Eraser(
             val marker: Marker,
         ) : Drawing
+
+        /** Pixelate the image through a rounded brush stroke. */
+        data class Mosaic(
+            val points: List<IntOffset>,
+            val brushSize: Float = 52f,
+            val blockSize: Int = 18,
+        ) : Drawing
     }
 }
 

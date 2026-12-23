@@ -11,6 +11,7 @@ import androidx.compose.material.icons.filled.Contrast
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.CropRotate
 import androidx.compose.material.icons.filled.Filter
+import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.InvertColors
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.TextFields
@@ -43,6 +44,9 @@ enum class EditMode(val category: Category) {
      * Highlight drawing on the image.
      */
     HIGHLIGHTER(Category.DRAWING),
+
+    /** Pixelate selected parts of the image. */
+    MOSAIC(Category.DRAWING),
 
     /**
      * Add text overlay.
@@ -85,6 +89,7 @@ enum class EditMode(val category: Category) {
             ROTATION -> R.string.edit_mode_rotation
             MARKER -> R.string.edit_mode_marker
             HIGHLIGHTER -> R.string.edit_mode_highlighter
+            MOSAIC -> R.string.edit_mode_mosaic
             TEXT -> R.string.edit_mode_text
             BRIGHTNESS -> R.string.edit_mode_brightness
             CONTRAST -> R.string.edit_mode_contrast
@@ -101,6 +106,7 @@ enum class EditMode(val category: Category) {
             ROTATION -> Icons.Filled.CropRotate
             MARKER -> ImageVector.vectorResource(R.drawable.ic_ink_pen)
             HIGHLIGHTER -> ImageVector.vectorResource(R.drawable.ic_ink_highlighter)
+            MOSAIC -> Icons.Filled.GridOn
             TEXT -> Icons.Filled.TextFields
             BRIGHTNESS -> Icons.Filled.BrightnessMedium
             CONTRAST -> Icons.Filled.Contrast

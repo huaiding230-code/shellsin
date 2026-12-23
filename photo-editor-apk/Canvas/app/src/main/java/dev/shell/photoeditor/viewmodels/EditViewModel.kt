@@ -9,6 +9,10 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.Paint as BitmapPaint
+import android.graphics.Path as BitmapPath
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import androidx.exifinterface.media.ExifInterface
 import android.net.Uri
 import android.view.View
@@ -17,6 +21,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.ImageBitmapConfig
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -288,10 +293,64 @@ class EditViewModel(application: Application) : AndroidViewModel(application) {
         is Action.Transformation.Crop -> crop(action.rect)
         is Action.Transformation.Rotation -> rotateBy(action.rotation)
         is Action.Transformation.Mirror -> mirror(action.horizontal, action.vertical)
+        is Action.Drawing.Mosaic -> applyMosaic(action)
         is Action.Drawing -> createEmptyBitmap(hasAlpha = true).draw {
             drawImage(this@applyAction)
             drawAction(action)
         }
+    }
+
+
+    private fun ImageBitmap.applyMosaic(action: Action.Drawing.Mosaic): ImageBitmap {
+        val source = asAndroidBitmap()
+        val block = action.blockSize.coerceAtLeast(2)
+        val small = Bitmap.createScaledBitmap(
+            source,
+            (source.width / block).coerceAtLeast(1),
+            (source.height / block).coerceAtLeast(1),
+            false,
+        )
+        val pixelated = Bitmap.createScaledBitmap(small, source.width, source.height, false)
+        val mask = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        val maskCanvas = android.graphics.Canvas(mask)
+        val path = BitmapPath().apply {
+            action.points.firstOrNull()?.let { moveTo(it.x.toFloat(), it.y.toFloat()) }
+            action.points.drop(1).forEach { lineTo(it.x.toFloat(), it.y.toFloat()) }
+        }
+        val brush = BitmapPaint(BitmapPaint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            style = BitmapPaint.Style.STROKE
+            strokeWidth = action.brushSize.coerceAtLeast(1f)
+            strokeCap = BitmapPaint.Cap.ROUND
+            strokeJoin = BitmapPaint.Join.ROUND
+        }
+        if (action.points.size == 1) {
+            val point = action.points.first()
+            maskCanvas.drawCircle(
+                point.x.toFloat(),
+                point.y.toFloat(),
+                action.brushSize.coerceAtLeast(1f) / 2f,
+                BitmapPaint(brush).apply { style = BitmapPaint.Style.FILL },
+            )
+        } else if (action.points.size > 1) {
+            maskCanvas.drawPath(path, brush)
+        }
+
+        val overlay = Bitmap.createBitmap(pixelated).copy(Bitmap.Config.ARGB_8888, true)
+        val maskPaint = BitmapPaint().apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        android.graphics.Canvas(overlay).drawBitmap(mask, 0f, 0f, maskPaint)
+        maskPaint.xfermode = null
+
+        val output = Bitmap.createBitmap(source).copy(Bitmap.Config.ARGB_8888, true)
+        android.graphics.Canvas(output).drawBitmap(overlay, 0f, 0f, null)
+
+        mask.recycle()
+        overlay.recycle()
+        if (pixelated !== small && pixelated !== source) pixelated.recycle()
+        if (small !== source) small.recycle()
+        return output.asImageBitmap()
     }
 
     private fun DrawScope.drawAction(action: Action) {
@@ -362,6 +421,8 @@ class EditViewModel(application: Application) : AndroidViewModel(application) {
                         style = action.style,
                     )
                 }
+
+                is Action.Drawing.Mosaic -> { /* Rendered by applyMosaic(). */ }
 
                 is Action.Drawing.Eraser -> drawStroke(
                     points = action.marker.points,

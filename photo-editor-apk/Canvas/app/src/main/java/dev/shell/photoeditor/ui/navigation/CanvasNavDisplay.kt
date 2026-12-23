@@ -93,6 +93,12 @@ fun CanvasNavDisplay(
                     onCancel = navigationBackStack::removeLastOrNull,
                 )
 
+                EditMode.MOSAIC -> MosaicScreen(
+                    imageBitmap = finalResultBitmap,
+                    onAddAction = onAddAction,
+                    onCancel = navigationBackStack::removeLastOrNull,
+                )
+
                 EditMode.HIGHLIGHTER -> HighlighterScreen(
                     imageBitmap = finalResultBitmap,
                     onAddAction = onAddAction,
