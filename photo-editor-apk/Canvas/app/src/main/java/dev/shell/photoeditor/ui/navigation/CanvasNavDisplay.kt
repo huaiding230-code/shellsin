@@ -30,6 +30,7 @@ import dev.shell.photoeditor.ui.screens.ImageAdjustmentScreen
 import dev.shell.photoeditor.ui.screens.FiltersScreen
 import dev.shell.photoeditor.ui.screens.HighlighterScreen
 import dev.shell.photoeditor.ui.screens.MarkerScreen
+import dev.shell.photoeditor.ui.screens.MosaicScreen
 import dev.shell.photoeditor.ui.screens.RotationScreen
 import dev.shell.photoeditor.ui.screens.TextScreen
 

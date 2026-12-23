@@ -5,6 +5,11 @@
 
 package dev.shell.photoeditor.ui
 
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import androidx.compose.ui.graphics.asAndroidBitmap
+import dev.shell.photoeditor.R
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.animation.SharedTransitionScope
@@ -18,9 +23,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
