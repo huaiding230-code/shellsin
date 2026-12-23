@@ -11,7 +11,9 @@ plugins {
 android {
     namespace = "dev.shell.photoeditor"
     compileSdk {
-        version = release(37)
+        version = release(37) {
+            minorApiLevel = 0
+        }
     }
 
     defaultConfig {
