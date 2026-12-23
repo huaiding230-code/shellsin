@@ -19,6 +19,7 @@ public final class CalendarLunarData {
     private static final int FORMAT_MULTI_FESTIVAL = 0x00008;
     private static final int FORMAT_ANIMAL = 0x00010;
 
+    private static final int MONTH_GRID_FESTIVAL_LINE_CODE_POINTS = 4;
     private static final int MAX_INFO_CACHE = 512;
     private static final int MAX_HOLIDAY_YEAR_CACHE = 6;
 
@@ -54,7 +55,7 @@ public final class CalendarLunarData {
                 showLunarBeforeFestival);
         if (output != null) {
             output.clear();
-            for (String line : info.lines) {
+            for (String line : info.displayLines) {
                 output.add(line);
             }
         }
@@ -93,33 +94,46 @@ public final class CalendarLunarData {
         }
 
         List<String> lines = new ArrayList<>(5);
+        List<String> displayLines = new ArrayList<>(5);
         boolean hasFestival = !festivals.isEmpty();
+        boolean wrapMonthGridFestivals =
+                (format & FORMAT_LUNAR_SHORT) != 0
+                        && (format & FORMAT_MULTI_FESTIVAL) != 0;
 
         if (showLunarBeforeFestival || !hasFestival) {
             if ((format & FORMAT_LUNAR_LONG) != 0
                     || (format & FORMAT_LUNAR_SHORT) != 0) {
                 // Etar's month grid requests SHORT, but still needs the lunar month.
-                lines.add(lunar.getMonthInChinese() + "月" + lunar.getDayInChinese());
+                String lunarLabel = lunar.getMonthInChinese() + "月" + lunar.getDayInChinese();
+                lines.add(lunarLabel);
+                displayLines.add(lunarLabel);
             }
         }
 
         if ((format & FORMAT_ONE_FESTIVAL) != 0) {
             if (!festivals.isEmpty()) {
-                lines.add(festivals.get(0));
+                addFestivalLine(lines, displayLines, festivals.get(0),
+                        wrapMonthGridFestivals);
             }
         } else if ((format & FORMAT_MULTI_FESTIVAL) != 0) {
-            addUnique(lines, festivals);
+            for (String festival : festivals) {
+                addFestivalLine(lines, displayLines, festival, wrapMonthGridFestivals);
+            }
         }
 
         if ((format & FORMAT_ANIMAL) != 0) {
-            lines.add(lunar.getYearShengXiao());
+            String animal = lunar.getYearShengXiao();
+            lines.add(animal);
+            displayLines.add(animal);
         }
 
         Holiday holiday = getHoliday(year, month, day);
         if (holiday != null && holiday.isWork()) {
             lines.add("班");
+            displayLines.add("班");
         } else if (holiday != null || solar.getWeek() == 0 || solar.getWeek() == 6) {
             lines.add("休");
+            displayLines.add("休");
         }
 
         StringBuilder text = new StringBuilder();
@@ -132,7 +146,40 @@ public final class CalendarLunarData {
             }
             text.append(line);
         }
-        return new DayInfo(lines.toArray(new String[0]), text.toString());
+        return new DayInfo(displayLines.toArray(new String[0]), text.toString());
+    }
+
+    private static void addFestivalLine(List<String> lines, List<String> displayLines,
+            String festival, boolean wrapForMonthGrid) {
+        if (festival == null || festival.isEmpty() || lines.contains(festival)) {
+            return;
+        }
+        lines.add(festival);
+        if (wrapForMonthGrid) {
+            addWrappedDisplayLine(displayLines, festival);
+        } else {
+            displayLines.add(festival);
+        }
+    }
+
+    private static void addWrappedDisplayLine(List<String> target, String value) {
+        int codePointCount = value.codePointCount(0, value.length());
+        if (codePointCount <= MONTH_GRID_FESTIVAL_LINE_CODE_POINTS) {
+            target.add(value);
+            return;
+        }
+
+        int lineCount = (codePointCount + MONTH_GRID_FESTIVAL_LINE_CODE_POINTS - 1)
+                / MONTH_GRID_FESTIVAL_LINE_CODE_POINTS;
+        int baseLength = codePointCount / lineCount;
+        int extraCharacters = codePointCount % lineCount;
+        int offset = 0;
+        for (int line = 0; line < lineCount; line++) {
+            int lineLength = baseLength + (line < extraCharacters ? 1 : 0);
+            int end = value.offsetByCodePoints(offset, lineLength);
+            target.add(value.substring(offset, end));
+            offset = end;
+        }
     }
 
     private static void addUnique(List<String> target, List<String> source) {
@@ -161,11 +208,11 @@ public final class CalendarLunarData {
     }
 
     private static final class DayInfo {
-        final String[] lines;
+        final String[] displayLines;
         final String text;
 
-        DayInfo(String[] lines, String text) {
-            this.lines = lines;
+        DayInfo(String[] displayLines, String text) {
+            this.displayLines = displayLines;
             this.text = text;
         }
     }
