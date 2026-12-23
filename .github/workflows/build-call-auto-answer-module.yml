@@ -113,6 +113,7 @@ jobs:
 
           unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.CallAutoAnswerHook'
           unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.CallLogDisplayNumberModule'
+          unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.CallLogGeoFallbackModule'
           unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.CallLogSpecialNumberNameModule'
           unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.SmsSpoofModule'
           unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.calendarlunar.hook.CalendarLunarHook'
@@ -121,6 +122,75 @@ jobs:
           unzip -p "$APK" META-INF/xposed/scope.list | grep -Fxq 'com.android.messaging'
           unzip -p "$APK" META-INF/xposed/scope.list | grep -Fxq 'org.lineageos.etar'
           unzip -p "$APK" META-INF/xposed/scope.list | grep -Fxq 'com.android.launcher3'
+
+          unzip -p "$APK" META-INF/xposed/java_init.list > "$RUNNER_TEMP/java_init.list"
+          JAVA_INIT_COUNT="$(grep -cve '^[[:space:]]*          unzip -p "$APK" META-INF/xposed/module.prop | grep -q '^targetApiVersion=102$'
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/Call-AutoAnswer-LSPosed.apk"
+          sha256sum "$GITHUB_WORKSPACE/dist/Call-AutoAnswer-LSPosed.apk" \
+            | tee "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
+
+      - name: Upload module APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Call-AutoAnswer-LSPosed
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+ "$RUNNER_TEMP/java_init.list")"
+          JAVA_INIT_UNIQUE_COUNT="$(grep -ve '^[[:space:]]*          unzip -p "$APK" META-INF/xposed/module.prop | grep -q '^targetApiVersion=102$'
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/Call-AutoAnswer-LSPosed.apk"
+          sha256sum "$GITHUB_WORKSPACE/dist/Call-AutoAnswer-LSPosed.apk" \
+            | tee "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
+
+      - name: Upload module APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Call-AutoAnswer-LSPosed
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+ "$RUNNER_TEMP/java_init.list" | sort -u | wc -l | tr -d '[:space:]')"
+          test "$JAVA_INIT_COUNT" = "7"
+          test "$JAVA_INIT_UNIQUE_COUNT" = "7"
+
+          unzip -p "$APK" META-INF/xposed/scope.list > "$RUNNER_TEMP/scope.list"
+          SCOPE_COUNT="$(grep -cve '^[[:space:]]*          unzip -p "$APK" META-INF/xposed/module.prop | grep -q '^targetApiVersion=102$'
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/Call-AutoAnswer-LSPosed.apk"
+          sha256sum "$GITHUB_WORKSPACE/dist/Call-AutoAnswer-LSPosed.apk" \
+            | tee "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
+
+      - name: Upload module APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Call-AutoAnswer-LSPosed
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+ "$RUNNER_TEMP/scope.list")"
+          SCOPE_UNIQUE_COUNT="$(grep -ve '^[[:space:]]*          unzip -p "$APK" META-INF/xposed/module.prop | grep -q '^targetApiVersion=102$'
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/Call-AutoAnswer-LSPosed.apk"
+          sha256sum "$GITHUB_WORKSPACE/dist/Call-AutoAnswer-LSPosed.apk" \
+            | tee "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
+
+      - name: Upload module APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Call-AutoAnswer-LSPosed
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+ "$RUNNER_TEMP/scope.list" | sort -u | wc -l | tr -d '[:space:]')"
+          test "$SCOPE_COUNT" = "4"
+          test "$SCOPE_UNIQUE_COUNT" = "4"
+
           unzip -p "$APK" META-INF/xposed/module.prop | grep -q '^targetApiVersion=102$'
 
           mkdir -p "$GITHUB_WORKSPACE/dist"
