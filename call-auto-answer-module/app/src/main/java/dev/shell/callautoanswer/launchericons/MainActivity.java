@@ -105,7 +105,7 @@ public final class MainActivity extends Activity {
                 EXTRA_EDITOR_RESULT_RECEIVER, ResultReceiver.class);
         int launcherUserId = intent.getIntExtra(EXTRA_LAUNCHER_USER_ID, -1);
         if (launcherUserId >= 0
-                && Process.myUserHandle().getIdentifier() != launcherUserId) {
+                && Process.myUserHandle().hashCode() != launcherUserId) {
             finish();
             return;
         }
@@ -730,7 +730,7 @@ public final class MainActivity extends Activity {
     }
 
     private static String configBase(AppEntry entry) {
-        return entry.user.getIdentifier() + ":" + entry.component.flattenToString();
+        return entry.user.hashCode() + ":" + entry.component.flattenToString();
     }
 
     private int dp(int value) {

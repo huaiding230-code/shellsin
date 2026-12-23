@@ -288,7 +288,7 @@ public final class LauncherIconHook extends XposedModule {
         }
         ensureLocalOverridesLoaded(context);
 
-        String base = user.getIdentifier() + ":" + component.flattenToString();
+        String base = user.hashCode() + ":" + component.flattenToString();
         ArrayList<String> keys = result.getStringArrayList(
                 dev.shell.callautoanswer.launchericons.LocalIconProvider.EXTRA_KEYS);
         ArrayList<String> values = result.getStringArrayList(
@@ -363,10 +363,10 @@ public final class LauncherIconHook extends XposedModule {
         }
 
         if (iconChanged && previousIcon != null) {
-            String cacheKey = user.getIdentifier() + ":" + previousIcon;
+            String cacheKey = user.hashCode() + ":" + previousIcon;
             mIconBitmapCache.remove(cacheKey);
             mMonochromeLayerCache.remove(cacheKey);
-            File hostCache = getHostIconCacheFile(context, user.getIdentifier(), previousIcon);
+            File hostCache = getHostIconCacheFile(context, user.hashCode(), previousIcon);
             if (hostCache != null) hostCache.delete();
         }
 
@@ -432,7 +432,7 @@ public final class LauncherIconHook extends XposedModule {
         ensureLocalOverridesLoaded(context);
         if (mOverrideValues.isEmpty()) return null;
 
-        String key = user.getIdentifier() + ":" + component.flattenToString();
+        String key = user.hashCode() + ":" + component.flattenToString();
         String label = mOverrideValues.get("label:" + key);
         return label == null || label.trim().isEmpty() ? null : label;
     }
@@ -900,7 +900,7 @@ public final class LauncherIconHook extends XposedModule {
             }
         };
         intent.putExtra(EXTRA_EDITOR_RESULT_RECEIVER, resultReceiver);
-        intent.putExtra(EXTRA_LAUNCHER_USER_ID, Process.myUserHandle().getIdentifier());
+        intent.putExtra(EXTRA_LAUNCHER_USER_ID, Process.myUserHandle().hashCode());
         ActivityOptions options = ActivityOptions.makeBasic()
                 .setShareIdentityEnabled(true);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -945,7 +945,7 @@ public final class LauncherIconHook extends XposedModule {
         ensureLocalOverridesLoaded(context);
         if (mOverrideValues.isEmpty()) return null;
 
-        String key = user.getIdentifier() + ":" + component.flattenToString();
+        String key = user.hashCode() + ":" + component.flattenToString();
         String iconFile = mOverrideValues.get("icon:" + key);
         if (iconFile == null || iconFile.isEmpty()) return null;
         Bitmap bitmap = loadLocalIconBitmap(context, iconFile, user);
@@ -955,7 +955,7 @@ public final class LauncherIconHook extends XposedModule {
         }
 
         Drawable replacement = buildCustomAdaptiveIconDrawable(
-                context, bitmap, user.getIdentifier() + ":" + iconFile);
+                context, bitmap, user.hashCode() + ":" + iconFile);
         return replacement;
     }
 
@@ -1092,7 +1092,7 @@ public final class LauncherIconHook extends XposedModule {
             return null;
         }
 
-        String cacheKey = user.getIdentifier() + ":" + fileName;
+        String cacheKey = user.hashCode() + ":" + fileName;
         Bitmap cached = mIconBitmapCache.get(cacheKey);
         if (cached != null && !cached.isRecycled()) {
             return cached;
@@ -1101,7 +1101,7 @@ public final class LauncherIconHook extends XposedModule {
             mIconBitmapCache.remove(cacheKey);
         }
 
-        File hostCache = getHostIconCacheFile(context, user.getIdentifier(), fileName);
+        File hostCache = getHostIconCacheFile(context, user.hashCode(), fileName);
         if (hostCache != null && hostCache.isFile()) {
             Bitmap diskBitmap = BitmapFactory.decodeFile(hostCache.getAbsolutePath());
             if (diskBitmap != null) {
@@ -1306,7 +1306,7 @@ public final class LauncherIconHook extends XposedModule {
             }
         } else {
             // A name-only edit must keep the existing icon bytes (including legacy custom icons).
-            String overrideKey = user.getIdentifier() + ":" + component.flattenToString();
+            String overrideKey = user.hashCode() + ":" + component.flattenToString();
             String customLabel = mOverrideValues.get("label:" + overrideKey);
             CharSequence labelToPersist = customLabel == null || customLabel.trim().isEmpty()
                     ? resolvedActivity.getLabel() : customLabel;
