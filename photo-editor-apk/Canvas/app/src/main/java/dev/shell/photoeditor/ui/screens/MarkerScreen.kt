@@ -294,8 +294,8 @@ private fun StrokeScreen(
                                 null,
                                 bounds,
                                 AndroidPaint().apply {
-                                    isFilterBitmap = false
-                                    isDither = false
+                                    setFilterBitmap(false)
+                                    setDither(false)
                                 },
                             )
 
@@ -318,15 +318,15 @@ private fun StrokeScreen(
                             if (isDrawing) addMaskStroke(previewPoints)
 
                             val maskPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                                color = android.graphics.Color.WHITE
-                                style = AndroidPaint.Style.STROKE
-                                strokeWidth = previewStrokeWidth
-                                strokeCap = AndroidPaint.Cap.ROUND
-                                strokeJoin = AndroidPaint.Join.ROUND
-                                xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+                                setColor(android.graphics.Color.WHITE)
+                                setStyle(AndroidPaint.Style.STROKE)
+                                setStrokeWidth(previewStrokeWidth)
+                                setStrokeCap(AndroidPaint.Cap.ROUND)
+                                setStrokeJoin(AndroidPaint.Join.ROUND)
+                                setXfermode(PorterDuffXfermode(PorterDuff.Mode.DST_IN))
                             }
                             nativeCanvas.drawPath(maskPath, maskPaint)
-                            maskPaint.xfermode = null
+                            maskPaint.setXfermode(null)
                             nativeCanvas.restoreToCount(layer)
                         }
                     }
