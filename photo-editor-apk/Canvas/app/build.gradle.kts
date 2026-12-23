@@ -20,12 +20,16 @@ android {
         applicationId = "dev.shell.photoeditor"
         minSdk = 36
         targetSdk = 37
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
         versionCode = 1
         versionName = "1.0"
     }
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("debug")
             // Enables code shrinking, obfuscation, and optimization.
             isMinifyEnabled = true
 
