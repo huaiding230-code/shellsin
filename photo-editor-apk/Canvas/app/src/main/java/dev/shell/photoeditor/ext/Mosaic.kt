@@ -131,5 +131,16 @@ fun ImageBitmap.createMosaicPreview(blockSize: Int): Bitmap {
     val block = blockSize.coerceAtLeast(4)
     val previewWidth = ((source.width + block - 1) / block).coerceAtLeast(1)
     val previewHeight = ((source.height + block - 1) / block).coerceAtLeast(1)
-    return Bitmap.createScaledBitmap(source, previewWidth, previewHeight, false)
+
+    // Always allocate an independent preview bitmap. createScaledBitmap() may return
+    // the source itself when the dimensions are unchanged; the screen disposes this preview.
+    val preview = Bitmap.createBitmap(previewWidth, previewHeight, Bitmap.Config.ARGB_8888)
+    val sourceRect = android.graphics.Rect(0, 0, source.width, source.height)
+    val previewRect = android.graphics.Rect(0, 0, previewWidth, previewHeight)
+    val previewPaint = Paint().apply {
+        setFilterBitmap(false)
+        setDither(false)
+    }
+    android.graphics.Canvas(preview).drawBitmap(source, sourceRect, previewRect, previewPaint)
+    return preview
 }
