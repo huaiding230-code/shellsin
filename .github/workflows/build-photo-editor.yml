@@ -64,7 +64,6 @@ jobs:
 
           APK="app/build/outputs/apk/release/app-release.apk"
           test -s "$APK"
-          VERIFY_OUTPUT="$ANDROID_HOME/build-tools/37.0.0/apksigner verify --verbose --print-certs "$APK""
           VERIFY_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$APK")"
           printf '%s\n' "$VERIFY_OUTPUT"
           printf '%s\n' "$VERIFY_OUTPUT" | grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true"
