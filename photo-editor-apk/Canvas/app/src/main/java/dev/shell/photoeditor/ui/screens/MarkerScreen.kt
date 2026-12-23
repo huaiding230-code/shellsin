@@ -7,8 +7,6 @@ package dev.shell.photoeditor.ui.screens
 
 import android.graphics.Paint as AndroidPaint
 import android.graphics.Path as AndroidPath
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -286,9 +284,45 @@ private fun StrokeScreen(
                                 imageRect.right,
                                 imageRect.bottom,
                             )
-                            val layer = nativeCanvas.saveLayer(bounds, null)
+                            // Clip the cached pixelated bitmap to the union of all brush strokes.
+                            // This avoids saveLayer/DST_IN, which is unstable on some hardware canvases.
+                            val saveCount = nativeCanvas.save()
+                            nativeCanvas.clipRect(bounds)
 
-                            // Nearest-neighbour scaling keeps the pixel blocks sharp.
+                            val centerlinePath = AndroidPath()
+                            val maskPath = AndroidPath()
+
+                            fun addMaskStroke(points: List<Offset>) {
+                                if (points.isEmpty()) return
+                                if (points.size == 1) {
+                                    maskPath.addCircle(
+                                        points.first().x,
+                                        points.first().y,
+                                        previewStrokeWidth / 2f,
+                                        AndroidPath.Direction.CW,
+                                    )
+                                } else {
+                                    centerlinePath.moveTo(points.first().x, points.first().y)
+                                    points.drop(1).forEach { point ->
+                                        centerlinePath.lineTo(point.x, point.y)
+                                    }
+                                }
+                            }
+
+                            strokes.forEach { addMaskStroke(it.previewPoints) }
+                            if (isDrawing) addMaskStroke(previewPoints)
+
+                            val maskPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                                setStyle(AndroidPaint.Style.STROKE)
+                                setStrokeWidth(previewStrokeWidth)
+                                setStrokeCap(AndroidPaint.Cap.ROUND)
+                                setStrokeJoin(AndroidPaint.Join.ROUND)
+                            }
+                            val strokeMask = AndroidPath()
+                            maskPaint.getFillPath(centerlinePath, strokeMask)
+                            maskPath.addPath(strokeMask)
+
+                            nativeCanvas.clipPath(maskPath)
                             nativeCanvas.drawBitmap(
                                 preview,
                                 null,
@@ -298,36 +332,7 @@ private fun StrokeScreen(
                                     setDither(false)
                                 },
                             )
-
-                            // Build every stroke into one path, then apply DST_IN once.
-                            // Applying DST_IN separately would intersect the strokes instead of unioning them.
-                            val maskPath = AndroidPath()
-                            fun addMaskStroke(points: List<Offset>) {
-                                if (points.isEmpty()) return
-                                maskPath.moveTo(points.first().x, points.first().y)
-                                if (points.size == 1) {
-                                    maskPath.lineTo(points.first().x, points.first().y)
-                                } else {
-                                    points.drop(1).forEach { point ->
-                                        maskPath.lineTo(point.x, point.y)
-                                    }
-                                }
-                            }
-
-                            strokes.forEach { addMaskStroke(it.previewPoints) }
-                            if (isDrawing) addMaskStroke(previewPoints)
-
-                            val maskPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                                setColor(android.graphics.Color.WHITE)
-                                setStyle(AndroidPaint.Style.STROKE)
-                                setStrokeWidth(previewStrokeWidth)
-                                setStrokeCap(AndroidPaint.Cap.ROUND)
-                                setStrokeJoin(AndroidPaint.Join.ROUND)
-                                setXfermode(PorterDuffXfermode(PorterDuff.Mode.DST_IN))
-                            }
-                            nativeCanvas.drawPath(maskPath, maskPaint)
-                            maskPaint.setXfermode(null)
-                            nativeCanvas.restoreToCount(layer)
+                            nativeCanvas.restoreToCount(saveCount)
                         }
                     }
                 }

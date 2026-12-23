@@ -43,6 +43,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import android.graphics.Bitmap
+import android.util.Log
 import android.graphics.Rect
 import kotlin.math.max
 import kotlin.math.min
@@ -56,6 +57,8 @@ import dev.shell.photoeditor.ui.composables.HistorySheet
 import dev.shell.photoeditor.ui.navigation.CanvasNavDisplay
 import dev.shell.photoeditor.ui.navigation.Screen
 import dev.shell.photoeditor.viewmodels.EditViewModel
+
+private const val OCR_LOG_TAG = "PhotoEditorOCR"
 
 @OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -103,7 +106,7 @@ fun CanvasApp(
             val inputBitmap = try {
                 withContext(Dispatchers.Default) {
                     val maxDimension = max(sourceBitmap.width, sourceBitmap.height)
-                    if (maxDimension > 3072) {
+                    val resizedBitmap = if (maxDimension > 3072) {
                         val scale = 3072f / maxDimension
                         Bitmap.createScaledBitmap(
                             sourceBitmap,
@@ -114,8 +117,21 @@ fun CanvasApp(
                     } else {
                         sourceBitmap
                     }
+
+                    // ML Kit input is normalized to a software ARGB_8888 bitmap.
+                    if (resizedBitmap.config == Bitmap.Config.ARGB_8888) {
+                        resizedBitmap
+                    } else {
+                        val convertedBitmap = resizedBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                            ?: throw IllegalStateException("Unable to prepare bitmap for OCR")
+                        if (resizedBitmap !== sourceBitmap && !resizedBitmap.isRecycled) {
+                            resizedBitmap.recycle()
+                        }
+                        convertedBitmap
+                    }
                 }
-            } catch (_: Exception) {
+            } catch (exception: Exception) {
+                Log.e(OCR_LOG_TAG, "Unable to prepare OCR bitmap", exception)
                 ocrLoading = false
                 ocrError = true
                 return@launch
@@ -123,7 +139,8 @@ fun CanvasApp(
 
             val inputImage = try {
                 InputImage.fromBitmap(inputBitmap, 0)
-            } catch (_: Exception) {
+            } catch (exception: Exception) {
+                Log.e(OCR_LOG_TAG, "Unable to create OCR input image", exception)
                 if (inputBitmap !== sourceBitmap && !inputBitmap.isRecycled) {
                     inputBitmap.recycle()
                 }
@@ -147,19 +164,35 @@ fun CanvasApp(
             fun runLatinRecognizer() {
                 val recognizer = try {
                     TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-                } catch (_: Exception) {
+                } catch (exception: Exception) {
+                    Log.e(OCR_LOG_TAG, "Unable to create Latin recognizer", exception)
+                    finishRecognition()
+                    return
+                }
+
+                // Use a fresh InputImage for the second recognizer instead of reusing the
+                // input wrapper that was submitted to and completed by the Chinese recognizer.
+                val latinInputImage = try {
+                    InputImage.fromBitmap(inputBitmap, 0)
+                } catch (exception: Exception) {
+                    Log.e(OCR_LOG_TAG, "Unable to create Latin OCR input image", exception)
+                    runCatching { recognizer.close() }
                     finishRecognition()
                     return
                 }
 
                 try {
-                    recognizer.process(inputImage)
+                    recognizer.process(latinInputImage)
                         .addOnSuccessListener { latinResult = it }
+                        .addOnFailureListener {
+                            Log.e(OCR_LOG_TAG, "Latin OCR failed", it)
+                        }
                         .addOnCompleteListener {
                             runCatching { recognizer.close() }
                             finishRecognition()
                         }
-                } catch (_: Exception) {
+                } catch (exception: Exception) {
+                    Log.e(OCR_LOG_TAG, "Latin OCR threw an exception", exception)
                     runCatching { recognizer.close() }
                     finishRecognition()
                 }
@@ -169,7 +202,8 @@ fun CanvasApp(
                 TextRecognition.getClient(
                     ChineseTextRecognizerOptions.Builder().build()
                 )
-            } catch (_: Exception) {
+            } catch (exception: Exception) {
+                Log.e(OCR_LOG_TAG, "Unable to create Chinese recognizer", exception)
                 runLatinRecognizer()
                 return@launch
             }
@@ -177,11 +211,15 @@ fun CanvasApp(
             try {
                 chineseRecognizer.process(inputImage)
                     .addOnSuccessListener { chineseResult = it }
+                    .addOnFailureListener {
+                        Log.e(OCR_LOG_TAG, "Chinese OCR failed", it)
+                    }
                     .addOnCompleteListener {
                         runCatching { chineseRecognizer.close() }
                         runLatinRecognizer()
                     }
-            } catch (_: Exception) {
+            } catch (exception: Exception) {
+                Log.e(OCR_LOG_TAG, "Chinese OCR threw an exception", exception)
                 runCatching { chineseRecognizer.close() }
                 runLatinRecognizer()
             }
@@ -355,7 +393,7 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
             if (last != null) {
                 val verticalGap = line.bounds.top - last.bounds.bottom
                 val lineHeight = max(last.bounds.height(), line.bounds.height())
-                append(if (verticalGap > lineHeight * 0.75f) "\\n\\n" else "\\n")
+                append(if (verticalGap > lineHeight * 0.75f) "\n\n" else "\n")
             }
             append(line.text)
             previous = line
