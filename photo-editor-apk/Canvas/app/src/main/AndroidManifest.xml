@@ -4,7 +4,7 @@
      SPDX-License-Identifier: Apache-2.0
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.shell.photoeditor">
+>
 
     <application
         android:enableOnBackInvokedCallback="true"
@@ -24,7 +24,7 @@
                 <data android:mimeType="image/png" />
                 <data android:mimeType="image/webp" />
             </intent-filter>
-                    <intent-filter>
+            <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
