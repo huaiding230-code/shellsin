@@ -108,7 +108,9 @@ public final class LauncherIconHook extends XposedModule {
     // Mark components whose custom Drawable entered Trebuchet's native source-icon pipeline.
     private volatile ClassLoader mTargetClassLoader;
     private volatile Context mLauncherApplicationContext;
-    private HookHandle mLauncherContextHookHandle;
+    private final Object mCacheHookLock = new Object();
+    private volatile ComponentName mActiveCacheOverrideComponent;
+    private volatile UserHandle mActiveCacheOverrideUser;
     private HookHandle mIconLabelHookHandle;
     private HookHandle mIconSourceHookHandle;
 
@@ -129,90 +131,50 @@ public final class LauncherIconHook extends XposedModule {
             log(Log.ERROR, TAG, "Unable to initialize long-press Edit Name hook", error);
         }
 
-        // Keep lightweight cache-generation hooks in Launcher3. They read its saved
-        // overrides only when an IconDB entry actually needs to be regenerated.
-        try {
-            installLauncherContextHook(mTargetClassLoader);
-        } catch (Throwable error) {
-            log(Log.ERROR, TAG, "Unable to capture Launcher context", error);
-        }
-        try {
-            installIconLabelHook(mTargetClassLoader);
-        } catch (Throwable error) {
-            log(Log.ERROR, TAG, "Unable to install persistent label cache hook", error);
-        }
-        try {
-            installIconSourceHook(mTargetClassLoader);
-        } catch (Throwable error) {
-            log(Log.ERROR, TAG, "Unable to install persistent icon cache hook", error);
-        }
+        // Icon source/label hooks are not kept active in the Launcher process.
+        // They are installed only while an explicit editor save/reset rebuilds one entry.
     }
 
     /**
-     * Load the launcher-owned override table once per Launcher process.
-     * Cache hits do not call this; only cache generation/editor updates need the snapshot.
+     * Load the local configuration only for an explicit editor-driven cache rebuild.
+     * An empty snapshot is created on the first explicit editor save or reset.
      */
     private void ensureLocalOverridesLoaded(Context context) {
         if (context == null) return;
-        Context appContext = context.getApplicationContext();
-        mLauncherApplicationContext = appContext != null ? appContext : context;
+        mLauncherApplicationContext = context.getApplicationContext();
         if (mLocalOverridesReady.get()) return;
 
         synchronized (mOverrideLock) {
             if (mLocalOverridesReady.get()) return;
-            mOverrideValues.clear();
-            loadHostOverrideSnapshot(mLauncherApplicationContext);
-            mLocalOverridesReady.set(true);
-        }
-    }
 
-    /**
-     * Import the legacy Provider store only from an explicit editor callback. Normal launcher
-     * startup and icon cache generation never start the editor's Provider process.
-     */
-    private void ensureEditorOverrideStoreLoaded(Context context) {
-        ensureLocalOverridesLoaded(context);
-        if (context == null || context.getSharedPreferences(
-                HOST_OVERRIDE_PREFS, Context.MODE_PRIVATE)
-                .getBoolean(HOST_OVERRIDE_INITIALIZED, false)) {
-            return;
-        }
-
-        synchronized (mOverrideLock) {
-            if (context.getSharedPreferences(HOST_OVERRIDE_PREFS, Context.MODE_PRIVATE)
-                    .getBoolean(HOST_OVERRIDE_INITIALIZED, false)) {
+            // Launcher startup, ordinary cache reads and app updates never call this method.
+            // The Provider is consulted only for an explicit editor save/reset, and at most
+            // once to initialize this process-local snapshot.
+            if (loadHostOverrideSnapshot(context)) {
+                mLocalOverridesReady.set(true);
                 return;
             }
-            Bundle snapshot = readLocalOverrideSnapshot(context);
-            if (snapshot == null) {
-                throw new IllegalStateException("Legacy icon settings are unavailable");
+
+            boolean loadedLocalStore = false;
+            try {
+                Bundle snapshot = readLocalOverrideSnapshot(context);
+                if (snapshot != null && snapshot.getBoolean(
+                        dev.shell.callautoanswer.launchericons.LocalIconProvider.EXTRA_INITIALIZED, false)) {
+                    replaceOverrideSnapshot(snapshot);
+                    loadedLocalStore = true;
+                }
+            } catch (Throwable error) {
+                log(Log.DEBUG, TAG, "Local override store is not initialized or accessible", error);
             }
-            if (snapshot.getBoolean(
-                    dev.shell.callautoanswer.launchericons.LocalIconProvider.EXTRA_INITIALIZED,
-                    false)) {
-                cacheLegacyIconFiles(context, snapshot);
-                replaceOverrideSnapshot(snapshot);
-            } else {
+
+            if (!loadedLocalStore) {
+                // Do not import old settings; start with an empty snapshot.
+
+                mOverrideValues.clear();
                 persistHostOverrideSnapshot(context);
             }
+            mLocalOverridesReady.set(true);
         }
-    }
-
-    /**
-     * Capture Launcher3's application context before model/icon cache generation begins.
-     */
-    private void installLauncherContextHook(ClassLoader classLoader) throws Exception {
-        Class<?> appStateClass = Class.forName(
-                "com.android.launcher3.LauncherAppState", false, classLoader);
-        Method target = appStateClass.getDeclaredMethod("getInstance", Context.class);
-        mLauncherContextHookHandle = hook(target)
-                .setId("trebuchet-launcher-context-capture")
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .intercept(chain -> {
-                    Context context = (Context) chain.getArg(0);
-                    if (context != null) ensureLocalOverridesLoaded(context);
-                    return chain.proceed();
-                });
     }
 
     private boolean loadHostOverrideSnapshot(Context context) {
@@ -324,7 +286,7 @@ public final class LauncherIconHook extends XposedModule {
             releaseEditorSessionState();
             return;
         }
-        ensureEditorOverrideStoreLoaded(context);
+        ensureLocalOverridesLoaded(context);
 
         String base = user.hashCode() + ":" + component.flattenToString();
         ArrayList<String> keys = result.getStringArrayList(
@@ -408,19 +370,6 @@ public final class LauncherIconHook extends XposedModule {
             if (hostCache != null) hostCache.delete();
         }
 
-        // Copy the selected image into Launcher3's private storage before the editor process
-        // exits. Later cache rebuilds must not need the editor's ContentProvider.
-        if (iconRefreshRequired) {
-            String currentIcon = mOverrideValues.get("icon:" + base);
-            if (currentIcon != null) {
-                try {
-                    cacheLocalIconBitmap(context, currentIcon, user);
-                } catch (Throwable error) {
-                    log(Log.ERROR, TAG, "Unable to copy the edited icon into Launcher storage", error);
-                }
-            }
-        }
-
         // One component only; do not invalidate every activity in the package.
         refreshComponent(component, user, iconRefreshRequired);
     }
@@ -476,6 +425,8 @@ public final class LauncherIconHook extends XposedModule {
         if (activity == null) return null;
         ComponentName component = activity.getComponentName();
         UserHandle user = activity.getUser();
+        if (!isActiveCacheOverrideTarget(component, user)) return null;
+
         Context context = mLauncherApplicationContext;
         if (context == null) return null;
         ensureLocalOverridesLoaded(context);
@@ -513,12 +464,71 @@ public final class LauncherIconHook extends XposedModule {
                 });
     }
 
+    private void activateCacheGenerationHooks(
+            ComponentName component, UserHandle user, ClassLoader classLoader) throws Exception {
+        synchronized (mCacheHookLock) {
+            unhookCacheGenerationHooksLocked();
+            mActiveCacheOverrideComponent = component;
+            mActiveCacheOverrideUser = user;
+            try {
+                installIconLabelHook(classLoader);
+                installIconSourceHook(classLoader);
+            } catch (Throwable error) {
+                unhookCacheGenerationHooksLocked();
+                if (error instanceof Exception) throw (Exception) error;
+                throw new RuntimeException(error);
+            }
+        }
+    }
+
+    private void deactivateCacheGenerationHooks() {
+        synchronized (mCacheHookLock) {
+            unhookCacheGenerationHooksLocked();
+        }
+    }
+
     /**
-     * The editor process has finished, but the saved override table and cache-generation hooks
-     * belong to Launcher3. Keep them for later IconDB rebuilds.
+     * Releases all temporary state used by one editor session. After the IconDB/model update
+     * completes, normal icon and label reads are served by Launcher3's own memory and IconDB.
      */
     private void releaseEditorSessionState() {
-        // The editor has no retained process-local state in Launcher3.
+        deactivateCacheGenerationHooks();
+        mIconBitmapCache.evictAll();
+        mMonochromeLayerCache.evictAll();
+        synchronized (mOverrideLock) {
+            mOverrideValues.clear();
+            mLocalOverridesReady.set(false);
+        }
+        mLauncherApplicationContext = null;
+    }
+
+    private void unhookCacheGenerationHooksLocked() {
+        HookHandle source = mIconSourceHookHandle;
+        HookHandle label = mIconLabelHookHandle;
+        mIconSourceHookHandle = null;
+        mIconLabelHookHandle = null;
+        mActiveCacheOverrideComponent = null;
+        mActiveCacheOverrideUser = null;
+        if (source != null) {
+            try {
+                source.unhook();
+            } catch (Throwable error) {
+                log(Log.WARN, TAG, "Unable to remove the temporary icon source hook", error);
+            }
+        }
+        if (label != null) {
+            try {
+                label.unhook();
+            } catch (Throwable error) {
+                log(Log.WARN, TAG, "Unable to remove the temporary icon label hook", error);
+            }
+        }
+    }
+
+    private boolean isActiveCacheOverrideTarget(ComponentName component, UserHandle user) {
+        return component != null && user != null
+                && component.equals(mActiveCacheOverrideComponent)
+                && user.equals(mActiveCacheOverrideUser);
     }
 
     private final Map<Object, LegacyEditShortcutMarker> mLegacyEditMarkers =
@@ -876,7 +886,8 @@ public final class LauncherIconHook extends XposedModule {
         }
 
         // The Binder callback exists only for this editor session.
-        ResultReceiver resultReceiver = new ResultReceiver(null) {
+        ResultReceiver resultReceiver = new ResultReceiver(
+                new Handler(Looper.getMainLooper())) {
             @Override
             protected void onReceiveResult(int resultCode, Bundle resultData) {
                 if (resultCode == RESULT_EDITOR_URI_GRANTS) {
@@ -927,7 +938,10 @@ public final class LauncherIconHook extends XposedModule {
 
         UserHandle user = UserHandle.getUserHandleForUid(componentInfo.applicationInfo.uid);
         ComponentName component = new ComponentName(componentInfo.packageName, componentInfo.name);
+        if (!isActiveCacheOverrideTarget(component, user)) return null;
+
         Context context = getIconLoadRequestContext(iconLoadRequest);
+        mLauncherApplicationContext = context;
         ensureLocalOverridesLoaded(context);
         if (mOverrideValues.isEmpty()) return null;
 
@@ -1071,11 +1085,8 @@ public final class LauncherIconHook extends XposedModule {
         throw new NoSuchFieldException("Unable to locate Launcher3 IconCache context");
     }
 
-    /**
-     * Normal cache regeneration reads only Launcher3-owned memory/disk data. It never starts
-     * the editor process or opens an editor-owned content URI.
-     */
-    private Bitmap loadLocalIconBitmap(Context context, String fileName, UserHandle user) {
+    private Bitmap loadLocalIconBitmap(Context context, String fileName, UserHandle user)
+            throws Exception {
         if (context == null || fileName == null
                 || !fileName.matches("icon_[0-9a-f]{32}\\.png")) {
             return null;
@@ -1083,28 +1094,22 @@ public final class LauncherIconHook extends XposedModule {
 
         String cacheKey = user.hashCode() + ":" + fileName;
         Bitmap cached = mIconBitmapCache.get(cacheKey);
-        if (cached != null && !cached.isRecycled()) return cached;
-        if (cached != null) mIconBitmapCache.remove(cacheKey);
+        if (cached != null && !cached.isRecycled()) {
+            return cached;
+        }
+        if (cached != null) {
+            mIconBitmapCache.remove(cacheKey);
+        }
 
         File hostCache = getHostIconCacheFile(context, user.hashCode(), fileName);
-        if (hostCache == null || !hostCache.isFile()) return null;
-
-        Bitmap diskBitmap = BitmapFactory.decodeFile(hostCache.getAbsolutePath());
-        if (diskBitmap == null) {
+        if (hostCache != null && hostCache.isFile()) {
+            Bitmap diskBitmap = BitmapFactory.decodeFile(hostCache.getAbsolutePath());
+            if (diskBitmap != null) {
+                mIconBitmapCache.put(cacheKey, diskBitmap);
+                return diskBitmap;
+            }
             hostCache.delete();
-            return null;
         }
-        mIconBitmapCache.put(cacheKey, diskBitmap);
-        return diskBitmap;
-    }
-
-    /**
-     * One-time transfer performed only while an explicit editor callback is active.
-     * Once copied, all later icon reads are served from Launcher3's own private files.
-     */
-    private void cacheLocalIconBitmap(Context context, String fileName, UserHandle user)
-            throws Exception {
-        if (loadLocalIconBitmap(context, fileName, user) != null) return;
 
         Uri uri = new Uri.Builder()
                 .scheme("content")
@@ -1112,41 +1117,16 @@ public final class LauncherIconHook extends XposedModule {
                 .appendPath("icons")
                 .appendPath(fileName)
                 .build();
+
         Bitmap bitmap = decodeLocalIcon(context, uri);
-        if (bitmap == null) {
-            throw new FileNotFoundException("Unable to read edited icon " + fileName);
-        }
+        if (bitmap == null) return null;
 
-        File hostCache = getHostIconCacheFile(context, user.hashCode(), fileName);
         persistHostIconCache(hostCache, bitmap);
-        if (hostCache == null || !hostCache.isFile()) {
-            throw new IOException("Unable to persist edited icon in Launcher storage");
+        Bitmap existing = mIconBitmapCache.put(cacheKey, bitmap);
+        if (existing != null && !existing.isRecycled()) {
+            return existing;
         }
-        mIconBitmapCache.put(user.hashCode() + ":" + fileName, bitmap);
-    }
-
-    private void cacheLegacyIconFiles(Context context, Bundle snapshot) throws Exception {
-        ArrayList<String> keys = snapshot.getStringArrayList(
-                dev.shell.callautoanswer.launchericons.LocalIconProvider.EXTRA_KEYS);
-        ArrayList<String> values = snapshot.getStringArrayList(
-                dev.shell.callautoanswer.launchericons.LocalIconProvider.EXTRA_VALUES);
-        if (keys == null || values == null) return;
-
-        for (int i = 0; i < Math.min(keys.size(), values.size()); i++) {
-            String key = keys.get(i);
-            String iconFile = values.get(i);
-            if (key == null || !key.startsWith("icon:") || iconFile == null) continue;
-
-            String identity = key.substring("icon:".length());
-            int separator = identity.indexOf(':');
-            if (separator <= 0) continue;
-            try {
-                UserHandle user = UserHandle.of(Integer.parseInt(identity.substring(0, separator)));
-                cacheLocalIconBitmap(context, iconFile, user);
-            } catch (NumberFormatException ignored) {
-                // Ignore malformed legacy keys; they cannot identify a Launcher user.
-            }
-        }
+        return bitmap;
     }
 
     private File getHostIconCacheFile(Context context, int userHash, String fileName) {
@@ -1211,6 +1191,8 @@ public final class LauncherIconHook extends XposedModule {
         try {
             Context context = mLauncherApplicationContext;
             if (context == null) throw new IllegalStateException("Launcher context is unavailable");
+            if (rebuildIcon) activateCacheGenerationHooks(component, user, classLoader);
+
             Class<?> appStateClass = Class.forName(
                     "com.android.launcher3.LauncherAppState", true, classLoader);
             Object appState = appStateClass.getMethod(
@@ -1315,9 +1297,13 @@ public final class LauncherIconHook extends XposedModule {
         }
 
         if (rebuildIcon) {
-            // The Launcher3-resident hook applies the saved override during regeneration.
+            // An icon change/reset rebuilds the normal Launcher3 cache entry for this component.
             invalidateSingleIconCacheEntry(iconCache, component, user);
-            rebuildPersistentIconCacheEntry(iconCache, resolvedActivity, user, classLoader);
+            try {
+                rebuildPersistentIconCacheEntry(iconCache, resolvedActivity, user, classLoader);
+            } finally {
+                deactivateCacheGenerationHooks();
+            }
         } else {
             // A name-only edit must keep the existing icon bytes (including legacy custom icons).
             String overrideKey = user.hashCode() + ":" + component.flattenToString();
