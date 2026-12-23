@@ -96,10 +96,10 @@ public final class CalendarLunarData {
         boolean hasFestival = !festivals.isEmpty();
 
         if (showLunarBeforeFestival || !hasFestival) {
-            if ((format & FORMAT_LUNAR_LONG) != 0) {
+            if ((format & FORMAT_LUNAR_LONG) != 0
+                    || (format & FORMAT_LUNAR_SHORT) != 0) {
+                // Etar's month grid requests SHORT, but still needs the lunar month.
                 lines.add(lunar.getMonthInChinese() + "月" + lunar.getDayInChinese());
-            } else if ((format & FORMAT_LUNAR_SHORT) != 0) {
-                lines.add(lunar.getDayInChinese());
             }
         }
 
