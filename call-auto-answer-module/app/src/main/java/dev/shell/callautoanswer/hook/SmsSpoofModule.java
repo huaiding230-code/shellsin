@@ -36,6 +36,8 @@ import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedInterface.HookHandle;
 import io.github.libxposed.api.XposedModule;
 
+import dev.shell.callautoanswer.config.FeatureConfig;
+
 /**
  * One-shot SMS record editing for LineageOS Messaging.
  *
@@ -91,15 +93,12 @@ public final class SmsSpoofModule extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!TARGET_PACKAGE.equals(param.getPackageName())) {
+        if (!TARGET_PACKAGE.equals(param.getPackageName())
+                || !FeatureConfig.isEnabled(this, FeatureConfig.SMS_SPOOF)) {
             return;
         }
 
-        try {
-            installMainMenuHooks(param.getClassLoader());
-        } catch (Throwable error) {
-            
-        }
+        updateConversationHooks(true, param.getClassLoader());
     }
 
     /**

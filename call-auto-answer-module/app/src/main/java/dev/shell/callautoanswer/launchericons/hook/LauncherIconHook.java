@@ -57,6 +57,8 @@ import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedInterface.HookHandle;
 import io.github.libxposed.api.XposedModule;
 
+import dev.shell.callautoanswer.config.FeatureConfig;
+
 /**
  * Replaces only the icon Drawable supplied to Trebuchet's normal app-icon loading pipeline.
  * Custom labels and processed images are persisted in Launcher3's IconDB when component entries are generated.
@@ -115,7 +117,8 @@ public final class LauncherIconHook extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!TARGET_PACKAGE.equals(param.getPackageName()) || !param.isFirstPackage()) {
+        if (!TARGET_PACKAGE.equals(param.getPackageName()) || !param.isFirstPackage()
+                || !FeatureConfig.isEnabled(this, FeatureConfig.LAUNCHER_ICON_EDIT)) {
             return;
         }
 

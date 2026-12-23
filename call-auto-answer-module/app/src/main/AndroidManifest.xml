@@ -5,11 +5,22 @@
     </queries>
 
     <application
+        android:name=".ModuleApplication"
         android:allowBackup="false"
         android:description="@string/module_description"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar">
+        <activity
+            android:name=".ModuleSettingsActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
         <!-- Only opened explicitly from Trebuchet's long-press edit action. -->
         <activity
             android:name=".launchericons.MainActivity"

@@ -16,6 +16,8 @@ import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedInterface.HookHandle;
 import io.github.libxposed.api.XposedModule;
 
+import dev.shell.callautoanswer.config.FeatureConfig;
+
 public final class CallAutoAnswerHook extends XposedModule {
     private static final String TARGET_PACKAGE = "com.android.dialer";
     private static final String SETTINGS_FRAGMENT =
@@ -33,15 +35,11 @@ public final class CallAutoAnswerHook extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!TARGET_PACKAGE.equals(param.getPackageName())) return;
+        if (!TARGET_PACKAGE.equals(param.getPackageName())
+                || !FeatureConfig.isEnabled(this, FeatureConfig.AUTO_ANSWER)) return;
 
-        ClassLoader loader = param.getClassLoader();
         try {
-            installSettingsHook(loader);
-        } catch (Throwable ignored) {
-        }
-        try {
-            installStartupRestoreHook(loader);
+            installStartupRestoreHook(param.getClassLoader());
         } catch (Throwable ignored) {
         }
     }
@@ -76,8 +74,8 @@ public final class CallAutoAnswerHook extends XposedModule {
 
                     Context context = (Context) chain.getArg(0);
                     if (context != null) {
-                        boolean enabled = getSettings(context)
-                                .getBoolean(PREFERENCE_ENABLED, false);
+                        boolean enabled = FeatureConfig.isEnabled(
+                                CallAutoAnswerHook.this, FeatureConfig.AUTO_ANSWER);
                         setIncomingCallHookEnabled(loader, enabled);
                     }
                     return result;

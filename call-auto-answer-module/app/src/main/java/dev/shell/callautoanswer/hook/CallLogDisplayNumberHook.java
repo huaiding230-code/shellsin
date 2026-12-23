@@ -134,13 +134,11 @@ public final class CallLogDisplayNumberHook {
     }
 
     private synchronized void initializeFeatureFromPreferences(Context context) {
-        boolean enabled = getFeaturePreferences(context)
-                .getBoolean(FEATURE_ENABLED_KEY, false);
-        if (enabled) {
-            boolean hasStoredOverrides = getPreferences(context)
-                    .getBoolean(HAS_OVERRIDES_KEY, false);
-            activateFeature(context.getClassLoader(), hasStoredOverrides);
-        }
+        // The module-level switch gates this Xposed entry point.
+        // Preserve the existing lazy restore path for previously edited rows.
+        boolean hasStoredOverrides = getPreferences(context)
+                .getBoolean(HAS_OVERRIDES_KEY, false);
+        activateFeature(context.getClassLoader(), hasStoredOverrides);
     }
 
     private synchronized void updateFeatureEnabled(Context context, boolean enabled) {

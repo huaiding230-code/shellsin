@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import dev.shell.calendarlunar.data.CalendarLunarData;
+import dev.shell.callautoanswer.config.FeatureConfig;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedInterface.HookHandle;
 import io.github.libxposed.api.XposedModule;
@@ -22,7 +23,8 @@ public final class CalendarLunarHook extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!TARGET_PACKAGE.equals(param.getPackageName())) {
+        if (!TARGET_PACKAGE.equals(param.getPackageName())
+                || !FeatureConfig.isEnabled(this, FeatureConfig.CALENDAR_LUNAR)) {
             return;
         }
 
