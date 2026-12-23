@@ -35,15 +35,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import android.graphics.Bitmap
 import android.graphics.Rect
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.HistorySheet
@@ -77,47 +83,109 @@ fun CanvasApp(
     var ocrError by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
 
+    val ocrScope = rememberCoroutineScope()
+
     fun extractText() {
-        val bitmap = finalResultBitmap?.asAndroidBitmap() ?: return
         if (ocrLoading) return
+
+        val sourceBitmap = finalResultBitmap?.asAndroidBitmap()
+        if (sourceBitmap == null) {
+            ocrText = null
+            ocrError = true
+            return
+        }
 
         ocrLoading = true
         ocrError = false
+        ocrText = null
 
-        val inputImage = InputImage.fromBitmap(bitmap, 0)
-        val chineseRecognizer = TextRecognition.getClient(
-            ChineseTextRecognizerOptions.Builder().build()
-        )
-        val latinRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        ocrScope.launch {
+            val inputBitmap = try {
+                withContext(Dispatchers.Default) {
+                    val maxDimension = max(sourceBitmap.width, sourceBitmap.height)
+                    if (maxDimension > 3072) {
+                        val scale = 3072f / maxDimension
+                        Bitmap.createScaledBitmap(
+                            sourceBitmap,
+                            (sourceBitmap.width * scale).roundToInt().coerceAtLeast(1),
+                            (sourceBitmap.height * scale).roundToInt().coerceAtLeast(1),
+                            true,
+                        )
+                    } else {
+                        sourceBitmap
+                    }
+                }
+            } catch (_: Exception) {
+                ocrLoading = false
+                ocrError = true
+                return@launch
+            }
 
-        var chineseResult: VisionText? = null
-        var latinResult: VisionText? = null
-        var completedCount = 0
+            val inputImage = try {
+                InputImage.fromBitmap(inputBitmap, 0)
+            } catch (_: Exception) {
+                if (inputBitmap !== sourceBitmap && !inputBitmap.isRecycled) {
+                    inputBitmap.recycle()
+                }
+                ocrLoading = false
+                ocrError = true
+                return@launch
+            }
 
-        fun finishOneRecognizer() {
-            completedCount++
-            if (completedCount != 2) return
+            var chineseResult: VisionText? = null
+            var latinResult: VisionText? = null
 
-            val chinese = chineseResult
-            val latin = latinResult
-            val merged = formatOcrLines(chinese, latin)
+            fun finishRecognition() {
+                ocrText = formatOcrLines(chineseResult, latinResult)
+                ocrError = chineseResult == null && latinResult == null
+                ocrLoading = false
+                if (inputBitmap !== sourceBitmap && !inputBitmap.isRecycled) {
+                    inputBitmap.recycle()
+                }
+            }
 
-            ocrText = merged
-            ocrError = chinese == null && latin == null
-            chineseRecognizer.close()
-            latinRecognizer.close()
-            ocrLoading = false
+            fun runLatinRecognizer() {
+                val recognizer = try {
+                    TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                } catch (_: Exception) {
+                    finishRecognition()
+                    return
+                }
+
+                try {
+                    recognizer.process(inputImage)
+                        .addOnSuccessListener { latinResult = it }
+                        .addOnCompleteListener {
+                            runCatching { recognizer.close() }
+                            finishRecognition()
+                        }
+                } catch (_: Exception) {
+                    runCatching { recognizer.close() }
+                    finishRecognition()
+                }
+            }
+
+            val chineseRecognizer = try {
+                TextRecognition.getClient(
+                    ChineseTextRecognizerOptions.Builder().build()
+                )
+            } catch (_: Exception) {
+                runLatinRecognizer()
+                return@launch
+            }
+
+            try {
+                chineseRecognizer.process(inputImage)
+                    .addOnSuccessListener { chineseResult = it }
+                    .addOnCompleteListener {
+                        runCatching { chineseRecognizer.close() }
+                        runLatinRecognizer()
+                    }
+            } catch (_: Exception) {
+                runCatching { chineseRecognizer.close() }
+                runLatinRecognizer()
+            }
         }
-
-        chineseRecognizer.process(inputImage)
-            .addOnSuccessListener { chineseResult = it }
-            .addOnFailureListener { }
-            .addOnCompleteListener { finishOneRecognizer() }
-
-        latinRecognizer.process(inputImage)
-            .addOnSuccessListener { latinResult = it }
-            .addOnFailureListener { }
-            .addOnCompleteListener { finishOneRecognizer() }
     }
 
     var currentCategory by remember { mutableStateOf<EditMode.Category?>(null) }
