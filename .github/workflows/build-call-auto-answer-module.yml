@@ -94,6 +94,7 @@ jobs:
           test "$PHONE_DB_SIZE" = "4665431"
           unzip -p "$APK" assets/phone_geo/LICENSE | grep -Fq "MIT License"
           unzip -p "$APK" assets/phone_geo/NOTICE.md | grep -Fq "kurisu994/phone_data"
+          unzip -p "$APK" assets/licenses/lunar-java-LICENSE.txt | grep -Fq "Copyright (c) 2018 6tail"
           SPECIAL_DB_SIZE="$(unzip -p "$APK" assets/call_log_lookup/special_numbers.dat | wc -c | tr -d '[:space:]')"
           test "$SPECIAL_DB_SIZE" -gt 1000
           unzip -p "$APK" assets/call_log_lookup/LICENSE | grep -Fq "Apache License"
@@ -114,8 +115,10 @@ jobs:
           unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.CallLogDisplayNumberModule'
           unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.CallLogSpecialNumberNameModule'
           unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.callautoanswer.hook.SmsSpoofModule'
+          unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'dev.shell.calendarlunar.hook.CalendarLunarHook'
           unzip -p "$APK" META-INF/xposed/scope.list | grep -Fxq 'com.android.dialer'
           unzip -p "$APK" META-INF/xposed/scope.list | grep -Fxq 'com.android.messaging'
+          unzip -p "$APK" META-INF/xposed/scope.list | grep -Fxq 'org.lineageos.etar'
           unzip -p "$APK" META-INF/xposed/module.prop | grep -q '^targetApiVersion=102$'
 
           mkdir -p "$GITHUB_WORKSPACE/dist"

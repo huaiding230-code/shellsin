@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">来电自动接听</string>
-    <string name="module_description">仅在电话应用收到响铃来电时立即自动接听，不运行常驻后台服务。</string>
+    <string name="app_name">来电与日历扩展</string>
+    <string name="module_description">独立扩展电话、短信和 Etar 日历功能，不运行常驻后台服务。</string>
 </resources>

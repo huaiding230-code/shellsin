@@ -1,8 +1,8 @@
-# 来电自动接听与短信伪装（LSPosed）
+# 来电与日历扩展（LSPosed）
 
-一个面向 LineageOS 24.0 的 LSPosed 模块，包含三个相互独立的功能：电话应用中的来电自动接听、通话记录显示号码编辑，以及短信记录伪装。
+一个面向 LineageOS 24.0 的 LSPosed 模块，包含相互独立的电话、短信和日历功能：来电自动接听、通话记录显示号码编辑、短信记录伪装，以及 Etar 日历的农历与节假日显示。
 
-模块不替换系统电话或短信应用。它分别在现有的 `com.android.dialer` 和 `com.android.messaging` 进程中扩展界面与来电处理逻辑。
+模块不替换系统电话、短信或日历应用。各功能在自己的目标进程中独立工作，不共享开关、数据或后台任务。
 
 ## 功能
 
@@ -35,6 +35,14 @@
 
 短信伪装只替换 Messaging 界面中的显示内容，不新增或修改真实短信。短信正文、发送/接收时间、发送方号码和会话参与者数据都不会写回短信数据库或 Telephony Provider；发送、回复、拨号、通知和运营商侧通信仍使用原始数据。因此它只用于本机界面展示，不会生成真实短信，也不会改变实际发送目的号码或发送身份。
 
+### 日历农历与节假日
+
+- 在 LineageOS 自带的 Etar 日历中显示农历日期。
+- 显示传统节日、阳历节日和二十四节气。
+- 周六、周日及法定节假日显示“休”，官方调休补班日显示“班”。
+- 使用离线 `cn.6tail:lunar:1.7.9` 计算并缓存结果，假期数据内置至 2027 年。
+- 只 Hook Etar 原有农历显示接口，不替换系统日历 APK，不修改日历数据库，也不连接网络或农历 ContentProvider。
+
 ## 工作方式
 
 模块由 LSPosed 加载，目标包名为：
@@ -43,6 +51,7 @@
 | --- | --- | --- |
 | LineageOS 系统电话 | `com.android.dialer` | 自动接听、通话记录显示号码编辑 |
 | LineageOS 系统短信 | `com.android.messaging` | 短信记录正文、号码和时间伪装 |
+| LineageOS 日历 Etar | `org.lineageos.etar` | 农历、节日、节气、休息和补班标记 |
 
 主要 Hook 点：
 
@@ -53,6 +62,7 @@
 | 处理来电 | `CallAutoAnswerHook`：`com.android.incallui.InCallServiceImpl.onCallAdded(Call)` |
 | 编辑通话记录显示号码 | 独立入口 `CallLogDisplayNumberModule`：通话记录号码区域的上下文菜单与 `CallLogAdapter.loadData(...)` |
 | 伪装短信记录 | 独立入口 `SmsSpoofModule`：`ConversationMessageView.bind(Cursor, boolean, String)`、消息长按操作菜单、`ConversationFragment.updateActionBar(ActionBar)` 和会话列表标题绑定 |
+| 日历农历 | 独立入口 `CalendarLunarHook`：`LunarUtils.showLunar()`、`LunarUtils.get(...)` 和厂商农历加载入口 |
 
 来电回调执行原始 Dialer 逻辑后，模块检查开关状态、电话状态和来电方向；全部符合条件时调用 `Call.answer(details.getVideoState())`。
 
@@ -104,6 +114,8 @@
 
 短信伪装不执行后台查询，也不启动线程。覆盖映射在短信进程中首次需要时从本地偏好加载一次；后续消息绑定只执行消息 ID 的内存映射查找。保存或恢复操作只更新本地偏好和当前可见界面。
 
+日历功能只在 Etar 进程中安装 Hook，日期与假期数据全部本地计算，最多缓存 512 条日期结果和 6 年假期数据；不创建 Service、定时器、轮询、ContentObserver、WakeLock 或自建常驻线程。
+
 ## 兼容性
 
 | 项目 | 要求 |
@@ -111,19 +123,21 @@
 | 系统 | LineageOS 24.0 / Android 17（API 37） |
 | 电话应用 | LineageOS Dialer，包名 `com.android.dialer` |
 | 短信应用 | LineageOS Messaging，包名 `com.android.messaging` |
+| 日历 | LineageOS Etar，包名 `org.lineageos.etar` |
 | Hook 框架 | LSPosed，Modern API |
 | API 元数据 | 最低 API 101，目标 API 102 |
 | ABI | 由 Android Gradle Plugin 按设备构建配置生成 |
 
-模块依赖 LineageOS 24.0 Dialer 和 Messaging 中的类名、方法签名及界面结构。其他 ROM、Google Messages、第三方拨号器/短信应用或修改过实现的系统应用不保证兼容，即使它们使用相同包名也不代表 Hook 点一致。
+模块依赖 LineageOS 24.0 Dialer、Messaging 和 Etar 中的类名、方法签名及界面结构。其他 ROM、第三方拨号器/短信应用、替换日历或修改过实现的系统应用不保证兼容，即使它们使用相同包名也不代表 Hook 点一致。
 
 ## 安装与启用
 
 1. 安装构建得到的 `Call-AutoAnswer-LSPosed.apk`。
-2. 在 LSPosed 管理器的模块列表中启用“来电自动接听”。
-3. 确认作用域包含系统电话应用（`com.android.dialer`）和系统短信应用（`com.android.messaging`）。
-4. 按 LSPosed 的提示重启目标应用或重启系统，使模块在两个目标应用的新进程中加载。
-5. 打开系统电话应用 → 设置 → 自动接听，将开关打开。通话记录与短信伪装功能不需要额外开关，长按相应记录即可使用。
+2. 在 LSPosed 管理器的模块列表中启用“来电与日历扩展”。
+3. 确认作用域包含系统电话应用（`com.android.dialer`）、系统短信应用（`com.android.messaging`）和系统日历（`org.lineageos.etar`）。
+4. 如果之前安装过独立版“日历农历补充”，先在 LSPosed 中停用并卸载它，避免同一组 Etar Hook 重复执行。
+5. 按 LSPosed 的提示重启目标应用或重启系统，使模块在三个目标应用的新进程中加载。
+6. 打开系统电话应用 → 设置 → 自动接听，将开关打开。通话记录与短信伪装功能不需要额外开关，长按相应记录即可使用。
 
 自动接听开关关闭时不会自动接听。需要停止模块时，可在 LSPosed 中停用模块；卸载前也应先停用。
 
@@ -137,7 +151,7 @@
 - Gradle 9.9.4
 - Android Gradle Plugin 9.2.1
 
-项目使用 libxposed Modern API 102（编译依赖）。
+项目使用 libxposed Modern API 102（编译依赖），以及 `cn.6tail:lunar:1.7.9` 农历计算库。
 
 ### 本地调试构建
 
@@ -167,7 +181,7 @@ Release 构建配置了独立签名。正式 Release APK 由仓库中的 GitHub 
 
 1. 配置 JDK 21、Gradle 9.9.4 和 Android SDK 37。
 2. 使用 Release 签名配置构建 APK。
-3. 验证 APK 签名、包名、版本信息及 LSPosed 模块元数据，包括三个独立入口和两个目标应用的作用域。
+3. 验证 APK 签名、包名、版本信息、农历库许可证及 LSPosed 模块元数据，包括六个独立入口和三个目标包的作用域。
 4. 生成 `SHA256SUMS.txt`，并将 APK 与校验文件上传为 `Call-AutoAnswer-LSPosed` Artifact。
 
 Artifact 默认保留 14 天。下载后可使用校验文件核对 APK 完整性。
@@ -176,31 +190,17 @@ Artifact 默认保留 14 天。下载后可使用校验文件核对 APK 完整�
 
 ```
 .
-├── .github/
-│   └── workflows/
-│       └── build-call-auto-answer-module.yml
+├── .github/workflows/build-call-auto-answer-module.yml
 └── call-auto-answer-module/
-    ├── app/
-    │   └── src/main/
-    │       ├── AndroidManifest.xml
-    │       ├── java/dev/shell/callautoanswer/
-    │       │   ├── hook/
-    │       │   │   ├── CallAutoAnswerHook.java
-    │       │   │   ├── CallLogDisplayNumberHook.java
-    │       │   │   ├── CallLogDisplayNumberModule.java
-    │       │   │   └── SmsSpoofModule.java
-    │       │   └── phonegeo/
-    │       │       └── PhoneGeoDatabase.java
-    │       ├── res/
-    │       └── resources/META-INF/xposed/
+    ├── app/src/main/
+    │   ├── java/dev/shell/
+    │   │   ├── callautoanswer/       # 电话与短信功能
+    │   │   └── calendarlunar/        # 日历功能，独立 Hook 和数据类
+    │   ├── assets/licenses/lunar-java-LICENSE.txt
+    │   └── resources/META-INF/xposed/
     ├── phone_geo/
-    │   ├── fetch_database.sh
-    │   ├── LICENSE
-    │   ├── NOTICE.md
-    │   └── README.md
-    ├── build.gradle.kts
-    ├── gradle.properties
-    └── settings.gradle.kts
+    ├── phone_lookup/
+    └── Gradle 构建文件
 ```
 
 ## 问题反馈

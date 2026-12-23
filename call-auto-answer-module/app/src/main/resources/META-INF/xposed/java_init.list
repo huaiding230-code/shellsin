@@ -3,3 +3,4 @@ dev.shell.callautoanswer.hook.CallLogDisplayNumberModule
 dev.shell.callautoanswer.hook.CallLogGeoFallbackModule
 dev.shell.callautoanswer.hook.SmsSpoofModule
 dev.shell.callautoanswer.hook.CallLogSpecialNumberNameModule
+dev.shell.calendarlunar.hook.CalendarLunarHook
