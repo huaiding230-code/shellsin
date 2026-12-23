@@ -120,3 +120,16 @@ private fun blendArgb(original: Int, mosaic: Int, amount: Int): Int {
         (channel(8) shl 8) or
         channel(0)
 }
+
+
+/**
+ * Creates the cached low-resolution image used by the live mosaic brush preview.
+ * The caller draws this bitmap without filtering so each sample remains a crisp block.
+ */
+fun ImageBitmap.createMosaicPreview(blockSize: Int): Bitmap {
+    val source = asAndroidBitmap()
+    val block = blockSize.coerceAtLeast(4)
+    val previewWidth = ((source.width + block - 1) / block).coerceAtLeast(1)
+    val previewHeight = ((source.height + block - 1) / block).coerceAtLeast(1)
+    return Bitmap.createScaledBitmap(source, previewWidth, previewHeight, false)
+}
