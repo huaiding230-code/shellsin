@@ -503,19 +503,26 @@ public final class LauncherIconHook extends XposedModule {
         Class<?> popupContainerWithArrowClass = Class.forName(
                 "com.android.launcher3.popup.PopupContainerWithArrow", false, classLoader);
 
-        // Install exactly one renderer. On current Trebuchet builds the Compose
-        // popup is preferred; the legacy renderer is only a compatibility fallback.
-        // Hooking both paths can inject two identical Edit items into one popup.
+        boolean rendererInstalled = false;
         try {
             installComposeEditMenuHook(classLoader, popupContainerClass,
                     popupContainerWithArrowClass);
-            return;
+            rendererInstalled = true;
         } catch (Throwable error) {
-            log(Log.WARN, TAG, "Compose popup hook is unavailable; trying legacy popup", error);
+            log(Log.WARN, TAG, "Compose popup hook is unavailable", error);
         }
 
-        installLegacyEditMenuHooks(classLoader, popupContainerClass,
-                popupContainerWithArrowClass);
+        try {
+            installLegacyEditMenuHooks(classLoader, popupContainerClass,
+                    popupContainerWithArrowClass);
+            rendererInstalled = true;
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, "Legacy popup hook is unavailable", error);
+        }
+
+        if (!rendererInstalled) {
+            throw new IllegalStateException("No supported app-icon popup renderer could be hooked");
+        }
     }
 
     private int resolveEditIconResId(Context context) {
