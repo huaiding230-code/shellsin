@@ -34,6 +34,7 @@ import android.widget.TextView;
 
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.FileOutputStream;
 import java.lang.reflect.Constructor;
@@ -1113,7 +1114,17 @@ public final class LauncherIconHook extends XposedModule {
      */
     private void cacheLocalIconBitmap(Context context, String fileName, UserHandle user)
             throws Exception {
-        if (loadLocalIconBitmap(context, fileName, user) != null) return;
+        if (user == null) throw new IllegalArgumentException("Missing icon user");
+        cacheLocalIconBitmap(context, fileName, user.hashCode());
+    }
+
+    private void cacheLocalIconBitmap(Context context, String fileName, int userHash)
+            throws Exception {
+        if (loadLocalIconBitmap(context, fileName, UserHandle.getUserHandleForUid(
+                Process.myUid())) != null) {
+            File cachedFile = getHostIconCacheFile(context, userHash, fileName);
+            if (cachedFile != null && cachedFile.isFile()) return;
+        }
 
         Uri uri = new Uri.Builder()
                 .scheme("content")
@@ -1126,12 +1137,12 @@ public final class LauncherIconHook extends XposedModule {
             throw new FileNotFoundException("Unable to read edited icon " + fileName);
         }
 
-        File hostCache = getHostIconCacheFile(context, user.hashCode(), fileName);
+        File hostCache = getHostIconCacheFile(context, userHash, fileName);
         persistHostIconCache(hostCache, bitmap);
         if (hostCache == null || !hostCache.isFile()) {
             throw new IOException("Unable to persist edited icon in Launcher storage");
         }
-        mIconBitmapCache.put(user.hashCode() + ":" + fileName, bitmap);
+        mIconBitmapCache.put(userHash + ":" + fileName, bitmap);
     }
 
     private void cacheLegacyIconFiles(Context context, Bundle snapshot) throws Exception {
@@ -1150,8 +1161,8 @@ public final class LauncherIconHook extends XposedModule {
             int separator = identity.indexOf(':');
             if (separator <= 0) continue;
             try {
-                UserHandle user = UserHandle.of(Integer.parseInt(identity.substring(0, separator)));
-                cacheLocalIconBitmap(context, iconFile, user);
+                int userHash = Integer.parseInt(identity.substring(0, separator));
+                cacheLocalIconBitmap(context, iconFile, userHash);
             } catch (NumberFormatException ignored) {
                 // Ignore malformed legacy keys; they cannot identify a Launcher user.
             }
