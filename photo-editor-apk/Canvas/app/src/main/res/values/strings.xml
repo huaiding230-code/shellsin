@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- App -->
+    <string name="app_name" translatable="false">Canvas</string>
+
+    <!-- Navigation and actions -->
+    <string name="close">Close</string>
+    <string name="back">Back</string>
+    <string name="cancel_action">Cancel action</string>
+    <string name="confirm_action">Confirm action</string>
+    <string name="undo">Undo</string>
+    <string name="redo">Redo</string>
+    <string name="save">Save</string>
+    <string name="save_as">Save as…</string>
+    <string name="share">Share</string>
+    <string name="more">More…</string>
+    <string name="history">History</string>
+
+    <!-- History -->
+    <string name="history_original">Original image</string>
+    <string name="history_eraser">Eraser</string>
+    <string name="history_rotation_degrees" translatable="false">%1$d°</string>
+    <string name="history_crop_size" translatable="false">%1$d × %2$d</string>
+    <string name="history_mirror">Mirror</string>
+    <string name="history_mirror_horizontal">Mirror horizontally</string>
+    <string name="history_mirror_vertical">Mirror vertically</string>
+    <string name="history_mirror_both">Mirror horizontally and vertically</string>
+
+    <!-- Edit categories -->
+    <string name="category_transformation">Transform image</string>
+    <string name="category_drawing">Drawing tools</string>
+    <string name="category_adjustments">Image adjustments</string>
+
+    <!-- Edit modes -->
+    <string name="edit_mode_crop">Crop</string>
+    <string name="edit_mode_rotation">Rotation</string>
+    <string name="edit_mode_marker">Marker</string>
+    <string name="edit_mode_highlighter">Highlighter</string>
+    <string name="edit_mode_text">Text</string>
+    <string name="edit_mode_brightness">Brightness</string>
+    <string name="edit_mode_contrast">Contrast</string>
+    <string name="edit_mode_saturation">Saturation</string>
+    <string name="edit_mode_warmth">Warmth</string>
+    <string name="edit_mode_tint">Tint</string>
+    <string name="edit_mode_filters">Filters</string>
+
+    <!-- Rotation -->
+    <string name="rotate_counterclockwise">Rotate counterclockwise</string>
+    <string name="rotate_clockwise">Rotate clockwise</string>
+    <string name="mirror_horizontally">Mirror horizontally</string>
+    <string name="mirror_vertically">Mirror vertically</string>
+
+    <!-- Adjustments -->
+    <string name="adjustment_percent" translatable="false">%1$.0f%%</string>
+
+    <!-- Filters -->
+    <string name="filter_none">Original</string>
+    <string name="filter_grey">Grey</string>
+    <string name="filter_sepia">Sepia</string>
+    <string name="filter_punch">Punch</string>
+    <string name="filter_vintage">Vintage</string>
+    <string name="filter_cool">Cool</string>
+    <string name="filter_noir">Noir</string>
+    <string name="filter_fade">Fade</string>
+    <string name="filter_negative">Negative</string>
+    <string name="filter_select_hint">Select a filter to preview</string>
+    <string name="filter_tap_again_to_adjust">Tap selected filter again to adjust</string>
+
+    <!-- Drawing colors -->
+    <string name="color_white">White</string>
+    <string name="color_black">Black</string>
+    <string name="color_red">Red</string>
+    <string name="color_green">Green</string>
+    <string name="color_blue">Blue</string>
+    <string name="color_yellow">Yellow</string>
+    <string name="color_cyan">Cyan</string>
+    <string name="color_magenta">Magenta</string>
+
+    <!-- Text editor -->
+    <string name="enter_text">Enter text…</string>
+
+    <!-- Text decorations -->
+    <string name="text_decoration_bold">Bold</string>
+    <string name="text_decoration_italic">Italic</string>
+    <string name="text_decoration_underlined">Underlined</string>
+    <string name="text_decoration_strikethrough">Strikethrough</string>
+
+    <!-- Text alignments -->
+    <string name="text_alignment_left">Left</string>
+    <string name="text_alignment_center">Center</string>
+    <string name="text_alignment_right">Right</string>
+
+    <!-- Text colors -->
+    <string name="text_color_white">White</string>
+    <string name="text_color_black">Black</string>
+    <string name="text_color_red">Red</string>
+    <string name="text_color_green">Green</string>
+    <string name="text_color_blue">Blue</string>
+    <string name="text_color_yellow">Yellow</string>
+    <string name="text_color_cyan">Cyan</string>
+    <string name="text_color_magenta">Magenta</string>
+</resources>

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <string name="close">关闭</string>
+    <string name="back">返回</string>
+    <string name="cancel_action">取消操作</string>
+    <string name="confirm_action">确认操作</string>
+    <string name="undo">撤销</string>
+    <string name="redo">重做</string>
+    <string name="save">保存</string>
+    <string name="save_as">另存为...</string>
+    <string name="share">分享</string>
+    <string name="more">更多…</string>
+    <string name="history">历史</string>
+    <string name="history_original">原图</string>
+    <string name="history_eraser">橡皮</string>
+    <string name="history_mirror">镜像</string>
+    <string name="history_mirror_horizontal">水平镜像</string>
+    <string name="history_mirror_vertical">垂直镜像</string>
+    <string name="history_mirror_both">翻转 (水平/垂直)</string>
+    <string name="category_transformation">图形变换</string>
+    <string name="category_drawing">绘制工具</string>
+    <string name="category_adjustments">图像调节</string>
+    <string name="edit_mode_crop">剪裁</string>
+    <string name="edit_mode_rotation">旋转</string>
+    <string name="edit_mode_marker">马克笔</string>
+    <string name="edit_mode_highlighter">高亮</string>
+    <string name="edit_mode_text">文本</string>
+    <string name="edit_mode_brightness">亮度</string>
+    <string name="edit_mode_contrast">对比度</string>
+    <string name="edit_mode_saturation">饱和度</string>
+    <string name="edit_mode_warmth">色温</string>
+    <string name="edit_mode_tint">色调</string>
+    <string name="edit_mode_filters">滤镜</string>
+    <string name="rotate_counterclockwise">旋转 (逆时针)</string>
+    <string name="rotate_clockwise">旋转 (顺时针)</string>
+    <string name="mirror_horizontally">水平镜像</string>
+    <string name="mirror_vertically">垂直镜像</string>
+    <string name="filter_none">原图</string>
+    <string name="filter_grey">灰</string>
+    <string name="filter_sepia">褐</string>
+    <string name="filter_punch">冲击</string>
+    <string name="filter_vintage">复古</string>
+    <string name="filter_cool">冷酷</string>
+    <string name="filter_noir">暗黑</string>
+    <string name="filter_fade">淡入淡出</string>
+    <string name="filter_negative">底片</string>
+    <string name="filter_select_hint">选择要预览的滤镜</string>
+    <string name="filter_tap_again_to_adjust">再次点击选定的滤镜进行调整</string>
+    <string name="color_white">白</string>
+    <string name="color_black">黑</string>
+    <string name="color_red">红</string>
+    <string name="color_green">绿</string>
+    <string name="color_blue">蓝</string>
+    <string name="color_yellow">黄</string>
+    <string name="color_cyan">青</string>
+    <string name="color_magenta">品红</string>
+    <string name="enter_text">输入文字…</string>
+    <string name="text_decoration_bold">粗体</string>
+    <string name="text_decoration_italic">斜体</string>
+    <string name="text_decoration_underlined">下划线</string>
+    <string name="text_decoration_strikethrough">删除线</string>
+    <string name="text_alignment_left">左</string>
+    <string name="text_alignment_center">中</string>
+    <string name="text_alignment_right">右</string>
+    <string name="text_color_white">白</string>
+    <string name="text_color_black">黑</string>
+    <string name="text_color_red">红</string>
+    <string name="text_color_green">绿</string>
+    <string name="text_color_blue">蓝</string>
+    <string name="text_color_yellow">黄</string>
+    <string name="text_color_cyan">青</string>
+    <string name="text_color_magenta">品红</string>
+</resources>
