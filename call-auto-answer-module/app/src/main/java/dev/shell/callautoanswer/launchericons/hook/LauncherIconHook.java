@@ -1120,11 +1120,8 @@ public final class LauncherIconHook extends XposedModule {
 
     private void cacheLocalIconBitmap(Context context, String fileName, int userHash)
             throws Exception {
-        if (loadLocalIconBitmap(context, fileName, UserHandle.getUserHandleForUid(
-                Process.myUid())) != null) {
-            File cachedFile = getHostIconCacheFile(context, userHash, fileName);
-            if (cachedFile != null && cachedFile.isFile()) return;
-        }
+        File hostCache = getHostIconCacheFile(context, userHash, fileName);
+        if (hostCache != null && hostCache.isFile()) return;
 
         Uri uri = new Uri.Builder()
                 .scheme("content")
@@ -1137,7 +1134,6 @@ public final class LauncherIconHook extends XposedModule {
             throw new FileNotFoundException("Unable to read edited icon " + fileName);
         }
 
-        File hostCache = getHostIconCacheFile(context, userHash, fileName);
         persistHostIconCache(hostCache, bitmap);
         if (hostCache == null || !hostCache.isFile()) {
             throw new IOException("Unable to persist edited icon in Launcher storage");
