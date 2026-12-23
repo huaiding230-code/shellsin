@@ -1,4 +1,4 @@
-# 来电与系统扩展（LSPosed）
+# LOS扩展（LSPosed）
 
 一个面向 LineageOS 24.0 的 LSPosed 模块，包含相互独立的电话、短信、日历和桌面功能：来电自动接听、通话记录显示号码编辑、短信记录伪装、Etar 日历农历与节假日显示，以及 Trebuchet 桌面图标与名称编辑。
 
@@ -144,7 +144,7 @@
 ## 安装与启用
 
 1. 安装构建得到的 `Call-AutoAnswer-LSPosed.apk`。
-2. 在 LSPosed 管理器的模块列表中启用“来电与日历扩展”。
+2. 在 LSPosed 管理器的模块列表中启用“LOS扩展”。
 3. 确认作用域包含系统电话（`com.android.dialer`）、系统短信（`com.android.messaging`）、Etar 日历（`org.lineageos.etar`）和 Trebuchet 桌面（`com.android.launcher3`）。
 4. 如果之前安装过独立版桌面图标模块，先在 LSPosed 中停用并卸载，避免桌面 Hook 重复执行。
 5. 如果之前安装过独立版“日历农历补充”，先在 LSPosed 中停用并卸载它，避免同一组 Etar Hook 重复执行。

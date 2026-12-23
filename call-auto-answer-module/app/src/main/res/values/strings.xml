@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">来电与系统扩展</string>
+    <string name="app_name">LOS扩展</string>
     <string name="module_description">独立扩展电话、短信、Etar 日历和 Trebuchet 桌面图标与名称功能，不运行常驻后台服务。</string>
     <string name="editor_title">编辑桌面图标</string>
     <string name="editor_name_hint">应用名称</string>
