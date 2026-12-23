@@ -92,6 +92,24 @@ fun HighlighterScreen(
     onCancel = onCancel,
 )
 
+/** Pixelate an area by painting over it with a mosaic brush. */
+@Composable
+fun MosaicScreen(
+    imageBitmap: ImageBitmap,
+    onAddAction: (Action) -> Unit,
+    onCancel: () -> Unit,
+) = StrokeScreen(
+    imageBitmap = imageBitmap,
+    initialColor = Color.White.copy(alpha = 0.55f),
+    strokeWidth = 56f,
+    createAction = { points, _ ->
+        Action.Drawing.Mosaic(points = points, brushSize = 56f, blockSize = 18)
+    },
+    onAddAction = onAddAction,
+    onCancel = onCancel,
+    showColorPalette = false,
+)
+
 @Composable
 private fun StrokeScreen(
     imageBitmap: ImageBitmap,
@@ -101,6 +119,7 @@ private fun StrokeScreen(
     createAction: (List<IntOffset>, Color) -> Action,
     onAddAction: (Action) -> Unit,
     onCancel: () -> Unit,
+    showColorPalette: Boolean = true,
 ) {
     var imageInformation by remember { mutableStateOf<ImageInformation?>(null) }
     var isDrawing by remember { mutableStateOf(false) }
@@ -218,13 +237,15 @@ private fun StrokeScreen(
             }
         }
 
-        StrokeColorPalette(
-            selectedColor = color,
-            onColorSelected = { color = it },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
-        )
+        if (showColorPalette) {
+            StrokeColorPalette(
+                selectedColor = color,
+                onColorSelected = { color = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+            )
+        }
 
         CanvasBottomBar(
             onConfirm = {

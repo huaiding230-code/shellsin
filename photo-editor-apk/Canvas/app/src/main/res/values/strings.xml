@@ -103,4 +103,10 @@
     <string name="text_color_yellow">Yellow</string>
     <string name="text_color_cyan">Cyan</string>
     <string name="text_color_magenta">Magenta</string>
+    <string name="edit_mode_mosaic">Mosaic</string>
+    <string name="extract_text">Extract text</string>
+    <string name="ocr_result">Recognized text</string>
+    <string name="ocr_empty">No text found</string>
+    <string name="copy_text">Copy</string>
+    <string name="ocr_failed">Text recognition failed</string>
 </resources>

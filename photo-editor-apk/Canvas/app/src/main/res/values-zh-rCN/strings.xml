@@ -74,4 +74,10 @@
     <string name="text_color_yellow">黄</string>
     <string name="text_color_cyan">青</string>
     <string name="text_color_magenta">品红</string>
+    <string name="edit_mode_mosaic">马赛克</string>
+    <string name="extract_text">提取文字</string>
+    <string name="ocr_result">识别结果</string>
+    <string name="ocr_empty">没有识别到文字</string>
+    <string name="copy_text">复制</string>
+    <string name="ocr_failed">文字识别失败</string>
 </resources>
