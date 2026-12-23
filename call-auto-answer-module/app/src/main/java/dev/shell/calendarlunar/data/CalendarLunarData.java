@@ -100,7 +100,7 @@ public final class CalendarLunarData {
                 (format & FORMAT_LUNAR_SHORT) != 0
                         && (format & FORMAT_MULTI_FESTIVAL) != 0;
 
-        if (showLunarBeforeFestival || !hasFestival) {
+        if (showLunarBeforeFestival || !hasFestival || wrapMonthGridFestivals) {
             if ((format & FORMAT_LUNAR_LONG) != 0
                     || (format & FORMAT_LUNAR_SHORT) != 0) {
                 // Etar's month grid requests SHORT, but still needs the lunar month.
