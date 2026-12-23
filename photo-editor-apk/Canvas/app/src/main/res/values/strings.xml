@@ -5,7 +5,7 @@
 -->
 <resources>
     <!-- App -->
-    <string name="app_name" translatable="false">Canvas</string>
+    <string name="app_name" translatable="false">Photo Editor</string>
 
     <!-- Navigation and actions -->
     <string name="close">Close</string>
