@@ -23,8 +23,8 @@ android {
         ndk {
             abiFilters += "arm64-v8a"
         }
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.0.1"
     }
 
     buildTypes {
