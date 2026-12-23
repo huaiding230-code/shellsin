@@ -166,6 +166,9 @@ public final class MainActivity extends Activity {
         }
         mIoExecutor.shutdown();
         super.onDestroy();
+        // The editor/provider process is only needed for this edit session.
+        // Launcher3 runs separately and retains its own long-press entry hook.
+        Process.killProcess(Process.myPid());
     }
 
     private void buildEditorUi(String initialLabel, Drawable initialIcon) {
