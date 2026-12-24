@@ -314,7 +314,7 @@ internal fun captureTextCharacterSnapshots(
         }
 
         val snapshot = TextCharacterSnapshot(
-            schemaVersion = 3,
+            schemaVersion = 4,
             originalText = character.text,
             sourceImageWidthPx = source.width,
             sourceImageHeightPx = source.height,
@@ -1419,14 +1419,14 @@ private fun sealOriginalCharacterArchive(
 ): TextCharacterSnapshot {
     val readback = readAllCharacterArchiveForRedraw(snapshot)
     val failures = createArchiveReadExceptions(readback).toMutableList()
-    if (readback.fieldFingerprints.size != 77) {
+    if (readback.fieldFingerprints.size != 78) {
         failures += IllegalStateException(
-            "保存档案时成功生成的字段校验值应为 77 项，实际为 ${readback.fieldFingerprints.size} 项。"
+            "保存档案时成功生成的字段校验值应为 78 项，实际为 ${readback.fieldFingerprints.size} 项。"
         )
     }
-    if (readback.fieldSummaries.size != 77) {
+    if (readback.fieldSummaries.size != 78) {
         failures += IllegalStateException(
-            "保存档案时成功生成的字段原值摘要应为 77 项，实际为 ${readback.fieldSummaries.size} 项。"
+            "保存档案时成功生成的字段原值摘要应为 78 项，实际为 ${readback.fieldSummaries.size} 项。"
         )
     }
     if (failures.isNotEmpty()) {
@@ -2848,7 +2848,7 @@ internal fun renderTextReplacementPatch(
                 snapshot.rendererReadbackFieldSummaries[field] == archiveReadback.fieldSummaries[field]
         }
         verifiedArchiveFields += matchingFields
-        reportChecks += "$label：原始档案完整性校验 $matchingFields/77 项（只表示档案未损坏，不代表重绘通过）。"
+        reportChecks += "$label：原始档案完整性校验 $matchingFields/78 项（只表示档案未损坏，不代表重绘通过）。"
         if (archiveFailure != null) {
             val detail = (archiveFailure as? CharacterArchiveMismatchException)
                 ?.mismatches
