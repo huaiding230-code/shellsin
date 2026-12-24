@@ -2335,14 +2335,30 @@ private data class LocalGlyphRenderMetrics(
     val calibrationConverged: Boolean,
 )
 
+private fun matchingArchivedGlyphReference(
+    snapshot: TextCharacterSnapshot,
+    replacement: String,
+): TextGlyphStyleReference? {
+    val character = replacement.singleOrNull() ?: return null
+    return snapshot.sourceStyleReferences
+        .filter { it.text.singleOrNull() == character && it.isVertical == snapshot.isVertical }
+        .maxByOrNull { it.confidence }
+}
+
 private fun expectedReplacementGlyphWidthFromArchive(
     snapshot: TextCharacterSnapshot,
     replacement: String,
 ): Float? {
-    val glyph = replacement.singleOrNull()?.let { LOCAL_VECTOR_GLYPHS[it] } ?: return null
-    if (glyph.pathData.isEmpty()) return 0f
     val fontSize = snapshot.fontSize.coerceAtLeast(1f)
     val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
+    val archivedReference = matchingArchivedGlyphReference(snapshot, replacement)
+    if (archivedReference != null && archivedReference.inkHeightPx > 0f) {
+        val ratio = archivedReference.inkWidthPx / archivedReference.inkHeightPx.coerceAtLeast(1f)
+        val availableInkWidth = (snapshot.slotWidth * 0.88f).coerceAtLeast(strokeWidth * 2f)
+        return min(fontSize * ratio, availableInkWidth).coerceAtLeast(strokeWidth + 1f)
+    }
+    val glyph = replacement.singleOrNull()?.let { LOCAL_VECTOR_GLYPHS[it] } ?: return null
+    if (glyph.pathData.isEmpty()) return 0f
     val normalizedPath = createLocalVectorGlyphPath(glyph, 0f, 0f, 1f, 1f)
     val normalizedBounds = RectF()
     normalizedPath.computeBounds(normalizedBounds, true)
@@ -2361,6 +2377,9 @@ private fun expectedReplacementGlyphHeightFromArchive(
     replacement: String,
 ): Float? {
     val character = replacement.singleOrNull() ?: return null
+    if (matchingArchivedGlyphReference(snapshot, replacement) != null) {
+        return snapshot.fontSize.coerceAtLeast(1f)
+    }
     val glyph = LOCAL_VECTOR_GLYPHS[character] ?: return null
     if (glyph.pathData.isEmpty()) return 0f
     val fontSize = snapshot.fontSize.coerceAtLeast(1f)
@@ -2448,6 +2467,110 @@ private fun normalizeMaskAlpha(maskPixels: IntArray) {
  * 绘制单个本地矢量字符，不调用 Typeface、系统字体或 drawText。
  * 字高、字格宽度、笔画宽度、基线和旋转均读取清理前封存的字符档案。
  */
+/**
+ * 优先按保存的同字符原始字形模板绘制，避免通用手工路径改变字体结构。
+ * 若原图没有该字符的未修改样本则返回 null；报告会明确标记无法验证字体结构。
+ */
+private fun drawArchivedGlyphReferenceMask(
+    canvas: AndroidCanvas,
+    maskBitmap: Bitmap,
+    snapshot: TextCharacterSnapshot,
+    replacement: String,
+    centerX: Float,
+    centerY: Float,
+): LocalGlyphRenderMetrics? {
+    val reference = matchingArchivedGlyphReference(snapshot, replacement) ?: return null
+    val expectedPixels = reference.cropWidthPx.toLong() * reference.cropHeightPx
+    if (expectedPixels <= 0L || expectedPixels > Int.MAX_VALUE ||
+        reference.inkMask.size.toLong() != expectedPixels
+    ) return null
+
+    val sourceMask = Bitmap.createBitmap(
+        reference.cropWidthPx, reference.cropHeightPx, Bitmap.Config.ARGB_8888,
+    )
+    try {
+        val sourcePixels = IntArray(expectedPixels.toInt()) { index ->
+            if ((reference.inkMask[index].toInt() and 0xFF) >= 128) {
+                android.graphics.Color.WHITE
+            } else {
+                android.graphics.Color.TRANSPARENT
+            }
+        }
+        sourceMask.setPixels(sourcePixels, 0, reference.cropWidthPx, 0, 0,
+            reference.cropWidthPx, reference.cropHeightPx)
+        val srcLeft = reference.inkBounds.left.toInt().coerceIn(0, reference.cropWidthPx - 1)
+        val srcTop = reference.inkBounds.top.toInt().coerceIn(0, reference.cropHeightPx - 1)
+        val srcRight = reference.inkBounds.right.roundToInt().coerceIn(srcLeft + 1, reference.cropWidthPx)
+        val srcBottom = reference.inkBounds.bottom.roundToInt().coerceIn(srcTop + 1, reference.cropHeightPx)
+        val sourceRect = android.graphics.Rect(srcLeft, srcTop, srcRight, srcBottom)
+        val targetWidth = expectedReplacementGlyphWidthFromArchive(snapshot, replacement) ?: return null
+        val targetHeight = expectedReplacementGlyphHeightFromArchive(snapshot, replacement) ?: return null
+        val blurExtent = snapshot.sourceEdgeBlurRadiusPx.coerceAtLeast(0f)
+        val blurRadius = blurExtent / 3f
+        val appliedBlurRadius = if (blurRadius >= 0.05f) blurRadius else 0f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            if (appliedBlurRadius > 0f) maskFilter = BlurMaskFilter(appliedBlurRadius, BlurMaskFilter.Blur.NORMAL)
+        }
+        val centerCross = centerX * snapshot.sourceCrossAxis.x + centerY * snapshot.sourceCrossAxis.y
+        var width = targetWidth
+        var height = targetHeight
+        var baselineShift = 0f
+        var measurement: LocalGlyphMaskMeasurement? = null
+        var converged = false
+        var iterations = 0
+        for (iteration in 0 until 5) {
+            iterations = iteration + 1
+            canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
+            canvas.save()
+            canvas.translate(centerX, centerY)
+            canvas.rotate(snapshot.rendererRotationDegrees)
+            val destination = RectF(
+                -width / 2f, snapshot.baselineOffset - height + baselineShift,
+                width / 2f, snapshot.baselineOffset + baselineShift,
+            )
+            canvas.drawBitmap(sourceMask, sourceRect, destination, paint)
+            canvas.restore()
+            val current = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
+            measurement = current
+            if (current == null) break
+            val widthError = targetWidth - current.inkWidthPx
+            val heightError = targetHeight - current.inkHeightPx
+            val baselineError = centerCross + snapshot.baselineOffset - current.maxCrossProjectionPx
+            if (abs(widthError) <= 0.75f && abs(heightError) <= 0.75f && abs(baselineError) <= 0.75f) {
+                converged = true
+                break
+            }
+            if (iteration == 4) break
+            width = (width + widthError).coerceAtLeast(1f)
+            height = (height + heightError).coerceAtLeast(1f)
+            baselineShift += baselineError
+        }
+        return LocalGlyphRenderMetrics(
+            targetInkWidthPx = targetWidth,
+            targetInkHeightPx = targetHeight,
+            strokeWidthPx = reference.strokeWidthPx,
+            blurRadiusPx = blurExtent,
+            usedFontSizePx = targetHeight,
+            usedHorizontalScale = width / targetHeight.coerceAtLeast(1f),
+            usedSlotWidthPx = snapshot.slotWidth,
+            usedBaselineOffsetPx = snapshot.baselineOffset,
+            pathBaselineAnchorPx = snapshot.baselineOffset + baselineShift,
+            usedRotationDegrees = snapshot.rendererRotationDegrees,
+            actualPaintStrokeWidthPx = reference.strokeWidthPx,
+            actualBlurFilterRadiusPx = appliedBlurRadius,
+            actualInkWidthPx = measurement?.inkWidthPx ?: 0f,
+            actualInkHeightPx = measurement?.inkHeightPx ?: 0f,
+            actualInkBottomProjectionPx = measurement?.maxCrossProjectionPx ?: 0f,
+            descenderExtentPx = 0f,
+            calibrationIterations = iterations,
+            calibrationConverged = converged,
+        )
+    } finally {
+        sourceMask.recycle()
+    }
+}
+
 private fun drawLocalVectorGlyphMask(
     canvas: AndroidCanvas,
     maskBitmap: Bitmap,
