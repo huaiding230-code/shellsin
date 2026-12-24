@@ -1156,6 +1156,9 @@ private class CharacterArchiveMismatchException(
 
 private const val CHARACTER_ARCHIVE_HASH_SEED = -3750763034362895579L
 
+private fun formatCharacterArchiveHash(value: Long): String =
+    "0x" + java.lang.Long.toHexString(value)
+
 private fun mixCharacterArchiveHash(hash: Long, value: Long): Long {
     var result = hash
     for (shift in 0 until 64 step 8) {
@@ -1235,7 +1238,8 @@ private fun readAllCharacterArchiveForRedraw(
         try {
             fieldFingerprints[name] = read()
         } catch (failure: Exception) {
-            readErrors[name] = failure.message ?: failure.javaClass.simpleName
+            val detail = failure.message?.takeIf { it.isNotBlank() } ?: "没有提供错误信息"
+            readErrors[name] = "${failure.javaClass.simpleName}：$detail"
         }
     }
 
@@ -1354,7 +1358,9 @@ private fun readAllCharacterArchiveForRedraw(
 private fun createArchiveReadExceptions(
     readback: CharacterArchiveReadback,
 ): List<IllegalStateException> = readback.readErrors.map { (field, reason) ->
-    IllegalStateException("字段 $field 无法完整读取：$reason")
+    IllegalStateException(
+        "字段 $field 读取失败：$reason；该字段没有生成当前校验值，其他字段已继续读取。"
+    )
 }
 
 private fun verifyOriginalCharacterArchive(
@@ -1384,16 +1390,30 @@ private fun verifyOriginalCharacterArchive(
         val actualHash = actual[field]
         when {
             expectedHash == null ->
-                failures += IllegalStateException("字段 $field 没有清理前的保存记录")
+                failures += IllegalStateException(
+                    "字段 $field：清理前没有保存该字段的校验记录；保存校验表中缺少此字段。"
+                )
             actualHash == null ->
-                failures += IllegalStateException("字段 $field 本次没有读取成功")
+                failures += IllegalStateException(
+                    "字段 $field：本次没有生成读取结果；请查看该字段上方的具体读取异常。"
+                )
             expectedHash != actualHash ->
-                failures += IllegalStateException("字段 $field 与清理前保存的数据不匹配")
+                failures += IllegalStateException(
+                    "字段 $field：读取动作已完成，但读出的内容与清理前保存值不同。" +
+                        "保存校验值=${formatCharacterArchiveHash(expectedHash)}，" +
+                        "当前校验值=${formatCharacterArchiveHash(actualHash)}。" +
+                        "这表示该字段内容在封存后发生变化，或保存/回读映射不一致。"
+                )
         }
     }
 
     if (snapshot.rendererReadbackHash != readback.fingerprint) {
-        failures += IllegalStateException("完整档案总指纹不匹配")
+        failures += IllegalStateException(
+            "完整档案总指纹不匹配：清理前保存值=" +
+                formatCharacterArchiveHash(snapshot.rendererReadbackHash) +
+                "，本次读取值=" + formatCharacterArchiveHash(readback.fingerprint) +
+                "。请结合上面的字段异常定位具体差异。"
+        )
     }
 
     if (failures.isNotEmpty()) {
