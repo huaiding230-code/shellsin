@@ -22,7 +22,7 @@ data class TextCharacterSnapshot(
     val bounds: IntRect,
     val quadrilateral: List<Offset>,
     val originalCrop: ImageBitmap,
-    val inkBounds: FloatRect,
+    val inkBounds: Rect,
     val textColor: Color,
     val fontSize: Float,
     val typefaceStyle: Int,
