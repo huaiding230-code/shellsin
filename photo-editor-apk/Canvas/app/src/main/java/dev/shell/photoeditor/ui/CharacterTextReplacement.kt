@@ -3180,9 +3180,10 @@ internal fun renderTextReplacementPatch(
                 audit.issues.forEach { reportIssues += "$label：$it" }
 
                 if (glyphMetrics?.renderMethod == "image-ocr-copy") {
-                    reportChecks += "$label：整张图片的 OCR 中找到目标字符「${glyphMetrics.copiedReferenceText}」，已复制其真实笔画与抗锯齿像素；参考样本风格评分 ${glyphMetrics.referenceSelectionScore}。"
+                    val copiedReference = matchingImageGlyphReference(snapshot, replacement)
+                    reportChecks += "$label：整张图片 OCR 匹配候选 ${snapshot.sourceImageGlyphReferences.size} 个；选中「${glyphMetrics.copiedReferenceText}」样本，来源位置 ${copiedReference?.cropOffset}；原墨迹宽高 ${copiedReference?.inkWidthPx}×${copiedReference?.inkHeightPx}px；笔画 ${copiedReference?.strokeWidthPx}px；边缘扩散 ${copiedReference?.edgeBlurRadiusPx}px；抗锯齿柔和度 ${copiedReference?.edgeSoftness}；颜色 ${copiedReference?.color?.let { colorHex(it.toArgb()) }}；角度 ${copiedReference?.angleDegrees}°；下伸量 ${copiedReference?.bottomOffsetFromBaselinePx}px；实际选择评分 ${glyphMetrics.referenceSelectionScore}。已复制其真实笔画与边缘覆盖，只在目标位置缩放对齐。"
                 } else if (!isOriginalGlyph && !isEmptyGlyph) {
-                    reportChecks += "$label：整张图片未找到目标字符的可用样本，使用本地矢量生成；绘制风格读取整行参照参数。"
+                    reportChecks += "$label：整张图片 OCR 中没有找到目标字符「$replacement」的可用样本（候选 ${snapshot.sourceImageGlyphReferences.size} 个）；使用本地矢量生成，并以整行样式作为目标。"
                 }
                 if (glyphMetrics?.renderMethod != "image-ocr-copy" && glyphMetrics != null && glyphMetrics.candidateAttempts > 1) {
                     reportChecks += "$label：矢量生成尝试 ${glyphMetrics.candidateAttempts} 组参数；选中第 ${glyphMetrics.selectedCandidate} 组；综合评分 ${glyphMetrics.candidateScore}；笔画倍率 ${glyphMetrics.selectedStrokeMultiplier}；边缘倍率 ${glyphMetrics.selectedBlurMultiplier}。" 
