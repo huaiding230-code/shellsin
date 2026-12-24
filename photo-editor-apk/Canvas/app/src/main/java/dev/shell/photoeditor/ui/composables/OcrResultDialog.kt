@@ -53,7 +53,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 @Composable
-fun OcrResultDialog(
+internal fun OcrResultDialog(
     bitmap: ImageBitmap,
     regions: List<OcrTextRegion>,
     onDismiss: () -> Unit,
