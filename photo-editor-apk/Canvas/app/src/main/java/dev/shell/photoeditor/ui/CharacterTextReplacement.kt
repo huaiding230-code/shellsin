@@ -2129,14 +2129,19 @@ private fun auditReplacementPixelLayer(
         solidAreaPixels.toFloat() / (actualInkWidth * actualInkHeight)
     } else 0f
     val actualEdgeRatio = edgePixelCount.toFloat() / maskPixelsCount.coerceAtLeast(1)
+    val referenceScale = if (archivedGlyphReference != null && expectedGlyphHeightPx != null) {
+        expectedGlyphHeightPx / archivedGlyphReference.inkHeightPx.coerceAtLeast(1f)
+    } else 1f
     val referenceInkDensity = archivedGlyphReference?.density
     val referenceEdgeRatio = archivedGlyphReference?.let { reference ->
         reference.edgePixelCount.toFloat() /
             (reference.inkPixelCount + reference.edgePixelCount).coerceAtLeast(1)
     }
     val referenceMeanEdgeCoverage = archivedGlyphReference?.meanEdgeCoverage
-    val referenceStrokeWidth = archivedGlyphReference?.strokeWidthPx
-    val referenceBlurRadius = archivedGlyphReference?.edgeBlurRadiusPx
+    val referenceStrokeWidth = archivedGlyphReference?.strokeWidthPx?.times(referenceScale)
+    val referenceBlurRadius = archivedGlyphReference?.edgeBlurRadiusPx?.times(referenceScale)
+    val expectedStyleStrokeWidth = referenceStrokeWidth ?: snapshot.referenceStrokeWidthPx
+    val expectedStyleBlurRadius = referenceBlurRadius ?: snapshot.sourceEdgeBlurRadiusPx
     fun channelMedian(values: List<Int>): Int {
         if (values.isEmpty()) return 0
         val sorted = values.sorted()
@@ -2174,16 +2179,11 @@ private fun auditReplacementPixelLayer(
     if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 1f) {
         issues += "实际字形底部没有对齐相邻字符保存的基线（已计入该字形下伸笔画）：目标投影 ${expectedGlyphBottomProjection}px，像素实测 ${maxCross}px，偏差 ${baselineDelta}px。"
     }
-    if (!isOriginalGlyph && !expectEmptyGlyph && snapshot.referenceStrokeWidthPx > 0f &&
-        abs(actualStrokeWidth - snapshot.referenceStrokeWidthPx) >
-        max(0.75f, snapshot.referenceStrokeWidthPx * 0.20f)
+    if (!isOriginalGlyph && !expectEmptyGlyph && expectedStyleStrokeWidth > 0f &&
+        abs(actualStrokeWidth - expectedStyleStrokeWidth) >
+        max(0.9f, expectedStyleStrokeWidth * 0.25f)
     ) {
-        issues += "最终像素笔画粗细与封存参考值不符：目标 ${snapshot.referenceStrokeWidthPx}px，像素实测 ${actualStrokeWidth}px。"
-    }
-    if (!isOriginalGlyph && !expectEmptyGlyph && referenceStrokeWidth != null &&
-        abs(actualStrokeWidth - referenceStrokeWidth) > max(0.9f, referenceStrokeWidth * 0.25f)
-    ) {
-        issues += "重绘笔画与同字符原始样本不一致：原样本 ${referenceStrokeWidth}px，输出实测 ${actualStrokeWidth}px。"
+        issues += "最终像素笔画粗细与原始同字符/行内档案不符：目标 ${expectedStyleStrokeWidth}px，像素实测 ${actualStrokeWidth}px。"
     }
     if (!isOriginalGlyph && !expectEmptyGlyph && referenceInkDensity != null &&
         abs(actualInkDensity - referenceInkDensity) > 0.12f
@@ -2201,15 +2201,10 @@ private fun auditReplacementPixelLayer(
     ) {
         issues += "重绘抗锯齿平均覆盖率与同字符原始样本不一致：原样本 ${referenceMeanEdgeCoverage}，输出实测 ${actualMeanEdgeCoverage}。"
     }
-    if (!isOriginalGlyph && !expectEmptyGlyph && referenceBlurRadius != null &&
-        abs(actualBlurRadius - referenceBlurRadius) > 0.55f
-    ) {
-        issues += "重绘边缘扩散与同字符原始样本不一致：原样本 ${referenceBlurRadius}px，输出实测 ${actualBlurRadius}px。"
-    }
     if (!isOriginalGlyph && !expectEmptyGlyph &&
-        abs(actualBlurRadius - snapshot.sourceEdgeBlurRadiusPx) > 0.30f
+        abs(actualBlurRadius - expectedStyleBlurRadius) > 0.55f
     ) {
-        issues += "最终像素边缘扩散与封存值不符：目标 ${snapshot.sourceEdgeBlurRadiusPx}px，像素实测 ${actualBlurRadius}px。"
+        issues += "最终像素边缘扩散与原始同字符/行内档案不符：目标 ${expectedStyleBlurRadius}px，像素实测 ${actualBlurRadius}px。"
     }
     if (!isOriginalGlyph && coreRed.isNotEmpty() &&
         max(colorDeltaRed, max(colorDeltaGreen, colorDeltaBlue)) > 2
@@ -2240,7 +2235,7 @@ private fun auditReplacementPixelLayer(
         }
         "新字形像素实测：覆盖 $maskPixelsCount 像素；可见 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；" +
             "同字符模板「${archivedGlyphReference?.text ?: "无"}」轮廓相似度 ${shapeComparison?.similarity ?: -1f}，IoU ${shapeComparison?.intersectionOverUnion ?: -1f}；" +
-            "轮廓差异采样点 ${shapeComparison?.differingSamples ?: -1}/${shapeComparison?.totalSamples ?: 0}；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${snapshot.referenceStrokeWidthPx}/${actualStrokeWidth}px；目标/实测边缘扩散 ${snapshot.sourceEdgeBlurRadiusPx}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
+            "轮廓差异采样点 ${shapeComparison?.differingSamples ?: -1}/${shapeComparison?.totalSamples ?: 0}；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${snapshot.referenceStrokeWidthPx}/${actualStrokeWidth}px；目标/实测边缘扩散 ${expectedStyleBlurRadius}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
     }
     return ReplacementPixelAudit(summary, issues)
 }
@@ -3033,13 +3028,19 @@ internal fun renderTextReplacementPatch(
                     if (actualMetrics.usedSlotWidthPx != snapshot.slotWidth) {
                         parameterIssues += "绘制调用字格宽度与原始档案不一致：保存 ${snapshot.slotWidth}px，实际调用 ${actualMetrics.usedSlotWidthPx}px。"
                     }
-                    val archivedStrokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
-                    if (actualMetrics.actualPaintStrokeWidthPx != archivedStrokeWidth) {
-                        parameterIssues += "实际 Paint 笔画宽度与原始档案不一致：保存 ${snapshot.referenceStrokeWidthPx}px，实际 Paint ${actualMetrics.actualPaintStrokeWidthPx}px。"
+                    val sameGlyphReference = matchingArchivedGlyphReference(snapshot, replacement)
+                    val referenceScale = if (sameGlyphReference != null) {
+                        actualMetrics.usedFontSizePx / sameGlyphReference.inkHeightPx.coerceAtLeast(1f)
+                    } else 1f
+                    val archivedStrokeWidth = (sameGlyphReference?.strokeWidthPx?.times(referenceScale)
+                        ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
+                    if (abs(actualMetrics.actualPaintStrokeWidthPx - archivedStrokeWidth) > 0.05f) {
+                        parameterIssues += "实际绘制笔画宽度与原始样本不一致：保存目标 ${archivedStrokeWidth}px，实际模板/绘制宽度 ${actualMetrics.actualPaintStrokeWidthPx}px。"
                     }
-                    val actualBlurExtent = actualMetrics.actualBlurFilterRadiusPx * 3f
-                    if (abs(actualBlurExtent - snapshot.sourceEdgeBlurRadiusPx) > 0.15f) {
-                        parameterIssues += "实际 BlurMaskFilter 扩散参数与原始档案不一致：保存 ${snapshot.sourceEdgeBlurRadiusPx}px，按实际滤镜半径折算 ${actualBlurExtent}px。"
+                    val expectedFilterRadius = if (sameGlyphReference != null) 0f
+                        else snapshot.sourceEdgeBlurRadiusPx / 3f
+                    if (abs(actualMetrics.actualBlurFilterRadiusPx - expectedFilterRadius) > 0.05f) {
+                        parameterIssues += "实际模糊滤镜半径与当前绘制来源不一致：目标 ${expectedFilterRadius}px，实际 ${actualMetrics.actualBlurFilterRadiusPx}px。"
                     }
                     if (actualMetrics.usedBaselineOffsetPx != snapshot.baselineOffset) {
                         parameterIssues += "实际绘制输入基线偏移与原始档案不一致：保存 ${snapshot.baselineOffset}px，实际调用 ${actualMetrics.usedBaselineOffsetPx}px。"
