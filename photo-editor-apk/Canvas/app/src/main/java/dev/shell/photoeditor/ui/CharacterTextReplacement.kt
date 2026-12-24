@@ -365,10 +365,8 @@ internal fun captureTextCharacterSnapshots(
             rendererFakeBold = false,
             rendererSkewX = 0f,
         )
-        // 清理背景之前先保存完整档案指纹，后续重绘必须与这份原始记录一致。
-        snapshot.copy(
-            rendererReadbackHash = readAllCharacterArchiveForRedraw(snapshot).fingerprint,
-        )
+        // 清理背景之前逐字段封存档案指纹，后续重绘逐项核对。
+        sealOriginalCharacterArchive(snapshot)
     }
 }
 
@@ -1128,143 +1126,270 @@ private fun median(values: List<Float>, fallback: Float): Float {
  * 新字符的宽度不直接沿用旧字符的宽度；背景修复范围仍只限于选中的字符区域。
  */
 /**
- * 重绘前逐项读取字符档案中的全部字段，并读取原始裁剪图、笔画遮罩和边缘覆盖数组。
- *
- * 指纹用于确认读取的是哪一份完整档案；原始像素、实心笔画遮罩和边缘覆盖率还会进入
- * 新字形的边缘距离剖面与最终像素合成。来源尺寸、格式和 OCR 置信度等档案字段用于校验、
- * 定位或保留来源信息，不会被错误地当成笔画颜色或模糊半径。
+ * 档案逐字段回读结果。每个字段独立计算校验值；一个字段失败不会中断其他字段的读取。
  */
 private data class CharacterArchiveReadback(
     val fingerprint: Long,
+    val fieldFingerprints: Map<String, Long>,
+    val readErrors: Map<String, String>,
 )
 
+private class CharacterArchiveMismatchException(
+    val mismatches: List<IllegalStateException>,
+) : IllegalStateException(
+    buildString {
+        append("字符档案发现 ")
+        append(mismatches.size)
+        append(" 项异常：")
+        mismatches.forEachIndexed { index, failure ->
+            append("\\n")
+            append(index + 1)
+            append(". ")
+            append(failure.message ?: failure.javaClass.simpleName)
+        }
+    },
+) {
+    init {
+        mismatches.forEach(::addSuppressed)
+    }
+}
+
+private const val CHARACTER_ARCHIVE_HASH_SEED = -3750763034362895579L
+
+private fun mixCharacterArchiveHash(hash: Long, value: Long): Long {
+    var result = hash
+    for (shift in 0 until 64 step 8) {
+        result = (result xor ((value ushr shift) and 0xFFL)) * 1099511628211L
+    }
+    return result
+}
+
+private fun hashCharacterArchiveValue(value: Any?): Long {
+    var hash = CHARACTER_ARCHIVE_HASH_SEED
+    fun mix(value: Long) {
+        hash = mixCharacterArchiveHash(hash, value)
+    }
+    when (value) {
+        null -> mix(0L)
+        is String -> {
+            mix(value.length.toLong())
+            value.forEach { mix(it.code.toLong()) }
+        }
+        is ByteArray -> {
+            mix(value.size.toLong())
+            value.forEach { mix((it.toInt() and 0xFF).toLong()) }
+        }
+        is IntArray -> {
+            mix(value.size.toLong())
+            value.forEach { mix(it.toLong()) }
+        }
+        is Float -> mix(value.toBits().toLong())
+        is Double -> mix(value.toBits())
+        is Int -> mix(value.toLong())
+        is Long -> mix(value)
+        is Boolean -> mix(if (value) 1L else 0L)
+        is Enum<*> -> {
+            mix(value.name.length.toLong())
+            value.name.forEach { mix(it.code.toLong()) }
+        }
+        else -> mix(value.hashCode().toLong())
+    }
+    return hash
+}
+
+private fun hashOriginalCharacterCrop(snapshot: TextCharacterSnapshot): Long {
+    val crop = snapshot.originalCrop.asAndroidBitmap()
+    require(!crop.isRecycled) { "原始裁剪图已释放" }
+    require(crop.width == snapshot.cropWidthPx && crop.height == snapshot.cropHeightPx) {
+        "原始裁剪图尺寸与档案尺寸不一致"
+    }
+    val expectedPixelCount = snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
+    require(expectedPixelCount <= Int.MAX_VALUE) { "原始裁剪图像素数量无效" }
+
+    val pixels = IntArray(expectedPixelCount.toInt())
+    crop.getPixels(pixels, 0, crop.width, 0, 0, crop.width, crop.height)
+
+    var hash = CHARACTER_ARCHIVE_HASH_SEED
+    hash = mixCharacterArchiveHash(hash, crop.width.toLong())
+    hash = mixCharacterArchiveHash(hash, crop.height.toLong())
+    hash = mixCharacterArchiveHash(hash, crop.density.toLong())
+    hash = mixCharacterArchiveHash(hash, crop.config?.name?.hashCode()?.toLong() ?: 0L)
+    hash = mixCharacterArchiveHash(hash, pixels.size.toLong())
+    pixels.forEach { hash = mixCharacterArchiveHash(hash, it.toLong()) }
+    return hash
+}
+
+/**
+ * 对 77 项档案内容分别计算校验值。
+ *
+ * rendererReadbackHash 和 rendererReadbackFieldHashes 是校验元数据，不参与自身哈希。
+ * 每个字段单独 try/catch：某个字段读取失败只记录该字段，剩余字段继续读取。
+ */
 private fun readAllCharacterArchiveForRedraw(
     snapshot: TextCharacterSnapshot,
 ): CharacterArchiveReadback {
-    var fingerprint = -3750763034362895579L
+    val fieldFingerprints = linkedMapOf<String, Long>()
+    val readErrors = linkedMapOf<String, String>()
 
-    fun mix(value: Long) {
-        // 将一个数值的八个字节都纳入指纹，避免只检查字段是否存在。
-        for (shift in 0 until 64 step 8) {
-            fingerprint = (fingerprint xor ((value ushr shift) and 0xFFL)) *
-                1099511628211L
+    fun record(name: String, read: () -> Long) {
+        try {
+            fieldFingerprints[name] = read()
+        } catch (failure: Exception) {
+            readErrors[name] = failure.message ?: failure.javaClass.simpleName
         }
     }
 
-    fun mixObject(value: Any?) {
-        mix(value?.hashCode()?.toLong() ?: 0L)
+    record("schemaVersion") { hashCharacterArchiveValue(snapshot.schemaVersion) }
+    record("originalText") { hashCharacterArchiveValue(snapshot.originalText) }
+    record("sourceImageWidthPx") { hashCharacterArchiveValue(snapshot.sourceImageWidthPx) }
+    record("sourceImageHeightPx") { hashCharacterArchiveValue(snapshot.sourceImageHeightPx) }
+    record("sourceBitmapConfig") { hashCharacterArchiveValue(snapshot.sourceBitmapConfig) }
+    record("sourceBitmapDensityDpi") { hashCharacterArchiveValue(snapshot.sourceBitmapDensityDpi) }
+    record("sourceAlphaMean") { hashCharacterArchiveValue(snapshot.sourceAlphaMean) }
+    record("sourceAlphaMin") { hashCharacterArchiveValue(snapshot.sourceAlphaMin) }
+    record("sourceAlphaMax") { hashCharacterArchiveValue(snapshot.sourceAlphaMax) }
+    record("sourceBounds") { hashCharacterArchiveValue(snapshot.sourceBounds) }
+    record("bounds") { hashCharacterArchiveValue(snapshot.bounds) }
+    record("quadrilateral") { hashCharacterArchiveValue(snapshot.quadrilateral) }
+    record("sourceCenter") { hashCharacterArchiveValue(snapshot.sourceCenter) }
+    record("cropOffset") { hashCharacterArchiveValue(snapshot.cropOffset) }
+    record("cropWidthPx") { hashCharacterArchiveValue(snapshot.cropWidthPx) }
+    record("cropHeightPx") { hashCharacterArchiveValue(snapshot.cropHeightPx) }
+    record("originalCrop") { hashOriginalCharacterCrop(snapshot) }
+    record("sourceInkMask") { hashCharacterArchiveValue(snapshot.sourceInkMask) }
+    record("sourceEdgeCoverage") { hashCharacterArchiveValue(snapshot.sourceEdgeCoverage) }
+    record("sourceInkThreshold") { hashCharacterArchiveValue(snapshot.sourceInkThreshold) }
+    record("sourceInkBounds") { hashCharacterArchiveValue(snapshot.sourceInkBounds) }
+    record("inkBounds") { hashCharacterArchiveValue(snapshot.inkBounds) }
+    record("sourceInkCentroid") { hashCharacterArchiveValue(snapshot.sourceInkCentroid) }
+    record("sourceInkWidthPx") { hashCharacterArchiveValue(snapshot.sourceInkWidthPx) }
+    record("sourceInkHeightPx") { hashCharacterArchiveValue(snapshot.sourceInkHeightPx) }
+    record("sourceInkPixelCount") { hashCharacterArchiveValue(snapshot.sourceInkPixelCount) }
+    record("sourceEdgePixelCount") { hashCharacterArchiveValue(snapshot.sourceEdgePixelCount) }
+    record("sourceInkCoverage") { hashCharacterArchiveValue(snapshot.sourceInkCoverage) }
+    record("sourceEdgeSoftness") { hashCharacterArchiveValue(snapshot.sourceEdgeSoftness) }
+    record("sourceEdgeBlurRadiusPx") { hashCharacterArchiveValue(snapshot.sourceEdgeBlurRadiusPx) }
+    record("sourceMeanEdgeCoverage") { hashCharacterArchiveValue(snapshot.sourceMeanEdgeCoverage) }
+    record("sourceInkPerimeterPx") { hashCharacterArchiveValue(snapshot.sourceInkPerimeterPx) }
+    record("sourceStrokeWidthPx") { hashCharacterArchiveValue(snapshot.sourceStrokeWidthPx) }
+    record("sourceInkAspectRatio") { hashCharacterArchiveValue(snapshot.sourceInkAspectRatio) }
+    record("sourceTextColor") { hashCharacterArchiveValue(snapshot.sourceTextColor) }
+    record("sourceBackgroundColor") { hashCharacterArchiveValue(snapshot.sourceBackgroundColor) }
+    record("textColor") { hashCharacterArchiveValue(snapshot.textColor) }
+    record("sourceColorStdDev") { hashCharacterArchiveValue(snapshot.sourceColorStdDev) }
+    record("sourceMeanContrast") { hashCharacterArchiveValue(snapshot.sourceMeanContrast) }
+    record("sourceForegroundLuminance") { hashCharacterArchiveValue(snapshot.sourceForegroundLuminance) }
+    record("sourceBackgroundLuminance") { hashCharacterArchiveValue(snapshot.sourceBackgroundLuminance) }
+    record("sourceCellWidthPx") { hashCharacterArchiveValue(snapshot.sourceCellWidthPx) }
+    record("sourceCellHeightPx") { hashCharacterArchiveValue(snapshot.sourceCellHeightPx) }
+    record("slotWidth") { hashCharacterArchiveValue(snapshot.slotWidth) }
+    record("sourceAdvanceAxis") { hashCharacterArchiveValue(snapshot.sourceAdvanceAxis) }
+    record("sourceCrossAxis") { hashCharacterArchiveValue(snapshot.sourceCrossAxis) }
+    record("sourcePreviousNeighborGapPx") { hashCharacterArchiveValue(snapshot.sourcePreviousNeighborGapPx) }
+    record("sourceNextNeighborGapPx") { hashCharacterArchiveValue(snapshot.sourceNextNeighborGapPx) }
+    record("sourceLineBaselineProjectionPx") { hashCharacterArchiveValue(snapshot.sourceLineBaselineProjectionPx) }
+    record("baselineOffset") { hashCharacterArchiveValue(snapshot.baselineOffset) }
+    record("rotationDegrees") { hashCharacterArchiveValue(snapshot.rotationDegrees) }
+    record("confidence") { hashCharacterArchiveValue(snapshot.confidence) }
+    record("isVertical") { hashCharacterArchiveValue(snapshot.isVertical) }
+    record("fontFamily") { hashCharacterArchiveValue(snapshot.fontFamily) }
+    record("typefaceStyle") { hashCharacterArchiveValue(snapshot.typefaceStyle) }
+    record("fontMatchScore") { hashCharacterArchiveValue(snapshot.fontMatchScore) }
+    record("fontSize") { hashCharacterArchiveValue(snapshot.fontSize) }
+    record("sourceFontTextSizePx") { hashCharacterArchiveValue(snapshot.sourceFontTextSizePx) }
+    record("sourceFontAscentPx") { hashCharacterArchiveValue(snapshot.sourceFontAscentPx) }
+    record("sourceFontDescentPx") { hashCharacterArchiveValue(snapshot.sourceFontDescentPx) }
+    record("horizontalScale") { hashCharacterArchiveValue(snapshot.horizontalScale) }
+    record("verticalScale") { hashCharacterArchiveValue(snapshot.verticalScale) }
+    record("referenceStrokeWidthPx") { hashCharacterArchiveValue(snapshot.referenceStrokeWidthPx) }
+    record("rendererText") { hashCharacterArchiveValue(snapshot.rendererText) }
+    record("rendererTextSizePx") { hashCharacterArchiveValue(snapshot.rendererTextSizePx) }
+    record("rendererTextScaleXPx") { hashCharacterArchiveValue(snapshot.rendererTextScaleXPx) }
+    record("rendererStrokeWidthPx") { hashCharacterArchiveValue(snapshot.rendererStrokeWidthPx) }
+    record("rendererColor") { hashCharacterArchiveValue(snapshot.rendererColor) }
+    record("rendererAlpha") { hashCharacterArchiveValue(snapshot.rendererAlpha) }
+    record("rendererBaselinePx") { hashCharacterArchiveValue(snapshot.rendererBaselinePx) }
+    record("rendererRotationDegrees") { hashCharacterArchiveValue(snapshot.rendererRotationDegrees) }
+    record("rendererAntiAlias") { hashCharacterArchiveValue(snapshot.rendererAntiAlias) }
+    record("rendererSubpixelText") { hashCharacterArchiveValue(snapshot.rendererSubpixelText) }
+    record("rendererDither") { hashCharacterArchiveValue(snapshot.rendererDither) }
+    record("rendererFillAndStroke") { hashCharacterArchiveValue(snapshot.rendererFillAndStroke) }
+    record("rendererFakeBold") { hashCharacterArchiveValue(snapshot.rendererFakeBold) }
+    record("rendererSkewX") { hashCharacterArchiveValue(snapshot.rendererSkewX) }
+
+    var fingerprint = CHARACTER_ARCHIVE_HASH_SEED
+    fieldFingerprints.toSortedMap().forEach { (name, value) ->
+        fingerprint = mixCharacterArchiveHash(
+            fingerprint,
+            hashCharacterArchiveValue(name),
+        )
+        fingerprint = mixCharacterArchiveHash(fingerprint, value)
+    }
+    readErrors.toSortedMap().forEach { (name, error) ->
+        fingerprint = mixCharacterArchiveHash(fingerprint, hashCharacterArchiveValue(name))
+        fingerprint = mixCharacterArchiveHash(fingerprint, hashCharacterArchiveValue(error))
     }
 
-    // 第一组：版本、文字、原图格式、尺寸、透明度与几何位置。
-    mix(snapshot.schemaVersion.toLong())
-    mixObject(snapshot.originalText)
-    mix(snapshot.sourceImageWidthPx.toLong())
-    mix(snapshot.sourceImageHeightPx.toLong())
-    mixObject(snapshot.sourceBitmapConfig)
-    mix(snapshot.sourceBitmapDensityDpi.toLong())
-    mixObject(snapshot.sourceAlphaMean)
-    mix(snapshot.sourceAlphaMin.toLong())
-    mix(snapshot.sourceAlphaMax.toLong())
-    mixObject(snapshot.sourceBounds)
-    mixObject(snapshot.bounds)
-    mixObject(snapshot.quadrilateral)
-    mixObject(snapshot.sourceCenter)
-    mixObject(snapshot.cropOffset)
-    mix(snapshot.cropWidthPx.toLong())
-    mix(snapshot.cropHeightPx.toLong())
+    return CharacterArchiveReadback(
+        fingerprint = fingerprint,
+        fieldFingerprints = fieldFingerprints,
+        readErrors = readErrors,
+    )
+}
 
-    // 读取原始字符裁剪图的每一个像素，而不只是读取 ImageBitmap 对象引用。
-    val crop = snapshot.originalCrop.asAndroidBitmap()
-    require(!crop.isRecycled) { "原始字符像素图已被释放" }
-    require(crop.width == snapshot.cropWidthPx && crop.height == snapshot.cropHeightPx) {
-        "原始字符裁剪图尺寸与保存的尺寸参数不一致"
+private fun createArchiveReadExceptions(
+    readback: CharacterArchiveReadback,
+): List<IllegalStateException> = readback.readErrors.map { (field, reason) ->
+    IllegalStateException("字段 $field 无法完整读取：$reason")
+}
+
+private fun verifyOriginalCharacterArchive(
+    snapshot: TextCharacterSnapshot,
+    readback: CharacterArchiveReadback,
+) {
+    val failures = createArchiveReadExceptions(readback).toMutableList()
+    val expected = snapshot.rendererReadbackFieldHashes
+    val actual = readback.fieldFingerprints
+
+    if (expected.isEmpty()) {
+        failures += IllegalStateException("缺少清理前保存的逐字段校验表")
     }
-    val expectedPixelCount = snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
-    require(expectedPixelCount <= Int.MAX_VALUE) { "原始字符裁剪图尺寸无效" }
-    require(snapshot.sourceInkMask.size.toLong() == expectedPixelCount) {
-        "原始笔画遮罩像素数量与裁剪图不一致"
+
+    (expected.keys + actual.keys).toSortedSet().forEach { field ->
+        if (field in readback.readErrors) return@forEach
+        val expectedHash = expected[field]
+        val actualHash = actual[field]
+        when {
+            expectedHash == null ->
+                failures += IllegalStateException("字段 $field 没有清理前的保存记录")
+            actualHash == null ->
+                failures += IllegalStateException("字段 $field 本次没有读取成功")
+            expectedHash != actualHash ->
+                failures += IllegalStateException("字段 $field 与清理前保存的数据不匹配")
+        }
     }
-    require(snapshot.sourceEdgeCoverage.size.toLong() == expectedPixelCount) {
-        "原始边缘覆盖数据数量与裁剪图不一致"
+
+    if (snapshot.rendererReadbackHash != readback.fingerprint) {
+        failures += IllegalStateException("完整档案总指纹不匹配")
     }
-    val cropPixels = IntArray(expectedPixelCount.toInt())
-    crop.getPixels(cropPixels, 0, crop.width, 0, 0, crop.width, crop.height)
-    mix(cropPixels.size.toLong())
-    cropPixels.forEach { mix(it.toLong()) }
 
-    // 第二组：原始笔画遮罩、边缘覆盖率、轮廓、质心、像素数量和笔画尺寸。
-    mix(snapshot.sourceInkMask.size.toLong())
-    snapshot.sourceInkMask.forEach { mix((it.toInt() and 0xFF).toLong()) }
-    mix(snapshot.sourceEdgeCoverage.size.toLong())
-    snapshot.sourceEdgeCoverage.forEach { mix((it.toInt() and 0xFF).toLong()) }
-    mix(snapshot.sourceInkThreshold.toLong())
-    mixObject(snapshot.sourceInkBounds)
-    mixObject(snapshot.inkBounds)
-    mixObject(snapshot.sourceInkCentroid)
-    mixObject(snapshot.sourceInkWidthPx)
-    mixObject(snapshot.sourceInkHeightPx)
-    mix(snapshot.sourceInkPixelCount.toLong())
-    mix(snapshot.sourceEdgePixelCount.toLong())
-    mixObject(snapshot.sourceInkCoverage)
-    mixObject(snapshot.sourceEdgeSoftness)
-    mixObject(snapshot.sourceEdgeBlurRadiusPx)
-    mixObject(snapshot.sourceMeanEdgeCoverage)
-    mixObject(snapshot.sourceInkPerimeterPx)
-    mixObject(snapshot.sourceStrokeWidthPx)
-    mixObject(snapshot.sourceInkAspectRatio)
+    if (failures.isNotEmpty()) {
+        throw CharacterArchiveMismatchException(failures)
+    }
+}
 
-    // 第三组：原始前景色、背景色、对比度、亮度与颜色波动。
-    mixObject(snapshot.sourceTextColor)
-    mixObject(snapshot.sourceBackgroundColor)
-    mixObject(snapshot.textColor)
-    mixObject(snapshot.sourceColorStdDev)
-    mixObject(snapshot.sourceMeanContrast)
-    mixObject(snapshot.sourceForegroundLuminance)
-    mixObject(snapshot.sourceBackgroundLuminance)
-
-    // 第四组：字符格、间距、方向、基线、旋转和 OCR 置信度。
-    mixObject(snapshot.sourceCellWidthPx)
-    mixObject(snapshot.sourceCellHeightPx)
-    mixObject(snapshot.slotWidth)
-    mixObject(snapshot.sourceAdvanceAxis)
-    mixObject(snapshot.sourceCrossAxis)
-    mixObject(snapshot.sourcePreviousNeighborGapPx)
-    mixObject(snapshot.sourceNextNeighborGapPx)
-    mixObject(snapshot.sourceLineBaselineProjectionPx)
-    mixObject(snapshot.baselineOffset)
-    mixObject(snapshot.rotationDegrees)
-    mixObject(snapshot.confidence)
-    mix(if (snapshot.isVertical) 1L else 0L)
-
-    // 第五组：字体匹配、字号、字体度量、缩放和参考笔画宽度。
-    mixObject(snapshot.fontFamily)
-    mix(snapshot.typefaceStyle.toLong())
-    mixObject(snapshot.fontMatchScore)
-    mixObject(snapshot.fontSize)
-    mixObject(snapshot.sourceFontTextSizePx)
-    mixObject(snapshot.sourceFontAscentPx)
-    mixObject(snapshot.sourceFontDescentPx)
-    mixObject(snapshot.horizontalScale)
-    mixObject(snapshot.verticalScale)
-    mixObject(snapshot.referenceStrokeWidthPx)
-
-    // 第六组：上一次记录的实际绘制参数，也完整读取并纳入指纹。
-    mixObject(snapshot.rendererText)
-    mixObject(snapshot.rendererTextSizePx)
-    mixObject(snapshot.rendererTextScaleXPx)
-    mixObject(snapshot.rendererStrokeWidthPx)
-    mix(snapshot.rendererColor.toLong())
-    mix(snapshot.rendererAlpha.toLong())
-    mixObject(snapshot.rendererBaselinePx)
-    mixObject(snapshot.rendererRotationDegrees)
-    mix(if (snapshot.rendererAntiAlias) 1L else 0L)
-    mix(if (snapshot.rendererSubpixelText) 1L else 0L)
-    mix(if (snapshot.rendererDither) 1L else 0L)
-    mix(if (snapshot.rendererFillAndStroke) 1L else 0L)
-    mix(if (snapshot.rendererFakeBold) 1L else 0L)
-    mixObject(snapshot.rendererSkewX)
-
-    return CharacterArchiveReadback(fingerprint)
+private fun sealOriginalCharacterArchive(
+    snapshot: TextCharacterSnapshot,
+): TextCharacterSnapshot {
+    val readback = readAllCharacterArchiveForRedraw(snapshot)
+    val failures = createArchiveReadExceptions(readback)
+    if (failures.isNotEmpty()) {
+        throw CharacterArchiveMismatchException(failures)
+    }
+    return snapshot.copy(
+        rendererReadbackHash = readback.fingerprint,
+        rendererReadbackFieldHashes = readback.fieldFingerprints,
+    )
 }
 
 private data class SourceEdgeCoverageProfile(
@@ -1548,9 +1673,7 @@ internal fun renderTextReplacementPatch(
     snapshots.zip(replacements).forEach { (snapshot, replacement) ->
         // 先完整回读档案；随后原始像素、笔画遮罩和边缘覆盖率会直接参与最终像素合成。
         val archiveReadback = readAllCharacterArchiveForRedraw(snapshot)
-        require(snapshot.rendererReadbackHash == archiveReadback.fingerprint) {
-            "原始字符档案校验失败：清理前保存的参数或像素数据发生变化"
-        }
+        verifyOriginalCharacterArchive(snapshot, archiveReadback)
         val quad = snapshot.quadrilateral
         val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
@@ -1637,11 +1760,14 @@ internal fun renderTextReplacementPatch(
             rendererSkewX = paint.textSkewX,
             rendererReadbackHash = 0L,
         )
-        val renderedFingerprint = readAllCharacterArchiveForRedraw(
-            renderedSnapshot
-        ).fingerprint
+        val renderedReadback = readAllCharacterArchiveForRedraw(renderedSnapshot)
+        val renderedReadErrors = createArchiveReadExceptions(renderedReadback)
+        if (renderedReadErrors.isNotEmpty()) {
+            throw CharacterArchiveMismatchException(renderedReadErrors)
+        }
         renderedSnapshots += renderedSnapshot.copy(
-            rendererReadbackHash = renderedFingerprint,
+            rendererReadbackHash = renderedReadback.fingerprint,
+            rendererReadbackFieldHashes = renderedReadback.fieldFingerprints,
         )
     }
 
