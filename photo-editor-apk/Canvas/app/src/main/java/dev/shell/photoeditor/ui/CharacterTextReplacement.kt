@@ -2462,6 +2462,14 @@ private data class LocalGlyphRenderMetrics(
     val descenderExtentPx: Float,
     val calibrationIterations: Int,
     val calibrationConverged: Boolean,
+    val renderMethod: String = "vector",
+    val copiedReferenceText: String? = null,
+    val referenceSelectionScore: Float = 0f,
+    val candidateAttempts: Int = 1,
+    val selectedCandidate: Int = 1,
+    val candidateScore: Float = 0f,
+    val selectedStrokeMultiplier: Float = 1f,
+    val selectedBlurMultiplier: Float = 1f,
 )
 
 private data class ImageGlyphTargetGeometry(
@@ -2748,13 +2756,15 @@ private fun drawImageGlyphReferenceMask(
         sourceMask.recycle()
     }
 }
-private fun drawLocalVectorGlyphMask(
+private fun drawLocalVectorGlyphCandidate(
     canvas: AndroidCanvas,
     maskBitmap: Bitmap,
     snapshot: TextCharacterSnapshot,
     replacement: String,
     centerX: Float,
     centerY: Float,
+    strokeMultiplier: Float,
+    blurMultiplier: Float,
 ): LocalGlyphRenderMetrics {
     val character = replacement.singleOrNull()
         ?: throw IllegalArgumentException("每个 OCR 字符框只能替换为一个字符")
@@ -2786,9 +2796,11 @@ private fun drawLocalVectorGlyphMask(
     val targetInkHeight = expectedReplacementGlyphHeightFromArchive(snapshot, replacement)
         ?: throw IllegalArgumentException("替换字符没有可用的档案高度参数")
     val rowStyle = snapshot.sourceReferenceContext
-    val strokeWidth = (rowStyle?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
+    val baseStrokeWidth = (rowStyle?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
+    val strokeWidth = (baseStrokeWidth * strokeMultiplier).coerceAtLeast(0.5f)
     // 找不到全图同字符时，矢量生成的笔画和边缘参数也从整行未选中字符读取。
-    val targetBlurExtent = (rowStyle?.edgeBlurRadiusPx ?: snapshot.sourceEdgeBlurRadiusPx).coerceAtLeast(0f)
+    val baseBlurExtent = (rowStyle?.edgeBlurRadiusPx ?: snapshot.sourceEdgeBlurRadiusPx).coerceAtLeast(0f)
+    val targetBlurExtent = baseBlurExtent * blurMultiplier
     val blurFilterRadius = targetBlurExtent / 3f
     val normalizedPath = createLocalVectorGlyphPath(
         glyph = glyph,
@@ -2924,6 +2936,92 @@ private fun drawLocalVectorGlyphMask(
     )
 }
 
+private fun drawLocalVectorGlyphMask(
+    canvas: AndroidCanvas,
+    maskBitmap: Bitmap,
+    snapshot: TextCharacterSnapshot,
+    replacement: String,
+    centerX: Float,
+    centerY: Float,
+): LocalGlyphRenderMetrics {
+    val character = replacement.singleOrNull()
+        ?: throw IllegalArgumentException("每个 OCR 字符框只能替换为一个字符")
+    val glyph = LOCAL_VECTOR_GLYPHS[character]
+        ?: throw IllegalArgumentException("当前本地字形引擎暂不支持字符：$character")
+    val rowStyle = snapshot.sourceReferenceContext
+    if (glyph.pathData.isEmpty()) {
+        return drawLocalVectorGlyphCandidate(canvas, maskBitmap, snapshot, replacement, centerX, centerY, 1f, 1f)
+    }
+    val expectedStroke = (rowStyle?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
+    val expectedBlur = (rowStyle?.edgeBlurRadiusPx ?: snapshot.sourceEdgeBlurRadiusPx).coerceAtLeast(0f)
+    val expectedEdgeCoverage = rowStyle?.meanEdgeCoverage ?: snapshot.sourceMeanEdgeCoverage
+    val targetWidth = expectedReplacementGlyphWidthFromArchive(snapshot, replacement) ?: 0f
+    val targetHeight = expectedReplacementGlyphHeightFromArchive(snapshot, replacement) ?: 0f
+    val strokeCandidates = listOf(0.82f, 0.91f, 1f, 1.09f, 1.18f)
+    val blurCandidates = if (expectedBlur < 0.05f) listOf(1f) else listOf(0.70f, 0.85f, 1f, 1.15f)
+    var bestMetrics: LocalGlyphRenderMetrics? = null
+    var bestPixels: IntArray? = null
+    var bestScore = Float.POSITIVE_INFINITY
+    var selectedTrial = 0
+    var trial = 0
+    val totalTrials = strokeCandidates.size * blurCandidates.size
+    for (strokeMultiplier in strokeCandidates) {
+        for (blurMultiplier in blurCandidates) {
+            trial++
+            val metrics = drawLocalVectorGlyphCandidate(
+                canvas = canvas, maskBitmap = maskBitmap, snapshot = snapshot, replacement = replacement,
+                centerX = centerX, centerY = centerY,
+                strokeMultiplier = strokeMultiplier, blurMultiplier = blurMultiplier,
+            )
+            val pixels = IntArray(maskBitmap.width * maskBitmap.height)
+            maskBitmap.getPixels(pixels, 0, maskBitmap.width, 0, 0, maskBitmap.width, maskBitmap.height)
+            normalizeMaskAlpha(pixels)
+            var solidPerimeter = 0
+            var edgeCount = 0
+            var edgeAlphaTotal = 0L
+            for (y in 0 until maskBitmap.height) {
+                for (x in 0 until maskBitmap.width) {
+                    val index = y * maskBitmap.width + x
+                    val alpha = (pixels[index] ushr 24) and 0xFF
+                    if (alpha in 1..249) { edgeCount++; edgeAlphaTotal += alpha.toLong() }
+                    if (alpha < 128) continue
+                    if (x == 0 || ((pixels[index - 1] ushr 24) and 0xFF) < 128) solidPerimeter++
+                    if (x == maskBitmap.width - 1 || ((pixels[index + 1] ushr 24) and 0xFF) < 128) solidPerimeter++
+                    if (y == 0 || ((pixels[index - maskBitmap.width] ushr 24) and 0xFF) < 128) solidPerimeter++
+                    if (y == maskBitmap.height - 1 || ((pixels[index + maskBitmap.width] ushr 24) and 0xFF) < 128) solidPerimeter++
+                }
+            }
+            val measuredStroke = estimateStrokeWidthFromCrossSections(
+                maskPixels = pixels, outputWidth = maskBitmap.width, outputHeight = maskBitmap.height,
+                expectedStrokeWidthPx = expectedStroke,
+            )
+            val measuredBlur = if (solidPerimeter > 0) ((edgeCount.toFloat() / solidPerimeter - 1f) * 0.5f).coerceAtLeast(0f) else 0f
+            val measuredEdgeCoverage = if (edgeCount > 0) edgeAlphaTotal.toFloat() / edgeCount else 0f
+            val baselineProjection = centerX * snapshot.sourceCrossAxis.x + centerY * snapshot.sourceCrossAxis.y
+            val expectedBottom = baselineProjection + snapshot.baselineOffset + metrics.descenderExtentPx
+            val baselineError = abs(expectedBottom - metrics.actualInkBottomProjectionPx)
+            val widthError = abs(targetWidth - metrics.actualInkWidthPx)
+            val heightError = abs(targetHeight - metrics.actualInkHeightPx)
+            val strokeError = abs(expectedStroke - measuredStroke)
+            val blurError = abs(expectedBlur - measuredBlur)
+            val edgeError = abs(expectedEdgeCoverage - measuredEdgeCoverage) / 64f
+            val convergencePenalty = if (metrics.calibrationConverged) 0f else 4f
+            val score = widthError * 2f + heightError * 2f + baselineError * 1.5f + strokeError * 2f + blurError + edgeError + convergencePenalty
+            if (score < bestScore) {
+                bestScore = score
+                selectedTrial = trial
+                bestMetrics = metrics.copy(
+                    candidateAttempts = totalTrials, selectedCandidate = trial, candidateScore = score,
+                    selectedStrokeMultiplier = strokeMultiplier, selectedBlurMultiplier = blurMultiplier,
+                )
+                bestPixels = pixels
+            }
+        }
+    }
+    val chosenPixels = bestPixels ?: throw IllegalStateException("目标字符的矢量生成候选均未生成有效像素")
+    maskBitmap.setPixels(chosenPixels, 0, maskBitmap.width, 0, 0, maskBitmap.width, maskBitmap.height)
+    return bestMetrics ?: throw IllegalStateException("没有选出目标字符的最佳绘制候选")
+}
 internal fun renderTextReplacementPatch(
     repaired: EraserPatch,
     snapshots: List<TextCharacterSnapshot>,
