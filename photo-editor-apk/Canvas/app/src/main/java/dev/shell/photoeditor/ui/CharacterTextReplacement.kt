@@ -69,21 +69,26 @@ internal fun captureTextCharacterSnapshots(
 
     val source = image.asAndroidBitmap()
     val allCharacters = (referenceCharacters + characters).distinctBy { it.id }
-    val statsById = allCharacters.associate { character ->
-        character.id to analyzeCharacter(source, character)
-    }
     val selectedIds = characters.mapTo(mutableSetOf()) { it.id }
+    val neighboursById = characters.associate { character ->
+        character.id to findNearbyReferenceCharacters(
+            target = character,
+            allCharacters = allCharacters,
+            selectedIds = selectedIds,
+        )
+    }
+    val requiredIds = selectedIds + neighboursById.values.flatten().map { it.id }
+    val statsById = allCharacters
+        .filter { it.id in requiredIds }
+        .associate { character -> character.id to analyzeCharacter(source, character) }
+    val typefaceSilhouetteCache = mutableMapOf<Triple<String, Int, String>, BooleanArray>()
 
     return characters.map { character ->
         val target = statsById[character.id]
             ?: error("Selected character statistics are missing")
 
-        val neighbours = findNearbyReferenceCharacters(
-            target = character,
-            allCharacters = allCharacters,
-            selectedIds = selectedIds,
-        ).mapNotNull { statsById[it.id] }
-
+        val neighbours = neighboursById[character.id].orEmpty()
+            .mapNotNull { statsById[it.id] }
         val styleReferences = neighbours.ifEmpty { listOf(target) }
 
         // Robust medians stop one unusual glyph from dominating the shared text style.
@@ -117,7 +122,11 @@ internal fun captureTextCharacterSnapshots(
 
         // Match actual neighbouring glyph silhouettes against installed Android typefaces.
         // Their labels are known from OCR; this is more reliable than guessing a font from density.
-        val typeface = matchTypeface(styleReferences, fallbackStyle)
+        val typeface = matchTypeface(
+            styleReferences,
+            fallbackStyle,
+            typefaceSilhouetteCache,
+        )
 
         val groupAngle = median(
             styleReferences.map { it.angleDegrees },
@@ -506,6 +515,7 @@ private fun buildObservedSilhouette(
 private fun matchTypeface(
     references: List<CharacterInkStats>,
     fallbackStyle: Int,
+    silhouetteCache: MutableMap<Triple<String, Int, String>, BooleanArray>,
 ): TypefaceMatch {
     val usableReferences = references.filter {
         it.character.text.isNotBlank() && it.silhouette.any { pixel -> pixel }
@@ -539,11 +549,14 @@ private fun matchTypeface(
             var score = 0f
             var used = 0
             for (reference in usableReferences) {
-                val candidate = renderTypefaceSilhouette(
-                    text = reference.character.text,
-                    family = family,
-                    style = style,
-                )
+                val cacheKey = Triple(family, style, reference.character.text)
+                val candidate = silhouetteCache.getOrPut(cacheKey) {
+                    renderTypefaceSilhouette(
+                        text = reference.character.text,
+                        family = family,
+                        style = style,
+                    )
+                }
                 score += silhouetteSimilarity(reference.silhouette, candidate)
                 used++
             }
