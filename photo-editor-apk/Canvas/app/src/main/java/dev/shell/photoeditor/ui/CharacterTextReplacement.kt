@@ -2879,7 +2879,14 @@ internal fun renderTextReplacementPatch(
                 )
             } else {
                 val maskCanvas = AndroidCanvas(maskBitmap)
-                drawnGlyphMetrics = drawLocalVectorGlyphMask(
+                drawnGlyphMetrics = drawArchivedGlyphReferenceMask(
+                    canvas = maskCanvas,
+                    maskBitmap = maskBitmap,
+                    snapshot = snapshot,
+                    replacement = replacement,
+                    centerX = centerX,
+                    centerY = centerY,
+                ) ?: drawLocalVectorGlyphMask(
                     canvas = maskCanvas,
                     maskBitmap = maskBitmap,
                     snapshot = snapshot,
@@ -3002,6 +3009,15 @@ internal fun renderTextReplacementPatch(
                         parameterIssues += "实际 Canvas 旋转角度与原始档案不一致：保存 ${snapshot.rotationDegrees}°，实际调用 ${actualMetrics.usedRotationDegrees}°。"
                     }
                 }
+                val matchingStyleReference = matchingArchivedGlyphReference(snapshot, replacement)
+                val styleReferenceInventory = snapshot.sourceStyleReferences.joinToString { reference ->
+                    "「${reference.text}」${reference.inkWidthPx}×${reference.inkHeightPx}px/笔画${reference.strokeWidthPx}px/密度${reference.density}/边缘${reference.edgePixelCount}/模糊${reference.edgeBlurRadiusPx}px/颜色${colorHex(reference.color.toArgb())}"
+                }
+                reportChecks += "$label：清理前完整同行样本（字符、原始裁剪像素、遮罩、边缘覆盖、尺寸、笔画、密度、颜色、背景、对比度、亮度、质心、粗体、方向、角度和字格）共 ${snapshot.sourceStyleReferences.size} 个：${styleReferenceInventory.ifBlank { "无" }}。"
+                val matchingStyleDetail = matchingStyleReference?.let { reference ->
+                    "同字符「${reference.text}」保存值：墨迹宽高${reference.inkWidthPx}×${reference.inkHeightPx}px；笔画${reference.strokeWidthPx}px；密度${reference.density}；边缘像素${reference.edgePixelCount}；边缘柔和度${reference.edgeSoftness}；扩散${reference.edgeBlurRadiusPx}px；平均边缘覆盖${reference.meanEdgeCoverage}；对比度${reference.meanContrast}；颜色${colorHex(reference.color.toArgb())}；背景${colorHex(reference.backgroundColor.toArgb())}；颜色离散${reference.colorStdDev}；前/背景亮度${reference.foregroundLuminance}/${reference.backgroundLuminance}；质心${reference.inkCentroid}；粗体${reference.isBold}；方向${reference.advanceAxis}/${reference.crossAxis}；角度${reference.angleDegrees}°；字符格${reference.boxWidth}×${reference.boxHeight}px。"
+                } ?: "同字符模板缺失，字体结构没有可对照的真实原字形样本。"
+                reportChecks += "$label：字形样式比较基准：$matchingStyleDetail"
                 reportChecks += "$label：实际绘制调用 字高 ${renderedSnapshot.rendererTextSizePx}px；横向比例 ${renderedSnapshot.rendererTextScaleXPx}；字格 ${actualMetrics?.usedSlotWidthPx ?: 0f}px；Paint 笔画 ${renderedSnapshot.rendererStrokeWidthPx}px；BlurMaskFilter 半径 ${actualMetrics?.actualBlurFilterRadiusPx ?: 0f}px；路径基线 ${renderedSnapshot.rendererBaselinePx}px；校准后像素宽高 ${actualMetrics?.actualInkWidthPx ?: 0f}×${actualMetrics?.actualInkHeightPx ?: 0f}px；校准迭代 ${actualMetrics?.calibrationIterations ?: 0} 次；${if (actualMetrics?.calibrationConverged == true) "尺寸与底边已收敛" else "尺寸与底边未完全收敛"}；Canvas 旋转 ${renderedSnapshot.rendererRotationDegrees}°。"
                 parameterIssues.forEach { reportIssues += "$label：$it" }
 
