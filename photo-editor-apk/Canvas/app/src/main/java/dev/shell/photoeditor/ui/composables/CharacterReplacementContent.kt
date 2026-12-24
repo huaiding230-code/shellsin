@@ -119,7 +119,7 @@ private fun expandedCharacterQuadrilateral(
         point(halfAdvance, -halfCross),
         point(halfAdvance, halfCross),
         point(-halfAdvance, halfCross),
-    ).map { it.copy(x = it.x - shiftLeftPx) }
+    ).map { point -> Offset(point.x - shiftLeftPx, point.y) }
 }
 
 @Composable
