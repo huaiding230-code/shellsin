@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import dev.shell.photoeditor.ext.EraserPatch
 import dev.shell.photoeditor.models.TextCharacterSnapshot
+import dev.shell.photoeditor.models.TextGlyphStyleReference
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -55,6 +56,8 @@ private fun matchesPremultipliedColor(pixel: Int, expectedColor: Int): Boolean {
 private data class CharacterInkStats(
     val character: OcrCharacterRegion,
     val bounds: IntRect,
+    val cropOffset: IntOffset,
+    val originalCrop: ImageBitmap,
     val sourceAlphaMean: Float, // 原字符裁剪区域 alpha 平均值，范围 0～255。
     val sourceAlphaMin: Int, // 原字符裁剪区域最小 alpha。
     val sourceAlphaMax: Int, // 原字符裁剪区域最大 alpha。
@@ -322,6 +325,58 @@ internal fun captureTextCharacterSnapshots(
             sourceAlphaMax = target.sourceAlphaMax,
             sourceBounds = IntRect(left, top, right, bottom),
             bounds = eraseBounds,
+            sourceStyleReferences = neighbours.map { reference ->
+                val referencePoints = reference.character.quadrilateral
+                val referenceAdvanceVector = if (reference.character.isVertical) {
+                    Offset(referencePoints[3].x - referencePoints[0].x, referencePoints[3].y - referencePoints[0].y)
+                } else {
+                    Offset(referencePoints[1].x - referencePoints[0].x, referencePoints[1].y - referencePoints[0].y)
+                }
+                val referenceAdvanceLength = hypot(referenceAdvanceVector.x, referenceAdvanceVector.y).coerceAtLeast(1f)
+                val referenceAdvanceAxis = Offset(referenceAdvanceVector.x / referenceAdvanceLength, referenceAdvanceVector.y / referenceAdvanceLength)
+                val referenceCrossAxis = Offset(-referenceAdvanceAxis.y, referenceAdvanceAxis.x)
+                TextGlyphStyleReference(
+                    text = reference.character.text,
+                    confidence = reference.character.confidence,
+                    isVertical = reference.character.isVertical,
+                    cropOffset = reference.cropOffset,
+                    cropWidthPx = reference.bounds.width(),
+                    cropHeightPx = reference.bounds.height(),
+                    originalCrop = reference.originalCrop,
+                    sourceAlphaMean = reference.sourceAlphaMean,
+                    sourceAlphaMin = reference.sourceAlphaMin,
+                    sourceAlphaMax = reference.sourceAlphaMax,
+                    inkMask = reference.inkMask.copyOf(),
+                    edgeCoverage = reference.edgeCoverage.copyOf(),
+                    inkThreshold = reference.inkThreshold,
+                    inkBounds = reference.inkBounds,
+                    inkWidthPx = reference.inkBounds.width,
+                    inkHeightPx = reference.inkBounds.height,
+                    inkPixelCount = reference.inkPixelCount,
+                    edgePixelCount = reference.edgePixelCount,
+                    density = reference.density,
+                    inkPerimeterPx = reference.inkPerimeterPx,
+                    strokeWidthPx = reference.strokeWidthPx,
+                    edgeSoftness = reference.edgeSoftness,
+                    edgeBlurRadiusPx = reference.edgeBlurRadiusPx,
+                    meanEdgeCoverage = reference.meanEdgeCoverage,
+                    meanContrast = reference.meanContrast,
+                    color = reference.color,
+                    backgroundColor = reference.backgroundColor,
+                    colorStdDev = reference.colorStdDev,
+                    foregroundLuminance = reference.foregroundLuminance,
+                    backgroundLuminance = reference.backgroundLuminance,
+                    inkCentroid = reference.inkCentroid,
+                    isBold = reference.isBold,
+                    center = reference.center,
+                    inkBottomCenter = reference.inkBottomCenter,
+                    advanceAxis = referenceAdvanceAxis,
+                    crossAxis = referenceCrossAxis,
+                    angleDegrees = reference.angleDegrees,
+                    boxWidth = reference.boxWidth,
+                    boxHeight = reference.boxHeight,
+                )
+            },
             quadrilateral = character.quadrilateral,
             sourceCenter = target.center,
             cropOffset = IntOffset(left, top),
@@ -909,6 +964,9 @@ private fun analyzeCharacter(
         return CharacterInkStats(
             character = character,
             bounds = IntRect(left, top, right, bottom),
+            cropOffset = IntOffset(left, top),
+            originalCrop = (crop.copy(Bitmap.Config.ARGB_8888, false)
+                ?: throw IllegalStateException("无法保存未修改参考字符裁剪图")).asImageBitmap(),
             sourceAlphaMean = sourceAlphaMean,
             sourceAlphaMin = sourceAlphaMin,
             sourceAlphaMax = sourceAlphaMax,
