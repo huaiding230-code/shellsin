@@ -320,7 +320,7 @@ fun CanvasApp(
             var engine: GaRNetInpaintingEngine? = null
             var replacementStage = "读取字符信息"
             try {
-                // Capture original glyph position/style before it is erased.
+                // 在清理背景之前，先采集原字符的像素、位置、颜色、字形和重绘参数。
                 val replacementPlan = withContext(Dispatchers.Default) {
                     captureTextCharacterSnapshots(
                         image = sourceImage,
@@ -335,8 +335,8 @@ fun CanvasApp(
                 }
 
                 replacementStage = "GaRNet 文字清理"
-                // Stage 1: use the dedicated GaRNet scene-text model to reconstruct the selected
-                // character cells. Manual brush erasing remains on the separate LaMa engine.
+                // 第一步：使用专门的 GaRNet 场景文字模型修复选中字符背后的背景。
+                // 手动擦除仍由独立的 LaMa 引擎负责，两套功能不混用。
                 val cleanBackground = withContext(Dispatchers.Default) {
                     engine!!.eraseRectangles(
                         image = sourceImage,
@@ -345,7 +345,7 @@ fun CanvasApp(
                 }
 
                 replacementStage = "绘制替换数字"
-                // Stage 2: keep the existing glyph matching and replacement drawing pipeline unchanged.
+                // 第二步：根据清理前保存的字符档案，绘制替换文字并记录最终实际使用的参数。
                 val renderedReplacement = withContext(Dispatchers.Default) {
                     renderTextReplacementPatch(
                         repaired = cleanBackground,

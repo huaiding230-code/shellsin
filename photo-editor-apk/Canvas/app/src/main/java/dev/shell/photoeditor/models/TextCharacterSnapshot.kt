@@ -13,19 +13,24 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 
 /**
- * Full source-character archive captured before inpainting.
+ * 字符背景清理前保存的完整原始档案。
  *
- * originalCrop preserves the exact source pixels. The masks and metrics are a diagnostic and
- * rendering record: they let us distinguish acquisition errors from cleanup and redraw errors.
- * All geometric and pixel measurements are expressed in original-image pixels unless named local.
+ * originalCrop 保存原字符所在区域的原始像素；遮罩和测量值用于记录采集结果与重绘依据。
+ * 后续出错时，可以对照这份档案判断问题来自参数采集、背景清理还是文字重绘。
+ * 所有几何尺寸和像素坐标均以原图像素为单位，明确标注 local 的项目除外。
  */
 data class TextCharacterSnapshot(
     val schemaVersion: Int,
     val originalText: String,
 
-    // Original source image and character geometry.
+    // 原图尺寸、字符位置、四边形、中心点以及原始裁剪图。
     val sourceImageWidthPx: Int,
     val sourceImageHeightPx: Int,
+    val sourceBitmapConfig: String, // 原图像素格式，例如 ARGB_8888。
+    val sourceBitmapDensityDpi: Int, // 原图 Bitmap 的 density 值。
+    val sourceAlphaMean: Float, // 原字符裁剪区域 alpha 平均值，范围 0～255。
+    val sourceAlphaMin: Int, // 原字符裁剪区域最小 alpha。
+    val sourceAlphaMax: Int, // 原字符裁剪区域最大 alpha。
     val sourceBounds: IntRect,
     val bounds: IntRect,
     val quadrilateral: List<Offset>,
@@ -35,8 +40,8 @@ data class TextCharacterSnapshot(
     val cropHeightPx: Int,
     val originalCrop: ImageBitmap,
 
-    // Pixel-exact source glyph information, indexed by cropWidthPx * cropHeightPx.
-    // 0 / 255 solid mask; edgeCoverage stores the measured edge coverage in 0..255.
+    // 原始字形像素信息，数组索引为 y * cropWidthPx + x。
+    // sourceInkMask 保存实心笔画遮罩；sourceEdgeCoverage 保存抗锯齿边缘覆盖率（0～255）。
     val sourceInkMask: ByteArray,
     val sourceEdgeCoverage: ByteArray,
     val sourceInkThreshold: Int,
@@ -54,7 +59,7 @@ data class TextCharacterSnapshot(
     val sourceStrokeWidthPx: Float,
     val sourceInkAspectRatio: Float,
 
-    // Color and contrast before cleanup.
+    // 清理前的字符颜色、局部背景颜色、对比度和透明度信息。
     val sourceTextColor: Color,
     val sourceBackgroundColor: Color,
     val textColor: Color,
@@ -63,7 +68,7 @@ data class TextCharacterSnapshot(
     val sourceForegroundLuminance: Float,
     val sourceBackgroundLuminance: Float,
 
-    // OCR cell, spacing, line geometry and baseline.
+    // OCR 字符格、相邻间距、文字行方向、基线和旋转信息。
     val sourceCellWidthPx: Float,
     val sourceCellHeightPx: Float,
     val slotWidth: Float,
@@ -77,7 +82,7 @@ data class TextCharacterSnapshot(
     val confidence: Float,
     val isVertical: Boolean,
 
-    // Matched font and actual renderer parameters.
+    // 字体匹配结果、字号参数以及最终实际使用的绘制参数。
     val fontFamily: String,
     val typefaceStyle: Int,
     val fontMatchScore: Float,

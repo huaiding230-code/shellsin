@@ -78,11 +78,11 @@ internal data class TextReplacementRenderResult(
 )
 
 /**
- * Analyse the target glyph and its nearest unmodified neighbours.
+ * 分析目标字符及其附近未修改的参考字符。
  *
- * Neighbours are found geometrically, not by OCR detection-box ID. This also works when a
- * single text line is split into multiple OCR detection regions. Neighbour pixels are read-only:
- * only [characters] are passed to the background-removal and drawing stages.
+ * 邻近字符按图像中的实际几何位置查找，不依赖 OCR 检测框编号。
+ * 即使同一行文字被 OCR 拆成多个检测区域，也能找到相邻字形。
+ * 参考字符只读取像素；只有 [characters] 中选中的字符会进入背景清理和重绘流程。
  */
 internal fun captureTextCharacterSnapshots(
     image: ImageBitmap,
@@ -93,8 +93,8 @@ internal fun captureTextCharacterSnapshots(
 
     val source = image.asAndroidBitmap()
     val allCharacters = (referenceCharacters + characters).distinctBy { it.id }
-    // All source glyphs are still intact at this stage, including glyphs selected for replacement.
-    // They remain valid style references because snapshots are captured before any inpainting.
+    // 此时原图中的所有字符都还没有被清理，包括本次准备替换的字符。
+    // 因为在背景修复之前就采集档案，所以选中的原字符仍然可以作为字形参考。
     val neighboursById = characters.associate { character ->
         character.id to findNearbyReferenceCharacters(
             target = character,
@@ -120,8 +120,8 @@ internal fun captureTextCharacterSnapshots(
         }
         val styleReferences = glyphReferences.ifEmpty { lineReferences }.ifEmpty { listOf(target) }
 
-        // Use actual neighbouring digits/letters as the shared text style. Punctuation such as
-        // ':' must not determine line height from its much shorter ink shape.
+        // 用相邻数字或字母作为整行文字的统一样式参考。
+        // 冒号等标点的实际笔画高度很短，不能用它自己的墨迹高度决定整行字号。
         val referenceInkHeight = median(styleReferences.map { it.inkHeight }, target.inkHeight)
         val red = median(
             styleReferences.map { (it.color.toArgb() shr 16) and 0xFF }.map { it.toFloat() },
@@ -143,12 +143,12 @@ internal fun captureTextCharacterSnapshots(
             styleReferences.map { if (it.isBold) 1f else 0f },
             if (target.isBold) 1f else 0f,
         ) >= 0.5f
-        // Italic is selected only when de-skewed neighbour silhouettes actually match it.
-        // Raw top/bottom pixel centroids confuse line rotation with italic slant.
+        // 只有邻字去除整行倾斜后确实符合斜体轮廓，才选择斜体。
+        // 直接使用原始像素上下边缘的重心，会把整行旋转误判成字体倾斜。
         val fallbackStyle = if (estimatedBold) Typeface.BOLD else Typeface.NORMAL
 
-        // Match actual neighbouring glyph silhouettes against installed Android typefaces.
-        // Their labels are known from OCR; this is more reliable than guessing a font from density.
+        // 将相邻字符的实际像素轮廓与 Android 已安装字体逐一比较，寻找最接近的字体。
+        // 参考字符的文字内容已由 OCR 提供，比单纯根据笔画密度猜测字体更可靠。
         val typeface = matchTypeface(
             styleReferences,
             fallbackStyle,
@@ -199,8 +199,8 @@ internal fun captureTextCharacterSnapshots(
                 (targetCenter.x * baselineAxis.x + targetCenter.y * baselineAxis.y)
         }
 
-        // A narrow "1" contributes no narrow width to the replacement. Use neighbour ink width,
-        // with the target's character-cell spacing as a hard collision limit.
+        // 原字符“1”本身很窄，不能直接用它的笔画宽度限制替换字符。
+        // 参考相邻字符的字形宽度，同时用目标字符格和相邻间距防止新字符互相覆盖。
         val advanceRadians = if (character.isVertical) {
             val points = character.quadrilateral
             atan2(
@@ -261,8 +261,8 @@ internal fun captureTextCharacterSnapshots(
             val neighbourPositions = neighbours.map {
                 it.center.x * advanceAxis.x + it.center.y * advanceAxis.y
             }
-            // Use the complete OCR character box, not only high-contrast core pixels.
-            // This includes faint antialiased edges and strokes that thresholding can miss.
+            // 清理范围参考完整的 OCR 字符框，而不只依据高对比度的实心笔画。
+            // 这样可以覆盖较淡的抗锯齿边缘，减少阈值分割漏掉残留笔画的情况。
             val absoluteInkBounds = Rect(
                 left = target.bounds.left.toFloat(),
                 top = target.bounds.top.toFloat(),
@@ -288,6 +288,11 @@ internal fun captureTextCharacterSnapshots(
             originalText = character.text,
             sourceImageWidthPx = source.width,
             sourceImageHeightPx = source.height,
+            sourceBitmapConfig = source.config?.name ?: "UNKNOWN",
+            sourceBitmapDensityDpi = source.density,
+            sourceAlphaMean = sourceAlphaMean,
+            sourceAlphaMin = sourceAlphaMin,
+            sourceAlphaMax = sourceAlphaMax,
             sourceBounds = IntRect(left, top, right, bottom),
             bounds = eraseBounds,
             quadrilateral = character.quadrilateral,
@@ -361,8 +366,8 @@ internal fun captureTextCharacterSnapshots(
 }
 
 /**
- * Horizontal text erase cell aligned to the neighbours' measured baseline.
- * Left/right edges stop before the midpoint to untouched adjacent glyphs.
+ * 根据相邻字符测得的基线，计算横排字符的背景清理区域。
+ * 清理区域左右边缘限制在目标字符与未修改相邻字符的中点之前。
  */
 private fun replacementEraseBoundsFromBaseline(
     targetCenter: Offset,
@@ -403,8 +408,8 @@ private fun replacementEraseBoundsFromBaseline(
         safeRight = targetPosition + fallbackHalf
     }
 
-    // Use the neighbour baseline for the bottom edge instead of centring the mask on an OCR box.
-    // A small one-sided margin clears antialiased descenders without expanding into the next row.
+    // 清理区域的下边缘以相邻字符基线为准，不简单地围绕 OCR 框上下居中。
+    // 只增加少量单侧边距，用于清除抗锯齿残留，同时避免扩展到下一行。
     val topProjection = baselineProjection - glyphHeight.coerceAtLeast(1f) - 3f
     val bottomProjection = baselineProjection + 4f
 
@@ -425,15 +430,15 @@ private fun replacementEraseBoundsFromBaseline(
         ?: Float.NEGATIVE_INFINITY
     val rightLimit = nextPosition?.let { (it + targetPosition) / 2f - 0.75f }
         ?: Float.POSITIVE_INFINITY
-    // OCR character boxes may exclude low-contrast antialiasing and outer stroke pixels.
-    // Add a small font-relative guard band, while retaining the midpoint limits to neighbours.
+    // OCR 字符框有时会漏掉低对比度的抗锯齿像素和笔画外缘。
+    // 因此按字体高度增加少量保护边距，但仍受相邻字符中点限制。
     val eraseMargin = max(3f, glyphHeight.coerceAtLeast(1f) * 0.10f)
     val eraseLeft = min(safeLeft, (inkAlong.minOrNull() ?: safeLeft) - eraseMargin)
         .coerceAtLeast(leftLimit)
     val eraseRight = max(safeRight, (inkAlong.maxOrNull() ?: safeRight) + eraseMargin)
         .coerceAtMost(rightLimit)
 
-    // Extend the mask by one complete glyph height above AND below the OCR glyph.
+    // 清理遮罩在原字形上方和下方各扩展一个参考字高，避免上下边缘残留。
     val verticalExpansion = glyphHeight.coerceAtLeast(1f)
     val crossTop = min(
         topProjection,
@@ -466,9 +471,9 @@ private fun replacementEraseBoundsFromBaseline(
 }
 
 /**
- * Build a character-cell mask from the neighbouring glyph measurements. It can widen a narrow
- * OCR box (for example the digit 1) enough to clear the replacement's footprint, while keeping
- * the opposite edge inside the midpoint to the untouched neighbour.
+ * 根据相邻字形的测量值生成单字符清理遮罩。
+ * 对“1”这类很窄的 OCR 字符框，可以适当扩大遮罩以容纳替换字符，
+ * 但扩大范围仍然不能越过未修改相邻字符的中点。
  */
 private fun replacementEraseBounds(
     character: OcrCharacterRegion,
@@ -541,8 +546,8 @@ private fun replacementEraseBounds(
 }
 
 /**
- * Find close glyphs on the same visual line/column even if OCR split them into different regions.
- * The nearest few are enough to estimate type style while avoiding unrelated distant text.
+ * 查找同一视觉行或列中距离目标最近的字符，即使 OCR 将它们拆成了不同区域也可以查找。
+ * 只取最近的少量字符来估计字体样式，避免把远处无关文字混入参考。
  */
 private fun findNearbyReferenceCharacters(
     target: OcrCharacterRegion,
@@ -642,6 +647,10 @@ private fun analyzeCharacter(
     try {
         val pixels = IntArray(width * height)
         crop.getPixels(pixels, 0, width, 0, 0, width, height)
+        val sourceAlphaValues = pixels.map { (it ushr 24) and 0xFF }
+        val sourceAlphaMean = sourceAlphaValues.average().toFloat()
+        val sourceAlphaMin = sourceAlphaValues.minOrNull() ?: 255
+        val sourceAlphaMax = sourceAlphaValues.maxOrNull() ?: 255
 
         val border = ArrayList<Int>()
         val borderX = max(1, width / 10)
@@ -747,20 +756,36 @@ private fun analyzeCharacter(
             .map { sqrt(it.toFloat()) }
             .average()
             .takeIf { it.isFinite() }?.toFloat() ?: 0f
-        val edgeSoftThreshold = max(28 * 28, (threshold * 0.20f).toInt())
-        val edgePixelCount = contrasts.count { it >= edgeSoftThreshold && it < threshold }
+        val foregroundRed = (color.toArgb() shr 16) and 0xFF
+        val foregroundGreen = (color.toArgb() shr 8) and 0xFF
+        val foregroundBlue = color.toArgb() and 0xFF
+        val vectorRed = (foregroundRed - backgroundRed).toFloat()
+        val vectorGreen = (foregroundGreen - backgroundGreen).toFloat()
+        val vectorBlue = (foregroundBlue - backgroundBlue).toFloat()
+        val colorVectorLengthSquared =
+            vectorRed * vectorRed + vectorGreen * vectorGreen + vectorBlue * vectorBlue
+        // 按原图像素在背景色到实心文字色之间的位置，估计每个像素的前景覆盖率。
+        // 这样保存的是抗锯齿边缘的覆盖程度，而不是简单按对比度重复归一化。
         val edgeCoverage = ByteArray(contrasts.size) { index ->
-            val contrast = contrasts[index]
-            if (contrast < edgeSoftThreshold) {
+            if (colorVectorLengthSquared <= 1f) {
                 0
             } else {
-                (sqrt(contrast.toFloat()) / meanContrast.coerceAtLeast(1f) * 255f)
-                    .roundToInt().coerceIn(0, 255).toByte()
+                val pixel = pixels[index]
+                val deltaRed = ((pixel shr 16) and 0xFF) - backgroundRed
+                val deltaGreen = ((pixel shr 8) and 0xFF) - backgroundGreen
+                val deltaBlue = (pixel and 0xFF) - backgroundBlue
+                val projection = (
+                    deltaRed * vectorRed +
+                        deltaGreen * vectorGreen +
+                        deltaBlue * vectorBlue
+                    ) / colorVectorLengthSquared
+                (projection.coerceIn(0f, 1f) * 255f).roundToInt().toByte()
             }
         }
+        val edgePixelCount = edgeCoverage.count { (it.toInt() and 0xFF) in 1..254 }
         val meanEdgeCoverage = edgeCoverage.asSequence()
             .map { it.toInt() and 0xFF }
-            .filter { it > 0 }
+            .filter { it in 1..254 }
             .average().takeIf { it.isFinite() }?.toFloat() ?: 0f
         var weightedX = 0f
         var weightedY = 0f
@@ -778,7 +803,7 @@ private fun analyzeCharacter(
             Offset(width / 2f, height / 2f)
         }
 
-        // Estimate mean stroke thickness from the solid mask's area/perimeter ratio.
+        // 根据实心笔画遮罩的像素面积与边缘周长，估算平均笔画厚度。
         var perimeter = 0
         for (y in 0 until height) {
             for (x in 0 until width) {
@@ -888,7 +913,7 @@ private fun analyzeCharacter(
     }
 }
 
-/** Normalise observed glyph height, retaining its width-to-height ratio for font comparison. */
+/** 将观察到的字形缩放到统一高度，同时保留宽高比例，用于字体轮廓比较。 */
 private fun buildObservedSilhouette(
     contrasts: IntArray,
     threshold: Int,
@@ -901,8 +926,8 @@ private fun buildObservedSilhouette(
     val quad = character.quadrilateral
     if (quad.size != 4) return output
 
-    // Rotate the observed pixels back to the glyph's local baseline before font comparison.
-    // This removes page/photo tilt while preserving true italic slant within each glyph.
+    // 比较字体轮廓前，先把原字符像素旋转回字符自身的基线方向。
+    // 这样可以去除照片或整行文字的倾斜，同时保留字体本身真正的斜体角度。
     val center = centerOf(quad)
     val angle = atan2(
         (quad[1].y - quad[0].y).toDouble(),
@@ -955,8 +980,8 @@ private fun buildObservedSilhouette(
     return output
 }
 /**
- * Find the closest installed system typeface by comparing rendered known neighbours with their
- * actual pixel silhouettes. The new glyph then uses that same family and weight.
+ * 将已知相邻字符的实际像素轮廓与系统字体渲染结果进行比较，找出最接近的字体。
+ * 替换字符随后使用该字体系列和字重绘制。
  */
 private fun matchTypeface(
     references: List<CharacterInkStats>,
@@ -1082,8 +1107,8 @@ private fun median(values: List<Float>, fallback: Float): Float {
 }
 
 /**
- * Draw only selected replacements. The old glyph's width is not used as the new glyph width.
- * Background restoration remains restricted to the selected character rectangles.
+ * 只绘制用户选中的替换字符。
+ * 新字符的宽度不直接沿用旧字符的宽度；背景修复范围仍只限于选中的字符区域。
  */
 internal fun renderTextReplacementPatch(
     repaired: EraserPatch,
@@ -1106,7 +1131,7 @@ internal fun renderTextReplacementPatch(
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            // Use the exact per-character source color captured before the background is erased.
+            // 使用背景清理前记录的该字符原始颜色，不使用清理后重新猜测的颜色。
             color = snapshot.sourceTextColor.toArgb()
             typeface = Typeface.create(snapshot.fontFamily, snapshot.typefaceStyle)
             textAlign = Paint.Align.CENTER
@@ -1115,17 +1140,17 @@ internal fun renderTextReplacementPatch(
             textSize = 100f
         }
 
-        // All replacement glyphs use the same line-derived em height. Punctuation is not
-        // measured against its own short ink bounds, so ':' cannot inflate the font size.
+        // 同一行中的替换字符使用统一的行高字号。
+        // 不再根据冒号自身很短的笔画高度计算字号，避免冒号被异常放大。
         val referenceBounds = android.graphics.Rect()
         paint.getTextBounds("0", 0, 1, referenceBounds)
         val referenceHeight = referenceBounds.height().coerceAtLeast(1).toFloat()
         paint.textSize = 100f * snapshot.fontSize.coerceAtLeast(1f) / referenceHeight
         paint.textScaleX = snapshot.horizontalScale.coerceIn(0.65f, 1.6f)
 
-        // Match the recorded source stroke profile by adding only the missing outline thickness.
-        // The original pixel coverage/edge metrics remain in the snapshot; antialiasing stays on
-        // so the replacement is rasterized cleanly at the source image's pixel resolution.
+        // 将新字体的笔画厚度与原图记录的参考笔画厚度进行比较，只补足不足的描边厚度。
+        // 原始像素覆盖率和边缘参数仍保存在档案中；绘制时保持抗锯齿，
+        // 使替换字符按原图像素分辨率平滑栅格化。
         val measuredStrokeWidth = estimateAverageStrokeWidth(paint)
         val additionalStroke =
             ((snapshot.referenceStrokeWidthPx - measuredStrokeWidth) / 2f).coerceAtLeast(0f)
@@ -1134,8 +1159,8 @@ internal fun renderTextReplacementPatch(
             paint.strokeWidth = additionalStroke
         }
 
-        // Width fitting changes horizontal scale only. It never reduces textSize and therefore
-        // cannot make one replacement digit shorter than the others.
+        // 字符宽度适配只调整横向缩放，不缩小 textSize。
+        // 因此不会再因为某个字符太宽，就把它单独缩得比其他数字更矮。
         val maximumWidth = snapshot.slotWidth.coerceAtLeast(1f) * 0.96f
         val measuredWidth = paint.measureText(replacement) + paint.strokeWidth * 2f
         if (measuredWidth > maximumWidth) {
@@ -1181,7 +1206,7 @@ internal fun renderTextReplacementPatch(
 }
 
 
-/** Estimate average stroke thickness of a rendered reference zero using area/perimeter. */
+/** 通过渲染参考数字“0”的像素面积和边缘周长，估算当前字体的平均笔画厚度。 */
 private fun estimateAverageStrokeWidth(sourcePaint: Paint): Float {
     val paint = Paint(sourcePaint).apply {
         color = android.graphics.Color.WHITE
