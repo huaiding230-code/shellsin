@@ -143,7 +143,7 @@ internal fun captureTextCharacterSnapshots(
             android.graphics.Color.rgb(red.toInt(), green.toInt(), blue.toInt())
         )
 
-        // 不匹配系统字体。原字符使用封存的真实像素轮廓，新数字使用独立矢量笔画。
+        // 不匹配系统字体。原字符使用封存的真实像素轮廓，新字符使用独立本地矢量字形。
         val referenceStrokeWidth = target.strokeWidthPx
 
         val groupAngle = median(
@@ -295,7 +295,7 @@ internal fun captureTextCharacterSnapshots(
             rotationDegrees = groupAngle,
             confidence = character.confidence,
             isVertical = character.isVertical,
-            fontFamily = "saved-pixel-mask/vector-digit",
+            fontFamily = "saved-pixel-mask/local-vector-glyph-v2",
             typefaceStyle = 0,
             fontMatchScore = 1f,
             fontSize = referenceInkHeight.coerceAtLeast(1f),
@@ -1592,113 +1592,175 @@ private fun fillSavedSourceGlyphMask(
 }
 
 /**
- * 新数字使用程序内矢量笔画路径，不依赖 Android 系统字体。
- * 字高、字格宽度、笔画宽度、基线和旋转均从当前字符的原始档案读取。
+ * 单字符本地矢量字形定义。
+ * 坐标以字高为单位：y=0 是大写字顶，y=1 是基线；小写字母使用 x-height，
+ * g/j/p/q/y 等下伸笔画允许超过 y=1。路径只保存几何，不读取系统字体。
  */
-private fun drawVectorDigitMask(
+private data class LocalVectorGlyph(
+    val widthEm: Float,
+    val pathData: String,
+)
+
+private val LOCAL_VECTOR_GLYPHS: Map<Char, LocalVectorGlyph> = mapOf(
+    // Uppercase Latin
+    'A' to LocalVectorGlyph(0.72f, "M 0.08 1 L 0.50 0 L 0.92 1 M 0.25 0.62 L 0.75 0.62"),
+    'B' to LocalVectorGlyph(0.68f, "M 0.12 1 L 0.12 0 L 0.52 0 C 0.94 0 0.94 0.48 0.52 0.50 L 0.12 0.50 M 0.52 0.50 C 0.98 0.50 0.98 1 0.52 1 L 0.12 1"),
+    'C' to LocalVectorGlyph(0.76f, "M 0.90 0.16 C 0.72 -0.02 0.31 -0.04 0.13 0.24 C -0.04 0.55 0.08 0.94 0.48 1 C 0.66 1.03 0.82 0.95 0.91 0.84"),
+    'D' to LocalVectorGlyph(0.76f, "M 0.12 1 L 0.12 0 L 0.47 0 C 0.96 0 0.98 1 0.47 1 L 0.12 1"),
+    'E' to LocalVectorGlyph(0.66f, "M 0.86 0 L 0.12 0 L 0.12 1 L 0.88 1 M 0.12 0.50 L 0.72 0.50"),
+    'F' to LocalVectorGlyph(0.66f, "M 0.12 1 L 0.12 0 L 0.88 0 M 0.12 0.50 L 0.72 0.50"),
+    'G' to LocalVectorGlyph(0.78f, "M 0.88 0.17 C 0.70 -0.02 0.30 -0.03 0.13 0.25 C -0.04 0.58 0.10 0.96 0.49 1 C 0.68 1.02 0.84 0.94 0.91 0.82 L 0.91 0.57 L 0.56 0.57"),
+    'H' to LocalVectorGlyph(0.76f, "M 0.12 0 L 0.12 1 M 0.88 0 L 0.88 1 M 0.12 0.50 L 0.88 0.50"),
+    'I' to LocalVectorGlyph(0.30f, "M 0.50 0 L 0.50 1 M 0.20 0 L 0.80 0 M 0.20 1 L 0.80 1"),
+    'J' to LocalVectorGlyph(0.66f, "M 0.84 0 L 0.84 0.72 C 0.84 1.12 0.16 1.14 0.12 0.78"),
+    'K' to LocalVectorGlyph(0.74f, "M 0.12 0 L 0.12 1 M 0.88 0 L 0.16 0.55 L 0.91 1"),
+    'L' to LocalVectorGlyph(0.64f, "M 0.14 0 L 0.14 1 L 0.88 1"),
+    'M' to LocalVectorGlyph(0.90f, "M 0.08 1 L 0.08 0 L 0.50 0.58 L 0.92 0 L 0.92 1"),
+    'N' to LocalVectorGlyph(0.78f, "M 0.12 1 L 0.12 0 L 0.88 1 L 0.88 0"),
+    'O' to LocalVectorGlyph(0.78f, "M 0.50 0 C 0.18 0 0.08 0.22 0.08 0.50 C 0.08 0.79 0.22 1 0.50 1 C 0.79 1 0.92 0.79 0.92 0.50 C 0.92 0.22 0.79 0 0.50 0"),
+    'P' to LocalVectorGlyph(0.70f, "M 0.12 1 L 0.12 0 L 0.53 0 C 0.96 0 0.96 0.52 0.53 0.52 L 0.12 0.52"),
+    'Q' to LocalVectorGlyph(0.80f, "M 0.50 0 C 0.18 0 0.08 0.22 0.08 0.50 C 0.08 0.79 0.22 1 0.50 1 C 0.79 1 0.92 0.79 0.92 0.50 C 0.92 0.22 0.79 0 0.50 0 M 0.62 0.76 L 0.96 1.12"),
+    'R' to LocalVectorGlyph(0.72f, "M 0.12 1 L 0.12 0 L 0.53 0 C 0.96 0 0.96 0.51 0.53 0.52 L 0.12 0.52 M 0.50 0.52 L 0.91 1"),
+    'S' to LocalVectorGlyph(0.72f, "M 0.88 0.14 C 0.70 -0.04 0.22 -0.07 0.12 0.22 C 0.02 0.48 0.88 0.48 0.88 0.77 C 0.88 1.08 0.30 1.08 0.10 0.86"),
+    'T' to LocalVectorGlyph(0.72f, "M 0.08 0 L 0.92 0 M 0.50 0 L 0.50 1"),
+    'U' to LocalVectorGlyph(0.76f, "M 0.12 0 L 0.12 0.70 C 0.12 1.12 0.88 1.12 0.88 0.70 L 0.88 0"),
+    'V' to LocalVectorGlyph(0.76f, "M 0.08 0 L 0.50 1 L 0.92 0"),
+    'W' to LocalVectorGlyph(0.94f, "M 0.06 0 L 0.25 1 L 0.50 0.48 L 0.75 1 L 0.94 0"),
+    'X' to LocalVectorGlyph(0.74f, "M 0.10 0 L 0.90 1 M 0.90 0 L 0.10 1"),
+    'Y' to LocalVectorGlyph(0.76f, "M 0.08 0 L 0.50 0.50 L 0.92 0 M 0.50 0.50 L 0.50 1"),
+    'Z' to LocalVectorGlyph(0.72f, "M 0.10 0 L 0.90 0 L 0.10 1 L 0.90 1"),
+
+    // Lowercase Latin. x-height is approximately 0.68 em.
+    'a' to LocalVectorGlyph(0.64f, "M 0.76 0.33 L 0.76 1 M 0.76 0.63 C 0.68 0.30 0.18 0.25 0.10 0.62 C 0.00 1.05 0.60 1.15 0.76 0.83"),
+    'b' to LocalVectorGlyph(0.66f, "M 0.14 0 L 0.14 1 M 0.14 0.68 C 0.25 0.25 0.76 0.24 0.86 0.62 C 0.98 1.04 0.36 1.16 0.14 0.84"),
+    'c' to LocalVectorGlyph(0.62f, "M 0.83 0.42 C 0.62 0.22 0.20 0.25 0.12 0.62 C 0.02 1.04 0.58 1.13 0.84 0.91"),
+    'd' to LocalVectorGlyph(0.66f, "M 0.84 0 L 0.84 1 M 0.84 0.68 C 0.72 0.25 0.22 0.24 0.12 0.62 C 0.00 1.04 0.60 1.15 0.84 0.84"),
+    'e' to LocalVectorGlyph(0.64f, "M 0.12 0.68 L 0.84 0.68 C 0.84 0.25 0.20 0.20 0.12 0.63 C 0.03 1.05 0.60 1.14 0.86 0.91"),
+    'f' to LocalVectorGlyph(0.42f, "M 0.27 1 L 0.27 0.20 C 0.27 -0.06 0.58 -0.08 0.72 0.08 M 0.08 0.37 L 0.62 0.37"),
+    'g' to LocalVectorGlyph(0.66f, "M 0.82 0.33 L 0.82 1.12 C 0.82 1.42 0.25 1.47 0.12 1.18 M 0.82 0.64 C 0.70 0.25 0.22 0.24 0.12 0.62 C 0.00 1.04 0.60 1.15 0.82 0.84"),
+    'h' to LocalVectorGlyph(0.66f, "M 0.14 0 L 0.14 1 M 0.14 0.61 C 0.26 0.21 0.82 0.25 0.82 0.65 L 0.82 1"),
+    'i' to LocalVectorGlyph(0.28f, "M 0.50 0.34 L 0.50 1 M 0.50 0.08 L 0.50 0.10"),
+    'j' to LocalVectorGlyph(0.34f, "M 0.65 0.34 L 0.65 1.12 C 0.65 1.39 0.30 1.42 0.16 1.20 M 0.65 0.08 L 0.65 0.10"),
+    'k' to LocalVectorGlyph(0.64f, "M 0.14 0 L 0.14 1 M 0.84 0.32 L 0.18 0.70 L 0.88 1"),
+    'l' to LocalVectorGlyph(0.28f, "M 0.50 0 L 0.50 1"),
+    'm' to LocalVectorGlyph(0.94f, "M 0.10 1 L 0.10 0.34 M 0.10 0.62 C 0.18 0.23 0.48 0.24 0.48 0.65 L 0.48 1 M 0.48 0.62 C 0.58 0.23 0.88 0.24 0.88 0.65 L 0.88 1"),
+    'n' to LocalVectorGlyph(0.66f, "M 0.14 1 L 0.14 0.34 M 0.14 0.62 C 0.26 0.22 0.82 0.24 0.82 0.65 L 0.82 1"),
+    'o' to LocalVectorGlyph(0.66f, "M 0.50 0.28 C 0.20 0.28 0.10 0.45 0.10 0.66 C 0.10 0.92 0.25 1.04 0.50 1.04 C 0.76 1.04 0.90 0.90 0.90 0.66 C 0.90 0.44 0.77 0.28 0.50 0.28"),
+    'p' to LocalVectorGlyph(0.66f, "M 0.14 0.34 L 0.14 1.22 M 0.14 0.64 C 0.27 0.24 0.78 0.24 0.86 0.63 C 0.96 1.04 0.35 1.14 0.14 0.84"),
+    'q' to LocalVectorGlyph(0.66f, "M 0.84 0.34 L 0.84 1.22 M 0.84 0.64 C 0.72 0.24 0.22 0.24 0.12 0.63 C 0.02 1.04 0.62 1.14 0.84 0.84"),
+    'r' to LocalVectorGlyph(0.46f, "M 0.16 1 L 0.16 0.34 M 0.16 0.66 C 0.24 0.27 0.55 0.23 0.78 0.39"),
+    's' to LocalVectorGlyph(0.60f, "M 0.80 0.40 C 0.62 0.20 0.16 0.26 0.14 0.52 C 0.12 0.72 0.82 0.64 0.82 0.88 C 0.82 1.13 0.30 1.14 0.12 0.94"),
+    't' to LocalVectorGlyph(0.44f, "M 0.48 0.08 L 0.48 0.82 C 0.48 1.08 0.70 1.08 0.82 0.96 M 0.12 0.38 L 0.78 0.38"),
+    'u' to LocalVectorGlyph(0.66f, "M 0.14 0.34 L 0.14 0.74 C 0.14 1.14 0.82 1.14 0.82 0.74 L 0.82 0.34 M 0.82 0.70 L 0.82 1"),
+    'v' to LocalVectorGlyph(0.66f, "M 0.10 0.34 L 0.48 1 L 0.88 0.34"),
+    'w' to LocalVectorGlyph(0.92f, "M 0.08 0.34 L 0.27 1 L 0.50 0.62 L 0.73 1 L 0.92 0.34"),
+    'x' to LocalVectorGlyph(0.62f, "M 0.12 0.34 L 0.84 1 M 0.84 0.34 L 0.12 1"),
+    'y' to LocalVectorGlyph(0.66f, "M 0.10 0.34 L 0.48 1.02 L 0.86 0.34 M 0.48 1.02 L 0.28 1.24"),
+    'z' to LocalVectorGlyph(0.62f, "M 0.12 0.34 L 0.86 0.34 L 0.12 1 L 0.86 1"),
+
+    // Digits
+    '0' to LocalVectorGlyph(0.66f, "M 0.50 0.02 C 0.22 0.02 0.10 0.22 0.10 0.50 C 0.10 0.80 0.24 0.98 0.50 0.98 C 0.77 0.98 0.90 0.80 0.90 0.50 C 0.90 0.22 0.77 0.02 0.50 0.02"),
+    '1' to LocalVectorGlyph(0.42f, "M 0.22 0.22 L 0.52 0.04 L 0.52 0.98 M 0.18 0.98 L 0.82 0.98"),
+    '2' to LocalVectorGlyph(0.64f, "M 0.12 0.24 C 0.18 0.02 0.78 0.00 0.88 0.26 C 0.98 0.54 0.32 0.72 0.12 0.96 L 0.90 0.96"),
+    '3' to LocalVectorGlyph(0.64f, "M 0.14 0.16 C 0.42 -0.02 0.82 0.04 0.86 0.28 C 0.90 0.46 0.67 0.50 0.50 0.50 C 0.74 0.50 0.92 0.62 0.88 0.80 C 0.84 1.04 0.35 1.08 0.12 0.86"),
+    '4' to LocalVectorGlyph(0.68f, "M 0.70 1 L 0.70 0.04 L 0.08 0.66 L 0.92 0.66"),
+    '5' to LocalVectorGlyph(0.64f, "M 0.86 0.04 L 0.18 0.04 L 0.14 0.46 C 0.36 0.34 0.80 0.37 0.88 0.62 C 0.98 0.94 0.39 1.10 0.10 0.86"),
+    '6' to LocalVectorGlyph(0.66f, "M 0.80 0.08 C 0.46 -0.04 0.14 0.30 0.12 0.66 C 0.10 1.10 0.78 1.14 0.88 0.76 C 0.98 0.40 0.30 0.34 0.14 0.70"),
+    '7' to LocalVectorGlyph(0.66f, "M 0.08 0.04 L 0.92 0.04 L 0.38 1"),
+    '8' to LocalVectorGlyph(0.66f, "M 0.50 0.49 C 0.20 0.49 0.17 0.25 0.25 0.13 C 0.34 -0.02 0.68 -0.02 0.76 0.13 C 0.84 0.26 0.80 0.49 0.50 0.49 C 0.17 0.49 0.10 0.72 0.20 0.88 C 0.32 1.08 0.70 1.08 0.80 0.88 C 0.90 0.70 0.83 0.49 0.50 0.49"),
+    '9' to LocalVectorGlyph(0.66f, "M 0.86 0.42 C 0.86 0.12 0.64 0.02 0.46 0.04 C 0.16 0.07 0.08 0.36 0.20 0.54 C 0.36 0.77 0.76 0.68 0.86 0.42 M 0.86 0.42 C 0.88 0.70 0.72 0.92 0.54 1"),
+
+    // Common punctuation and symbols
+    '.' to LocalVectorGlyph(0.24f, "M 0.50 0.94 L 0.50 0.96"),
+    ',' to LocalVectorGlyph(0.28f, "M 0.58 0.92 L 0.42 1.14"),
+    ':' to LocalVectorGlyph(0.26f, "M 0.50 0.38 L 0.50 0.40 M 0.50 0.92 L 0.50 0.94"),
+    ';' to LocalVectorGlyph(0.28f, "M 0.55 0.38 L 0.55 0.40 M 0.58 0.92 L 0.42 1.14"),
+    '!' to LocalVectorGlyph(0.28f, "M 0.50 0.02 L 0.50 0.70 M 0.50 0.94 L 0.50 0.96"),
+    '?' to LocalVectorGlyph(0.62f, "M 0.12 0.22 C 0.22 -0.02 0.82 -0.03 0.88 0.28 C 0.92 0.50 0.50 0.57 0.50 0.76 M 0.50 0.94 L 0.50 0.96"),
+    '-' to LocalVectorGlyph(0.48f, "M 0.16 0.58 L 0.84 0.58"),
+    '_' to LocalVectorGlyph(0.66f, "M 0.08 1.13 L 0.92 1.13"),
+    '+' to LocalVectorGlyph(0.66f, "M 0.50 0.20 L 0.50 0.92 M 0.12 0.56 L 0.88 0.56"),
+    '=' to LocalVectorGlyph(0.66f, "M 0.12 0.43 L 0.88 0.43 M 0.12 0.72 L 0.88 0.72"),
+    '/' to LocalVectorGlyph(0.64f, "M 0.12 1 L 0.88 0"),
+    '\\' to LocalVectorGlyph(0.64f, "M 0.12 0 L 0.88 1"),
+    '(' to LocalVectorGlyph(0.40f, "M 0.76 0 C 0.18 0.24 0.18 0.76 0.76 1"),
+    ')' to LocalVectorGlyph(0.40f, "M 0.24 0 C 0.82 0.24 0.82 0.76 0.24 1"),
+    '[' to LocalVectorGlyph(0.40f, "M 0.76 0 L 0.28 0 L 0.28 1 L 0.76 1"),
+    ']' to LocalVectorGlyph(0.40f, "M 0.24 0 L 0.72 0 L 0.72 1 L 0.24 1"),
+    '{' to LocalVectorGlyph(0.48f, "M 0.78 0 C 0.38 0 0.56 0.43 0.22 0.50 C 0.56 0.57 0.38 1 0.78 1"),
+    '}' to LocalVectorGlyph(0.48f, "M 0.22 0 C 0.62 0 0.44 0.43 0.78 0.50 C 0.44 0.57 0.62 1 0.22 1"),
+    '*' to LocalVectorGlyph(0.56f, "M 0.50 0.12 L 0.50 0.82 M 0.16 0.30 L 0.84 0.68 M 0.84 0.30 L 0.16 0.68"),
+    '&' to LocalVectorGlyph(0.82f, "M 0.78 1 L 0.24 0.38 C -0.04 0.08 0.55 -0.10 0.68 0.18 C 0.80 0.42 0.12 0.68 0.12 0.86 C 0.12 1.18 0.68 1.13 0.92 0.78"),
+    '%' to LocalVectorGlyph(0.90f, "M 0.14 0.12 C 0.02 0.12 0.02 0.42 0.18 0.42 C 0.34 0.42 0.34 0.12 0.14 0.12 M 0.82 0.60 C 0.64 0.60 0.64 0.92 0.82 0.92 C 1.00 0.92 1.00 0.60 0.82 0.60 M 0.12 1 L 0.90 0"),
+    '$' to LocalVectorGlyph(0.66f, "M 0.86 0.18 C 0.65 -0.02 0.16 0.02 0.14 0.30 C 0.12 0.55 0.86 0.46 0.86 0.74 C 0.86 1.05 0.28 1.08 0.10 0.84 M 0.50 -0.12 L 0.50 1.12"),
+    '#' to LocalVectorGlyph(0.82f, "M 0.34 0 L 0.18 1 M 0.72 0 L 0.56 1 M 0.08 0.38 L 0.90 0.38 M 0.04 0.70 L 0.86 0.70"),
+    '@' to LocalVectorGlyph(0.92f, "M 0.78 0.72 C 0.78 0.98 0.36 1.04 0.18 0.80 C -0.02 0.54 0.14 0.12 0.50 0.08 C 0.88 0.04 0.98 0.36 0.88 0.78 C 0.82 1.02 0.58 0.96 0.58 0.72 L 0.58 0.38 C 0.58 0.20 0.34 0.20 0.28 0.42"),
+    '^' to LocalVectorGlyph(0.62f, "M 0.10 0.42 L 0.50 0.06 L 0.90 0.42"),
+    '|' to LocalVectorGlyph(0.24f, "M 0.50 -0.08 L 0.50 1.10"),
+    '<' to LocalVectorGlyph(0.66f, "M 0.84 0.12 L 0.16 0.56 L 0.84 1"),
+    '>' to LocalVectorGlyph(0.66f, "M 0.16 0.12 L 0.84 0.56 L 0.16 1"),
+    '~' to LocalVectorGlyph(0.70f, "M 0.10 0.62 C 0.30 0.32 0.48 0.88 0.68 0.58 C 0.78 0.42 0.86 0.44 0.92 0.50"),
+    0x27.toChar() to LocalVectorGlyph(0.22f, "M 0.50 0.02 L 0.44 0.25"),
+    0x22.toChar() to LocalVectorGlyph(0.42f, "M 0.30 0.02 L 0.24 0.24 M 0.70 0.02 L 0.64 0.24"),
+    0x20.toChar() to LocalVectorGlyph(0.34f, ""),
+)
+
+private fun createLocalVectorGlyphPath(
+    glyph: LocalVectorGlyph,
+    left: Float,
+    top: Float,
+    width: Float,
+    height: Float,
+): Path {
+    val tokens = glyph.pathData.trim().split(Regex("\\s+"))
+    val path = Path()
+    var index = 0
+    fun readX(): Float = left + width * tokens[index++].toFloat()
+    fun readY(): Float = top + height * tokens[index++].toFloat()
+
+    while (index < tokens.size) {
+        when (tokens[index++]) {
+            "M" -> path.moveTo(readX(), readY())
+            "L" -> path.lineTo(readX(), readY())
+            "Q" -> path.quadTo(readX(), readY(), readX(), readY())
+            "C" -> path.cubicTo(
+                readX(), readY(), readX(), readY(), readX(), readY()
+            )
+            "Z" -> path.close()
+            else -> error("本地字形路径数据格式错误")
+        }
+    }
+    return path
+}
+
+/**
+ * 绘制单个本地矢量字符，不调用 Typeface、系统字体或 drawText。
+ * 字高、字格宽度、笔画宽度、基线和旋转均读取清理前封存的字符档案。
+ */
+private fun drawLocalVectorGlyphMask(
     canvas: AndroidCanvas,
     snapshot: TextCharacterSnapshot,
     replacement: String,
     centerX: Float,
     centerY: Float,
 ) {
-    val digit = replacement.singleOrNull()
-    require(digit != null && digit in '0'..'9') {
-        "新字符目前仅支持 0～9 数字矢量重绘；原字符不受此限制"
-    }
+    val character = replacement.singleOrNull()
+        ?: throw IllegalArgumentException("每个 OCR 字符框只能替换为一个字符")
+    val glyph = LOCAL_VECTOR_GLYPHS[character]
+        ?: throw IllegalArgumentException("当前本地字形引擎暂不支持字符：$character")
+    if (glyph.pathData.isEmpty()) return
 
     val height = snapshot.fontSize.coerceAtLeast(1f)
     val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
-    val widthRatio = when (digit) {
-        '1' -> 0.34f
-        '4' -> 0.58f
-        '0', '6', '8', '9' -> 0.62f
-        else -> 0.58f
-    }
     val maxCellWidth = (snapshot.slotWidth * 0.88f).coerceAtLeast(strokeWidth * 2f)
-    val width = min(height * widthRatio, maxCellWidth).coerceAtLeast(strokeWidth * 2f)
-    val left = -width / 2f
-    val top = snapshot.baselineOffset - height
-    fun x(value: Float) = left + width * value
-    fun y(value: Float) = top + height * value
-
-    val path = Path()
-    when (digit) {
-        '0' -> {
-            path.moveTo(x(0.50f), y(0.035f))
-            path.cubicTo(x(0.23f), y(0.035f), x(0.075f), y(0.22f), x(0.075f), y(0.50f))
-            path.cubicTo(x(0.075f), y(0.79f), x(0.23f), y(0.965f), x(0.50f), y(0.965f))
-            path.cubicTo(x(0.77f), y(0.965f), x(0.925f), y(0.79f), x(0.925f), y(0.50f))
-            path.cubicTo(x(0.925f), y(0.22f), x(0.77f), y(0.035f), x(0.50f), y(0.035f))
-        }
-        '1' -> {
-            path.moveTo(x(0.28f), y(0.20f))
-            path.lineTo(x(0.53f), y(0.045f))
-            path.lineTo(x(0.53f), y(0.955f))
-            path.moveTo(x(0.25f), y(0.955f))
-            path.lineTo(x(0.78f), y(0.955f))
-        }
-        '2' -> {
-            path.moveTo(x(0.12f), y(0.23f))
-            path.cubicTo(x(0.17f), y(0.04f), x(0.42f), y(0.015f), x(0.64f), y(0.055f))
-            path.cubicTo(x(0.92f), y(0.11f), x(0.94f), y(0.34f), x(0.75f), y(0.52f))
-            path.cubicTo(x(0.57f), y(0.69f), x(0.28f), y(0.81f), x(0.12f), y(0.94f))
-            path.lineTo(x(0.90f), y(0.94f))
-        }
-        '3' -> {
-            path.moveTo(x(0.13f), y(0.16f))
-            path.cubicTo(x(0.34f), y(0.015f), x(0.75f), y(0.02f), x(0.86f), y(0.22f))
-            path.cubicTo(x(0.96f), y(0.40f), x(0.75f), y(0.49f), x(0.53f), y(0.50f))
-            path.cubicTo(x(0.77f), y(0.50f), x(0.94f), y(0.62f), x(0.87f), y(0.81f))
-            path.cubicTo(x(0.79f), y(1.00f), x(0.35f), y(1.00f), x(0.13f), y(0.83f))
-        }
-        '4' -> {
-            path.moveTo(x(0.69f), y(0.96f))
-            path.lineTo(x(0.69f), y(0.045f))
-            path.lineTo(x(0.08f), y(0.66f))
-            path.lineTo(x(0.92f), y(0.66f))
-        }
-        '5' -> {
-            path.moveTo(x(0.86f), y(0.06f))
-            path.lineTo(x(0.19f), y(0.06f))
-            path.lineTo(x(0.15f), y(0.45f))
-            path.cubicTo(x(0.34f), y(0.36f), x(0.77f), y(0.38f), x(0.86f), y(0.58f))
-            path.cubicTo(x(0.96f), y(0.82f), x(0.74f), y(0.98f), x(0.49f), y(0.96f))
-            path.cubicTo(x(0.31f), y(0.96f), x(0.17f), y(0.90f), x(0.10f), y(0.82f))
-        }
-        '6' -> {
-            path.moveTo(x(0.78f), y(0.075f))
-            path.cubicTo(x(0.55f), y(0.02f), x(0.34f), y(0.13f), x(0.20f), y(0.38f))
-            path.cubicTo(x(0.07f), y(0.62f), x(0.10f), y(0.87f), x(0.34f), y(0.95f))
-            path.cubicTo(x(0.58f), y(1.025f), x(0.85f), y(0.89f), x(0.86f), y(0.67f))
-            path.cubicTo(x(0.87f), y(0.45f), x(0.68f), y(0.35f), x(0.48f), y(0.39f))
-            path.cubicTo(x(0.29f), y(0.43f), x(0.15f), y(0.58f), x(0.14f), y(0.72f))
-        }
-        '7' -> {
-            path.moveTo(x(0.08f), y(0.06f))
-            path.lineTo(x(0.92f), y(0.06f))
-            path.lineTo(x(0.39f), y(0.96f))
-        }
-        '8' -> {
-            path.moveTo(x(0.50f), y(0.48f))
-            path.cubicTo(x(0.20f), y(0.48f), x(0.17f), y(0.30f), x(0.23f), y(0.17f))
-            path.cubicTo(x(0.30f), y(0.00f), x(0.70f), y(0.00f), x(0.77f), y(0.17f))
-            path.cubicTo(x(0.83f), y(0.30f), x(0.80f), y(0.48f), x(0.50f), y(0.48f))
-            path.moveTo(x(0.50f), y(0.48f))
-            path.cubicTo(x(0.16f), y(0.48f), x(0.10f), y(0.70f), x(0.20f), y(0.86f))
-            path.cubicTo(x(0.30f), y(1.04f), x(0.70f), y(1.04f), x(0.80f), y(0.86f))
-            path.cubicTo(x(0.90f), y(0.70f), x(0.84f), y(0.48f), x(0.50f), y(0.48f))
-        }
-        '9' -> {
-            path.moveTo(x(0.84f), y(0.42f))
-            path.cubicTo(x(0.84f), y(0.17f), x(0.67f), y(0.035f), x(0.47f), y(0.045f))
-            path.cubicTo(x(0.20f), y(0.055f), x(0.09f), y(0.26f), x(0.15f), y(0.45f))
-            path.cubicTo(x(0.21f), y(0.65f), x(0.52f), y(0.69f), x(0.72f), y(0.54f))
-            path.cubicTo(x(0.83f), y(0.46f), x(0.88f), y(0.31f), x(0.86f), y(0.20f))
-            path.cubicTo(x(0.87f), y(0.58f), x(0.79f), y(0.82f), x(0.60f), y(0.96f))
-        }
-    }
-
+    val width = min(height * glyph.widthEm, maxCellWidth).coerceAtLeast(strokeWidth * 2f)
+    val path = createLocalVectorGlyphPath(
+        glyph = glyph,
+        left = -width / 2f,
+        top = snapshot.baselineOffset - height,
+        width = width,
+        height = height,
+    )
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = android.graphics.Color.WHITE
         style = Paint.Style.STROKE
@@ -1738,7 +1800,7 @@ internal fun renderTextReplacementPatch(
         val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
 
-        // 不调用系统字体；原字符从封存的实心笔画遮罩读取，新数字使用自有矢量笔画路径。
+        // 不调用系统字体；原字符从封存的实心笔画遮罩读取，新字符使用自有本地矢量字形路径。
         // 两种遮罩随后都进入同一个边缘覆盖率映射和像素合成流程。
         val maskBitmap = Bitmap.createBitmap(output.width, output.height, Bitmap.Config.ARGB_8888)
         val maskPixels = IntArray(output.width * output.height)
@@ -1753,7 +1815,7 @@ internal fun renderTextReplacementPatch(
                 )
             } else {
                 val maskCanvas = AndroidCanvas(maskBitmap)
-                drawVectorDigitMask(
+                drawLocalVectorGlyphMask(
                     canvas = maskCanvas,
                     snapshot = snapshot,
                     replacement = replacement,
