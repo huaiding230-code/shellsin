@@ -2502,7 +2502,7 @@ private fun matchingImageGlyphReference(
             val red = channel(reference.color, 16) - channel(targetColor, 16)
             val green = channel(reference.color, 8) - channel(targetColor, 8)
             val blue = channel(reference.color, 0) - channel(targetColor, 0)
-            val colorError = sqrt(red * red + green * green + blue * blue) / 441.7f
+            val colorError = sqrt((red * red + green * green + blue * blue).toFloat()) / 441.7f
             val rawAngle = abs(reference.angleDegrees - targetAngle) % 180f
             val angleError = min(rawAngle, 180f - rawAngle) / 90f
             val boldPenalty = if (context != null && reference.isBold != context.isBold) 0.20f else 0f
@@ -2725,7 +2725,7 @@ private fun drawImageGlyphReferenceMask(
         val red = ((reference.color.toArgb() shr 16) and 0xFF) - ((targetColor.toArgb() shr 16) and 0xFF)
         val green = ((reference.color.toArgb() shr 8) and 0xFF) - ((targetColor.toArgb() shr 8) and 0xFF)
         val blue = (reference.color.toArgb() and 0xFF) - (targetColor.toArgb() and 0xFF)
-        val colorError = sqrt(red * red + green * green + blue * blue) / 441.7f
+        val colorError = sqrt((red * red + green * green + blue * blue).toFloat()) / 441.7f
         val selectionScore = abs(reference.inkHeightPx -
             (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize)) /
             (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize).coerceAtLeast(1f) + colorError
