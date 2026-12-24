@@ -2782,20 +2782,26 @@ private fun drawImageGlyphReferenceMask(
     if (!targetMinAdvance.isFinite() || !targetMaxCross.isFinite()) {
         throw IllegalStateException("目标原字符没有可用于定位的实心墨迹像素")
     }
-    val centerAdvance = centerX * snapshot.sourceAdvanceAxis.x +
-        centerY * snapshot.sourceAdvanceAxis.y
-    val centerCross = centerX * snapshot.sourceCrossAxis.x +
-        centerY * snapshot.sourceCrossAxis.y
-    val targetInkLeftOffset = targetMinAdvance - centerAdvance
+    // sourceCenter 与 targetMinAdvance/targetMaxCross 都是原图坐标；
+    // centerX/centerY 则是清理补丁坐标，不能跨坐标系直接相减。
+    val sourceCenterAdvance = snapshot.sourceCenter.x * snapshot.sourceAdvanceAxis.x +
+        snapshot.sourceCenter.y * snapshot.sourceAdvanceAxis.y
+    val sourceCenterCross = snapshot.sourceCenter.x * snapshot.sourceCrossAxis.x +
+        snapshot.sourceCenter.y * snapshot.sourceCrossAxis.y
+    val targetInkLeftOffset = targetMinAdvance - sourceCenterAdvance
     val preserveOriginalDigitBaseline =
         !snapshot.isVertical &&
         snapshot.originalText.singleOrNull()?.isDigit() == true &&
         replacement.singleOrNull()?.isDigit() == true
-    val targetInkBottomOffset = if (preserveOriginalDigitBaseline) {
-        targetMaxCross - centerCross
+    val targetBaselineProjection = if (preserveOriginalDigitBaseline) {
+        targetMaxCross
     } else {
-        snapshot.baselineOffset
+        snapshot.sourceLineBaselineProjectionPx
     }
+    val targetInkBottomOffset = targetBaselineProjection - sourceCenterCross
+    val patchCenterCross = centerX * snapshot.sourceCrossAxis.x +
+        centerY * snapshot.sourceCrossAxis.y
+    val targetBottomForPatch = patchCenterCross + targetInkBottomOffset
 
     val sourceLeft = (reference.inkBounds.left.toInt() - 2).coerceIn(0, reference.cropWidthPx - 1)
     val sourceTop = (reference.inkBounds.top.toInt() - 2).coerceIn(0, reference.cropHeightPx - 1)
@@ -2875,7 +2881,8 @@ private fun drawImageGlyphReferenceMask(
         val actualWidth = measurement?.inkWidthPx ?: 0f
         val actualHeight = measurement?.inkHeightPx ?: 0f
         val actualBottom = measurement?.maxCrossProjectionPx ?: 0f
-        val targetBottomProjection = centerCross + destinationInkBottom
+        val targetBottomProjection = targetBottomForPatch + descender
+        val targetBottomProjectionInSourceImage = targetBaselineProjection + descender
         val converged = measurement != null &&
             abs(actualWidth - geometry.widthPx) <= 1f &&
             abs(actualHeight - geometry.heightPx) <= 1f &&
@@ -2904,7 +2911,7 @@ private fun drawImageGlyphReferenceMask(
             copiedReferenceText = reference.text,
             referenceSelectionScore = selectionScore,
             targetInkAnchorOffsetPx = targetInkLeftOffset,
-            targetInkBottomProjectionPx = targetBottomProjection,
+            targetInkBottomProjectionPx = targetBottomProjectionInSourceImage,
         )
     } finally {
         sourceMask.recycle()
