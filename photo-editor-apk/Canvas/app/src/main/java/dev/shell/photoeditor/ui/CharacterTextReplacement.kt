@@ -2201,7 +2201,7 @@ private fun auditReplacementPixelLayer(
         issues += "重绘边缘像素占比与同字符原始样本不一致：原样本 ${referenceEdgeRatio}，输出实测 ${actualEdgeRatio}。"
     }
     if (!isOriginalGlyph && !expectEmptyGlyph && referenceMeanEdgeCoverage != null &&
-        archivedGlyphReference.edgePixelCount > 0 &&
+        archivedGlyphReference != null && archivedGlyphReference.edgePixelCount > 0 &&
         abs(actualMeanEdgeCoverage - referenceMeanEdgeCoverage) > 40f
     ) {
         issues += "重绘抗锯齿平均覆盖率与同字符原始样本不一致：原样本 ${referenceMeanEdgeCoverage}，输出实测 ${actualMeanEdgeCoverage}。"
