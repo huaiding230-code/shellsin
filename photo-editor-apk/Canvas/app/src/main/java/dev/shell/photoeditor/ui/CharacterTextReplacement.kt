@@ -98,7 +98,7 @@ internal data class TextReplacementRenderReport(
         append(characterCount)
         append(" 个字符")
         append('\n')
-        append("原始档案字段一致：")
+        append("原始档案完整性：")
         append(verifiedArchiveFields)
         append("/")
         append(expectedArchiveFields)
@@ -2087,7 +2087,32 @@ private data class LocalGlyphRenderMetrics(
     val targetInkHeightPx: Float,
     val strokeWidthPx: Float,
     val blurRadiusPx: Float,
+    // 下列字段在实际绘制调用点采集，不从报告对象回填。
+    val usedFontSizePx: Float,
+    val usedHorizontalScale: Float,
+    val usedSlotWidthPx: Float,
+    val usedBaselineOffsetPx: Float,
+    val pathBaselineAnchorPx: Float,
+    val usedRotationDegrees: Float,
+    val actualPaintStrokeWidthPx: Float,
+    val actualBlurFilterRadiusPx: Float,
 )
+
+private fun expectedReplacementGlyphWidthFromArchive(
+    snapshot: TextCharacterSnapshot,
+    replacement: String,
+): Float? {
+    val glyph = replacement.singleOrNull()?.let { LOCAL_VECTOR_GLYPHS[it] } ?: return null
+    if (glyph.pathData.isEmpty()) return 0f
+    val fontSize = snapshot.fontSize.coerceAtLeast(1f)
+    val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
+    val glyphWidthFactor = glyph.widthEm / 0.66f
+    val availableInkWidth = (snapshot.slotWidth * 0.88f).coerceAtLeast(strokeWidth * 2f)
+    return min(
+        fontSize * snapshot.horizontalScale * glyphWidthFactor,
+        availableInkWidth,
+    ).coerceAtLeast(strokeWidth + 1f)
+}
 
 private fun normalizeMaskAlpha(maskPixels: IntArray) {
     val maximumAlpha = maskPixels.maxOfOrNull { (it ushr 24) and 0xFF } ?: 0
@@ -2117,7 +2142,20 @@ private fun drawLocalVectorGlyphMask(
     val glyph = LOCAL_VECTOR_GLYPHS[character]
         ?: throw IllegalArgumentException("当前本地字形引擎暂不支持字符：$character")
     if (glyph.pathData.isEmpty()) {
-        return LocalGlyphRenderMetrics(0f, snapshot.fontSize, snapshot.referenceStrokeWidthPx, 0f)
+        return LocalGlyphRenderMetrics(
+            targetInkWidthPx = 0f,
+            targetInkHeightPx = snapshot.fontSize.coerceAtLeast(1f),
+            strokeWidthPx = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f),
+            blurRadiusPx = 0f,
+            usedFontSizePx = snapshot.fontSize.coerceAtLeast(1f),
+            usedHorizontalScale = snapshot.horizontalScale,
+            usedSlotWidthPx = snapshot.slotWidth,
+            usedBaselineOffsetPx = snapshot.baselineOffset,
+            pathBaselineAnchorPx = snapshot.baselineOffset,
+            usedRotationDegrees = snapshot.rendererRotationDegrees,
+            actualPaintStrokeWidthPx = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f),
+            actualBlurFilterRadiusPx = 0f,
+        )
     }
 
     val targetInkHeight = snapshot.fontSize.coerceAtLeast(1f)
@@ -2172,6 +2210,7 @@ private fun drawLocalVectorGlyphMask(
         width = pathWidth,
         height = pathHeight,
     )
+    val appliedBlurFilterRadius = if (blurFilterRadius >= 0.05f) blurFilterRadius else 0f
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = android.graphics.Color.WHITE
         style = Paint.Style.STROKE
@@ -2179,20 +2218,33 @@ private fun drawLocalVectorGlyphMask(
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
         isDither = snapshot.rendererDither
-        if (blurFilterRadius >= 0.05f) {
-            maskFilter = BlurMaskFilter(blurFilterRadius, BlurMaskFilter.Blur.NORMAL)
+        if (appliedBlurFilterRadius > 0f) {
+            maskFilter = BlurMaskFilter(appliedBlurFilterRadius, BlurMaskFilter.Blur.NORMAL)
         }
     }
+    val usedRotationDegrees = snapshot.rendererRotationDegrees
     canvas.save()
     canvas.translate(centerX, centerY)
-    canvas.rotate(snapshot.rendererRotationDegrees)
+    canvas.rotate(usedRotationDegrees)
     canvas.drawPath(path, paint)
     canvas.restore()
+    val pathBaselineAnchorPx = pathTop +
+        baselineAnchorY * pathHeight +
+        paint.strokeWidth / 2f +
+        targetBlurExtent
     return LocalGlyphRenderMetrics(
         targetInkWidthPx = targetInkWidth,
         targetInkHeightPx = targetInkHeight,
         strokeWidthPx = strokeWidth,
         blurRadiusPx = targetBlurExtent,
+        usedFontSizePx = targetInkHeight,
+        usedHorizontalScale = snapshot.horizontalScale,
+        usedSlotWidthPx = snapshot.slotWidth,
+        usedBaselineOffsetPx = snapshot.baselineOffset,
+        pathBaselineAnchorPx = pathBaselineAnchorPx,
+        usedRotationDegrees = usedRotationDegrees,
+        actualPaintStrokeWidthPx = paint.strokeWidth,
+        actualBlurFilterRadiusPx = appliedBlurFilterRadius,
     )
 }
 
@@ -2225,7 +2277,7 @@ internal fun renderTextReplacementPatch(
                 snapshot.rendererReadbackFieldSummaries[field] == archiveReadback.fieldSummaries[field]
         }
         verifiedArchiveFields += matchingFields
-        reportChecks += "$label：清理前档案字段一致 $matchingFields/77 项。"
+        reportChecks += "$label：原始档案完整性校验 $matchingFields/77 项（只表示档案未损坏，不代表重绘通过）。"
         if (archiveFailure != null) {
             val detail = (archiveFailure as? CharacterArchiveMismatchException)
                 ?.mismatches
@@ -2296,21 +2348,27 @@ internal fun renderTextReplacementPatch(
                     isOriginalGlyph = isOriginalGlyph,
                     patchOffset = repaired.offset,
                     sourcePixelCoverage = edgeProfile.sourcePixelCoverage,
-                    expectedGlyphWidthPx = glyphMetrics?.targetInkWidthPx,
-                    expectedGlyphHeightPx = glyphMetrics?.targetInkHeightPx,
+                    expectedGlyphWidthPx = if (isOriginalGlyph) {
+                        null
+                    } else {
+                        expectedReplacementGlyphWidthFromArchive(snapshot, replacement)
+                    },
+                    expectedGlyphHeightPx = if (isOriginalGlyph) null else snapshot.fontSize,
                 )
                 reportChecks += "$label：${audit.summary}"
                 audit.issues.forEach { reportIssues += "$label：$it" }
 
+                val actualMetrics = glyphMetrics
                 val renderedSnapshot = snapshot.copy(
                     rendererText = replacement,
-                    rendererTextSizePx = snapshot.fontSize,
-                    rendererTextScaleXPx = snapshot.horizontalScale,
-                    rendererStrokeWidthPx = snapshot.referenceStrokeWidthPx,
-                    rendererColor = snapshot.textColor.toArgb(),
+                    rendererTextSizePx = actualMetrics?.usedFontSizePx ?: 0f,
+                    rendererTextScaleXPx = actualMetrics?.usedHorizontalScale ?: 0f,
+                    rendererStrokeWidthPx = actualMetrics?.actualPaintStrokeWidthPx ?: 0f,
+                    // 颜色和 alpha 的实际效果由最终像素 audit 核验，不用复制值冒充像素结果。
+                    rendererColor = snapshot.rendererColor,
                     rendererAlpha = snapshot.rendererAlpha,
-                    rendererBaselinePx = snapshot.baselineOffset,
-                    rendererRotationDegrees = snapshot.rendererRotationDegrees,
+                    rendererBaselinePx = actualMetrics?.pathBaselineAnchorPx ?: Float.NaN,
+                    rendererRotationDegrees = actualMetrics?.usedRotationDegrees ?: Float.NaN,
                     rendererAntiAlias = true,
                     rendererSubpixelText = false,
                     rendererDither = snapshot.rendererDither,
@@ -2321,35 +2379,43 @@ internal fun renderTextReplacementPatch(
                 )
 
                 val parameterIssues = mutableListOf<String>()
-                if (renderedSnapshot.rendererText != replacement) {
-                    parameterIssues += "替换字符记录与请求内容不同。"
+                if (actualMetrics == null) {
+                    parameterIssues += "没有取得实际矢量绘制调用参数。"
+                } else {
+                    if (actualMetrics.usedFontSizePx != snapshot.fontSize.coerceAtLeast(1f)) {
+                        parameterIssues += "绘制调用字号与原始档案不一致：保存 ${snapshot.fontSize}px，实际调用 ${actualMetrics.usedFontSizePx}px。"
+                    }
+                    if (actualMetrics.usedHorizontalScale != snapshot.horizontalScale) {
+                        parameterIssues += "绘制调用横向比例与原始档案不一致：保存 ${snapshot.horizontalScale}，实际调用 ${actualMetrics.usedHorizontalScale}。"
+                    }
+                    if (actualMetrics.usedSlotWidthPx != snapshot.slotWidth) {
+                        parameterIssues += "绘制调用字格宽度与原始档案不一致：保存 ${snapshot.slotWidth}px，实际调用 ${actualMetrics.usedSlotWidthPx}px。"
+                    }
+                    val archivedStrokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
+                    if (actualMetrics.actualPaintStrokeWidthPx != archivedStrokeWidth) {
+                        parameterIssues += "实际 Paint 笔画宽度与原始档案不一致：保存 ${snapshot.referenceStrokeWidthPx}px，实际 Paint ${actualMetrics.actualPaintStrokeWidthPx}px。"
+                    }
+                    val actualBlurExtent = actualMetrics.actualBlurFilterRadiusPx * 3f
+                    if (abs(actualBlurExtent - snapshot.sourceEdgeBlurRadiusPx) > 0.15f) {
+                        parameterIssues += "实际 BlurMaskFilter 扩散参数与原始档案不一致：保存 ${snapshot.sourceEdgeBlurRadiusPx}px，按实际滤镜半径折算 ${actualBlurExtent}px。"
+                    }
+                    if (actualMetrics.usedBaselineOffsetPx != snapshot.baselineOffset ||
+                        abs(actualMetrics.pathBaselineAnchorPx - snapshot.baselineOffset) > 0.05f
+                    ) {
+                        parameterIssues += "实际路径基线锚点与原始档案不一致：保存 ${snapshot.baselineOffset}px，路径实测 ${actualMetrics.pathBaselineAnchorPx}px。"
+                    }
+                    if (actualMetrics.usedRotationDegrees != snapshot.rotationDegrees ||
+                        actualMetrics.usedRotationDegrees != snapshot.rendererRotationDegrees
+                    ) {
+                        parameterIssues += "实际 Canvas 旋转角度与原始档案不一致：保存 ${snapshot.rotationDegrees}°，实际调用 ${actualMetrics.usedRotationDegrees}°。"
+                    }
                 }
-                if (renderedSnapshot.rendererTextSizePx != snapshot.fontSize) {
-                    parameterIssues += "字高没有使用封存字号。"
-                }
-                if (renderedSnapshot.rendererStrokeWidthPx != snapshot.referenceStrokeWidthPx) {
-                    parameterIssues += "实际笔画宽度没有使用封存的参考笔画宽度：目标 ${snapshot.referenceStrokeWidthPx}px，绘制 ${renderedSnapshot.rendererStrokeWidthPx}px。"
-                }
-                if ((renderedSnapshot.rendererColor and 0x00FFFFFF) !=
-                    (snapshot.textColor.toArgb() and 0x00FFFFFF)
-                ) {
-                    parameterIssues += "RGB 颜色没有使用采集时保存的同行参考文字色。"
-                }
-                if (renderedSnapshot.rendererAlpha != 255) {
-                    parameterIssues += "绘制 alpha 不是 255：${renderedSnapshot.rendererAlpha}。"
-                }
-                if (renderedSnapshot.rendererBaselinePx != snapshot.baselineOffset) {
-                    parameterIssues += "基线偏移没有使用封存值。"
-                }
-                if (renderedSnapshot.rendererRotationDegrees != snapshot.rotationDegrees) {
-                    parameterIssues += "旋转角度没有使用封存值。"
-                }
-                reportChecks += "$label：绘制参数 字高 ${renderedSnapshot.rendererTextSizePx}px；笔画宽度 ${renderedSnapshot.rendererStrokeWidthPx}px；颜色 ${colorHex(renderedSnapshot.rendererColor)}；alpha ${renderedSnapshot.rendererAlpha}；基线 ${renderedSnapshot.rendererBaselinePx}px；旋转 ${renderedSnapshot.rendererRotationDegrees}°。"
+                reportChecks += "$label：实际绘制调用 字高 ${renderedSnapshot.rendererTextSizePx}px；横向比例 ${renderedSnapshot.rendererTextScaleXPx}；字格 ${actualMetrics?.usedSlotWidthPx ?: 0f}px；Paint 笔画 ${renderedSnapshot.rendererStrokeWidthPx}px；BlurMaskFilter 半径 ${actualMetrics?.actualBlurFilterRadiusPx ?: 0f}px；路径基线 ${renderedSnapshot.rendererBaselinePx}px；Canvas 旋转 ${renderedSnapshot.rendererRotationDegrees}°。"
                 parameterIssues.forEach { reportIssues += "$label：$it" }
 
                 val renderedReadback = readAllCharacterArchiveForRedraw(renderedSnapshot)
                 createArchiveReadExceptions(renderedReadback).forEach {
-                    reportIssues += "$label：重绘后绘制参数回读失败：${it.message}"
+                    reportIssues += "$label：重绘参数记录完整性检查失败：${it.message}"
                 }
                 renderedSnapshots += renderedSnapshot.copy(
                     rendererReadbackHash = renderedReadback.fingerprint,
