@@ -19,52 +19,32 @@ import androidx.compose.ui.unit.IntRect
  * 后续出错时，可以对照这份档案判断问题来自参数采集、背景清理还是文字重绘。
  * 所有几何尺寸和像素坐标均以原图像素为单位，明确标注 local 的项目除外。
  */
-
 /**
- * 清理前从同一文字行中保存的未修改字符样本。
- * 保存完整裁剪像素、墨迹遮罩、边缘覆盖和几何/风格测量，
- * 供替换字符使用同字形模板，并对最终栅格结果做整幅字形比较。
+ * 选中字符周边局部区域的样式参照。crop 是扩展后的周边像素，
+ * 选中字符自身的 OCR 框在 crop 中已遮掉；这里仅保存环境与非形状样式约束。
  */
-data class TextGlyphStyleReference(
-    val text: String,
-    val confidence: Float,
-    val isVertical: Boolean,
-    val cropOffset: IntOffset,
-    val cropWidthPx: Int,
-    val cropHeightPx: Int,
-    val originalCrop: ImageBitmap,
-    val sourceAlphaMean: Float,
-    val sourceAlphaMin: Int,
-    val sourceAlphaMax: Int,
-    val inkMask: ByteArray,
-    val edgeCoverage: ByteArray,
-    val inkThreshold: Int,
-    val inkBounds: Rect,
-    val inkWidthPx: Float,
+data class TextStyleReferenceContext(
+    val bounds: IntRect,
+    val crop: ImageBitmap,
+    val marginMultiplier: Float,
+    val referenceCharacterCount: Int,
     val inkHeightPx: Float,
-    val inkPixelCount: Int,
-    val edgePixelCount: Int,
-    val density: Float,
-    val inkPerimeterPx: Float,
+    val inkWidthPx: Float,
     val strokeWidthPx: Float,
-    val edgeSoftness: Float,
     val edgeBlurRadiusPx: Float,
+    val edgeSoftness: Float,
     val meanEdgeCoverage: Float,
     val meanContrast: Float,
-    val color: Color,
+    val foregroundColor: Color,
     val backgroundColor: Color,
     val colorStdDev: Float,
     val foregroundLuminance: Float,
     val backgroundLuminance: Float,
-    val inkCentroid: Offset,
     val isBold: Boolean,
-    val center: Offset,
-    val inkBottomCenter: Offset,
-    val advanceAxis: Offset,
-    val crossAxis: Offset,
     val angleDegrees: Float,
-    val boxWidth: Float,
-    val boxHeight: Float,
+    val baselineProjectionPx: Float,
+    val cellWidthPx: Float,
+    val cellHeightPx: Float,
 )
 
 data class TextCharacterSnapshot(
@@ -157,8 +137,8 @@ data class TextCharacterSnapshot(
     val rendererFakeBold: Boolean,
     val rendererSkewX: Float,
 
-    // 同行未修改字符的完整原始样本；新字符优先参考同字符的真实字形，而不是手绘通用路径。
-    val sourceStyleReferences: List<TextGlyphStyleReference> = emptyList(),
+    // 选中区域周边 1.5 倍范围的原始参照像素及聚合样式参数，不包含选中字形本身。
+    val sourceReferenceContext: TextStyleReferenceContext? = null,
 
     // 清理背景前封存的完整档案指纹；重绘前重新读取全部数据并逐项校验。
     val rendererReadbackHash: Long = 0L,
