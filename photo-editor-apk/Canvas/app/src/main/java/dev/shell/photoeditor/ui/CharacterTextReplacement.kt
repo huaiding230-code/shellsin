@@ -456,11 +456,13 @@ internal fun captureTextCharacterSnapshots(
             }
             // 清理范围参考完整的 OCR 字符框，而不只依据高对比度的实心笔画。
             // 这样可以覆盖较淡的抗锯齿边缘，减少阈值分割漏掉残留笔画的情况。
+            // 使用清理前实测的真实墨迹边界，而不是整个 OCR 检测框。
+            // OCR 框可能跨到上一行；真实墨迹边界外只留少量抗锯齿修复余量。
             val absoluteInkBounds = Rect(
-                left = target.bounds.left.toFloat(),
-                top = target.bounds.top.toFloat(),
-                right = target.bounds.right.toFloat(),
-                bottom = target.bounds.bottom.toFloat(),
+                left = target.bounds.left + target.inkBounds.left,
+                top = target.bounds.top + target.inkBounds.top,
+                right = target.bounds.left + target.inkBounds.right,
+                bottom = target.bounds.top + target.inkBounds.bottom,
             )
             replacementEraseBoundsFromBaseline(
                 targetCenter = targetCenter,
@@ -607,11 +609,6 @@ private fun replacementEraseBoundsFromBaseline(
         safeRight = targetPosition + fallbackHalf
     }
 
-    // 清理区域的下边缘以相邻字符基线为准，不简单地围绕 OCR 框上下居中。
-    // 只增加少量单侧边距，用于清除抗锯齿残留，同时避免扩展到下一行。
-    val topProjection = baselineProjection - glyphHeight.coerceAtLeast(1f) - 3f
-    val bottomProjection = baselineProjection + 4f
-
     val inkCorners = listOf(
         Offset(actualInkBounds.left, actualInkBounds.top),
         Offset(actualInkBounds.right, actualInkBounds.top),
@@ -637,16 +634,12 @@ private fun replacementEraseBoundsFromBaseline(
     val eraseRight = max(safeRight, (inkAlong.maxOrNull() ?: safeRight) + eraseMargin)
         .coerceAtMost(rightLimit)
 
-    // 原始 OCR 框已经覆盖目标字高；这里只补偿边缘像素，不再额外扩展一整字高。
-    val crossPadding = max(2f, min(4f, glyphHeight.coerceAtLeast(1f) * 0.10f))
-    val crossTop = min(
-        topProjection,
-        (inkCross.minOrNull() ?: topProjection) - crossPadding,
-    )
-    val crossBottom = max(
-        bottomProjection,
-        (inkCross.maxOrNull() ?: bottomProjection) + crossPadding,
-    )
+    // 只围绕旧字真实墨迹做修复，不能按整行字高扩展到上一行。
+    val crossPadding = max(2f, min(3f, glyphHeight.coerceAtLeast(1f) * 0.08f))
+    val fallbackTop = baselineProjection - glyphHeight.coerceAtLeast(1f)
+    val fallbackBottom = baselineProjection
+    val crossTop = (inkCross.minOrNull() ?: fallbackTop) - crossPadding
+    val crossBottom = (inkCross.maxOrNull() ?: fallbackBottom) + crossPadding
 
     val finalLeft = if (eraseRight > eraseLeft) eraseLeft else safeLeft
     val finalRight = if (eraseRight > eraseLeft) eraseRight else safeRight
@@ -2003,6 +1996,7 @@ private fun auditReplacementPixelLayer(
     maskPixels: IntArray,
     snapshot: TextCharacterSnapshot,
     isOriginalGlyph: Boolean,
+    isImageGlyphCopy: Boolean,
     patchOffset: IntOffset,
     sourcePixelCoverage: FloatArray?,
     expectedGlyphWidthPx: Float?,
@@ -2185,12 +2179,22 @@ private fun auditReplacementPixelLayer(
     val targetStyleBlurRadius = expectedStyleBlurRadiusPx
         ?: snapshot.sourceReferenceContext?.edgeBlurRadiusPx
         ?: snapshot.sourceEdgeBlurRadiusPx
-    val actualStrokeWidth = estimateStrokeWidthFromCrossSections(
-        maskPixels = maskPixels,
-        outputWidth = outputWidth,
-        outputHeight = outputHeight,
-        expectedStrokeWidthPx = targetStyleStrokeWidth,
-    )
+    // 同字符复制必须使用与 analyzeCharacter 完全相同的面积/周长定义，
+    // 否则用中轴截面估计值和 2A/P 参考值比较，会把同一笔画误报成更粗。
+    val actualStrokeWidth = if (isImageGlyphCopy) {
+        if (solidPerimeterPixels > 0) {
+            (2f * solidAreaPixels / solidPerimeterPixels).coerceAtLeast(0.5f)
+        } else {
+            0f
+        }
+    } else {
+        estimateStrokeWidthFromCrossSections(
+            maskPixels = maskPixels,
+            outputWidth = outputWidth,
+            outputHeight = outputHeight,
+            expectedStrokeWidthPx = targetStyleStrokeWidth,
+        )
+    }
     val actualBlurRadius = if (solidPerimeterPixels > 0) {
         ((edgePixelCount.toFloat() / solidPerimeterPixels - 1f) * 0.5f)
             .coerceAtLeast(0f)
@@ -2490,6 +2494,7 @@ private data class LocalGlyphRenderMetrics(
     val candidateScore: Float = 0f,
     val selectedStrokeMultiplier: Float = 1f,
     val selectedBlurMultiplier: Float = 1f,
+    val targetInkAnchorOffsetPx: Float = 0f,
 )
 
 private data class ImageGlyphTargetGeometry(
@@ -2719,6 +2724,7 @@ private fun drawImageGlyphReferenceMask(
         reference.inkMask.size.toLong() == pixelCount &&
         reference.edgeCoverage.size.toLong() == pixelCount
     ) { "全图 OCR 同字符样本的笔画遮罩/边缘覆盖尺寸不匹配" }
+
     val sourceLeft = (reference.inkBounds.left.toInt() - 2).coerceIn(0, reference.cropWidthPx - 1)
     val sourceTop = (reference.inkBounds.top.toInt() - 2).coerceIn(0, reference.cropHeightPx - 1)
     val sourceRight = (reference.inkBounds.right.roundToInt() + 2).coerceIn(sourceLeft + 1, reference.cropWidthPx)
@@ -2728,15 +2734,18 @@ private fun drawImageGlyphReferenceMask(
         for (x in sourceLeft until sourceRight) {
             val index = y * reference.cropWidthPx + x
             val core = (reference.inkMask[index].toInt() and 0xFF) >= 128
-            val edge = reference.edgeCoverage[index].toInt() and 0xFF
+            val measuredCoverage = reference.edgeCoverage[index].toInt() and 0xFF
+            // edgeCoverage 是原图逐像素测得的前景覆盖率，核心像素也优先保留该值；
+            // 只有颜色向量退化、无法算出覆盖率时，才用核心遮罩回退为不透明。
             val alpha = when {
+                measuredCoverage > 0 -> measuredCoverage
                 core -> 255
-                edge in 1..254 -> edge
                 else -> 0
             }
             sourcePixels[index] = (alpha shl 24) or 0x00FFFFFF
         }
     }
+
     val sourceMask = Bitmap.createBitmap(
         reference.cropWidthPx, reference.cropHeightPx, Bitmap.Config.ARGB_8888,
     )
@@ -2745,35 +2754,72 @@ private fun drawImageGlyphReferenceMask(
             sourcePixels, 0, reference.cropWidthPx, 0, 0,
             reference.cropWidthPx, reference.cropHeightPx,
         )
-        val scale = geometry.scale
+
+        // OCR 检测框中心不一定等于旧字实际墨迹中心。保留旧字墨迹框相对字格的
+        // 推进方向偏移，避免新字仅按 OCR 框居中而整体偏左/偏右。
+        val oldInkCenter = Offset(
+            snapshot.cropOffset.x + snapshot.sourceInkBounds.center.x,
+            snapshot.cropOffset.y + snapshot.sourceInkBounds.center.y,
+        )
+        val oldInkAdvance = oldInkCenter.x * snapshot.sourceAdvanceAxis.x +
+            oldInkCenter.y * snapshot.sourceAdvanceAxis.y
+        val targetBoxAdvance = snapshot.sourceCenter.x * snapshot.sourceAdvanceAxis.x +
+            snapshot.sourceCenter.y * snapshot.sourceAdvanceAxis.y
+        val targetInkAnchorOffset = oldInkAdvance - targetBoxAdvance
+        val placementCenterX = centerX + snapshot.sourceAdvanceAxis.x * targetInkAnchorOffset
+        val placementCenterY = centerY + snapshot.sourceAdvanceAxis.y * targetInkAnchorOffset
+
         val scaleX = geometry.widthPx / reference.inkWidthPx.coerceAtLeast(1f)
         val scaleY = geometry.heightPx / reference.inkHeightPx.coerceAtLeast(1f)
-        val descender = reference.bottomOffsetFromBaselinePx * scale
-        // 以样本真实墨迹边界建立映射：无论 OCR 裁剪框是否包含外侧留白，
-        // 最终墨迹宽高都严格对应 geometry，不再把缺失的裁剪留白压进字形。
+        val descender = reference.bottomOffsetFromBaselinePx * geometry.scale
         val destinationInkLeft = -geometry.widthPx / 2f
         val destinationInkBottom = snapshot.baselineOffset + descender
-        val destination = RectF(
-            destinationInkLeft + (sourceLeft - reference.inkBounds.left) * scaleX,
-            destinationInkBottom + (sourceTop - reference.inkBounds.bottom) * scaleY,
-            destinationInkLeft + (sourceRight - reference.inkBounds.left) * scaleX,
-            destinationInkBottom + (sourceBottom - reference.inkBounds.bottom) * scaleY,
-        )
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-            color = android.graphics.Color.WHITE
-        }
+        val sourceRect = android.graphics.Rect(sourceLeft, sourceTop, sourceRight, sourceBottom)
+
+        // 同字号、同角度时直接按整数像素拷贝，不经过 Bitmap 双线性插值。
+        // 这样原样本的核心厚度和每个抗锯齿覆盖值都不会被二次采样改变。
+        val exactPixelCopy =
+            abs(scaleX - 1f) <= 0.001f &&
+            abs(scaleY - 1f) <= 0.001f &&
+            abs(snapshot.rendererRotationDegrees) <= 0.05f &&
+            abs(reference.angleDegrees) <= 0.05f
         canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
-        canvas.save()
-        canvas.translate(centerX, centerY)
-        // 参考字符先去除它自己的行角度，再按目标文字行角度绘制。
-        canvas.rotate(snapshot.rendererRotationDegrees - reference.angleDegrees)
-        canvas.drawBitmap(
-            sourceMask,
-            android.graphics.Rect(sourceLeft, sourceTop, sourceRight, sourceBottom),
-            destination,
-            paint,
-        )
-        canvas.restore()
+        if (exactPixelCopy) {
+            val destinationLeft = (
+                placementCenterX + destinationInkLeft +
+                    sourceLeft - reference.inkBounds.left
+                ).roundToInt()
+            val destinationTop = (
+                placementCenterY + destinationInkBottom +
+                    sourceTop - reference.inkBounds.bottom
+                ).roundToInt()
+            val sourceWidth = sourceRight - sourceLeft
+            val sourceHeight = sourceBottom - sourceTop
+            val destinationRect = android.graphics.Rect(
+                destinationLeft,
+                destinationTop,
+                destinationLeft + sourceWidth,
+                destinationTop + sourceHeight,
+            )
+            canvas.drawBitmap(sourceMask, sourceRect, destinationRect, Paint())
+        } else {
+            val destination = RectF(
+                destinationInkLeft + (sourceLeft - reference.inkBounds.left) * scaleX,
+                destinationInkBottom + (sourceTop - reference.inkBounds.bottom) * scaleY,
+                destinationInkLeft + (sourceRight - reference.inkBounds.left) * scaleX,
+                destinationInkBottom + (sourceBottom - reference.inkBounds.bottom) * scaleY,
+            )
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                color = android.graphics.Color.WHITE
+            }
+            canvas.save()
+            canvas.translate(placementCenterX, placementCenterY)
+            // 参考字符先去除它自己的行角度，再按目标文字行角度绘制。
+            canvas.rotate(snapshot.rendererRotationDegrees - reference.angleDegrees)
+            canvas.drawBitmap(sourceMask, sourceRect, destination, paint)
+            canvas.restore()
+        }
+
         val measurement = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
         val actualWidth = measurement?.inkWidthPx ?: 0f
         val actualHeight = measurement?.inkHeightPx ?: 0f
@@ -2788,15 +2834,15 @@ private fun drawImageGlyphReferenceMask(
         return LocalGlyphRenderMetrics(
             targetInkWidthPx = geometry.widthPx,
             targetInkHeightPx = geometry.heightPx,
-            strokeWidthPx = reference.strokeWidthPx * scale,
-            blurRadiusPx = reference.edgeBlurRadiusPx * scale,
+            strokeWidthPx = reference.strokeWidthPx * geometry.scale,
+            blurRadiusPx = reference.edgeBlurRadiusPx * geometry.scale,
             usedFontSizePx = geometry.heightPx,
             usedHorizontalScale = geometry.widthPx / geometry.heightPx.coerceAtLeast(1f),
             usedSlotWidthPx = snapshot.slotWidth,
             usedBaselineOffsetPx = snapshot.baselineOffset,
             pathBaselineAnchorPx = snapshot.baselineOffset,
             usedRotationDegrees = snapshot.rendererRotationDegrees,
-            actualPaintStrokeWidthPx = reference.strokeWidthPx * scale,
+            actualPaintStrokeWidthPx = reference.strokeWidthPx * geometry.scale,
             actualBlurFilterRadiusPx = 0f,
             actualInkWidthPx = actualWidth,
             actualInkHeightPx = actualHeight,
@@ -2807,6 +2853,7 @@ private fun drawImageGlyphReferenceMask(
             renderMethod = "image-ocr-copy",
             copiedReferenceText = reference.text,
             referenceSelectionScore = selectionScore,
+            targetInkAnchorOffsetPx = targetInkAnchorOffset,
         )
     } finally {
         sourceMask.recycle()
@@ -3199,6 +3246,7 @@ internal fun renderTextReplacementPatch(
                     maskPixels = maskPixels,
                     snapshot = snapshot,
                     isOriginalGlyph = isOriginalGlyph,
+                    isImageGlyphCopy = glyphMetrics?.renderMethod == "image-ocr-copy",
                     patchOffset = repaired.offset,
                     sourcePixelCoverage = edgeProfile.sourcePixelCoverage,
                     expectedGlyphWidthPx = if (isOriginalGlyph || isEmptyGlyph) {
