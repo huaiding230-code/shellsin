@@ -5,14 +5,10 @@
 
 package dev.shell.photoeditor.ui
 
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import dev.shell.photoeditor.R
 import androidx.compose.animation.ExperimentalSharedTransitionApi
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -34,7 +30,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -46,6 +41,7 @@ import com.paddle.ocr.model.OCRResult
 import com.paddle.ocr.util.OpenCVUtils
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
+import dev.shell.photoeditor.ui.composables.OcrResultDialog
 import dev.shell.photoeditor.ui.composables.HistorySheet
 import dev.shell.photoeditor.ui.navigation.CanvasNavDisplay
 import dev.shell.photoeditor.ui.navigation.Screen
@@ -54,7 +50,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 
-private data class OcrTextRegion(
+internal data class OcrTextRegion(
+    val id: Int,
     val text: String,
     val left: Float,
     val top: Float,
@@ -86,20 +83,26 @@ private fun median(values: List<Float>): Float {
     }
 }
 
-private fun formatOcrResults(results: List<OCRResult>): String {
-    val regions = results.mapNotNull { result ->
+internal fun buildOcrTextRegions(results: List<OCRResult>): List<OcrTextRegion> =
+    results.mapIndexedNotNull { index, result ->
         val text = result.text.trim()
-        if (text.isEmpty()) return@mapNotNull null
+        if (text.isEmpty()) return@mapIndexedNotNull null
         val points = result.box.points
         OcrTextRegion(
+            id = index,
             text = text,
             left = points.minOf { it.x },
             top = points.minOf { it.y },
             right = points.maxOf { it.x },
             bottom = points.maxOf { it.y },
         )
-    }.sortedWith(compareBy<OcrTextRegion> { it.centerY }.thenBy { it.left })
+    }
 
+internal fun formatOcrRegions(input: List<OcrTextRegion>): String {
+    if (input.isEmpty()) return ""
+    val regions = input.sortedWith(
+        compareBy<OcrTextRegion> { it.centerY }.thenBy { it.left }
+    )
     val lines = mutableListOf<OcrTextLine>()
     for (region in regions) {
         val match = lines.mapNotNull { line ->
@@ -132,9 +135,7 @@ private fun formatOcrResults(results: List<OCRResult>): String {
                 var previous: OcrTextRegion? = null
                 for (region in ordered) {
                     val prior = previous
-                    if (prior != null) {
-                        append(separatorBetweenRegions(prior, region))
-                    }
+                    if (prior != null) append(separatorBetweenRegions(prior, region))
                     append(region.text)
                     previous = region
                 }
@@ -162,12 +163,6 @@ private fun separatorBetweenRegions(
     }
 }
 
-private fun isCjk(char: Char): Boolean =
-    char in '\u3400'..'\u9fff' ||
-        char in '\uf900'..'\ufaff' ||
-        char in '\u3040'..'\u30ff' ||
-        char in '\uac00'..'\ud7af'
-
 @OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun CanvasApp(
@@ -191,17 +186,19 @@ fun CanvasApp(
 
     val adjustedBitmapWithActions by editViewModel.adjustedBitmapWithActions.collectAsState()
     val finalResultBitmap by editViewModel.finalResultBitmap.collectAsState()
-    var ocrText by remember { mutableStateOf<String?>(null) }
+    var ocrResultImage by remember { mutableStateOf<ImageBitmap?>(null) }
+    var ocrRegions by remember { mutableStateOf<List<OcrTextRegion>>(emptyList()) }
     var ocrLoading by remember { mutableStateOf(false) }
     var ocrError by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
-    val ocrResultMaxHeight = LocalConfiguration.current.screenHeightDp.dp * 0.72f
 
     fun extractText() {
-        val bitmap = finalResultBitmap?.asAndroidBitmap() ?: return
+        val sourceImage = finalResultBitmap ?: return
+        val bitmap = sourceImage.asAndroidBitmap()
         if (ocrLoading) return
         ocrLoading = true
         ocrError = false
+        ocrResultImage = null
 
         ocrScope.launch {
             var recognizer: PaddleOCR? = null
@@ -218,7 +215,8 @@ fun CanvasApp(
                     EngineConfig(numThreads = 2),
                 )
                 val result = recognizer.recognize(bitmap)
-                ocrText = formatOcrResults(result.results)
+                ocrRegions = buildOcrTextRegions(result.results)
+                ocrResultImage = sourceImage
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
@@ -281,33 +279,27 @@ fun CanvasApp(
                 )
             }
 
-            if (ocrText != null || ocrError) {
-                val resultText = when {
-                    ocrError -> stringResource(R.string.ocr_failed)
-                    ocrText.isNullOrBlank() -> stringResource(R.string.ocr_empty)
-                    else -> ocrText.orEmpty()
-                }
+            ocrResultImage?.let { image ->
+                OcrResultDialog(
+                    bitmap = image,
+                    regions = ocrRegions,
+                    onDismiss = {
+                        ocrResultImage = null
+                        ocrRegions = emptyList()
+                    },
+                    onCopyText = { text ->
+                        clipboardManager.setText(AnnotatedString(text))
+                    },
+                )
+            }
+
+            if (ocrError) {
                 AlertDialog(
-                    onDismissRequest = { ocrText = null; ocrError = false },
+                    onDismissRequest = { ocrError = false },
                     title = { Text(stringResource(R.string.ocr_result)) },
-                    text = {
-                        Column(
-                            modifier = Modifier
-                                .heightIn(max = ocrResultMaxHeight)
-                                .verticalScroll(rememberScrollState()),
-                        ) {
-                            SelectionContainer { Text(resultText) }
-                        }
-                    },
+                    text = { Text(stringResource(R.string.ocr_failed)) },
                     confirmButton = {
-                        TextButton(onClick = {
-                            clipboardManager.setText(AnnotatedString(resultText))
-                            ocrText = null
-                            ocrError = false
-                        }) { Text(stringResource(R.string.copy_text)) }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { ocrText = null; ocrError = false }) {
+                        TextButton(onClick = { ocrError = false }) {
                             Text(stringResource(R.string.close))
                         }
                     },
