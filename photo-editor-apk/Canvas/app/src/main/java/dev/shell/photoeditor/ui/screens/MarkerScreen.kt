@@ -143,18 +143,47 @@ private fun StrokeScreen(
     var strokes by remember { mutableStateOf(emptyList<PendingStroke>()) }
     var undoneStrokes by remember { mutableStateOf(emptyList<PendingStroke>()) }
 
-    // Build the pixelated source once. Live strokes only update the clipping path,
-    // so later strokes do not repeatedly process every committed bitmap.
+    // Commit completed strokes in order. Every stroke starts from the result of
+    // the previous one, so repeated strokes progressively pixelate the latest image.
+    val committedMosaic by produceState(
+        MosaicSnapshot(imageBitmap, 0),
+        imageBitmap,
+        strokes,
+        showColorPalette,
+    ) {
+        if (showColorPalette) {
+            value = MosaicSnapshot(imageBitmap, 0)
+        } else {
+            val completedStrokes = strokes
+            val committedBitmap = withContext(Dispatchers.Default) {
+                completedStrokes.fold(imageBitmap) { currentBitmap, stroke ->
+                    val action = stroke.action as? Action.Drawing.Mosaic
+                        ?: return@fold currentBitmap
+                    currentBitmap.applyMosaic(
+                        action.points,
+                        action.brushSize,
+                        action.blockSize,
+                    )
+                }
+            }
+            value = MosaicSnapshot(committedBitmap, completedStrokes.size)
+        }
+    }
+
+    // The low-resolution preview is regenerated from the latest committed result,
+    // not from the original image. While a new commit is rendering, keep the last
+    // valid preview on screen.
     val mosaicPreview by produceState<Bitmap?>(
         null,
         imageBitmap,
+        committedMosaic,
         showColorPalette,
     ) {
-        value = if (showColorPalette) {
-            null
-        } else {
-            withContext(Dispatchers.Default) {
-                imageBitmap.createMosaicPreview(MOSAIC_BLOCK_SIZE)
+        if (showColorPalette) {
+            value = null
+        } else if (committedMosaic.strokeCount == strokes.size) {
+            value = withContext(Dispatchers.Default) {
+                committedMosaic.bitmap.createMosaicPreview(MOSAIC_BLOCK_SIZE)
             }
         }
     }
@@ -373,6 +402,14 @@ private fun StrokeScreen(
         }
     }
 }
+
+/**
+ * Result of applying all completed mosaic strokes in order.
+ */
+private data class MosaicSnapshot(
+    val bitmap: ImageBitmap,
+    val strokeCount: Int,
+)
 
 /**
  * A stroke drawn in this screen that hasn't been committed yet.
