@@ -75,7 +75,7 @@ jobs:
           printf '%s\n' "$VERIFY_OUTPUT"
           printf '%s\n' "$VERIFY_OUTPUT" | grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true"
 
-          aapt dump badging "$APK" | grep -E "^package:|^native-code:"
+          "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$APK" | grep -E "^package:|^native-code:"
           unzip -l "$APK" | grep -E "classes[0-9]*\\.dex|lib/(arm64-v8a|armeabi-v7a)/" | head -40
 
       - name: Upload APK
