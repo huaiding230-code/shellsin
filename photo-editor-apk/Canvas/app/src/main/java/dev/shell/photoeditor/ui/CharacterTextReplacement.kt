@@ -1263,6 +1263,269 @@ private fun readAllCharacterArchiveForRedraw(
     return CharacterArchiveReadback(fingerprint)
 }
 
+private data class SourceEdgeCoverageProfile(
+    val firstHalfPixelBin: Int,
+    val coverageByHalfPixelBin: FloatArray,
+    val outsideExtentPx: Float,
+    val distanceScale: Float,
+) {
+    fun sample(signedDistancePx: Float): Int {
+        val position = signedDistancePx * distanceScale * 2f - firstHalfPixelBin
+        if (position < 0f) return 0
+        if (position >= coverageByHalfPixelBin.lastIndex) {
+            return if (signedDistancePx >= 0f) 255 else 0
+        }
+        val left = position.toInt().coerceIn(0, coverageByHalfPixelBin.lastIndex)
+        val fraction = position - left
+        val value = coverageByHalfPixelBin[left] * (1f - fraction) +
+            coverageByHalfPixelBin[left + 1] * fraction
+        return value.roundToInt().coerceIn(0, 255)
+    }
+}
+
+/** 找出二值字形遮罩的内外轮廓像素，距离计算以原始像素为单位。 */
+private fun findMaskContour(
+    mask: BooleanArray,
+    width: Int,
+    height: Int,
+): IntArray {
+    val contour = ArrayList<Int>()
+    for (y in 0 until height) {
+        for (x in 0 until width) {
+            val index = y * width + x
+            val inside = mask[index]
+            val differsFromNeighbour =
+                (x == 0 || mask[index - 1] != inside) ||
+                (x == width - 1 || mask[index + 1] != inside) ||
+                (y == 0 || mask[index - width] != inside) ||
+                (y == height - 1 || mask[index + width] != inside)
+            if (differsFromNeighbour) contour += index
+        }
+    }
+    return contour.toIntArray()
+}
+
+/**
+ * 从原字符真实像素、实心笔画遮罩和边缘覆盖率建立有符号距离剖面。
+ * 新字形只提供形状；边缘每一圈的覆盖程度来自原字符，不使用统一模糊半径代替。
+ */
+private fun buildSourceEdgeCoverageProfile(
+    snapshot: TextCharacterSnapshot,
+): SourceEdgeCoverageProfile {
+    val width = snapshot.cropWidthPx
+    val height = snapshot.cropHeightPx
+    val pixelCount = width * height
+    require(width > 0 && height > 0)
+    require(snapshot.sourceInkMask.size == pixelCount)
+    require(snapshot.sourceEdgeCoverage.size == pixelCount)
+
+    val original = snapshot.originalCrop.asAndroidBitmap()
+    require(!original.isRecycled && original.width == width && original.height == height)
+    val originalPixels = IntArray(pixelCount)
+    original.getPixels(originalPixels, 0, width, 0, 0, width, height)
+
+    val sourceMask = BooleanArray(pixelCount) {
+        (snapshot.sourceInkMask[it].toInt() and 0xFF) >= 128
+    }
+    val sourceContour = findMaskContour(sourceMask, width, height)
+    if (sourceContour.isEmpty()) {
+        return SourceEdgeCoverageProfile(
+            firstHalfPixelBin = 0,
+            coverageByHalfPixelBin = floatArrayOf(0f, 255f),
+            outsideExtentPx = 0f,
+            distanceScale = 1f,
+        )
+    }
+
+    val foreground = snapshot.sourceTextColor.toArgb()
+    val background = snapshot.sourceBackgroundColor.toArgb()
+    val foregroundRed = ((foreground ushr 16) and 0xFF).toFloat()
+    val foregroundGreen = ((foreground ushr 8) and 0xFF).toFloat()
+    val foregroundBlue = (foreground and 0xFF).toFloat()
+    val backgroundRed = ((background ushr 16) and 0xFF).toFloat()
+    val backgroundGreen = ((background ushr 8) and 0xFF).toFloat()
+    val backgroundBlue = (background and 0xFF).toFloat()
+    val vectorRed = foregroundRed - backgroundRed
+    val vectorGreen = foregroundGreen - backgroundGreen
+    val vectorBlue = foregroundBlue - backgroundBlue
+    val vectorLengthSquared =
+        vectorRed * vectorRed + vectorGreen * vectorGreen + vectorBlue * vectorBlue
+    val projectionWeight = if (vectorLengthSquared > 1f) {
+        (snapshot.sourceMeanContrast /
+            (snapshot.sourceMeanContrast + snapshot.sourceColorStdDev + 1f))
+            .coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    val signedDistances = FloatArray(pixelCount)
+    var firstBin = Int.MAX_VALUE
+    var lastBin = Int.MIN_VALUE
+    for (index in 0 until pixelCount) {
+        val x = index % width
+        val y = index / width
+        var nearestDistanceSquared = Float.POSITIVE_INFINITY
+        for (contourIndex in sourceContour) {
+            val dx = x - contourIndex % width
+            val dy = y - contourIndex / width
+            val distanceSquared = (dx * dx + dy * dy).toFloat()
+            if (distanceSquared < nearestDistanceSquared) {
+                nearestDistanceSquared = distanceSquared
+            }
+        }
+        val distance = sqrt(nearestDistanceSquared)
+        val signedDistance = if (sourceMask[index]) distance else -distance
+        signedDistances[index] = signedDistance
+        val bin = (signedDistance * 2f).roundToInt()
+        firstBin = min(firstBin, bin)
+        lastBin = max(lastBin, bin)
+    }
+
+    val binCount = lastBin - firstBin + 1
+    val sums = FloatArray(binCount)
+    val counts = IntArray(binCount)
+    for (index in 0 until pixelCount) {
+        val storedCoverage = (snapshot.sourceEdgeCoverage[index].toInt() and 0xFF).toFloat()
+        val pixel = originalPixels[index]
+        val pixelAlpha = ((pixel ushr 24) and 0xFF) / 255f
+        val projection = if (vectorLengthSquared > 1f) {
+            val red = ((pixel ushr 16) and 0xFF) - backgroundRed
+            val green = ((pixel ushr 8) and 0xFF) - backgroundGreen
+            val blue = (pixel and 0xFF) - backgroundBlue
+            (((red * vectorRed + green * vectorGreen + blue * vectorBlue) /
+                vectorLengthSquared).coerceIn(0f, 1f) * 255f)
+        } else {
+            storedCoverage
+        }
+        val coverage = (
+            storedCoverage * (1f - projectionWeight) + projection * projectionWeight
+            ) * pixelAlpha
+        val bin = (signedDistances[index] * 2f).roundToInt() - firstBin
+        sums[bin] += coverage
+        counts[bin]++
+    }
+
+    val profile = FloatArray(binCount) { index ->
+        if (counts[index] == 0) Float.NaN else sums[index] / counts[index]
+    }
+    val knownBins = profile.indices.filter { !profile[it].isNaN() }
+    if (knownBins.isEmpty()) {
+        return SourceEdgeCoverageProfile(
+            firstHalfPixelBin = 0,
+            coverageByHalfPixelBin = floatArrayOf(0f, 255f),
+            outsideExtentPx = 0f,
+            distanceScale = 1f,
+        )
+    }
+    for (index in profile.indices) {
+        if (!profile[index].isNaN()) continue
+        val left = knownBins.lastOrNull { it < index }
+        val right = knownBins.firstOrNull { it > index }
+        profile[index] = when {
+            left == null -> profile[right!!]
+            right == null -> profile[left]
+            else -> {
+                val fraction = (index - left).toFloat() / (right - left)
+                profile[left] * (1f - fraction) + profile[right] * fraction
+            }
+        }
+    }
+
+    var outsideExtent = 0f
+    for (index in profile.indices) {
+        val signedDistance = (index + firstBin) * 0.5f
+        if (signedDistance < 0f && profile[index] > 1f) {
+            outsideExtent = max(outsideExtent, -signedDistance)
+        }
+    }
+
+    // 笔画面积/周长与已保存笔画宽度共同校准距离坐标，正常采集时比例接近 1。
+    val measuredStrokeWidth = if (snapshot.sourceInkPerimeterPx > 0f) {
+        2f * snapshot.sourceInkPixelCount / snapshot.sourceInkPerimeterPx
+    } else {
+        snapshot.sourceStrokeWidthPx
+    }
+    val distanceScale = if (measuredStrokeWidth > 0f) {
+        snapshot.sourceStrokeWidthPx / measuredStrokeWidth
+    } else {
+        1f
+    }
+
+    return SourceEdgeCoverageProfile(
+        firstHalfPixelBin = firstBin,
+        coverageByHalfPixelBin = profile,
+        outsideExtentPx = outsideExtent,
+        distanceScale = distanceScale,
+    )
+}
+
+/** 将原字符的边缘覆盖剖面转移到新字形轮廓，生成最终带 alpha 的替换像素层。 */
+private fun createReplacementPixelLayer(
+    outputWidth: Int,
+    outputHeight: Int,
+    maskPixels: IntArray,
+    paintColor: Int,
+    rendererAlpha: Int,
+    sourceOpacity: Float,
+    profile: SourceEdgeCoverageProfile,
+): Bitmap {
+    val pixelCount = outputWidth * outputHeight
+    val solidMask = BooleanArray(pixelCount) {
+        ((maskPixels[it] ushr 24) and 0xFF) >= 128
+    }
+    val contour = findMaskContour(solidMask, outputWidth, outputHeight)
+    val layer = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
+    if (contour.isEmpty()) return layer
+
+    var minX = outputWidth
+    var minY = outputHeight
+    var maxX = -1
+    var maxY = -1
+    for (index in maskPixels.indices) {
+        if (((maskPixels[index] ushr 24) and 0xFF) == 0) continue
+        val x = index % outputWidth
+        val y = index / outputWidth
+        minX = min(minX, x)
+        minY = min(minY, y)
+        maxX = max(maxX, x)
+        maxY = max(maxY, y)
+    }
+    if (maxX < minX || maxY < minY) return layer
+
+    val padding = profile.outsideExtentPx.roundToInt() + 2
+    val startX = max(0, minX - padding)
+    val startY = max(0, minY - padding)
+    val endX = min(outputWidth - 1, maxX + padding)
+    val endY = min(outputHeight - 1, maxY + padding)
+    val color = paintColor and 0x00FFFFFF
+    val alphaScale = (rendererAlpha.coerceIn(0, 255) / 255f) *
+        sourceOpacity.coerceIn(0f, 1f)
+    val outputPixels = IntArray(pixelCount)
+
+    for (y in startY..endY) {
+        for (x in startX..endX) {
+            var nearestDistanceSquared = Float.POSITIVE_INFINITY
+            for (contourIndex in contour) {
+                val dx = x - contourIndex % outputWidth
+                val dy = y - contourIndex / outputWidth
+                val distanceSquared = (dx * dx + dy * dy).toFloat()
+                if (distanceSquared < nearestDistanceSquared) {
+                    nearestDistanceSquared = distanceSquared
+                }
+            }
+            val index = y * outputWidth + x
+            val distance = sqrt(nearestDistanceSquared)
+            val signedDistance = if (solidMask[index]) distance else -distance
+            val sourceCoverage = profile.sample(signedDistance)
+            val alpha = (sourceCoverage * alphaScale).roundToInt().coerceIn(0, 255)
+            if (alpha > 0) outputPixels[index] = (alpha shl 24) or color
+        }
+    }
+
+    layer.setPixels(outputPixels, 0, outputWidth, 0, 0, outputWidth, outputHeight)
+    return layer
+}
+
 internal fun renderTextReplacementPatch(
     repaired: EraserPatch,
     snapshots: List<TextCharacterSnapshot>,
@@ -1279,13 +1542,12 @@ internal fun renderTextReplacementPatch(
     val renderedSnapshots = mutableListOf<TextCharacterSnapshot>()
 
     snapshots.zip(replacements).forEach { (snapshot, replacement) ->
-        // 每个字符开始重绘前，完整回读原始档案的全部字段和原始像素数据。
+        // 先完整回读档案；随后原始像素、笔画遮罩和边缘覆盖率会直接参与最终像素合成。
         val archiveReadback = readAllCharacterArchiveForRedraw(snapshot)
         val quad = snapshot.quadrilateral
         val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
 
-        // Paint 的每一项绘制设置都直接取自原始档案，不叠加额外描边或模糊滤镜。
         val rendererFlags =
             (if (snapshot.rendererAntiAlias) Paint.ANTI_ALIAS_FLAG else 0) or
                 (if (snapshot.rendererSubpixelText) Paint.SUBPIXEL_TEXT_FLAG else 0)
@@ -1299,7 +1561,7 @@ internal fun renderTextReplacementPatch(
             textScaleX = snapshot.horizontalScale
             isFakeBoldText = snapshot.rendererFakeBold
             textSkewX = snapshot.rendererSkewX
-            alpha = snapshot.rendererAlpha
+            alpha = 255
             style = if (snapshot.rendererFillAndStroke) {
                 Paint.Style.FILL_AND_STROKE
             } else {
@@ -1308,20 +1570,55 @@ internal fun renderTextReplacementPatch(
             strokeWidth = snapshot.rendererStrokeWidthPx
         }
 
-        // 基线、字体上下参数、横纵比例均直接读取字符清理前保存的值。
         val baseline = if (snapshot.isVertical) {
             (snapshot.sourceFontAscentPx - snapshot.sourceFontDescentPx) / 2f
         } else {
             snapshot.baselineOffset
         }
 
-        canvas.save()
-        canvas.translate(centerX, centerY)
-        canvas.rotate(snapshot.rendererRotationDegrees)
-        canvas.scale(1f, snapshot.verticalScale)
-        // slotWidth 只用于背景清理范围，不再参与替换字形宽度压缩。
-        canvas.drawText(replacement, 0f, baseline, paint)
-        canvas.restore()
+        // 先只生成新字形的几何遮罩，不直接把系统字体的抗锯齿结果当作最终边缘。
+        val maskBitmap = Bitmap.createBitmap(output.width, output.height, Bitmap.Config.ARGB_8888)
+        try {
+            val maskCanvas = AndroidCanvas(maskBitmap)
+            val maskPaint = Paint(paint).apply { color = android.graphics.Color.WHITE }
+            maskCanvas.save()
+            maskCanvas.translate(centerX, centerY)
+            maskCanvas.rotate(snapshot.rendererRotationDegrees)
+            maskCanvas.scale(1f, snapshot.verticalScale)
+            // slotWidth 只用于背景清理范围，不参与替换字形宽度压缩。
+            maskCanvas.drawText(replacement, 0f, baseline, maskPaint)
+            maskCanvas.restore()
+
+            val maskPixels = IntArray(output.width * output.height)
+            maskBitmap.getPixels(
+                maskPixels, 0, output.width, 0, 0, output.width, output.height
+            )
+
+            // 使用清理前保存的每个原图像素和覆盖率，建立源字符边缘分布。
+            val edgeProfile = buildSourceEdgeCoverageProfile(snapshot)
+            val sourceOpacity = (
+                snapshot.sourceAlphaMean.coerceIn(
+                    snapshot.sourceAlphaMin.toFloat(),
+                    snapshot.sourceAlphaMax.toFloat(),
+                ) / 255f
+            )
+            val pixelLayer = createReplacementPixelLayer(
+                outputWidth = output.width,
+                outputHeight = output.height,
+                maskPixels = maskPixels,
+                paintColor = snapshot.rendererColor,
+                rendererAlpha = snapshot.rendererAlpha,
+                sourceOpacity = sourceOpacity,
+                profile = edgeProfile,
+            )
+            try {
+                canvas.drawBitmap(pixelLayer, 0f, 0f, null)
+            } finally {
+                pixelLayer.recycle()
+            }
+        } finally {
+            maskBitmap.recycle()
+        }
 
         renderedSnapshots += snapshot.copy(
             rendererText = replacement,
@@ -1329,9 +1626,9 @@ internal fun renderTextReplacementPatch(
             rendererTextScaleXPx = paint.textScaleX,
             rendererStrokeWidthPx = paint.strokeWidth,
             rendererColor = paint.color,
-            rendererAlpha = paint.alpha,
+            rendererAlpha = snapshot.rendererAlpha,
             rendererBaselinePx = baseline,
-            rendererRotationDegrees = snapshot.rotationDegrees,
+            rendererRotationDegrees = snapshot.rendererRotationDegrees,
             rendererAntiAlias = paint.isAntiAlias,
             rendererSubpixelText = (paint.flags and Paint.SUBPIXEL_TEXT_FLAG) != 0,
             rendererDither = paint.isDither,
