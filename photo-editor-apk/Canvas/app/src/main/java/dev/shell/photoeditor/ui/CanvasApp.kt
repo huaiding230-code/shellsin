@@ -220,22 +220,45 @@ fun CanvasApp(
 
 private data class RecognizedLine(
     val text: String,
-    val bounds: Rect,
+    val bounds: Rect?,
+    val hasLineBounds: Boolean,
+    val order: Int,
 )
 
 private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
     val candidates = mutableListOf<RecognizedLine>()
+    var nextOrder = 0
 
     fun collect(result: VisionText?) {
-        result?.textBlocks?.forEach { block ->
+        if (result == null) return
+        var collectedLines = 0
+
+        result.textBlocks.forEach { block ->
             block.lines.forEach { line ->
                 val text = line.text.replace(Regex("[\\t ]+"), " ").trim()
                 if (text.isNotEmpty()) {
-                    // Preserve text even when ML Kit has no line bounding box.
-                    val bounds = line.boundingBox?.let { Rect(it) } ?: Rect()
-                    candidates += RecognizedLine(text, bounds)
+                    val lineBounds = line.boundingBox?.let { Rect(it) }
+                    val bounds = lineBounds ?: block.boundingBox?.let { Rect(it) }
+                    candidates += RecognizedLine(
+                        text = text,
+                        bounds = bounds,
+                        hasLineBounds = lineBounds != null,
+                        order = nextOrder++,
+                    )
+                    collectedLines++
                 }
             }
+        }
+
+        // ML Kit's full result text is the fallback when it returns text but no
+        // usable text blocks/lines. Never turn a non-empty result into an empty string.
+        if (collectedLines == 0 && result.text.isNotBlank()) {
+            candidates += RecognizedLine(
+                text = result.text.replace(Regex("[\\t ]+"), " ").trim(),
+                bounds = null,
+                hasLineBounds = false,
+                order = nextOrder++,
+            )
         }
     }
 
@@ -263,29 +286,30 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
     fun isSameText(first: String, second: String): Boolean {
         val a = normalized(first)
         val b = normalized(second)
-        if (a.isEmpty() || b.isEmpty()) return false
-        if (a == b) return true
-
-        val shorter = minOf(a.length, b.length)
-        val longer = maxOf(a.length, b.length)
-        // Only identical recognized text at the same location is a duplicate.
-        // A shorter overlapping result may be a separate text fragment, so keep it. 
-        return a == b
+        return a.isNotEmpty() && a == b
     }
 
     fun quality(line: RecognizedLine): Int =
         line.text.count { it.isLetterOrDigit() } * 10 + line.text.length
 
-    // Overlapping boxes can contain different text. Drop a result only when
-    // both its position and its recognized content identify it as a duplicate.
+    // Only exact same text with two precise line boxes can be removed as a duplicate.
+    // Different fragments, including short overlapping fragments, are always retained.
     val uniqueLines = mutableListOf<RecognizedLine>()
-    candidates.sortedWith(compareBy({ it.bounds.top }, { it.bounds.left })).forEach { candidate ->
+    candidates.sortedWith(
+        compareBy<RecognizedLine>(
+            { it.bounds?.top ?: Int.MAX_VALUE },
+            { it.bounds?.left ?: Int.MAX_VALUE },
+            { it.order },
+        )
+    ).forEach { candidate ->
         val duplicateIndex = uniqueLines.indexOfFirst { existing ->
-            existing.bounds.width() > 0 &&
-                existing.bounds.height() > 0 &&
-                candidate.bounds.width() > 0 &&
-                candidate.bounds.height() > 0 &&
-                overlapRatio(existing.bounds, candidate.bounds) >= 0.35f &&
+            val first = existing.bounds
+            val second = candidate.bounds
+            existing.hasLineBounds &&
+                candidate.hasLineBounds &&
+                first != null &&
+                second != null &&
+                overlapRatio(first, second) >= 0.35f &&
                 isSameText(existing.text, candidate.text)
         }
 
@@ -296,15 +320,27 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
         }
     }
 
-    val ordered = uniqueLines.sortedWith(compareBy({ it.bounds.top }, { it.bounds.left }))
+    val ordered = uniqueLines.sortedWith(
+        compareBy<RecognizedLine>(
+            { it.bounds?.top ?: Int.MAX_VALUE },
+            { it.bounds?.left ?: Int.MAX_VALUE },
+            { it.order },
+        )
+    )
     return buildString {
         var previous: RecognizedLine? = null
         ordered.forEach { line ->
             val last = previous
             if (last != null) {
-                val verticalGap = line.bounds.top - last.bounds.bottom
-                val lineHeight = max(last.bounds.height(), line.bounds.height())
-                append(if (verticalGap > lineHeight * 0.75f) "\n\n" else "\n")
+                val previousBounds = last.bounds
+                val currentBounds = line.bounds
+                if (previousBounds != null && currentBounds != null) {
+                    val verticalGap = currentBounds.top - previousBounds.bottom
+                    val lineHeight = max(previousBounds.height(), currentBounds.height())
+                    append(if (verticalGap > lineHeight * 0.75f) "\\n\\n" else "\\n")
+                } else {
+                    append("\\n")
+                }
             }
             append(line.text)
             previous = line

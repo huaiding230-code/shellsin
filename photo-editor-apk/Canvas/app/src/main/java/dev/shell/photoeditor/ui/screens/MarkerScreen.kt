@@ -328,10 +328,10 @@ private fun StrokeScreen(
                                 }
                                 val strokeMask = AndroidPath()
                                 val maskPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                                    style = AndroidPaint.Style.STROKE
-                                    strokeWidth = previewStrokeWidth
-                                    strokeCap = AndroidPaint.Cap.ROUND
-                                    strokeJoin = AndroidPaint.Join.ROUND
+                                    setStyle(AndroidPaint.Style.STROKE)
+                                    setStrokeWidth(previewStrokeWidth)
+                                    setStrokeCap(AndroidPaint.Cap.ROUND)
+                                    setStrokeJoin(AndroidPaint.Join.ROUND)
                                 }
                                 maskPaint.getFillPath(centerline, strokeMask)
                                 maskPath.addPath(strokeMask)
