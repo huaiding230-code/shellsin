@@ -47,6 +47,25 @@ data class TextStyleReferenceContext(
     val cellHeightPx: Float,
 )
 
+/**
+ * 同一行中未被选中的真实字符样本，仅用于用户输入目标字符在本行存在时直接复制该目标字形。
+ * 不会用被替换字符自身作为新字符模板。
+ */
+data class TextGlyphReference(
+    val text: String,
+    val cropOffset: IntOffset,
+    val cropWidthPx: Int,
+    val cropHeightPx: Int,
+    val inkMask: ByteArray,
+    val edgeCoverage: ByteArray,
+    val inkBounds: Rect,
+    val inkWidthPx: Float,
+    val inkHeightPx: Float,
+    val strokeWidthPx: Float,
+    val edgeBlurRadiusPx: Float,
+    val isVertical: Boolean,
+)
+
 data class TextCharacterSnapshot(
     val schemaVersion: Int,
     val originalText: String,
@@ -139,6 +158,9 @@ data class TextCharacterSnapshot(
 
     // 整条同行的原始参照像素及聚合样式参数；本次所有选中字符均从参照图中遮掉。
     val sourceReferenceContext: TextStyleReferenceContext? = null,
+
+    // 同行未选中字符的真实样本；只有目标字符在本行存在时才复制对应样本。
+    val sourceLineGlyphReferences: List<TextGlyphReference> = emptyList(),
 
     // 清理背景前封存的完整档案指纹；重绘前重新读取全部数据并逐项校验。
     val rendererReadbackHash: Long = 0L,
