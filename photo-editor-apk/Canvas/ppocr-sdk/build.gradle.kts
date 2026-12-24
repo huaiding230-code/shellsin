@@ -10,7 +10,6 @@ import java.security.MessageDigest
 
 plugins {
     alias(libs.plugins.android.library)
-    alias(libs.plugins.kotlin.android)
 }
 
 val modelAssetsDir = layout.buildDirectory.dir("generated/ppocr-model-assets")
@@ -112,12 +111,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlin {
-        compilerOptions {
-            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
-        }
     }
 
     sourceSets.getByName("main").assets.srcDir(modelAssetsDir)
