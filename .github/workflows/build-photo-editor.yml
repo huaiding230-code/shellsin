@@ -106,6 +106,23 @@ jobs:
       - name: Install Android 17 SDK
         run: sdkmanager --channel=1 "platforms;android-37.0" "build-tools;37.0.0"
 
+      - name: Bundle verified GaRNet model
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          MODEL_DIR="photo-editor-apk/Canvas/app/src/main/assets/models/garnet"
+          mkdir -p "$MODEL_DIR"
+          gh release download garnet-onnx-v1 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "garnet_512.onnx" \
+            --dir "$RUNNER_TEMP"
+          printf '%s  %s\n' \
+            "1718dcacb8c3f406c57f617a531f0cbaeeccd7083b7dfabc7df4fd6d077601d0" \
+            "$RUNNER_TEMP/garnet_512.onnx" | sha256sum --check
+          cp "$RUNNER_TEMP/garnet_512.onnx" "$MODEL_DIR/garnet_512.onnx"
+          test "$(stat -c '%s' "$MODEL_DIR/garnet_512.onnx")" -gt 20000000
+
       - name: Build signed release APK
         working-directory: photo-editor-apk/Canvas
         env:
@@ -159,6 +176,7 @@ jobs:
           unzip -l "$APK" | grep -F "assets/models/rec/inference.onnx"
           unzip -l "$APK" | grep -F "assets/models/rec/inference.yml"
           unzip -l "$APK" | grep -F "assets/models/inpaint/lama_fp16w.onnx"
+          unzip -l "$APK" | grep -F "assets/models/garnet/garnet_512.onnx"
           unzip -l "$APK" | grep -F "assets/licenses/LaMa-APACHE-2.0.txt"
 
       - name: Upload APK
