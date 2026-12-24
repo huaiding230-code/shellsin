@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import dev.shell.photoeditor.ext.EraserPatch
 import dev.shell.photoeditor.models.TextCharacterSnapshot
-import dev.shell.photoeditor.models.TextGlyphStyleReference
+import dev.shell.photoeditor.models.TextStyleReferenceContext
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -54,8 +54,6 @@ private fun matchesPremultipliedColor(pixel: Int, expectedColor: Int): Boolean {
 private data class CharacterInkStats(
     val character: OcrCharacterRegion,
     val bounds: IntRect,
-    val cropOffset: IntOffset,
-    val originalCrop: ImageBitmap,
     val sourceAlphaMean: Float, // 原字符裁剪区域 alpha 平均值，范围 0～255。
     val sourceAlphaMin: Int, // 原字符裁剪区域最小 alpha。
     val sourceAlphaMax: Int, // 原字符裁剪区域最大 alpha。
@@ -151,13 +149,14 @@ internal fun captureTextCharacterSnapshots(
     val allCharacters = (characters + referenceCharacters).distinctBy { it.id }
     // 此时原图中的所有字符都还没有被清理，包括本次准备替换的字符。
     // 因为在背景修复之前就采集档案，所以选中的原字符仍然可以作为字形参考。
+    val selectedCharacterIds = characters.mapTo(mutableSetOf()) { it.id }
     val neighboursById = characters.associate { character ->
         character.id to findNearbyReferenceCharacters(
             target = character,
             allCharacters = allCharacters,
+            excludedIds = selectedCharacterIds,
         )
     }
-    val selectedCharacterIds = characters.mapTo(mutableSetOf()) { it.id }
     val requiredIds = selectedCharacterIds +
         neighboursById.values.flatten().map { it.id }
     val statsById = allCharacters
@@ -179,39 +178,34 @@ internal fun captureTextCharacterSnapshots(
 
         val neighbours = neighboursById[character.id].orEmpty()
             .mapNotNull { statsById[it.id] }
-        val lineReferences = (neighbours + target).distinctBy { it.character.id }
+        val lineReferences = neighbours.distinctBy { it.character.id }
         val glyphReferences = lineReferences.filter { reference ->
             reference.character.text.any { it.isLetterOrDigit() }
         }
-        val styleReferences = glyphReferences.ifEmpty { lineReferences }.ifEmpty { listOf(target) }
+        val styleReferences = glyphReferences.ifEmpty { lineReferences }
+        // 新字符的样式目标只来自同一行未选中的字符，不使用被替换字符自身的字形结构。
+        // 整行没有可用参照时才回退原档案数值，并在报告中标出样本数量为 0。
+        val styleMetrics = styleReferences.ifEmpty { listOf(target) }
 
-        // 用相邻数字或字母作为整行文字的统一样式参考。
-        // 冒号等标点的实际笔画高度很短，不能用它自己的墨迹高度决定整行字号。
-        val referenceInkHeight = median(styleReferences.map { it.inkHeight }, target.inkHeight)
+        val referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
         val red = median(
-            styleReferences.map { (it.color.toArgb() shr 16) and 0xFF }.map { it.toFloat() },
+            styleMetrics.map { (it.color.toArgb() shr 16) and 0xFF }.map { it.toFloat() },
             (target.color.toArgb() shr 16 and 0xFF).toFloat(),
         )
         val green = median(
-            styleReferences.map { (it.color.toArgb() shr 8) and 0xFF }.map { it.toFloat() },
+            styleMetrics.map { (it.color.toArgb() shr 8) and 0xFF }.map { it.toFloat() },
             (target.color.toArgb() shr 8 and 0xFF).toFloat(),
         )
         val blue = median(
-            styleReferences.map { it.color.toArgb() and 0xFF }.map { it.toFloat() },
+            styleMetrics.map { it.color.toArgb() and 0xFF }.map { it.toFloat() },
             (target.color.toArgb() and 0xFF).toFloat(),
         )
         val textColor = Color(
             android.graphics.Color.rgb(red.toInt(), green.toInt(), blue.toInt())
         )
-
-        // 新字形采用整行参考字符的中位笔画厚度，而不是沿用窄数字“1”自身的估算值。
-        // target 仍保留在 styleReferences 中，避免邻字样本不足时丢失目标自身的字体风格。
-        val referenceStrokeWidth = median(
-            styleReferences.map { it.strokeWidthPx },
-            target.strokeWidthPx,
-        )
+        val referenceStrokeWidth = median(styleMetrics.map { it.strokeWidthPx }, target.strokeWidthPx)
         val referenceInkWidth = median(
-            styleReferences.map { it.inkBounds.width },
+            styleMetrics.map { it.inkBounds.width },
             target.inkBounds.width,
         ).coerceAtLeast(1f)
         val referenceHorizontalScale =
@@ -270,6 +264,74 @@ internal fun captureTextCharacterSnapshots(
         val slotWidth = (if (nearestGap > 0f) nearestGap * 0.92f else fallbackCellAdvance)
             .coerceAtLeast(1f)
 
+        val rowCharacters = (neighbours + target).distinctBy { it.character.id }
+        val rowBounds = rowCharacters.map { it.character.bounds }
+        val rowPadding = max(2, (referenceInkHeight * 0.16f).roundToInt())
+        val referenceLeft = (rowBounds.minOf { it.left } - rowPadding).coerceIn(0, source.width - 1)
+        val referenceTop = (rowBounds.minOf { it.top } - rowPadding).coerceIn(0, source.height - 1)
+        val referenceRight = (rowBounds.maxOf { it.right } + rowPadding).coerceIn(referenceLeft + 1, source.width)
+        val referenceBottom = (rowBounds.maxOf { it.bottom } + rowPadding).coerceIn(referenceTop + 1, source.height)
+        val referenceRowBounds = IntRect(referenceLeft, referenceTop, referenceRight, referenceBottom)
+        val referenceRowPixels = IntArray(referenceRowBounds.width * referenceRowBounds.height)
+        source.getPixels(
+            referenceRowPixels, 0, referenceRowBounds.width,
+            referenceRowBounds.left, referenceRowBounds.top,
+            referenceRowBounds.width, referenceRowBounds.height,
+        )
+        // 参照图保留整行未选中字符与背景，把本次所有选中字框遮掉，避免原字符形状进入新字形目标。
+        characters.forEach { selected ->
+            val selectedBounds = selected.bounds
+            val maskLeft = (selectedBounds.left - referenceRowBounds.left).coerceIn(0, referenceRowBounds.width)
+            val maskTop = (selectedBounds.top - referenceRowBounds.top).coerceIn(0, referenceRowBounds.height)
+            val maskRight = (selectedBounds.right - referenceRowBounds.left).coerceIn(maskLeft, referenceRowBounds.width)
+            val maskBottom = (selectedBounds.bottom - referenceRowBounds.top).coerceIn(maskTop, referenceRowBounds.height)
+            for (y in maskTop until maskBottom) {
+                for (x in maskLeft until maskRight) {
+                    referenceRowPixels[y * referenceRowBounds.width + x] = 0
+                }
+            }
+        }
+        val referenceRowBitmap = Bitmap.createBitmap(
+            referenceRowBounds.width, referenceRowBounds.height, Bitmap.Config.ARGB_8888,
+        )
+        referenceRowBitmap.setPixels(
+            referenceRowPixels, 0, referenceRowBounds.width,
+            0, 0, referenceRowBounds.width, referenceRowBounds.height,
+        )
+        val referenceBackground = Color(
+            android.graphics.Color.rgb(
+                median(styleMetrics.map { ((it.backgroundColor.toArgb() shr 16) and 0xFF).toFloat() },
+                    ((target.backgroundColor.toArgb() shr 16) and 0xFF).toFloat()).roundToInt(),
+                median(styleMetrics.map { ((it.backgroundColor.toArgb() shr 8) and 0xFF).toFloat() },
+                    ((target.backgroundColor.toArgb() shr 8) and 0xFF).toFloat()).roundToInt(),
+                median(styleMetrics.map { (it.backgroundColor.toArgb() and 0xFF).toFloat() },
+                    (target.backgroundColor.toArgb() and 0xFF).toFloat()).roundToInt(),
+            )
+        )
+        val referenceStyleContext = TextStyleReferenceContext(
+            bounds = referenceRowBounds,
+            crop = referenceRowBitmap.asImageBitmap(),
+            isWholeLine = true,
+            referenceCharacterCount = styleReferences.size,
+            inkHeightPx = referenceInkHeight,
+            inkWidthPx = referenceInkWidth,
+            strokeWidthPx = referenceStrokeWidth,
+            edgeBlurRadiusPx = median(styleMetrics.map { it.edgeBlurRadiusPx }, target.edgeBlurRadiusPx),
+            edgeSoftness = median(styleMetrics.map { it.edgeSoftness }, target.edgeSoftness),
+            meanEdgeCoverage = median(styleMetrics.map { it.meanEdgeCoverage }, target.meanEdgeCoverage),
+            meanContrast = median(styleMetrics.map { it.meanContrast }, target.meanContrast),
+            foregroundColor = textColor,
+            backgroundColor = referenceBackground,
+            colorStdDev = median(styleMetrics.map { it.colorStdDev }, target.colorStdDev),
+            foregroundLuminance = median(styleMetrics.map { it.foregroundLuminance }, target.foregroundLuminance),
+            backgroundLuminance = median(styleMetrics.map { it.backgroundLuminance }, target.backgroundLuminance),
+            isBold = styleMetrics.count { it.isBold } * 2 >= styleMetrics.size,
+            angleDegrees = groupAngle,
+            baselineProjectionPx = baselineProjection,
+            cellWidthPx = median(styleMetrics.map { it.boxWidth }, target.boxWidth),
+            cellHeightPx = median(styleMetrics.map { it.boxHeight }, target.boxHeight),
+        )
+
         val left = target.bounds.left.coerceIn(0, source.width - 1)
         val top = target.bounds.top.coerceIn(0, source.height - 1)
         val right = target.bounds.right.coerceIn(left + 1, source.width)
@@ -323,58 +385,6 @@ internal fun captureTextCharacterSnapshots(
             sourceAlphaMax = target.sourceAlphaMax,
             sourceBounds = IntRect(left, top, right, bottom),
             bounds = eraseBounds,
-            sourceStyleReferences = neighbours.map { reference ->
-                val referencePoints = reference.character.quadrilateral
-                val referenceAdvanceVector = if (reference.character.isVertical) {
-                    Offset(referencePoints[3].x - referencePoints[0].x, referencePoints[3].y - referencePoints[0].y)
-                } else {
-                    Offset(referencePoints[1].x - referencePoints[0].x, referencePoints[1].y - referencePoints[0].y)
-                }
-                val referenceAdvanceLength = hypot(referenceAdvanceVector.x, referenceAdvanceVector.y).coerceAtLeast(1f)
-                val referenceAdvanceAxis = Offset(referenceAdvanceVector.x / referenceAdvanceLength, referenceAdvanceVector.y / referenceAdvanceLength)
-                val referenceCrossAxis = Offset(-referenceAdvanceAxis.y, referenceAdvanceAxis.x)
-                TextGlyphStyleReference(
-                    text = reference.character.text,
-                    confidence = reference.character.confidence,
-                    isVertical = reference.character.isVertical,
-                    cropOffset = reference.cropOffset,
-                    cropWidthPx = reference.bounds.width,
-                    cropHeightPx = reference.bounds.height,
-                    originalCrop = reference.originalCrop,
-                    sourceAlphaMean = reference.sourceAlphaMean,
-                    sourceAlphaMin = reference.sourceAlphaMin,
-                    sourceAlphaMax = reference.sourceAlphaMax,
-                    inkMask = reference.inkMask.copyOf(),
-                    edgeCoverage = reference.edgeCoverage.copyOf(),
-                    inkThreshold = reference.inkThreshold,
-                    inkBounds = reference.inkBounds,
-                    inkWidthPx = reference.inkBounds.width,
-                    inkHeightPx = reference.inkBounds.height,
-                    inkPixelCount = reference.inkPixelCount,
-                    edgePixelCount = reference.edgePixelCount,
-                    density = reference.density,
-                    inkPerimeterPx = reference.inkPerimeterPx,
-                    strokeWidthPx = effectiveStrokeWidth,
-                    edgeSoftness = reference.edgeSoftness,
-                    edgeBlurRadiusPx = reference.edgeBlurRadiusPx,
-                    meanEdgeCoverage = reference.meanEdgeCoverage,
-                    meanContrast = reference.meanContrast,
-                    color = reference.color,
-                    backgroundColor = reference.backgroundColor,
-                    colorStdDev = reference.colorStdDev,
-                    foregroundLuminance = reference.foregroundLuminance,
-                    backgroundLuminance = reference.backgroundLuminance,
-                    inkCentroid = reference.inkCentroid,
-                    isBold = reference.isBold,
-                    center = reference.center,
-                    inkBottomCenter = reference.inkBottomCenter,
-                    advanceAxis = referenceAdvanceAxis,
-                    crossAxis = referenceCrossAxis,
-                    angleDegrees = reference.angleDegrees,
-                    boxWidth = reference.boxWidth,
-                    boxHeight = reference.boxHeight,
-                )
-            },
             quadrilateral = character.quadrilateral,
             sourceCenter = target.center,
             cropOffset = IntOffset(left, top),
@@ -443,6 +453,7 @@ internal fun captureTextCharacterSnapshots(
             rendererFillAndStroke = false,
             rendererFakeBold = false,
             rendererSkewX = 0f,
+            sourceReferenceContext = referenceStyleContext,
         )
         // 清理背景之前逐字段封存档案指纹，后续重绘逐项核对。
         sealOriginalCharacterArchive(snapshot)
@@ -636,6 +647,7 @@ private fun replacementEraseBounds(
 private fun findNearbyReferenceCharacters(
     target: OcrCharacterRegion,
     allCharacters: List<OcrCharacterRegion>,
+    excludedIds: Set<Int>,
 ): List<OcrCharacterRegion> {
     val points = target.quadrilateral
     if (points.size != 4) return emptyList()
@@ -660,7 +672,7 @@ private fun findNearbyReferenceCharacters(
     }.coerceAtLeast(1f)
 
     return allCharacters.asSequence()
-        .filter { it.id != target.id && it.isVertical == target.isVertical }
+        .filter { it.id != target.id && it.id !in excludedIds && it.isVertical == target.isVertical }
         .mapNotNull { candidate ->
             if (candidate.quadrilateral.size != 4) return@mapNotNull null
             val candidatePoints = candidate.quadrilateral
@@ -698,6 +710,8 @@ private fun findNearbyReferenceCharacters(
                 distance(candidatePoints[0], candidatePoints[3])
             }.coerceAtLeast(1f)
             val lineTolerance = max(6f, (targetCrossSize + candidateCrossSize) * 0.42f)
+
+            // 同行不限制沿文字方向的距离；整条同基线文字中的未选中字都参与参照。
             if (along <= 1f || across > lineTolerance) {
                 null
             } else {
@@ -959,9 +973,6 @@ private fun analyzeCharacter(
         return CharacterInkStats(
             character = character,
             bounds = IntRect(left, top, right, bottom),
-            cropOffset = IntOffset(left, top),
-            originalCrop = (crop.copy(Bitmap.Config.ARGB_8888, false)
-                ?: throw IllegalStateException("无法保存未修改参考字符裁剪图")).asImageBitmap(),
             sourceAlphaMean = sourceAlphaMean,
             sourceAlphaMin = sourceAlphaMin,
             sourceAlphaMax = sourceAlphaMax,
@@ -1145,47 +1156,11 @@ private fun readOriginalCharacterCrop(
 }
 
 /**
- * 对 78 项档案内容分别计算校验值（包含同行未修改字符完整字形样本）。
+ * 对 77 项档案内容分别计算校验值。
  *
  * rendererReadbackHash 和 rendererReadbackFieldHashes 是校验元数据，不参与自身哈希。
  * 每个字段单独 try/catch：某个字段读取失败只记录该字段，剩余字段继续读取。
  */
-private fun archiveStyleReferencesValue(
-    references: List<TextGlyphStyleReference>,
-): CharacterArchiveFieldValue {
-    var hash = CHARACTER_ARCHIVE_HASH_SEED
-    fun mix(value: Any?) {
-        hash = mixCharacterArchiveHash(hash, hashCharacterArchiveValue(value))
-    }
-    references.forEach { reference ->
-        mix(reference.text); mix(reference.confidence); mix(reference.isVertical)
-        mix(reference.cropOffset); mix(reference.cropWidthPx); mix(reference.cropHeightPx)
-        mix(reference.sourceAlphaMean); mix(reference.sourceAlphaMin); mix(reference.sourceAlphaMax)
-        mix(reference.inkMask); mix(reference.edgeCoverage); mix(reference.inkThreshold)
-        mix(reference.inkBounds); mix(reference.inkWidthPx); mix(reference.inkHeightPx)
-        mix(reference.inkPixelCount); mix(reference.edgePixelCount); mix(reference.density)
-        mix(reference.inkPerimeterPx); mix(reference.strokeWidthPx); mix(reference.edgeSoftness)
-        mix(reference.edgeBlurRadiusPx); mix(reference.meanEdgeCoverage); mix(reference.meanContrast)
-        mix(reference.color); mix(reference.backgroundColor); mix(reference.colorStdDev)
-        mix(reference.foregroundLuminance); mix(reference.backgroundLuminance)
-        mix(reference.inkCentroid); mix(reference.isBold); mix(reference.center)
-        mix(reference.inkBottomCenter); mix(reference.advanceAxis); mix(reference.crossAxis)
-        mix(reference.angleDegrees); mix(reference.boxWidth); mix(reference.boxHeight)
-        val crop = reference.originalCrop.asAndroidBitmap()
-        require(!crop.isRecycled && crop.width == reference.cropWidthPx && crop.height == reference.cropHeightPx) {
-            "同行未修改字形样本裁剪图尺寸或生命周期异常"
-        }
-        val pixels = IntArray(crop.width * crop.height)
-        crop.getPixels(pixels, 0, crop.width, 0, 0, crop.width, crop.height)
-        mix(crop.width); mix(crop.height); mix(crop.density)
-        pixels.forEach { pixel -> hash = mixCharacterArchiveHash(hash, pixel.toLong()) }
-    }
-    return CharacterArchiveFieldValue(
-        fingerprint = hash,
-        summary = "同行完整字形样本 ${references.size} 个：" +
-            references.joinToString { "「${it.text}」${it.cropWidthPx}×${it.cropHeightPx}px" },
-    )
-}
 private fun readAllCharacterArchiveForRedraw(
     snapshot: TextCharacterSnapshot,
 ): CharacterArchiveReadback {
@@ -1221,7 +1196,6 @@ private fun readAllCharacterArchiveForRedraw(
     record("cropWidthPx") { archiveFieldValue(snapshot.cropWidthPx) }
     record("cropHeightPx") { archiveFieldValue(snapshot.cropHeightPx) }
     record("originalCrop") { readOriginalCharacterCrop(snapshot) }
-    record("sourceStyleReferences") { archiveStyleReferencesValue(snapshot.sourceStyleReferences) }
     record("sourceInkMask") {
         val expected = snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
         require(expected in 1..Int.MAX_VALUE.toLong()) { "原始笔画遮罩对应的裁剪尺寸无效" }
@@ -1338,24 +1312,24 @@ private fun verifyOriginalCharacterArchive(
 
     if (expectedSummaries.isEmpty()) {
         failures += IllegalStateException("缺少清理前保存的逐字段原值摘要表")
-    } else if (expectedSummaries.size != 78) {
+    } else if (expectedSummaries.size != 77) {
         failures += IllegalStateException(
-            "清理前逐字段原值摘要数量异常：应为 78，实际为 ${expectedSummaries.size}"
+            "清理前逐字段原值摘要数量异常：应为 77，实际为 ${expectedSummaries.size}"
         )
     }
     if (expected.isEmpty()) {
         failures += IllegalStateException("缺少清理前保存的逐字段校验表")
-    } else if (expected.size != 78) {
+    } else if (expected.size != 77) {
         failures += IllegalStateException(
-            "清理前逐字段校验表数量异常：应为 78，实际为 ${expected.size}"
+            "清理前逐字段校验表数量异常：应为 77，实际为 ${expected.size}"
         )
     }
-    if (actual.size + readback.readErrors.size != 78) {
+    if (actual.size + readback.readErrors.size != 77) {
         failures += IllegalStateException(
             "本次完整回读数量异常：成功 ${actual.size} 项，失败 ${readback.readErrors.size} 项"
         )
     }
-    if (actualSummaries.size + readback.readErrors.size != 78) {
+    if (actualSummaries.size + readback.readErrors.size != 77) {
         failures += IllegalStateException(
             "本次原值摘要数量异常：成功 ${actualSummaries.size} 项，失败 ${readback.readErrors.size} 项"
         )
@@ -1414,14 +1388,14 @@ private fun sealOriginalCharacterArchive(
 ): TextCharacterSnapshot {
     val readback = readAllCharacterArchiveForRedraw(snapshot)
     val failures = createArchiveReadExceptions(readback).toMutableList()
-    if (readback.fieldFingerprints.size != 78) {
+    if (readback.fieldFingerprints.size != 77) {
         failures += IllegalStateException(
-            "保存档案时成功生成的字段校验值应为 78 项，实际为 ${readback.fieldFingerprints.size} 项。"
+            "保存档案时成功生成的字段校验值应为 77 项，实际为 ${readback.fieldFingerprints.size} 项。"
         )
     }
-    if (readback.fieldSummaries.size != 78) {
+    if (readback.fieldSummaries.size != 77) {
         failures += IllegalStateException(
-            "保存档案时成功生成的字段原值摘要应为 78 项，实际为 ${readback.fieldSummaries.size} 项。"
+            "保存档案时成功生成的字段原值摘要应为 77 项，实际为 ${readback.fieldSummaries.size} 项。"
         )
     }
     if (failures.isNotEmpty()) {
@@ -1856,61 +1830,6 @@ private fun estimateStrokeWidthFromCrossSections(
     return sorted[sorted.size / 2]
 }
 
-private data class GlyphMaskComparison(
-    val similarity: Float,
-    val intersectionOverUnion: Float,
-    val differingSamples: Int,
-    val totalSamples: Int,
-)
-
-private fun compareOutputGlyphMaskToArchivedReference(
-    maskPixels: IntArray,
-    outputWidth: Int,
-    outputHeight: Int,
-    reference: TextGlyphStyleReference,
-): GlyphMaskComparison? {
-    val required = reference.cropWidthPx.toLong() * reference.cropHeightPx
-    if (required <= 0L || required > Int.MAX_VALUE || reference.inkMask.size.toLong() != required) return null
-    var left = outputWidth; var top = outputHeight; var right = -1; var bottom = -1
-    for (index in maskPixels.indices) {
-        if (((maskPixels[index] ushr 24) and 0xFF) < 128) continue
-        val x = index % outputWidth; val y = index / outputWidth
-        left = min(left, x); top = min(top, y); right = max(right, x); bottom = max(bottom, y)
-    }
-    if (right < left || bottom < top) return null
-    val srcL = reference.inkBounds.left.toInt().coerceIn(0, reference.cropWidthPx - 1)
-    val srcT = reference.inkBounds.top.toInt().coerceIn(0, reference.cropHeightPx - 1)
-    val srcR = reference.inkBounds.right.roundToInt().coerceIn(srcL + 1, reference.cropWidthPx)
-    val srcB = reference.inkBounds.bottom.roundToInt().coerceIn(srcT + 1, reference.cropHeightPx)
-    val srcW = srcR - srcL; val srcH = srcB - srcT
-    val outW = right - left + 1; val outH = bottom - top + 1
-    if (srcW <= 0 || srcH <= 0) return null
-    val size = 48
-    var intersection = 0; var union = 0; var differences = 0
-    for (gy in 0 until size) for (gx in 0 until size) {
-        val sx = srcL + ((gx + 0.5f) / size * srcW).toInt()
-        val sy = srcT + ((gy + 0.5f) / size * srcH).toInt()
-        val ox = left + ((gx + 0.5f) / size * outW).toInt()
-        val oy = top + ((gy + 0.5f) / size * outH).toInt()
-        val sourceInk = (reference.inkMask[
-            sy.coerceIn(0, reference.cropHeightPx - 1) * reference.cropWidthPx +
-                sx.coerceIn(0, reference.cropWidthPx - 1)
-        ].toInt() and 0xFF) >= 128
-        val outputInk = (((maskPixels[
-            oy.coerceIn(0, outputHeight - 1) * outputWidth + ox.coerceIn(0, outputWidth - 1)
-        ] ushr 24) and 0xFF) >= 128)
-        if (sourceInk && outputInk) intersection++
-        if (sourceInk || outputInk) union++
-        if (sourceInk != outputInk) differences++
-    }
-    val iou = if (union > 0) intersection.toFloat() / union else 1f
-    return GlyphMaskComparison(
-        similarity = 1f - differences.toFloat() / (size * size),
-        intersectionOverUnion = iou,
-        differingSamples = differences,
-        totalSamples = size * size,
-    )
-}
 private data class ReplacementPixelAudit(
     val summary: String,
     val issues: List<String>,
@@ -1927,7 +1846,6 @@ private fun auditReplacementPixelLayer(
     expectedGlyphHeightPx: Float?,
     expectedGlyphBottomOffsetPx: Float?,
     expectEmptyGlyph: Boolean,
-    archivedGlyphReference: TextGlyphStyleReference?,
 ): ReplacementPixelAudit {
     val outputWidth = pixelLayer.width
     val outputHeight = pixelLayer.height
@@ -2067,21 +1985,6 @@ private fun auditReplacementPixelLayer(
     }
 
     val issues = mutableListOf<String>()
-    val shapeComparison = if (!isOriginalGlyph && !expectEmptyGlyph) {
-        archivedGlyphReference?.let {
-            compareOutputGlyphMaskToArchivedReference(maskPixels, outputWidth, outputHeight, it)
-        }
-    } else null
-    if (!isOriginalGlyph && !expectEmptyGlyph && archivedGlyphReference == null) {
-        issues += "没有清理前保存的同字符真实字形样本，无法比较完整字体轮廓；不能判定字体重绘正确。"
-    }
-    if (!isOriginalGlyph && !expectEmptyGlyph && archivedGlyphReference != null && shapeComparison == null) {
-        issues += "同字符原始字形样本无法完成轮廓比较，不能判定字体重绘正确。"
-    }
-    if (shapeComparison != null && shapeComparison.intersectionOverUnion < 0.88f) {
-        issues += "最终完整字形与清理前同字符样本存在结构差异：轮廓 IoU ${shapeComparison.intersectionOverUnion}；" +
-            "归一化采样差异 ${shapeComparison.differingSamples}/${shapeComparison.totalSamples}。"
-    }
     if (!expectEmptyGlyph && (maskPixelsCount == 0 || visiblePixels == 0)) {
         issues += "字形没有生成可见像素。"
     }
@@ -2125,23 +2028,6 @@ private fun auditReplacementPixelLayer(
     } else {
         0f
     }
-    val actualInkDensity = if (actualInkWidth > 0f && actualInkHeight > 0f) {
-        solidAreaPixels.toFloat() / (actualInkWidth * actualInkHeight)
-    } else 0f
-    val actualEdgeRatio = edgePixelCount.toFloat() / maskPixelsCount.coerceAtLeast(1)
-    val referenceScale = if (archivedGlyphReference != null && expectedGlyphHeightPx != null) {
-        expectedGlyphHeightPx / archivedGlyphReference.inkHeightPx.coerceAtLeast(1f)
-    } else 1f
-    val referenceInkDensity = archivedGlyphReference?.density
-    val referenceEdgeRatio = archivedGlyphReference?.let { reference ->
-        reference.edgePixelCount.toFloat() /
-            (reference.inkPixelCount + reference.edgePixelCount).coerceAtLeast(1)
-    }
-    val referenceMeanEdgeCoverage = archivedGlyphReference?.meanEdgeCoverage
-    val referenceStrokeWidth = archivedGlyphReference?.strokeWidthPx?.times(referenceScale)
-    val referenceBlurRadius = archivedGlyphReference?.edgeBlurRadiusPx?.times(referenceScale)
-    val expectedStyleStrokeWidth = referenceStrokeWidth ?: snapshot.referenceStrokeWidthPx
-    val expectedStyleBlurRadius = referenceBlurRadius ?: snapshot.sourceEdgeBlurRadiusPx
     fun channelMedian(values: List<Int>): Int {
         if (values.isEmpty()) return 0
         val sorted = values.sorted()
@@ -2179,32 +2065,16 @@ private fun auditReplacementPixelLayer(
     if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 1f) {
         issues += "实际字形底部没有对齐相邻字符保存的基线（已计入该字形下伸笔画）：目标投影 ${expectedGlyphBottomProjection}px，像素实测 ${maxCross}px，偏差 ${baselineDelta}px。"
     }
-    if (!isOriginalGlyph && !expectEmptyGlyph && expectedStyleStrokeWidth > 0f &&
-        abs(actualStrokeWidth - expectedStyleStrokeWidth) >
-        max(0.9f, expectedStyleStrokeWidth * 0.25f)
+    if (!isOriginalGlyph && !expectEmptyGlyph && snapshot.referenceStrokeWidthPx > 0f &&
+        abs(actualStrokeWidth - snapshot.referenceStrokeWidthPx) >
+        max(0.75f, snapshot.referenceStrokeWidthPx * 0.20f)
     ) {
-        issues += "最终像素笔画粗细与原始同字符/行内档案不符：目标 ${expectedStyleStrokeWidth}px，像素实测 ${actualStrokeWidth}px。"
-    }
-    if (!isOriginalGlyph && !expectEmptyGlyph && referenceInkDensity != null &&
-        abs(actualInkDensity - referenceInkDensity) > 0.12f
-    ) {
-        issues += "重绘墨迹密度与同字符原始样本不一致：原样本 ${referenceInkDensity}，输出实测 ${actualInkDensity}。"
-    }
-    if (!isOriginalGlyph && !expectEmptyGlyph && referenceEdgeRatio != null &&
-        abs(actualEdgeRatio - referenceEdgeRatio) > 0.18f
-    ) {
-        issues += "重绘边缘像素占比与同字符原始样本不一致：原样本 ${referenceEdgeRatio}，输出实测 ${actualEdgeRatio}。"
-    }
-    if (!isOriginalGlyph && !expectEmptyGlyph && referenceMeanEdgeCoverage != null &&
-        archivedGlyphReference != null && archivedGlyphReference.edgePixelCount > 0 &&
-        abs(actualMeanEdgeCoverage - referenceMeanEdgeCoverage) > 40f
-    ) {
-        issues += "重绘抗锯齿平均覆盖率与同字符原始样本不一致：原样本 ${referenceMeanEdgeCoverage}，输出实测 ${actualMeanEdgeCoverage}。"
+        issues += "最终像素笔画粗细与封存参考值不符：目标 ${snapshot.referenceStrokeWidthPx}px，像素实测 ${actualStrokeWidth}px。"
     }
     if (!isOriginalGlyph && !expectEmptyGlyph &&
-        abs(actualBlurRadius - expectedStyleBlurRadius) > 0.55f
+        abs(actualBlurRadius - snapshot.sourceEdgeBlurRadiusPx) > 0.30f
     ) {
-        issues += "最终像素边缘扩散与原始同字符/行内档案不符：目标 ${expectedStyleBlurRadius}px，像素实测 ${actualBlurRadius}px。"
+        issues += "最终像素边缘扩散与封存值不符：目标 ${snapshot.sourceEdgeBlurRadiusPx}px，像素实测 ${actualBlurRadius}px。"
     }
     if (!isOriginalGlyph && coreRed.isNotEmpty() &&
         max(colorDeltaRed, max(colorDeltaGreen, colorDeltaBlue)) > 2
@@ -2233,9 +2103,7 @@ private fun auditReplacementPixelLayer(
             val value = (alpha ushr 24) and 0xFF
             value in 1..249
         }
-        "新字形像素实测：覆盖 $maskPixelsCount 像素；可见 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；" +
-            "同字符模板「${archivedGlyphReference?.text ?: "无"}」轮廓相似度 ${shapeComparison?.similarity ?: -1f}，IoU ${shapeComparison?.intersectionOverUnion ?: -1f}；" +
-            "轮廓差异采样点 ${shapeComparison?.differingSamples ?: -1}/${shapeComparison?.totalSamples ?: 0}；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${snapshot.referenceStrokeWidthPx}/${actualStrokeWidth}px；目标/实测边缘扩散 ${expectedStyleBlurRadius}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
+        "新字形像素实测：覆盖 $maskPixelsCount 像素；可见 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${snapshot.referenceStrokeWidthPx}/${actualStrokeWidth}px；目标/实测边缘扩散 ${snapshot.sourceEdgeBlurRadiusPx}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
     }
     return ReplacementPixelAudit(summary, issues)
 }
@@ -2436,30 +2304,14 @@ private data class LocalGlyphRenderMetrics(
     val calibrationConverged: Boolean,
 )
 
-private fun matchingArchivedGlyphReference(
-    snapshot: TextCharacterSnapshot,
-    replacement: String,
-): TextGlyphStyleReference? {
-    val character = replacement.singleOrNull() ?: return null
-    return snapshot.sourceStyleReferences
-        .filter { it.text.singleOrNull() == character && it.isVertical == snapshot.isVertical }
-        .maxByOrNull { it.confidence }
-}
-
 private fun expectedReplacementGlyphWidthFromArchive(
     snapshot: TextCharacterSnapshot,
     replacement: String,
 ): Float? {
-    val fontSize = snapshot.fontSize.coerceAtLeast(1f)
-    val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
-    val archivedReference = matchingArchivedGlyphReference(snapshot, replacement)
-    if (archivedReference != null && archivedReference.inkHeightPx > 0f) {
-        val ratio = archivedReference.inkWidthPx / archivedReference.inkHeightPx.coerceAtLeast(1f)
-        val availableInkWidth = (snapshot.slotWidth * 0.88f).coerceAtLeast(strokeWidth * 2f)
-        return min(fontSize * ratio, availableInkWidth).coerceAtLeast(strokeWidth + 1f)
-    }
     val glyph = replacement.singleOrNull()?.let { LOCAL_VECTOR_GLYPHS[it] } ?: return null
     if (glyph.pathData.isEmpty()) return 0f
+    val fontSize = snapshot.fontSize.coerceAtLeast(1f)
+    val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
     val normalizedPath = createLocalVectorGlyphPath(glyph, 0f, 0f, 1f, 1f)
     val normalizedBounds = RectF()
     normalizedPath.computeBounds(normalizedBounds, true)
@@ -2478,9 +2330,6 @@ private fun expectedReplacementGlyphHeightFromArchive(
     replacement: String,
 ): Float? {
     val character = replacement.singleOrNull() ?: return null
-    if (matchingArchivedGlyphReference(snapshot, replacement) != null) {
-        return snapshot.fontSize.coerceAtLeast(1f)
-    }
     val glyph = LOCAL_VECTOR_GLYPHS[character] ?: return null
     if (glyph.pathData.isEmpty()) return 0f
     val fontSize = snapshot.fontSize.coerceAtLeast(1f)
@@ -2568,118 +2417,6 @@ private fun normalizeMaskAlpha(maskPixels: IntArray) {
  * 绘制单个本地矢量字符，不调用 Typeface、系统字体或 drawText。
  * 字高、字格宽度、笔画宽度、基线和旋转均读取清理前封存的字符档案。
  */
-/**
- * 优先按保存的同字符原始字形模板绘制，避免通用手工路径改变字体结构。
- * 若原图没有该字符的未修改样本则返回 null；报告会明确标记无法验证字体结构。
- */
-private fun drawArchivedGlyphReferenceMask(
-    canvas: AndroidCanvas,
-    maskBitmap: Bitmap,
-    snapshot: TextCharacterSnapshot,
-    replacement: String,
-    centerX: Float,
-    centerY: Float,
-): LocalGlyphRenderMetrics? {
-    val reference = matchingArchivedGlyphReference(snapshot, replacement) ?: return null
-    val expectedPixels = reference.cropWidthPx.toLong() * reference.cropHeightPx
-    if (expectedPixels <= 0L || expectedPixels > Int.MAX_VALUE ||
-        reference.inkMask.size.toLong() != expectedPixels
-    ) return null
-
-    val sourceMask = Bitmap.createBitmap(
-        reference.cropWidthPx, reference.cropHeightPx, Bitmap.Config.ARGB_8888,
-    )
-    try {
-        require(reference.edgeCoverage.size.toLong() == expectedPixels) {
-            "同字符原始边缘覆盖数组与裁剪像素数量不一致"
-        }
-        val sourcePixels = IntArray(expectedPixels.toInt()) { index ->
-            val isCore = (reference.inkMask[index].toInt() and 0xFF) >= 128
-            val archivedCoverage = reference.edgeCoverage[index].toInt() and 0xFF
-            val alpha = when {
-                isCore -> 255,
-                archivedCoverage >= 4 -> archivedCoverage,
-                else -> 0,
-            }
-            (alpha shl 24) or 0x00FFFFFF
-        }
-        sourceMask.setPixels(sourcePixels, 0, reference.cropWidthPx, 0, 0,
-            reference.cropWidthPx, reference.cropHeightPx)
-        val srcLeft = reference.inkBounds.left.toInt().coerceIn(0, reference.cropWidthPx - 1)
-        val srcTop = reference.inkBounds.top.toInt().coerceIn(0, reference.cropHeightPx - 1)
-        val srcRight = reference.inkBounds.right.roundToInt().coerceIn(srcLeft + 1, reference.cropWidthPx)
-        val srcBottom = reference.inkBounds.bottom.roundToInt().coerceIn(srcTop + 1, reference.cropHeightPx)
-        val sourceRect = android.graphics.Rect(srcLeft, srcTop, srcRight, srcBottom)
-        val targetWidth = expectedReplacementGlyphWidthFromArchive(snapshot, replacement) ?: return null
-        val targetHeight = expectedReplacementGlyphHeightFromArchive(snapshot, replacement) ?: return null
-        val referenceScale = targetHeight / reference.inkHeightPx.coerceAtLeast(1f)
-        val effectiveStrokeWidth = reference.strokeWidthPx * referenceScale
-        // 直接使用同字符模板原有的抗锯齿覆盖率，不再叠加被替换字符自身的模糊参数。
-        val blurExtent = reference.edgeBlurRadiusPx *
-            (targetHeight / reference.inkHeightPx.coerceAtLeast(1f))
-        val appliedBlurRadius = 0f
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-            color = android.graphics.Color.WHITE
-        }
-        val centerCross = centerX * snapshot.sourceCrossAxis.x + centerY * snapshot.sourceCrossAxis.y
-        var width = targetWidth
-        var height = targetHeight
-        var baselineShift = 0f
-        var measurement: LocalGlyphMaskMeasurement? = null
-        var converged = false
-        var iterations = 0
-        for (iteration in 0 until 5) {
-            iterations = iteration + 1
-            canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
-            canvas.save()
-            canvas.translate(centerX, centerY)
-            canvas.rotate(snapshot.rendererRotationDegrees)
-            val destination = RectF(
-                -width / 2f, snapshot.baselineOffset - height + baselineShift,
-                width / 2f, snapshot.baselineOffset + baselineShift,
-            )
-            canvas.drawBitmap(sourceMask, sourceRect, destination, paint)
-            canvas.restore()
-            val current = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
-            measurement = current
-            if (current == null) break
-            val widthError = targetWidth - current.inkWidthPx
-            val heightError = targetHeight - current.inkHeightPx
-            val baselineError = centerCross + snapshot.baselineOffset - current.maxCrossProjectionPx
-            if (abs(widthError) <= 0.75f && abs(heightError) <= 0.75f && abs(baselineError) <= 0.75f) {
-                converged = true
-                break
-            }
-            if (iteration == 4) break
-            width = (width + widthError).coerceAtLeast(1f)
-            height = (height + heightError).coerceAtLeast(1f)
-            baselineShift += baselineError
-        }
-        return LocalGlyphRenderMetrics(
-            targetInkWidthPx = targetWidth,
-            targetInkHeightPx = targetHeight,
-            strokeWidthPx = reference.strokeWidthPx,
-            blurRadiusPx = blurExtent,
-            usedFontSizePx = targetHeight,
-            usedHorizontalScale = width / targetHeight.coerceAtLeast(1f),
-            usedSlotWidthPx = snapshot.slotWidth,
-            usedBaselineOffsetPx = snapshot.baselineOffset,
-            pathBaselineAnchorPx = snapshot.baselineOffset + baselineShift,
-            usedRotationDegrees = snapshot.rendererRotationDegrees,
-            actualPaintStrokeWidthPx = effectiveStrokeWidth,
-            actualBlurFilterRadiusPx = appliedBlurRadius,
-            actualInkWidthPx = measurement?.inkWidthPx ?: 0f,
-            actualInkHeightPx = measurement?.inkHeightPx ?: 0f,
-            actualInkBottomProjectionPx = measurement?.maxCrossProjectionPx ?: 0f,
-            descenderExtentPx = 0f,
-            calibrationIterations = iterations,
-            calibrationConverged = converged,
-        )
-    } finally {
-        sourceMask.recycle()
-    }
-}
-
 private fun drawLocalVectorGlyphMask(
     canvas: AndroidCanvas,
     maskBitmap: Bitmap,
@@ -2884,7 +2621,7 @@ internal fun renderTextReplacementPatch(
                 snapshot.rendererReadbackFieldSummaries[field] == archiveReadback.fieldSummaries[field]
         }
         verifiedArchiveFields += matchingFields
-        reportChecks += "$label：原始档案完整性校验 $matchingFields/78 项（只表示档案未损坏，不代表重绘通过）。"
+        reportChecks += "$label：原始档案完整性校验 $matchingFields/77 项（只表示档案未损坏，不代表重绘通过）。"
         if (archiveFailure != null) {
             val detail = (archiveFailure as? CharacterArchiveMismatchException)
                 ?.mismatches
@@ -2915,14 +2652,7 @@ internal fun renderTextReplacementPatch(
                 )
             } else {
                 val maskCanvas = AndroidCanvas(maskBitmap)
-                drawnGlyphMetrics = drawArchivedGlyphReferenceMask(
-                    canvas = maskCanvas,
-                    maskBitmap = maskBitmap,
-                    snapshot = snapshot,
-                    replacement = replacement,
-                    centerX = centerX,
-                    centerY = centerY,
-                ) ?: drawLocalVectorGlyphMask(
+                drawnGlyphMetrics = drawLocalVectorGlyphMask(
                     canvas = maskCanvas,
                     maskBitmap = maskBitmap,
                     snapshot = snapshot,
@@ -2982,8 +2712,6 @@ internal fun renderTextReplacementPatch(
                         glyphMetrics?.descenderExtentPx
                     },
                     expectEmptyGlyph = isEmptyGlyph,
-                    archivedGlyphReference = if (isOriginalGlyph || isEmptyGlyph) null
-                        else matchingArchivedGlyphReference(snapshot, replacement),
                 )
                 reportChecks += "$label：${audit.summary}"
                 audit.issues.forEach { reportIssues += "$label：$it" }
@@ -3028,19 +2756,13 @@ internal fun renderTextReplacementPatch(
                     if (actualMetrics.usedSlotWidthPx != snapshot.slotWidth) {
                         parameterIssues += "绘制调用字格宽度与原始档案不一致：保存 ${snapshot.slotWidth}px，实际调用 ${actualMetrics.usedSlotWidthPx}px。"
                     }
-                    val sameGlyphReference = matchingArchivedGlyphReference(snapshot, replacement)
-                    val referenceScale = if (sameGlyphReference != null) {
-                        actualMetrics.usedFontSizePx / sameGlyphReference.inkHeightPx.coerceAtLeast(1f)
-                    } else 1f
-                    val archivedStrokeWidth = (sameGlyphReference?.strokeWidthPx?.times(referenceScale)
-                        ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
-                    if (abs(actualMetrics.actualPaintStrokeWidthPx - archivedStrokeWidth) > 0.05f) {
-                        parameterIssues += "实际绘制笔画宽度与原始样本不一致：保存目标 ${archivedStrokeWidth}px，实际模板/绘制宽度 ${actualMetrics.actualPaintStrokeWidthPx}px。"
+                    val archivedStrokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
+                    if (actualMetrics.actualPaintStrokeWidthPx != archivedStrokeWidth) {
+                        parameterIssues += "实际 Paint 笔画宽度与原始档案不一致：保存 ${snapshot.referenceStrokeWidthPx}px，实际 Paint ${actualMetrics.actualPaintStrokeWidthPx}px。"
                     }
-                    val expectedFilterRadius = if (sameGlyphReference != null) 0f
-                        else snapshot.sourceEdgeBlurRadiusPx / 3f
-                    if (abs(actualMetrics.actualBlurFilterRadiusPx - expectedFilterRadius) > 0.05f) {
-                        parameterIssues += "实际模糊滤镜半径与当前绘制来源不一致：目标 ${expectedFilterRadius}px，实际 ${actualMetrics.actualBlurFilterRadiusPx}px。"
+                    val actualBlurExtent = actualMetrics.actualBlurFilterRadiusPx * 3f
+                    if (abs(actualBlurExtent - snapshot.sourceEdgeBlurRadiusPx) > 0.15f) {
+                        parameterIssues += "实际 BlurMaskFilter 扩散参数与原始档案不一致：保存 ${snapshot.sourceEdgeBlurRadiusPx}px，按实际滤镜半径折算 ${actualBlurExtent}px。"
                     }
                     if (actualMetrics.usedBaselineOffsetPx != snapshot.baselineOffset) {
                         parameterIssues += "实际绘制输入基线偏移与原始档案不一致：保存 ${snapshot.baselineOffset}px，实际调用 ${actualMetrics.usedBaselineOffsetPx}px。"
@@ -3051,15 +2773,6 @@ internal fun renderTextReplacementPatch(
                         parameterIssues += "实际 Canvas 旋转角度与原始档案不一致：保存 ${snapshot.rotationDegrees}°，实际调用 ${actualMetrics.usedRotationDegrees}°。"
                     }
                 }
-                val matchingStyleReference = matchingArchivedGlyphReference(snapshot, replacement)
-                val styleReferenceInventory = snapshot.sourceStyleReferences.joinToString { reference ->
-                    "「${reference.text}」${reference.inkWidthPx}×${reference.inkHeightPx}px/笔画${reference.strokeWidthPx}px/密度${reference.density}/边缘${reference.edgePixelCount}/模糊${reference.edgeBlurRadiusPx}px/颜色${colorHex(reference.color.toArgb())}"
-                }
-                reportChecks += "$label：清理前完整同行样本（字符、原始裁剪像素、遮罩、边缘覆盖、尺寸、笔画、密度、颜色、背景、对比度、亮度、质心、粗体、方向、角度和字格）共 ${snapshot.sourceStyleReferences.size} 个：${styleReferenceInventory.ifBlank { "无" }}。"
-                val matchingStyleDetail = matchingStyleReference?.let { reference ->
-                    "同字符「${reference.text}」保存值：墨迹宽高${reference.inkWidthPx}×${reference.inkHeightPx}px；笔画${reference.strokeWidthPx}px；密度${reference.density}；边缘像素${reference.edgePixelCount}；边缘柔和度${reference.edgeSoftness}；扩散${reference.edgeBlurRadiusPx}px；平均边缘覆盖${reference.meanEdgeCoverage}；对比度${reference.meanContrast}；颜色${colorHex(reference.color.toArgb())}；背景${colorHex(reference.backgroundColor.toArgb())}；颜色离散${reference.colorStdDev}；前/背景亮度${reference.foregroundLuminance}/${reference.backgroundLuminance}；质心${reference.inkCentroid}；粗体${reference.isBold}；方向${reference.advanceAxis}/${reference.crossAxis}；角度${reference.angleDegrees}°；字符格${reference.boxWidth}×${reference.boxHeight}px。"
-                } ?: "同字符模板缺失，字体结构没有可对照的真实原字形样本。"
-                reportChecks += "$label：字形样式比较基准：$matchingStyleDetail"
                 reportChecks += "$label：实际绘制调用 字高 ${renderedSnapshot.rendererTextSizePx}px；横向比例 ${renderedSnapshot.rendererTextScaleXPx}；字格 ${actualMetrics?.usedSlotWidthPx ?: 0f}px；Paint 笔画 ${renderedSnapshot.rendererStrokeWidthPx}px；BlurMaskFilter 半径 ${actualMetrics?.actualBlurFilterRadiusPx ?: 0f}px；路径基线 ${renderedSnapshot.rendererBaselinePx}px；校准后像素宽高 ${actualMetrics?.actualInkWidthPx ?: 0f}×${actualMetrics?.actualInkHeightPx ?: 0f}px；校准迭代 ${actualMetrics?.calibrationIterations ?: 0} 次；${if (actualMetrics?.calibrationConverged == true) "尺寸与底边已收敛" else "尺寸与底边未完全收敛"}；Canvas 旋转 ${renderedSnapshot.rendererRotationDegrees}°。"
                 parameterIssues.forEach { reportIssues += "$label：$it" }
 
@@ -3087,7 +2800,7 @@ internal fun renderTextReplacementPatch(
         report = TextReplacementRenderReport(
             characterCount = snapshots.size,
             verifiedArchiveFields = verifiedArchiveFields,
-            expectedArchiveFields = snapshots.size * 78,
+            expectedArchiveFields = snapshots.size * 77,
             checks = reportChecks,
             issues = reportIssues,
         ),
