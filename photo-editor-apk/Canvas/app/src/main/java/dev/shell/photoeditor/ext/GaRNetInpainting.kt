@@ -50,10 +50,11 @@ class GaRNetInpaintingEngine private constructor(
         private const val CONTEXT_MARGIN = 160
         private const val MAX_PATCH_PIXELS = 16_000_000L
 
+        // Download through GitHub's release-asset API, not the github.com browser URL.
         private const val MODEL_URL =
-            "https://github.com/huaiding230-code/shellsin/releases/download/garnet-onnx-v1/garnet_512.onnx"
-        private const val CHECKSUM_URL =
-            "https://github.com/huaiding230-code/shellsin/releases/download/garnet-onnx-v1/garnet_512.onnx.sha256"
+            "https://api.github.com/repos/huaiding230-code/shellsin/releases/assets/933993282"
+        private const val MODEL_SHA256 =
+            "1718dcacb8c3f406c57f617a531f0cbaeeccd7083b7dfabc7df4fd6d077601d0"
 
         suspend fun create(context: Context): GaRNetInpaintingEngine {
             val appContext = context.applicationContext
@@ -88,21 +89,16 @@ class GaRNetInpaintingEngine private constructor(
             }
 
             val modelFile = File(modelDirectory, "garnet_512.onnx")
-            val checksumFile = File(modelDirectory, "garnet_512.onnx.sha256")
-            val cachedChecksum = checksumFile.takeIf { it.isFile }
-                ?.readText()
-                ?.trim()
-                ?.takeIf { it.matches(Regex("[0-9a-fA-F]{64}")) }
 
+            // Validate the cached model against the pinned release digest. A sidecar
+            // checksum file or a network request is not needed on subsequent launches.
             if (modelFile.isFile &&
                 modelFile.length() >= MODEL_MIN_BYTES &&
-                cachedChecksum != null &&
-                sha256(modelFile) == cachedChecksum.lowercase()
+                sha256(modelFile) == MODEL_SHA256
             ) {
                 return modelFile
             }
 
-            val expectedChecksum = readRemoteChecksum()
             val temporary = File(modelDirectory, "garnet_512.onnx.part")
             temporary.delete()
 
@@ -112,9 +108,15 @@ class GaRNetInpaintingEngine private constructor(
                 instanceFollowRedirects = true
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "PhotoEditor-GaRNet")
+                setRequestProperty("Accept", "application/octet-stream")
+                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
             }
 
             try {
+                val responseCode = connection.responseCode
+                require(responseCode == HttpURLConnection.HTTP_OK) {
+                    "GaRNet model download failed (HTTP $responseCode)"
+                }
                 connection.inputStream.buffered().use { input ->
                     temporary.outputStream().buffered().use { output ->
                         input.copyTo(output, 256 * 1024)
@@ -128,7 +130,7 @@ class GaRNetInpaintingEngine private constructor(
                 "The downloaded GaRNet model is incomplete"
             }
             val actualChecksum = sha256(temporary)
-            require(actualChecksum == expectedChecksum) {
+            require(actualChecksum == MODEL_SHA256) {
                 "GaRNet model checksum mismatch"
             }
 
@@ -136,28 +138,7 @@ class GaRNetInpaintingEngine private constructor(
             check(temporary.renameTo(modelFile)) {
                 "Unable to install the GaRNet model"
             }
-            checksumFile.writeText(expectedChecksum)
             return modelFile
-        }
-
-        private fun readRemoteChecksum(): String {
-            val connection = (URL(CHECKSUM_URL).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 30_000
-                readTimeout = 30_000
-                instanceFollowRedirects = true
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", "PhotoEditor-GaRNet")
-            }
-            return try {
-                val content = connection.inputStream.bufferedReader().use { it.readText() }
-                val checksum = content.trim().substringBefore(" ")
-                require(checksum.matches(Regex("[0-9a-fA-F]{64}"))) {
-                    "GaRNet checksum metadata is invalid"
-                }
-                checksum.lowercase()
-            } finally {
-                connection.disconnect()
-            }
         }
 
         private fun sha256(file: File): String {
