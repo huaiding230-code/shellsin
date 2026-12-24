@@ -281,6 +281,7 @@ internal fun captureTextCharacterSnapshots(
 
         val savedImageGlyphReferences = imageGlyphCandidatesByTargetId[character.id].orEmpty().mapNotNull { candidate ->
             val reference = statsById[candidate.id] ?: return@mapNotNull null
+            if (reference.inkPixelCount <= 0 || reference.inkBounds.width <= 0f || reference.inkBounds.height <= 0f) return@mapNotNull null
             val samplePoints = candidate.quadrilateral
             val sampleAdvanceVector = if (candidate.isVertical) {
                 Offset(samplePoints[3].x - samplePoints[0].x, samplePoints[3].y - samplePoints[0].y)
@@ -1280,7 +1281,7 @@ private fun archiveImageGlyphReferencesValue(
         hash = mixCharacterArchiveHash(hash, hashCharacterArchiveValue(value))
     }
     references.forEach { reference ->
-        require(reference.text.length == 1) { "同行字形样本必须对应单个字符" }
+        require(reference.text.isNotEmpty()) { "全图 OCR 字形样本不能是空字符" }
         val expected = reference.cropWidthPx.toLong() * reference.cropHeightPx
         require(expected in 1..Int.MAX_VALUE.toLong() &&
             reference.inkMask.size.toLong() == expected &&
