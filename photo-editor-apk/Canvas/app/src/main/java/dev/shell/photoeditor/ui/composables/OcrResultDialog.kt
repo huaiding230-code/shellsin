@@ -67,6 +67,9 @@ private data class OcrColumnCluster(
 
     val medianWidth: Float
         get() = medianValue(regions.map { (it.right - it.left).coerceAtLeast(1f) })
+
+    val medianHeight: Float
+        get() = medianValue(regions.map { it.height })
 }
 
 private fun medianValue(values: List<Float>): Float {
@@ -80,10 +83,26 @@ private fun medianValue(values: List<Float>): Float {
     }
 }
 
+private fun verticalDistance(first: OcrTextRegion, second: OcrTextRegion): Float =
+    when {
+        first.bottom < second.top -> second.top - first.bottom
+        second.bottom < first.top -> first.top - second.bottom
+        else -> 0f
+    }
+
 private fun groupOcrTextColumns(input: List<OcrTextRegion>): List<OcrTextLine> {
     if (input.isEmpty()) return emptyList()
 
-    val regions = input.sortedWith(
+    // Wide OCR boxes are horizontal text lines, not members of a vertical column.
+    // Keep them as independent selectable rows in column mode.
+    val horizontalRegions = input.filter { region ->
+        val width = (region.right - region.left).coerceAtLeast(1f)
+        width >= maxOf(region.height * 1.6f, region.height + 8f) &&
+            region.text.length >= 2
+    }
+    val verticalRegions = input - horizontalRegions.toSet()
+
+    val regions = verticalRegions.sortedWith(
         compareBy<OcrTextRegion> { (it.left + it.right) / 2f }.thenBy { it.top }
     )
     val clusters = mutableListOf<OcrColumnCluster>()
@@ -92,7 +111,7 @@ private fun groupOcrTextColumns(input: List<OcrTextRegion>): List<OcrTextLine> {
         val regionWidth = (region.right - region.left).coerceAtLeast(1f)
         val match = clusters.mapNotNull { column ->
             val centerDistance = abs((region.left + region.right) / 2f - column.centerX)
-            val tolerance = maxOf(6f, min(regionWidth, column.medianWidth) * 0.45f)
+            val horizontalTolerance = maxOf(6f, min(regionWidth, column.medianWidth) * 0.45f)
             val overlapRatio = column.regions.maxOfOrNull { other ->
                 val overlap = (min(region.right, other.right) - maxOf(region.left, other.left))
                     .coerceAtLeast(0f)
@@ -101,9 +120,19 @@ private fun groupOcrTextColumns(input: List<OcrTextRegion>): List<OcrTextLine> {
                     (other.right - other.left).coerceAtLeast(1f),
                 )
             } ?: 0f
+            val nearestVerticalGap = column.regions.minOfOrNull { other ->
+                verticalDistance(region, other)
+            } ?: Float.MAX_VALUE
+            val verticalTolerance = maxOf(
+                10f,
+                min(region.height, column.medianHeight) * 1.6f,
+            )
+            val sameColumn = overlapRatio >= 0.35f || centerDistance <= horizontalTolerance
+            val verticallyAdjacent = nearestVerticalGap <= verticalTolerance
 
-            if (overlapRatio >= 0.35f || centerDistance <= tolerance) {
-                column to (centerDistance / tolerance)
+            if (sameColumn && verticallyAdjacent) {
+                column to (centerDistance / horizontalTolerance +
+                    nearestVerticalGap / verticalTolerance)
             } else {
                 null
             }
@@ -116,15 +145,26 @@ private fun groupOcrTextColumns(input: List<OcrTextRegion>): List<OcrTextLine> {
         }
     }
 
-    return clusters
-        .sortedBy { it.centerX }
-        .mapIndexed { index, column ->
+    val verticalColumns = clusters
+        // Traditional vertical text is read from right to left.
+        .sortedByDescending { it.centerX }
+        .map { column ->
             OcrTextLine(
-                id = index,
+                id = 0,
                 regions = column.regions.sortedWith(
                     compareBy<OcrTextRegion> { it.top }.thenBy { it.left }
                 ),
             )
+        }
+
+    val horizontalRows = groupOcrTextRegions(horizontalRegions)
+    return (verticalColumns + horizontalRows)
+        .sortedWith(
+            compareBy<OcrTextLine> { it.top }
+                .thenByDescending { (it.left + it.right) / 2f }
+        )
+        .mapIndexed { index, group ->
+            OcrTextLine(id = index, regions = group.regions)
         }
 }
 
@@ -271,10 +311,18 @@ internal fun OcrResultDialog(
                                                 groups.asSequence()
                                                     .filter { group ->
                                                         sourceX >= group.left - hitSlop &&
-                                                            sourceX <= group.right + hitSlop
+                                                            sourceX <= group.right + hitSlop &&
+                                                            sourceY >= group.top - hitSlop &&
+                                                            sourceY <= group.bottom + hitSlop
                                                     }
                                                     .minByOrNull { group ->
-                                                        abs(sourceX - (group.left + group.right) / 2f)
+                                                        val horizontalDistance = abs(
+                                                            sourceX - (group.left + group.right) / 2f
+                                                        )
+                                                        val verticalDistance = abs(
+                                                            sourceY - (group.top + group.bottom) / 2f
+                                                        )
+                                                        horizontalDistance + verticalDistance * 0.35f
                                                     }
                                             } else {
                                                 null
