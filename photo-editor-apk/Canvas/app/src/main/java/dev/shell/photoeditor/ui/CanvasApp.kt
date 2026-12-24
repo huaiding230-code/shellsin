@@ -341,117 +341,53 @@ private data class OcrTileResult(
     val offsetY: Int,
 )
 
-private data class RecognizedLine(
+private data class RecognizedChunk(
     val text: String,
     val bounds: Rect?,
-    val hasLineBounds: Boolean,
     val order: Int,
 )
-
-/**
- * Adds overlapping image regions as a second OCR pass.
- * The original full image is always processed first to preserve long lines and layout.
- */
-private fun createOcrTiles(bitmap: Bitmap): List<OcrTile> {
-    fun splitAxis(length: Int): List<Pair<Int, Int>> {
-        if (length <= OCR_TILE_SIZE) return listOf(0 to length)
-
-        val tileCount = ceil(
-            (length - OCR_TILE_OVERLAP).toDouble() /
-                (OCR_TILE_SIZE - OCR_TILE_OVERLAP)
-        ).toInt().coerceAtLeast(2)
-        val lastStart = length - OCR_TILE_SIZE
-
-        return (0 until tileCount).map { index ->
-            val start = (
-                lastStart.toDouble() * index / (tileCount - 1)
-            ).roundToInt()
-            start to OCR_TILE_SIZE
-        }.distinctBy { it.first }
-    }
-
-    val horizontalTiles = splitAxis(bitmap.width)
-    val verticalTiles = splitAxis(bitmap.height)
-
-    if (horizontalTiles.size == 1 && verticalTiles.size == 1) {
-        return emptyList()
-    }
-
-    return buildList {
-        verticalTiles.forEach { (top, height) ->
-            horizontalTiles.forEach { (left, width) ->
-                add(OcrTile(left, top, width, height))
-            }
-        }
-    }
-}
 
 private fun formatOcrLines(
     chinese: List<OcrTileResult>,
     latin: List<OcrTileResult>,
 ): String {
-    val candidates = mutableListOf<RecognizedLine>()
+    val candidates = mutableListOf<RecognizedChunk>()
     var nextOrder = 0
 
     fun collect(results: List<OcrTileResult>) {
         results.forEach { tileResult ->
             val result = tileResult.result
-            var collectedLines = 0
-            var collectedBlockFallbacks = 0
+            var collectedBlocks = 0
 
             result.textBlocks.forEach { block ->
-                val linesInBlock = block.lines
-                if (linesInBlock.isNotEmpty()) {
-                    linesInBlock.forEach { line ->
-                        val text = line.text.replace(Regex("[\\t ]+"), " ").trim()
-                        if (text.isNotEmpty()) {
-                            val bounds = line.boundingBox?.let {
-                                Rect(it).apply {
-                                    offset(tileResult.offsetX, tileResult.offsetY)
-                                }
-                            } ?: block.boundingBox?.let {
-                                Rect(it).apply {
-                                    offset(tileResult.offsetX, tileResult.offsetY)
-                                }
-                            }
-                            candidates += RecognizedLine(
-                                text = text,
-                                bounds = bounds,
-                                hasLineBounds = line.boundingBox != null,
-                                order = nextOrder++,
-                            )
-                            collectedLines++
+                // Keep ML Kit's block text intact: it already contains the
+                // recognizer's own line breaks and reading order for this block.
+                val blockText = block.text.takeIf { it.isNotBlank() }
+                    ?: block.lines
+                        .map { it.text.trim() }
+                        .filter { it.isNotEmpty() }
+                        .joinToString("\n")
+
+                if (blockText.isNotBlank()) {
+                    val bounds = block.boundingBox?.let {
+                        Rect(it).apply {
+                            offset(tileResult.offsetX, tileResult.offsetY)
                         }
                     }
-                } else {
-                    // Some OCR results expose a block text without child lines.
-                    val blockText = block.text.replace(Regex("[\\t ]+"), " ").trim()
-                    if (blockText.isNotEmpty()) {
-                        val bounds = block.boundingBox?.let {
-                            Rect(it).apply {
-                                offset(tileResult.offsetX, tileResult.offsetY)
-                            }
-                        }
-                        candidates += RecognizedLine(
-                            text = blockText,
-                            bounds = bounds,
-                            hasLineBounds = false,
-                            order = nextOrder++,
-                        )
-                        collectedBlockFallbacks++
-                    }
+                    candidates += RecognizedChunk(
+                        text = blockText.trim(),
+                        bounds = bounds,
+                        order = nextOrder++,
+                    )
+                    collectedBlocks++
                 }
             }
 
-            // Preserve the API's complete text if it returned no usable block/line tree.
-            if (collectedLines == 0 &&
-                collectedBlockFallbacks == 0 &&
-                result.text.isNotBlank()
-            ) {
-                candidates += RecognizedLine(
-                    text = result.text.replace(Regex("[\\t ]+"), " ").trim(),
+            // Some successful results expose the complete text without text blocks.
+            if (collectedBlocks == 0 && result.text.isNotBlank()) {
+                candidates += RecognizedChunk(
+                    text = result.text.trim(),
                     bounds = null,
-                    hasLineBounds = false,
                     order = nextOrder++,
                 )
             }
@@ -479,45 +415,51 @@ private fun formatOcrLines(
     fun normalized(text: String): String =
         text.lowercase().filter { it.isLetterOrDigit() }
 
-    fun isSameText(first: String, second: String): Boolean {
-        val a = normalized(first)
-        val b = normalized(second)
-        return a.isNotEmpty() && a == b
+    fun isDuplicate(first: RecognizedChunk, second: RecognizedChunk): Boolean {
+        val firstBounds = first.bounds ?: return false
+        val secondBounds = second.bounds ?: return false
+        val overlap = overlapRatio(firstBounds, secondBounds)
+        if (overlap < 0.35f) return false
+
+        val firstText = normalized(first.text)
+        val secondText = normalized(second.text)
+        if (firstText.isEmpty() || secondText.isEmpty()) return false
+
+        if (firstText == secondText) return true
+
+        // Overlapping tile passes can return a full paragraph in one result
+        // and only a fragment of that same paragraph in another.
+        return overlap >= 0.75f &&
+            min(firstText.length, secondText.length) >= 4 &&
+            (firstText.contains(secondText) || secondText.contains(firstText))
     }
 
-    fun quality(line: RecognizedLine): Int =
-        line.text.count { it.isLetterOrDigit() } * 10 +
-            line.text.length +
-            if (line.hasLineBounds) 100_000 else 0
+    fun quality(chunk: RecognizedChunk): Int =
+        normalized(chunk.text).length * 10 + chunk.text.length
 
-    // Only remove identical text occupying the same image area.
-    // Partial or differently recognized text is retained rather than discarded.
-    val uniqueLines = mutableListOf<RecognizedLine>()
+    // Resolve only spatially overlapping duplicates. Distinct or partial
+    // detections in separate image areas are retained.
+    val uniqueChunks = mutableListOf<RecognizedChunk>()
     candidates.sortedWith(
-        compareBy<RecognizedLine>(
+        compareBy<RecognizedChunk>(
             { it.bounds?.top ?: Int.MAX_VALUE },
             { it.bounds?.left ?: Int.MAX_VALUE },
             { it.order },
         )
     ).forEach { candidate ->
-        val duplicateIndex = uniqueLines.indexOfFirst { existing ->
-            val first = existing.bounds
-            val second = candidate.bounds
-            first != null &&
-                second != null &&
-                overlapRatio(first, second) >= 0.35f &&
-                isSameText(existing.text, candidate.text)
+        val duplicateIndex = uniqueChunks.indexOfFirst { existing ->
+            isDuplicate(existing, candidate)
         }
 
         if (duplicateIndex < 0) {
-            uniqueLines += candidate
-        } else if (quality(candidate) > quality(uniqueLines[duplicateIndex])) {
-            uniqueLines[duplicateIndex] = candidate
+            uniqueChunks += candidate
+        } else if (quality(candidate) > quality(uniqueChunks[duplicateIndex])) {
+            uniqueChunks[duplicateIndex] = candidate
         }
     }
 
-    val ordered = uniqueLines.sortedWith(
-        compareBy<RecognizedLine>(
+    val ordered = uniqueChunks.sortedWith(
+        compareBy<RecognizedChunk>(
             { it.bounds?.top ?: Int.MAX_VALUE },
             { it.bounds?.left ?: Int.MAX_VALUE },
             { it.order },
@@ -525,22 +467,22 @@ private fun formatOcrLines(
     )
 
     return buildString {
-        var previous: RecognizedLine? = null
-        ordered.forEach { line ->
+        var previous: RecognizedChunk? = null
+        ordered.forEach { chunk ->
             val last = previous
             if (last != null) {
                 val previousBounds = last.bounds
-                val currentBounds = line.bounds
+                val currentBounds = chunk.bounds
                 if (previousBounds != null && currentBounds != null) {
                     val verticalGap = currentBounds.top - previousBounds.bottom
-                    val lineHeight = max(previousBounds.height(), currentBounds.height())
-                    append(if (verticalGap > lineHeight * 0.75f) "\n\n" else "\n")
+                    val blockHeight = max(previousBounds.height(), currentBounds.height())
+                    append(if (verticalGap > blockHeight * 0.75f) "\n\n" else "\n")
                 } else {
-                    append("\n")
+                    append("\n\n")
                 }
             }
-            append(line.text)
-            previous = line
+            append(chunk.text)
+            previous = chunk
         }
     }
 }
