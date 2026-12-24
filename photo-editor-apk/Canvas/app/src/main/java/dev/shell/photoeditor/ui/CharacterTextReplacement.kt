@@ -1142,7 +1142,7 @@ private class CharacterArchiveMismatchException(
         append(mismatches.size)
         append(" 项异常：")
         mismatches.forEachIndexed { index, failure ->
-            append("\\n")
+            append(10.toChar())
             append(index + 1)
             append(". ")
             append(failure.message ?: failure.javaClass.simpleName)
