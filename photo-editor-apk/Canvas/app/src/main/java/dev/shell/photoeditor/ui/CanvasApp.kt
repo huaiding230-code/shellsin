@@ -80,46 +80,113 @@ fun CanvasApp(
     val ocrResultMaxHeight = LocalConfiguration.current.screenHeightDp.dp * 0.72f
 
     fun extractText() {
-        val bitmap = finalResultBitmap?.asAndroidBitmap() ?: return
         if (ocrLoading) return
+
+        val bitmap = try {
+            finalResultBitmap?.asAndroidBitmap()
+        } catch (_: Exception) {
+            null
+        }
+
+        if (bitmap == null || bitmap.isRecycled) {
+            ocrText = null
+            ocrError = true
+            return
+        }
+
+        val inputImage = try {
+            InputImage.fromBitmap(bitmap, 0)
+        } catch (_: Exception) {
+            ocrText = null
+            ocrError = true
+            return
+        }
 
         ocrLoading = true
         ocrError = false
 
-        val inputImage = InputImage.fromBitmap(bitmap, 0)
-        val chineseRecognizer = TextRecognition.getClient(
-            ChineseTextRecognizerOptions.Builder().build()
-        )
-        val latinRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-
         var chineseResult: VisionText? = null
         var latinResult: VisionText? = null
-        var completedCount = 0
 
-        fun finishOneRecognizer() {
-            completedCount++
-            if (completedCount != 2) return
-
-            val chinese = chineseResult
-            val latin = latinResult
-            val merged = formatOcrLines(chinese, latin)
-
-            ocrText = merged
-            ocrError = chinese == null && latin == null
-            chineseRecognizer.close()
-            latinRecognizer.close()
-            ocrLoading = false
+        fun finishRecognition() {
+            try {
+                ocrText = formatOcrLines(chineseResult, latinResult)
+                ocrError = chineseResult == null && latinResult == null
+            } catch (_: Exception) {
+                ocrText = null
+                ocrError = true
+            } finally {
+                ocrLoading = false
+            }
         }
 
-        chineseRecognizer.process(inputImage)
-            .addOnSuccessListener { chineseResult = it }
-            .addOnFailureListener { }
-            .addOnCompleteListener { finishOneRecognizer() }
+        // Run the two bundled recognizers one after another. Keeping both model
+        // tasks alive at once needlessly raises peak memory use on large photos.
+        fun runLatinRecognition() {
+            val recognizer = try {
+                TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            } catch (_: Exception) {
+                finishRecognition()
+                return
+            }
 
-        latinRecognizer.process(inputImage)
-            .addOnSuccessListener { latinResult = it }
-            .addOnFailureListener { }
-            .addOnCompleteListener { finishOneRecognizer() }
+            try {
+                recognizer.process(inputImage).addOnCompleteListener { task ->
+                    try {
+                        if (task.isSuccessful) {
+                            latinResult = task.result
+                        }
+                    } catch (_: Exception) {
+                        // Preserve the Chinese result if the supplementary pass fails.
+                    } finally {
+                        try {
+                            recognizer.close()
+                        } catch (_: Exception) {
+                        }
+                        finishRecognition()
+                    }
+                }
+            } catch (_: Exception) {
+                try {
+                    recognizer.close()
+                } catch (_: Exception) {
+                }
+                finishRecognition()
+            }
+        }
+
+        val chineseRecognizer = try {
+            TextRecognition.getClient(
+                ChineseTextRecognizerOptions.Builder().build()
+            )
+        } catch (_: Exception) {
+            runLatinRecognition()
+            return
+        }
+
+        try {
+            chineseRecognizer.process(inputImage).addOnCompleteListener { task ->
+                try {
+                    if (task.isSuccessful) {
+                        chineseResult = task.result
+                    }
+                } catch (_: Exception) {
+                    // Continue with the Latin recognizer if this pass fails.
+                } finally {
+                    try {
+                        chineseRecognizer.close()
+                    } catch (_: Exception) {
+                    }
+                    runLatinRecognition()
+                }
+            }
+        } catch (_: Exception) {
+            try {
+                chineseRecognizer.close()
+            } catch (_: Exception) {
+            }
+            runLatinRecognition()
+        }
     }
 
     var currentCategory by remember { mutableStateOf<EditMode.Category?>(null) }
