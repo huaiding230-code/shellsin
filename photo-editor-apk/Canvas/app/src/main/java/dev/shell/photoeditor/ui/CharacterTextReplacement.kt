@@ -2562,6 +2562,117 @@ private fun normalizeMaskAlpha(maskPixels: IntArray) {
  * 绘制单个本地矢量字符，不调用 Typeface、系统字体或 drawText。
  * 字高、字格宽度、笔画宽度、基线和旋转均读取清理前封存的字符档案。
  */
+/** 直接复制整张图片 OCR 中同目标字符的真实像素，保留笔画结构和抗锯齿覆盖。 */
+private fun drawImageGlyphReferenceMask(
+    canvas: AndroidCanvas,
+    maskBitmap: Bitmap,
+    snapshot: TextCharacterSnapshot,
+    replacement: String,
+    centerX: Float,
+    centerY: Float,
+): LocalGlyphRenderMetrics? {
+    val reference = matchingImageGlyphReference(snapshot, replacement) ?: return null
+    val geometry = imageGlyphTargetGeometry(snapshot, reference)
+    val pixelCount = reference.cropWidthPx.toLong() * reference.cropHeightPx
+    require(pixelCount in 1..Int.MAX_VALUE.toLong() &&
+        reference.inkMask.size.toLong() == pixelCount &&
+        reference.edgeCoverage.size.toLong() == pixelCount
+    ) { "全图 OCR 同字符样本的笔画遮罩/边缘覆盖尺寸不匹配" }
+    val sourceLeft = (reference.inkBounds.left.toInt() - 2).coerceIn(0, reference.cropWidthPx - 1)
+    val sourceTop = (reference.inkBounds.top.toInt() - 2).coerceIn(0, reference.cropHeightPx - 1)
+    val sourceRight = (reference.inkBounds.right.roundToInt() + 2).coerceIn(sourceLeft + 1, reference.cropWidthPx)
+    val sourceBottom = (reference.inkBounds.bottom.roundToInt() + 2).coerceIn(sourceTop + 1, reference.cropHeightPx)
+    val sourcePixels = IntArray(pixelCount.toInt())
+    for (y in sourceTop until sourceBottom) {
+        for (x in sourceLeft until sourceRight) {
+            val index = y * reference.cropWidthPx + x
+            val core = (reference.inkMask[index].toInt() and 0xFF) >= 128
+            val edge = reference.edgeCoverage[index].toInt() and 0xFF
+            val alpha = when {
+                core -> 255
+                edge in 1..254 -> edge
+                else -> 0
+            }
+            sourcePixels[index] = (alpha shl 24) or 0x00FFFFFF
+        }
+    }
+    val sourceMask = Bitmap.createBitmap(
+        reference.cropWidthPx, reference.cropHeightPx, Bitmap.Config.ARGB_8888,
+    )
+    try {
+        sourceMask.setPixels(
+            sourcePixels, 0, reference.cropWidthPx, 0, 0,
+            reference.cropWidthPx, reference.cropHeightPx,
+        )
+        val scale = geometry.scale
+        val margin = 2f * scale
+        val descender = reference.bottomOffsetFromBaselinePx * scale
+        val destination = RectF(
+            -geometry.widthPx / 2f - margin,
+            snapshot.baselineOffset - geometry.heightPx - descender - margin,
+            geometry.widthPx / 2f + margin,
+            snapshot.baselineOffset + descender + margin,
+        )
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            color = android.graphics.Color.WHITE
+        }
+        canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
+        canvas.save()
+        canvas.translate(centerX, centerY)
+        // 参考字符先去除它自己的行角度，再按目标文字行角度绘制。
+        canvas.rotate(snapshot.rendererRotationDegrees - reference.angleDegrees)
+        canvas.drawBitmap(
+            sourceMask,
+            android.graphics.Rect(sourceLeft, sourceTop, sourceRight, sourceBottom),
+            destination,
+            paint,
+        )
+        canvas.restore()
+        val measurement = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
+        val actualWidth = measurement?.inkWidthPx ?: 0f
+        val actualHeight = measurement?.inkHeightPx ?: 0f
+        val actualBottom = measurement?.maxCrossProjectionPx ?: 0f
+        val expectedBottom = centerX * snapshot.sourceCrossAxis.x +
+            centerY * snapshot.sourceCrossAxis.y + snapshot.baselineOffset + descender
+        val converged = measurement != null &&
+            abs(actualWidth - geometry.widthPx) <= 1f &&
+            abs(actualHeight - geometry.heightPx) <= 1f &&
+            abs(actualBottom - expectedBottom) <= 1f
+        val targetColor = snapshot.sourceReferenceContext?.foregroundColor ?: snapshot.textColor
+        val red = ((reference.color.toArgb() shr 16) and 0xFF) - ((targetColor.toArgb() shr 16) and 0xFF)
+        val green = ((reference.color.toArgb() shr 8) and 0xFF) - ((targetColor.toArgb() shr 8) and 0xFF)
+        val blue = (reference.color.toArgb() and 0xFF) - (targetColor.toArgb() and 0xFF)
+        val colorError = sqrt(red * red + green * green + blue * blue) / 441.7f
+        val selectionScore = abs(reference.inkHeightPx -
+            (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize)) /
+            (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize).coerceAtLeast(1f) + colorError
+        return LocalGlyphRenderMetrics(
+            targetInkWidthPx = geometry.widthPx,
+            targetInkHeightPx = geometry.heightPx,
+            strokeWidthPx = reference.strokeWidthPx * scale,
+            blurRadiusPx = reference.edgeBlurRadiusPx * scale,
+            usedFontSizePx = geometry.heightPx,
+            usedHorizontalScale = geometry.widthPx / geometry.heightPx.coerceAtLeast(1f),
+            usedSlotWidthPx = snapshot.slotWidth,
+            usedBaselineOffsetPx = snapshot.baselineOffset,
+            pathBaselineAnchorPx = snapshot.baselineOffset,
+            usedRotationDegrees = snapshot.rendererRotationDegrees,
+            actualPaintStrokeWidthPx = reference.strokeWidthPx * scale,
+            actualBlurFilterRadiusPx = 0f,
+            actualInkWidthPx = actualWidth,
+            actualInkHeightPx = actualHeight,
+            actualInkBottomProjectionPx = actualBottom,
+            descenderExtentPx = descender,
+            calibrationIterations = 1,
+            calibrationConverged = converged,
+            renderMethod = "image-ocr-copy",
+            copiedReferenceText = reference.text,
+            referenceSelectionScore = selectionScore,
+        )
+    } finally {
+        sourceMask.recycle()
+    }
+}
 private fun drawLocalVectorGlyphMask(
     canvas: AndroidCanvas,
     maskBitmap: Bitmap,
