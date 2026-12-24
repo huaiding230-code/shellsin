@@ -1702,7 +1702,7 @@ private fun drawVectorDigitMask(
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = android.graphics.Color.WHITE
         style = Paint.Style.STROKE
-        strokeWidth = strokeWidth
+        this.strokeWidth = strokeWidth
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
         isDither = true
