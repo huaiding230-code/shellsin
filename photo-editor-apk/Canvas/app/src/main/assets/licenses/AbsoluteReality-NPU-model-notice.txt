@@ -1,0 +1,15 @@
+SD1.5 NPU model attribution
+
+Packaged model asset:
+  AbsoluteReality_qnn2.28_min.zip
+  Source: https://huggingface.co/xororz/sd-qnn
+  File: https://huggingface.co/xororz/sd-qnn/resolve/64d16039e0c3a71d3c5db1faccc090faae93cb28/AbsoluteReality_qnn2.28_min.zip
+
+Base model:
+  Lykon / AbsoluteReality
+  https://huggingface.co/Lykon/AbsoluteReality
+
+The QNN archive is a device-specific converted model package. The base model's
+license and use restrictions are independent of the Local Dream software
+license. Consult the upstream model card and license before redistribution or
+any use beyond the permissions granted by the model author.

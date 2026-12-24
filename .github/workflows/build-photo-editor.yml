@@ -33,6 +33,43 @@ jobs:
       - name: Install Android 17 SDK
         run: sdkmanager --channel=1 "platforms;android-37.0" "build-tools;37.0.0"
 
+      - name: Prepare minimal SD1.5 NPU runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_DIR="photo-editor-apk/Canvas/app/src/main"
+          RUNTIME_APK="$RUNNER_TEMP/localdream-runtime.apk"
+          RUNTIME_URL="https://github.com/xororz/local-dream/releases/download/v3.0.0-alpha.9/LocalDream_armv8a_3.0.0-alpha.9.apk"
+          RUNTIME_SHA256="21458355cfaac85bdd423ea255534c0f789eceae4e76d3117597f0f2ab9744e9"
+
+          curl -fL --retry 3 --connect-timeout 30 --max-time 1200 "$RUNTIME_URL" -o "$RUNTIME_APK"
+          printf '%s  %s\n' "$RUNTIME_SHA256" "$RUNTIME_APK" | sha256sum --check -
+
+          ENTRIES="$(unzip -Z1 "$RUNTIME_APK")"
+          printf '%s\n' "$ENTRIES" | grep -Fxq "lib/arm64-v8a/libstable_diffusion_core.so"
+          printf '%s\n' "$ENTRIES" | grep -Fxq "assets/qnnlibs/libQnnHtp.so"
+          printf '%s\n' "$ENTRIES" | grep -Fxq "assets/qnnlibs/libQnnSystem.so"
+
+          mkdir -p "$APP_DIR/jniLibs/arm64-v8a" "$APP_DIR/assets/inpaint/qnnlibs"
+          unzip -p "$RUNTIME_APK" "lib/arm64-v8a/libstable_diffusion_core.so" \
+            > "$APP_DIR/jniLibs/arm64-v8a/libstable_diffusion_core.so"
+          chmod 755 "$APP_DIR/jniLibs/arm64-v8a/libstable_diffusion_core.so"
+
+          while IFS= read -r ENTRY; do
+            NAME="${ENTRY#assets/qnnlibs/}"
+            unzip -p "$RUNTIME_APK" "$ENTRY" > "$APP_DIR/assets/inpaint/qnnlibs/$NAME"
+          done < <(printf '%s\n' "$ENTRIES" | grep -E '^assets/qnnlibs/[^/]+$')
+
+          mkdir -p "$APP_DIR/assets/licenses/qnn-2.51.0.260929"
+          while IFS= read -r ENTRY; do
+            NAME="${ENTRY#assets/licenses/qnn-2.51.0.260929/}"
+            unzip -p "$RUNTIME_APK" "$ENTRY" > "$APP_DIR/assets/licenses/qnn-2.51.0.260929/$NAME"
+          done < <(printf '%s\n' "$ENTRIES" | grep -E '^assets/licenses/qnn-2\.51\.0\.260929/[^/]+$' || true)
+
+          test -s "$APP_DIR/jniLibs/arm64-v8a/libstable_diffusion_core.so"
+          test -s "$APP_DIR/assets/inpaint/qnnlibs/libQnnHtp.so"
+          test -s "$APP_DIR/assets/inpaint/qnnlibs/libQnnSystem.so"
+
       - name: Build signed release APK
         working-directory: photo-editor-apk/Canvas
         env:
@@ -87,6 +124,12 @@ jobs:
           unzip -l "$APK" | grep -F "assets/models/rec/inference.yml"
           unzip -l "$APK" | grep -F "assets/models/inpaint/lama_fp16w.onnx"
           unzip -l "$APK" | grep -F "assets/licenses/LaMa-APACHE-2.0.txt"
+          unzip -l "$APK" | grep -F "assets/models/inpaint/AbsoluteReality_qnn2.28_min.zip"
+          unzip -l "$APK" | grep -F "assets/inpaint/qnnlibs/libQnnHtp.so"
+          unzip -l "$APK" | grep -F "assets/inpaint/qnnlibs/libQnnSystem.so"
+          unzip -l "$APK" | grep -F "assets/licenses/LocalDream-CC-BY-NC-4.0.txt"
+          unzip -l "$APK" | grep -F "assets/licenses/AbsoluteReality-NPU-model-notice.txt"
+          unzip -l "$APK" | grep -F "lib/arm64-v8a/libstable_diffusion_core.so"
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
@@ -95,3 +138,4 @@ jobs:
           path: photo-editor-apk/Canvas/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
+          compression-level: 0

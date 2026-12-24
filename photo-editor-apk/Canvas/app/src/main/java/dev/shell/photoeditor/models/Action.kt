@@ -149,9 +149,8 @@ sealed interface Action {
         ) : Drawing
 
         /**
-         * Replace selected OCR characters after storing their original appearance and
-         * generating a locally repaired background. The stored patch is replayed for
-         * undo/redo; inference is not rerun.
+         * Replace selected OCR characters using local generative inpainting. The stored
+         * patch is replayed for undo/redo; model inference is not rerun.
          */
         data class TextReplacement(
             val text: String,

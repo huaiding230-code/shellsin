@@ -71,6 +71,16 @@ android {
     buildFeatures {
         compose = true
     }
+
+    androidResources {
+        noCompress += "zip"
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
 }
 
 dependencies {
@@ -158,6 +168,81 @@ val downloadLaMaInpaintingModel = tasks.register("downloadLaMaInpaintingModel") 
     }
 }
 
+
+val downloadGenerativeInpaintingModel = tasks.register("downloadGenerativeInpaintingModel") {
+    val modelFile = layout.projectDirectory.file(
+        "src/main/assets/models/inpaint/AbsoluteReality_qnn2.28_min.zip"
+    ).asFile
+    outputs.file(modelFile)
+    outputs.upToDateWhen {
+        if (!modelFile.isFile || modelFile.length() < 900_000_000L) {
+            false
+        } else {
+            runCatching {
+                java.util.zip.ZipFile(modelFile).use { archive ->
+                    val names = mutableSetOf<String>()
+                    val entries = archive.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        names += entry.name.substringAfterLast('/')
+                    }
+                    listOf(
+                        "tokenizer.json",
+                        "clip_v2.mnn",
+                        "pos_emb.bin",
+                        "token_emb.bin",
+                        "unet.bin",
+                        "vae_encoder.bin",
+                        "vae_decoder.bin",
+                    ).all { it in names }
+                }
+            }.getOrDefault(false)
+        }
+    }
+
+    doLast {
+        modelFile.parentFile.mkdirs()
+        val temporary = File(modelFile.parentFile, modelFile.name + ".part")
+        temporary.delete()
+        val connection = URL(
+            "https://huggingface.co/xororz/sd-qnn/resolve/64d16039e0c3a71d3c5db1faccc090faae93cb28/" +
+                "AbsoluteReality_qnn2.28_min.zip?download=true"
+        ).openConnection().apply {
+            connectTimeout = 30_000
+            readTimeout = 900_000
+            setRequestProperty("User-Agent", "PhotoEditor-Local-Inpainting")
+        }
+        connection.getInputStream().buffered().use { input ->
+            temporary.outputStream().buffered().use { output ->
+                input.copyTo(output)
+            }
+        }
+        require(temporary.isFile && temporary.length() >= 900_000_000L) {
+            "SD1.5 NPU model download is incomplete: ${temporary.length()} bytes"
+        }
+        val valid = java.util.zip.ZipFile(temporary).use { archive ->
+            val names = mutableSetOf<String>()
+            val entries = archive.entries()
+            while (entries.hasMoreElements()) {
+                names += entries.nextElement().name.substringAfterLast('/')
+            }
+            listOf(
+                "tokenizer.json",
+                "clip_v2.mnn",
+                "pos_emb.bin",
+                "token_emb.bin",
+                "unet.bin",
+                "vae_encoder.bin",
+                "vae_decoder.bin",
+            ).all { it in names }
+        }
+        require(valid) { "SD1.5 NPU model archive does not contain the required inpaint files" }
+        if (modelFile.exists()) modelFile.delete()
+        check(temporary.renameTo(modelFile)) { "Unable to install SD1.5 NPU model asset" }
+    }
+}
+
 tasks.named("preBuild").configure {
     dependsOn(downloadLaMaInpaintingModel)
+    dependsOn(downloadGenerativeInpaintingModel)
 }

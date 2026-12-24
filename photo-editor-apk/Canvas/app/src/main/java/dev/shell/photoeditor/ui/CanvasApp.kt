@@ -43,7 +43,7 @@ import com.paddle.ocr.model.OCRResult
 import com.paddle.ocr.util.OpenCVUtils
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.models.Action
-import dev.shell.photoeditor.ext.LaMaInpaintingEngine
+import dev.shell.photoeditor.ext.LocalDiffusionInpaintingEngine
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.OcrResultDialog
 import dev.shell.photoeditor.ui.composables.HistorySheet
@@ -264,6 +264,7 @@ fun CanvasApp(
     var ocrError by remember { mutableStateOf(false) }
     var textReplacementLoading by remember { mutableStateOf(false) }
     var textReplacementError by remember { mutableStateOf(false) }
+    var textReplacementStatus by remember { mutableStateOf("") }
     val clipboardManager = LocalClipboardManager.current
 
     fun extractText() {
@@ -314,10 +315,10 @@ fun CanvasApp(
 
         textReplacementLoading = true
         textReplacementError = false
+        textReplacementStatus = "正在准备本地生成模型…"
         ocrScope.launch {
-            var engine: LaMaInpaintingEngine? = null
+            var engine: LocalDiffusionInpaintingEngine? = null
             try {
-                // Capture original glyph position/style before it is erased.
                 val replacementPlan = withContext(Dispatchers.Default) {
                     captureTextCharacterSnapshots(
                         image = sourceImage,
@@ -326,33 +327,27 @@ fun CanvasApp(
                     )
                 }
 
-                engine = withContext(Dispatchers.IO) {
-                    LaMaInpaintingEngine.create(context)
+                engine = LocalDiffusionInpaintingEngine.create(context)
+                withContext(Dispatchers.Main) {
+                    textReplacementStatus = "正在局部重绘…"
                 }
-
-                // Stage 1: use the same AI eraser as the manual Eraser tool to remove the
-                // complete selected character cells and reconstruct the surrounding background.
-                val cleanBackground = withContext(Dispatchers.Default) {
-                    engine!!.eraseRectangles(
-                        image = sourceImage,
-                        rectangles = replacementPlan.map { it.bounds },
-                    )
-                }
-
-                // Stage 2: draw only the replacement glyphs on the repaired background.
-                val replacementPatch = withContext(Dispatchers.Default) {
-                    renderTextReplacementPatch(
-                        repaired = cleanBackground,
+                val generatedPatch = withContext(Dispatchers.IO) {
+                    engine!!.inpaintCharacters(
+                        sourceImage = sourceImage,
                         snapshots = replacementPlan,
                         replacements = replacements,
-                    )
+                    ) { status ->
+                        withContext(Dispatchers.Main) {
+                            textReplacementStatus = status
+                        }
+                    }
                 }
 
                 editViewModel.addAction(
                     Action.Drawing.TextReplacement(
                         text = replacements.joinToString(separator = ""),
-                        patchBitmap = replacementPatch,
-                        patchOffset = cleanBackground.offset,
+                        patchBitmap = generatedPatch.bitmap,
+                        patchOffset = generatedPatch.offset,
                         originalCharacters = replacementPlan,
                     )
                 )
@@ -363,7 +358,10 @@ fun CanvasApp(
             } catch (_: Throwable) {
                 textReplacementError = true
             } finally {
-                runCatching { engine?.close() }
+                withContext(Dispatchers.IO) {
+                    runCatching { engine?.close() }
+                }
+                textReplacementStatus = ""
                 textReplacementLoading = false
             }
         }
@@ -442,7 +440,12 @@ fun CanvasApp(
                 AlertDialog(
                     onDismissRequest = {},
                     title = { Text("文字替换") },
-                    text = { CircularProgressIndicator() },
+                    text = {
+                        androidx.compose.foundation.layout.Column {
+                            CircularProgressIndicator()
+                            Text(textReplacementStatus.ifBlank { "正在启动本地重绘引擎…" })
+                        }
+                    },
                     confirmButton = {},
                 )
             }
@@ -451,7 +454,7 @@ fun CanvasApp(
                 AlertDialog(
                     onDismissRequest = { textReplacementError = false },
                     title = { Text("文字替换失败") },
-                    text = { Text("无法完成所选字符的背景修复或绘制，请缩小选择范围后重试。") },
+                    text = { Text("本地生成模型未能完成字符重绘，请检查模型资源或缩小选择范围后重试。") },
                     confirmButton = {
                         TextButton(onClick = { textReplacementError = false }) {
                             Text(stringResource(R.string.close))

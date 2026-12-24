@@ -1,0 +1,17 @@
+Local Dream — attribution and license notice
+
+The SD1.5 native inference executable included in this APK is taken from the
+Local Dream Android release. It is bundled here as a standalone, on-demand
+inpainting backend; Local Dream's application UI and foreground-service
+implementation are not included.
+
+Project: https://github.com/xororz/local-dream
+Copyright and attribution: xororz / Local Dream contributors
+License: Creative Commons Attribution-NonCommercial 4.0 International
+License text: https://creativecommons.org/licenses/by-nc/4.0/
+Source license: https://github.com/xororz/local-dream/blob/master/LICENSE
+
+The executable has been repackaged for this application. The Kotlin adapter,
+request path, and editor integration are separate additions. This notice does
+not grant commercial-use rights. Any redistribution must retain attribution
+and comply with CC BY-NC 4.0.
