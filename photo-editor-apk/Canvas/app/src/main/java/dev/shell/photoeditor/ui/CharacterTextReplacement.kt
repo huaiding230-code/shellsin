@@ -3161,8 +3161,16 @@ internal fun renderTextReplacementPatch(
                         glyphMetrics?.descenderExtentPx
                     },
                     expectEmptyGlyph = isEmptyGlyph,
-                    expectedStyleStrokeWidthPx = glyphMetrics?.strokeWidthPx,
-                    expectedStyleBlurRadiusPx = glyphMetrics?.blurRadiusPx,
+                    expectedStyleStrokeWidthPx = if (glyphMetrics?.renderMethod == "image-ocr-copy") {
+                        glyphMetrics.strokeWidthPx
+                    } else {
+                        snapshot.sourceReferenceContext?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx
+                    },
+                    expectedStyleBlurRadiusPx = if (glyphMetrics?.renderMethod == "image-ocr-copy") {
+                        glyphMetrics.blurRadiusPx
+                    } else {
+                        snapshot.sourceReferenceContext?.edgeBlurRadiusPx ?: snapshot.sourceEdgeBlurRadiusPx
+                    },
                     expectedStyleMeanEdgeCoverage = if (glyphMetrics?.renderMethod == "image-ocr-copy") {
                         matchingImageGlyphReference(snapshot, replacement)?.meanEdgeCoverage
                     } else {
@@ -3176,6 +3184,9 @@ internal fun renderTextReplacementPatch(
                     reportChecks += "$label：整张图片的 OCR 中找到目标字符「${glyphMetrics.copiedReferenceText}」，已复制其真实笔画与抗锯齿像素；参考样本风格评分 ${glyphMetrics.referenceSelectionScore}。"
                 } else if (!isOriginalGlyph && !isEmptyGlyph) {
                     reportChecks += "$label：整张图片未找到目标字符的可用样本，使用本地矢量生成；绘制风格读取整行参照参数。"
+                }
+                if (glyphMetrics?.renderMethod != "image-ocr-copy" && glyphMetrics != null && glyphMetrics.candidateAttempts > 1) {
+                    reportChecks += "$label：矢量生成尝试 ${glyphMetrics.candidateAttempts} 组参数；选中第 ${glyphMetrics.selectedCandidate} 组；综合评分 ${glyphMetrics.candidateScore}；笔画倍率 ${glyphMetrics.selectedStrokeMultiplier}；边缘倍率 ${glyphMetrics.selectedBlurMultiplier}。" 
                 }
                 val actualMetrics = glyphMetrics
                 val renderedSnapshot = snapshot.copy(
@@ -3226,8 +3237,7 @@ internal fun renderTextReplacementPatch(
                     val expectedFilterExtent = if (actualMetrics.renderMethod == "image-ocr-copy") {
                         0f
                     } else {
-                        (snapshot.sourceReferenceContext?.edgeBlurRadiusPx
-                            ?: snapshot.sourceEdgeBlurRadiusPx).coerceAtLeast(0f)
+                        actualMetrics.blurRadiusPx
                     }
                     val actualBlurExtent = actualMetrics.actualBlurFilterRadiusPx * 3f
                     if (abs(actualBlurExtent - expectedFilterExtent) > 0.15f) {
