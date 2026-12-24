@@ -891,14 +891,46 @@ private fun analyzeCharacter(
             contrasts[index] = red * red + green * green + blue * blue
         }
 
-        val sortedContrasts = contrasts.sorted()
-        val threshold = max(
-            28 * 28,
-            if (sortedContrasts.isEmpty()) 0
-            else sortedContrasts[
-                (sortedContrasts.size * 0.58f).toInt().coerceIn(0, sortedContrasts.lastIndex)
-            ],
-        )
+        // 用 Otsu 前景/背景分离阈值，并以字符框边缘的背景噪声 MAD 作下限。
+        // 不再取整框第 58 百分位：当字符占比或纸面纹理变化时，该百分位会漂移。
+        val borderDistances = border.map { pixel ->
+            val red = ((pixel ushr 16) and 0xFF) - backgroundRed
+            val green = ((pixel ushr 8) and 0xFF) - backgroundGreen
+            val blue = (pixel and 0xFF) - backgroundBlue
+            sqrt((red * red + green * green + blue * blue).toFloat())
+        }.sorted()
+        val borderMedian = borderDistances.getOrNull(borderDistances.size / 2) ?: 0f
+        val borderDeviations = borderDistances.map { abs(it - borderMedian) }.sorted()
+        val borderMad = borderDeviations.getOrNull(borderDeviations.size / 2) ?: 0f
+        val histogram = IntArray(443)
+        contrasts.forEach { value ->
+            histogram[sqrt(value.toFloat()).roundToInt().coerceIn(0, 442)]++
+        }
+        val totalWeight = contrasts.size.toLong()
+        val totalWeightedSum = histogram.indices.sumOf { it.toLong() * histogram[it] }
+        var backgroundWeight = 0L
+        var backgroundWeightedSum = 0L
+        var maximumBetweenClassVariance = -1.0
+        var otsuThreshold = 18
+        for (candidate in histogram.indices) {
+            backgroundWeight += histogram[candidate]
+            backgroundWeightedSum += candidate.toLong() * histogram[candidate]
+            val foregroundWeight = totalWeight - backgroundWeight
+            if (backgroundWeight == 0L || foregroundWeight == 0L) continue
+            val backgroundMean = backgroundWeightedSum.toDouble() / backgroundWeight
+            val foregroundMean =
+                (totalWeightedSum - backgroundWeightedSum).toDouble() / foregroundWeight
+            val meanDifference = backgroundMean - foregroundMean
+            val betweenClassVariance =
+                backgroundWeight.toDouble() * foregroundWeight * meanDifference * meanDifference
+            if (betweenClassVariance > maximumBetweenClassVariance) {
+                maximumBetweenClassVariance = betweenClassVariance
+                otsuThreshold = candidate
+            }
+        }
+        val backgroundNoiseFloor = borderMedian + max(6f, borderMad * 5.93f)
+        val thresholdDistance = max(18f, max(otsuThreshold.toFloat(), backgroundNoiseFloor))
+        val threshold = (thresholdDistance * thresholdDistance).roundToInt()
 
         var inkLeft = width
         var inkTop = height
