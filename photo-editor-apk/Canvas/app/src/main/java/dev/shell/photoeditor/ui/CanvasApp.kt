@@ -268,6 +268,8 @@ fun CanvasApp(
     var textReplacementLoading by remember { mutableStateOf(false) }
     var textReplacementError by remember { mutableStateOf(false) }
     var textReplacementErrorMessage by remember { mutableStateOf("") }
+    var textReplacementReport by remember { mutableStateOf("") }
+    var textReplacementReportVisible by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
 
     fun extractText() {
@@ -319,6 +321,8 @@ fun CanvasApp(
         textReplacementLoading = true
         textReplacementError = false
         textReplacementErrorMessage = ""
+        textReplacementReport = ""
+        textReplacementReportVisible = false
         ocrScope.launch {
             var engine: GaRNetInpaintingEngine? = null
             var replacementStage = "读取字符信息"
@@ -357,6 +361,8 @@ fun CanvasApp(
                     )
                 }
 
+                textReplacementReport = renderedReplacement.report.toDisplayText()
+                textReplacementReportVisible = true
                 editViewModel.addAction(
                     Action.Drawing.TextReplacement(
                         text = replacements.joinToString(separator = ""),
@@ -454,6 +460,35 @@ fun CanvasApp(
                     title = { Text("文字替换") },
                     text = { CircularProgressIndicator() },
                     confirmButton = {},
+                )
+            }
+
+            if (textReplacementReportVisible) {
+                AlertDialog(
+                    onDismissRequest = { textReplacementReportVisible = false },
+                    title = { Text("文字重绘核验报告") },
+                    text = {
+                        Text(
+                            text = textReplacementReport,
+                            modifier = Modifier
+                                .heightIn(max = 480.dp)
+                                .verticalScroll(rememberScrollState()),
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString(textReplacementReport))
+                            },
+                        ) {
+                            Text("复制全部报告")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { textReplacementReportVisible = false }) {
+                            Text(stringResource(R.string.close))
+                        }
+                    },
                 )
             }
 
