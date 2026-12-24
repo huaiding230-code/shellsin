@@ -149,7 +149,7 @@ sealed interface Action {
         data class Mosaic(
             val points: List<IntOffset>,
             val brushSize: Float = 52f,
-            val blockSize: Int = 18,
+            val blockSize: Int = 6,
         ) : Drawing
     }
 }

@@ -50,6 +50,7 @@ import dev.shell.photoeditor.ui.composables.StrokeColorPalette
 
 private const val MARKER_STROKE_WIDTH = 24f
 private const val HIGHLIGHTER_STROKE_WIDTH = 32f
+private const val MOSAIC_BLOCK_SIZE = 6
 
 /**
  * Add marker strokes to the current image.
@@ -109,7 +110,7 @@ fun MosaicScreen(
     initialColor = Color.White.copy(alpha = 0.55f),
     strokeWidth = 56f,
     createAction = { points, _ ->
-        Action.Drawing.Mosaic(points = points, brushSize = 56f, blockSize = 24)
+        Action.Drawing.Mosaic(points = points, brushSize = 56f, blockSize = MOSAIC_BLOCK_SIZE)
     },
     onAddAction = onAddAction,
     onCancel = onCancel,
@@ -162,7 +163,7 @@ private fun StrokeScreen(
                     preview = preview.applyMosaic(
                         points = imagePoints,
                         brushSize = strokeWidth,
-                        blockSize = 24,
+                        blockSize = MOSAIC_BLOCK_SIZE,
                     )
                     hasMosaic = true
                 }
