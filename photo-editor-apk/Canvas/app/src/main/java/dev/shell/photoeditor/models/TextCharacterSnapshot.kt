@@ -32,6 +32,7 @@ data class TextStyleReferenceContext(
     val inkWidthPx: Float,
     val strokeWidthPx: Float,
     val edgeBlurRadiusPx: Float,
+    val bottomOffsetFromBaselinePx: Float,
     val edgeSoftness: Float,
     val meanEdgeCoverage: Float,
     val meanContrast: Float,
