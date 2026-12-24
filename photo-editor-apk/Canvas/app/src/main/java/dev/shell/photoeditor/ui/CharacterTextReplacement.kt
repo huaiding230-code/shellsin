@@ -1269,6 +1269,7 @@ private data class SourceEdgeCoverageProfile(
     val coverageByHalfPixelBin: FloatArray,
     val outsideExtentPx: Float,
     val distanceScale: Float,
+    val solidThresholdAlpha: Int,
 ) {
     fun sample(signedDistancePx: Float): Int {
         if (coverageByHalfPixelBin.size == 1) {
@@ -1342,6 +1343,7 @@ private fun buildSourceEdgeCoverageProfile(
             coverageByHalfPixelBin = floatArrayOf(0f, 255f),
             outsideExtentPx = 0f,
             distanceScale = 1f,
+            solidThresholdAlpha = 128,
         )
     }
 
@@ -1358,6 +1360,13 @@ private fun buildSourceEdgeCoverageProfile(
     val vectorBlue = foregroundBlue - backgroundBlue
     val vectorLengthSquared =
         vectorRed * vectorRed + vectorGreen * vectorGreen + vectorBlue * vectorBlue
+    // 把原图按颜色对比度计算的实心阈值，换算成新字形遮罩的 alpha 阈值。
+    val solidThresholdAlpha = if (vectorLengthSquared > 1f) {
+        (sqrt(snapshot.sourceInkThreshold.toFloat() / vectorLengthSquared) * 255f)
+            .roundToInt().coerceIn(1, 254)
+    } else {
+        128
+    }
     val projectionWeight = if (vectorLengthSquared > 1f) {
         (snapshot.sourceMeanContrast /
             (snapshot.sourceMeanContrast + snapshot.sourceColorStdDev + 1f))
@@ -1464,6 +1473,7 @@ private fun buildSourceEdgeCoverageProfile(
         coverageByHalfPixelBin = profile,
         outsideExtentPx = outsideExtent,
         distanceScale = distanceScale,
+        solidThresholdAlpha = solidThresholdAlpha,
     )
 }
 
@@ -1479,7 +1489,7 @@ private fun createReplacementPixelLayer(
 ): Bitmap {
     val pixelCount = outputWidth * outputHeight
     val solidMask = BooleanArray(pixelCount) {
-        ((maskPixels[it] ushr 24) and 0xFF) >= 128
+        ((maskPixels[it] ushr 24) and 0xFF) >= profile.solidThresholdAlpha
     }
     val contour = findMaskContour(solidMask, outputWidth, outputHeight)
     val layer = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
