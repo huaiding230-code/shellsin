@@ -1150,7 +1150,7 @@ private class CharacterArchiveMismatchException(
     },
 ) {
     init {
-        mismatches.forEach(::addSuppressed)
+        mismatches.forEach { addSuppressed(it) }
     }
 }
 
@@ -1256,8 +1256,22 @@ private fun readAllCharacterArchiveForRedraw(
     record("cropWidthPx") { hashCharacterArchiveValue(snapshot.cropWidthPx) }
     record("cropHeightPx") { hashCharacterArchiveValue(snapshot.cropHeightPx) }
     record("originalCrop") { hashOriginalCharacterCrop(snapshot) }
-    record("sourceInkMask") { hashCharacterArchiveValue(snapshot.sourceInkMask) }
-    record("sourceEdgeCoverage") { hashCharacterArchiveValue(snapshot.sourceEdgeCoverage) }
+    record("sourceInkMask") {
+        val expected = snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
+        require(expected in 1..Int.MAX_VALUE.toLong()) { "原始笔画遮罩对应的裁剪尺寸无效" }
+        require(snapshot.sourceInkMask.size.toLong() == expected) {
+            "原始笔画遮罩数量与裁剪图像素数量不一致"
+        }
+        hashCharacterArchiveValue(snapshot.sourceInkMask)
+    }
+    record("sourceEdgeCoverage") {
+        val expected = snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
+        require(expected in 1..Int.MAX_VALUE.toLong()) { "边缘覆盖数组对应的裁剪尺寸无效" }
+        require(snapshot.sourceEdgeCoverage.size.toLong() == expected) {
+            "边缘覆盖数组数量与裁剪图像素数量不一致"
+        }
+        hashCharacterArchiveValue(snapshot.sourceEdgeCoverage)
+    }
     record("sourceInkThreshold") { hashCharacterArchiveValue(snapshot.sourceInkThreshold) }
     record("sourceInkBounds") { hashCharacterArchiveValue(snapshot.sourceInkBounds) }
     record("inkBounds") { hashCharacterArchiveValue(snapshot.inkBounds) }
@@ -1353,6 +1367,15 @@ private fun verifyOriginalCharacterArchive(
 
     if (expected.isEmpty()) {
         failures += IllegalStateException("缺少清理前保存的逐字段校验表")
+    } else if (expected.size != 77) {
+        failures += IllegalStateException(
+            "清理前逐字段校验表数量异常：应为 77，实际为 ${expected.size}"
+        )
+    }
+    if (actual.size + readback.readErrors.size != 77) {
+        failures += IllegalStateException(
+            "本次完整回读数量异常：成功 ${actual.size} 项，失败 ${readback.readErrors.size} 项"
+        )
     }
 
     (expected.keys + actual.keys).toSortedSet().forEach { field ->
@@ -1674,6 +1697,7 @@ internal fun renderTextReplacementPatch(
         // 先完整回读档案；随后原始像素、笔画遮罩和边缘覆盖率会直接参与最终像素合成。
         val archiveReadback = readAllCharacterArchiveForRedraw(snapshot)
         verifyOriginalCharacterArchive(snapshot, archiveReadback)
+        // 即使输入与原字符完全相同，也走同一套字形生成与像素合成流程，不直接贴回原图。
         val quad = snapshot.quadrilateral
         val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
