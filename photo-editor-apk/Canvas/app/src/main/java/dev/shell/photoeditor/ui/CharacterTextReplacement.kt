@@ -2459,9 +2459,9 @@ private fun drawLocalVectorGlyphMask(
         }
         val widthError = targetInkWidth - measurement.inkWidthPx
         val heightError = targetInkHeight - measurement.inkHeightPx
-        if (abs(widthError) <= 0.30f &&
-            abs(heightError) <= 0.30f &&
-            abs(baselineError) <= 0.30f
+        if (abs(widthError) <= 0.55f &&
+            abs(heightError) <= 0.55f &&
+            abs(baselineError) <= 0.55f
         ) {
             calibrationConverged = true
             finalPathTop = pathTop
