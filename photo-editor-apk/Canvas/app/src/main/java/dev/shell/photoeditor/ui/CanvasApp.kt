@@ -43,7 +43,7 @@ import com.paddle.ocr.model.OCRResult
 import com.paddle.ocr.util.OpenCVUtils
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.models.Action
-import dev.shell.photoeditor.ext.LaMaInpaintingEngine
+import dev.shell.photoeditor.ext.GaRNetInpaintingEngine
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.OcrResultDialog
 import dev.shell.photoeditor.ui.composables.HistorySheet
@@ -315,7 +315,7 @@ fun CanvasApp(
         textReplacementLoading = true
         textReplacementError = false
         ocrScope.launch {
-            var engine: LaMaInpaintingEngine? = null
+            var engine: GaRNetInpaintingEngine? = null
             try {
                 // Capture original glyph position/style before it is erased.
                 val replacementPlan = withContext(Dispatchers.Default) {
@@ -327,11 +327,11 @@ fun CanvasApp(
                 }
 
                 engine = withContext(Dispatchers.IO) {
-                    LaMaInpaintingEngine.create(context)
+                    GaRNetInpaintingEngine.create(context)
                 }
 
-                // Stage 1: use the same AI eraser as the manual Eraser tool to remove the
-                // complete selected character cells and reconstruct the surrounding background.
+                // Stage 1: use the dedicated GaRNet scene-text model to reconstruct the selected
+                // character cells. Manual brush erasing remains on the separate LaMa engine.
                 val cleanBackground = withContext(Dispatchers.Default) {
                     engine!!.eraseRectangles(
                         image = sourceImage,
@@ -339,7 +339,7 @@ fun CanvasApp(
                     )
                 }
 
-                // Stage 2: draw only the replacement glyphs on the repaired background.
+                // Stage 2: keep the existing glyph matching and replacement drawing pipeline unchanged.
                 val replacementPatch = withContext(Dispatchers.Default) {
                     renderTextReplacementPatch(
                         repaired = cleanBackground,

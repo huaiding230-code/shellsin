@@ -11,10 +11,82 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
+  prepare-garnet-model:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Check published GaRNet model
+        id: model
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="garnet-onnx-v1"
+          if gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "garnet_512.onnx" \
+            && gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "garnet_512.onnx.sha256"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python
+        if: steps.model.outputs.published != 'true'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install ONNX export dependencies
+        if: steps.model.outputs.published != 'true'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 onnx==1.17.0 onnxruntime==1.20.1
+
+      - name: Download pinned GaRNet source and checkpoint
+        if: steps.model.outputs.published != 'true'
+        run: |
+          set -euo pipefail
+          git clone https://github.com/naver/garnet.git "$RUNNER_TEMP/naver-garnet"
+          git -C "$RUNNER_TEMP/naver-garnet" checkout c5a7adb684979ecaa25603dd1aa71a8283d5dadb
+          curl --fail --location --retry 3 \
+            "https://huggingface.co/naverpapago/garnet/resolve/43eb40d/saved_model.pth?download=true" \
+            --output "$RUNNER_TEMP/garnet_saved_model.pth"
+          test "$(stat -c '%s' "$RUNNER_TEMP/garnet_saved_model.pth")" -gt 40000000
+
+      - name: Export and verify GaRNet ONNX
+        if: steps.model.outputs.published != 'true'
+        run: |
+          set -euo pipefail
+          python photo-editor-apk/Canvas/scripts/export_garnet_onnx.py \
+            --source-dir "$RUNNER_TEMP/naver-garnet/CODE" \
+            --checkpoint "$RUNNER_TEMP/garnet_saved_model.pth" \
+            --output "$RUNNER_TEMP/garnet_512.onnx"
+          sha256sum "$RUNNER_TEMP/garnet_512.onnx" > "$RUNNER_TEMP/garnet_512.onnx.sha256"
+
+      - name: Publish versioned GaRNet model
+        if: steps.model.outputs.published != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="garnet-onnx-v1"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" \
+              --target "$GITHUB_SHA" \
+              --title "GaRNet ONNX model v1" \
+              --notes "Fixed-shape 512x512 ONNX export of the official NAVER GaRNet checkpoint. The model is downloaded on first use and stored separately from the APK."
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/garnet_512.onnx" \
+            "$RUNNER_TEMP/garnet_512.onnx.sha256" \
+            --clobber
+
   build:
+    needs: prepare-garnet-model
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

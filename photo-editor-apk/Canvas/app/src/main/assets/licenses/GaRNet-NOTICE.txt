@@ -1,0 +1,12 @@
+GaRNet scene-text removal model
+
+Model: GaRNet, by Hyeonsu Lee and Chankyu Choi, NAVER Corp., ECCV 2022.
+Official source: https://github.com/naver/garnet
+Pre-trained checkpoint: https://huggingface.co/naverpapago/garnet
+ONNX model is generated from the official pre-trained checkpoint.
+
+The GaRNet source code and model repository identify Apache License 2.0.
+The model card also states that the pre-trained checkpoint was trained using
+SCUT-EnsText and synthetic data, and that SCUT-EnsText is restricted to
+non-commercial research use. Review that dataset restriction before any
+commercial use or redistribution beyond the intended non-commercial use.
