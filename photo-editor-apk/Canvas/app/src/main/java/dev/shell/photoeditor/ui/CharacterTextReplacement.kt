@@ -113,7 +113,7 @@ internal fun captureTextCharacterSnapshots(
                 bottom = (inkBottom + 2).coerceAtMost(height).toFloat(),
             )
         } else {
-            FloatRect(0f, 0f, width.toFloat(), height.toFloat())
+            Rect(0f, 0f, width.toFloat(), height.toFloat())
         }
 
         val strongest = inkPixels.sortedByDescending { it.contrast }
