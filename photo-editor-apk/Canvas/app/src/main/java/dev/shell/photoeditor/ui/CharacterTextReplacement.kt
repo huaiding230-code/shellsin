@@ -1126,8 +1126,9 @@ private fun median(values: List<Float>, fallback: Float): Float {
 /**
  * 重绘前逐项读取字符档案中的全部字段，并读取原始裁剪图、笔画遮罩和边缘覆盖数组。
  *
- * 这个指纹不用于改变新字形；它用于证明本次重绘确实读取了哪一份原始数据。
- * 几何、颜色、笔画、字体等参数仍由绘制阶段按各自含义使用，原始像素和统计信息则完整纳入回读校验。
+ * 指纹用于确认读取的是哪一份完整档案；原始像素、实心笔画遮罩和边缘覆盖率还会进入
+ * 新字形的边缘距离剖面与最终像素合成。来源尺寸、格式和 OCR 置信度等档案字段用于校验、
+ * 定位或保留来源信息，不会被错误地当成笔画颜色或模糊半径。
  */
 private data class CharacterArchiveReadback(
     val fingerprint: Long,
@@ -1270,12 +1271,19 @@ private data class SourceEdgeCoverageProfile(
     val distanceScale: Float,
 ) {
     fun sample(signedDistancePx: Float): Int {
+        if (coverageByHalfPixelBin.size == 1) {
+            return coverageByHalfPixelBin[0].roundToInt().coerceIn(0, 255)
+        }
         val position = signedDistancePx * distanceScale * 2f - firstHalfPixelBin
         if (position < 0f) return 0
-        if (position >= coverageByHalfPixelBin.lastIndex) {
+        val lastIndex = coverageByHalfPixelBin.lastIndex
+        if (position > lastIndex) {
             return if (signedDistancePx >= 0f) 255 else 0
         }
-        val left = position.toInt().coerceIn(0, coverageByHalfPixelBin.lastIndex)
+        if (position == lastIndex.toFloat()) {
+            return coverageByHalfPixelBin[lastIndex].roundToInt().coerceIn(0, 255)
+        }
+        val left = position.toInt().coerceIn(0, lastIndex - 1)
         val fraction = position - left
         val value = coverageByHalfPixelBin[left] * (1f - fraction) +
             coverageByHalfPixelBin[left + 1] * fraction
