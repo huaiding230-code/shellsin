@@ -231,7 +231,7 @@ internal fun OcrResultDialog(
                                     color = if (isSelected) {
                                         Color(0x6642A5F5)
                                     } else {
-                                        Color(0x44FFE082)
+                                        Color(0x55808080)
                                     },
                                     topLeft = rectTopLeft,
                                     size = rectSize,
