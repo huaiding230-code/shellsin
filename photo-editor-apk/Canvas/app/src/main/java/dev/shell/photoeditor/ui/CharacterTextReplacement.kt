@@ -2482,7 +2482,7 @@ private fun matchingImageGlyphReference(
     snapshot: TextCharacterSnapshot,
     replacement: String,
 ): TextGlyphReference? {
-    val target = replacement.singleOrNull() ?: return null
+    if (replacement.isEmpty()) return null
     val context = snapshot.sourceReferenceContext
     val targetHeight = (context?.inkHeightPx ?: snapshot.fontSize).coerceAtLeast(1f)
     val targetStroke = (context?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
@@ -2493,7 +2493,7 @@ private fun matchingImageGlyphReference(
     fun channel(color: Color, shift: Int): Float = ((color.toArgb() ushr shift) and 0xFF).toFloat()
     return snapshot.sourceImageGlyphReferences
         .asSequence()
-        .filter { it.text.singleOrNull() == target && it.isVertical == snapshot.isVertical }
+        .filter { it.text == replacement && it.isVertical == snapshot.isVertical }
         .minByOrNull { reference ->
             val heightError = abs(reference.inkHeightPx - targetHeight) / targetHeight
             val strokeError = abs(reference.strokeWidthPx - targetStroke) / targetStroke
