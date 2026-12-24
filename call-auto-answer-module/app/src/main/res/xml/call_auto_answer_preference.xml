@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.preference.SwitchPreferenceCompat
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:key="call_auto_answer_enabled"
+    android:title="自动接听"
+    android:summary="来电响铃后立即自动接听"
+    android:defaultValue="false" />
