@@ -81,11 +81,3 @@ jobs:
           path: photo-editor-apk/Canvas/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
-
-      - name: Upload R8 mapping for OCR diagnosis
-        uses: actions/upload-artifact@v7
-        with:
-          name: photo-editor-r8-mapping
-          path: photo-editor-apk/Canvas/app/build/outputs/mapping/release/mapping.txt
-          if-no-files-found: error
-          retention-days: 7
