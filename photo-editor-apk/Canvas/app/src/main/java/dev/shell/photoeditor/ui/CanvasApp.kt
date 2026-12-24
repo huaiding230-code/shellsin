@@ -452,7 +452,7 @@ private fun formatOcrLines(
     }
 
     fun normalized(text: String): String =
-        text.lowercase().filter { it.isLetterOrDigit() }
+        text.lowercase().filterNot { it.isWhitespace() }
 
     fun isDuplicate(first: RecognizedChunk, second: RecognizedChunk): Boolean {
         val firstBounds = first.bounds ?: return false
