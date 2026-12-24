@@ -1485,7 +1485,6 @@ private fun createReplacementPixelLayer(
     maskPixels: IntArray,
     paintColor: Int,
     rendererAlpha: Int,
-    sourceOpacity: Float,
     profile: SourceEdgeCoverageProfile,
 ): Bitmap {
     val pixelCount = outputWidth * outputHeight
@@ -1517,8 +1516,8 @@ private fun createReplacementPixelLayer(
     val endX = min(outputWidth - 1, maxX + padding)
     val endY = min(outputHeight - 1, maxY + padding)
     val color = paintColor and 0x00FFFFFF
-    val alphaScale = (rendererAlpha.coerceIn(0, 255) / 255f) *
-        sourceOpacity.coerceIn(0f, 1f)
+    val colorAlpha = ((paintColor ushr 24) and 0xFF) / 255f
+    val alphaScale = (rendererAlpha.coerceIn(0, 255) / 255f) * colorAlpha
     val outputPixels = IntArray(pixelCount)
 
     for (y in startY..endY) {
@@ -1615,19 +1614,12 @@ internal fun renderTextReplacementPatch(
 
             // 使用清理前保存的每个原图像素和覆盖率，建立源字符边缘分布。
             val edgeProfile = buildSourceEdgeCoverageProfile(snapshot)
-            val sourceOpacity = (
-                snapshot.sourceAlphaMean.coerceIn(
-                    snapshot.sourceAlphaMin.toFloat(),
-                    snapshot.sourceAlphaMax.toFloat(),
-                ) / 255f
-            )
             val pixelLayer = createReplacementPixelLayer(
                 outputWidth = output.width,
                 outputHeight = output.height,
                 maskPixels = maskPixels,
                 paintColor = snapshot.rendererColor,
                 rendererAlpha = snapshot.rendererAlpha,
-                sourceOpacity = sourceOpacity,
                 profile = edgeProfile,
             )
             try {
