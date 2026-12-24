@@ -286,3 +286,4 @@ internal fun OcrResultDialog(
         }
     }
 }
+
