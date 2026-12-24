@@ -7,16 +7,24 @@
 //     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
+// distributed under the License is distributed on an "OCR AS IS" BASIS,
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
 package com.paddle.ocr.model
 
+data class OCRCharacter(
+    val text: String,
+    val box: OCRBox,
+    val confidence: Float = 0f,
+    val isVertical: Boolean = false,
+)
+
 data class OCRResult(
     val box: OCRBox,
     val text: String,
     val confidence: Float,
     val wordBoxes: List<OCRBox>? = null,
+    val characterResults: List<OCRCharacter> = emptyList(),
 )

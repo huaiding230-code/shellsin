@@ -148,6 +148,18 @@ sealed interface Action {
             val patchOffset: IntOffset = IntOffset.Zero,
         ) : Drawing
 
+        /**
+         * Replace selected OCR characters after storing their original appearance and
+         * generating a locally repaired background. The stored patch is replayed for
+         * undo/redo; inference is not rerun.
+         */
+        data class TextReplacement(
+            val text: String,
+            val patchBitmap: ImageBitmap,
+            val patchOffset: IntOffset,
+            val originalCharacters: List<TextCharacterSnapshot>,
+        ) : Drawing
+
         /** Pixelate the image through a rounded brush stroke. */
         data class Mosaic(
             val points: List<IntOffset>,

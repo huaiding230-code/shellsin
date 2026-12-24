@@ -7,6 +7,7 @@ package dev.shell.photoeditor.ui
 
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.geometry.Offset
 import dev.shell.photoeditor.R
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
@@ -34,12 +35,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntRect
 import com.paddle.ocr.EngineConfig
 import com.paddle.ocr.PaddleOCR
 import com.paddle.ocr.PaddleOCRConfig
 import com.paddle.ocr.model.OCRResult
 import com.paddle.ocr.util.OpenCVUtils
 import dev.shell.photoeditor.models.EditMode
+import dev.shell.photoeditor.models.Action
+import dev.shell.photoeditor.ext.LaMaInpaintingEngine
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.OcrResultDialog
 import dev.shell.photoeditor.ui.composables.HistorySheet
@@ -47,8 +51,26 @@ import dev.shell.photoeditor.ui.navigation.CanvasNavDisplay
 import dev.shell.photoeditor.ui.navigation.Screen
 import dev.shell.photoeditor.viewmodels.EditViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
+
+internal data class OcrCharacterRegion(
+    val id: Int,
+    val text: String,
+    val quadrilateral: List<Offset>,
+    val confidence: Float,
+    val isVertical: Boolean,
+) {
+    val bounds: IntRect
+        get() = IntRect(
+            kotlin.math.floor(quadrilateral.minOf { it.x }).toInt(),
+            kotlin.math.floor(quadrilateral.minOf { it.y }).toInt(),
+            kotlin.math.ceil(quadrilateral.maxOf { it.x }).toInt(),
+            kotlin.math.ceil(quadrilateral.maxOf { it.y }).toInt(),
+        )
+}
 
 internal data class OcrTextRegion(
     val id: Int,
@@ -57,6 +79,7 @@ internal data class OcrTextRegion(
     val top: Float,
     val right: Float,
     val bottom: Float,
+    val characters: List<OcrCharacterRegion> = emptyList(),
 ) {
     val centerY: Float get() = (top + bottom) / 2f
     val height: Float get() = (bottom - top).coerceAtLeast(1f)
@@ -106,11 +129,25 @@ private fun median(values: List<Float>): Float {
     }
 }
 
-internal fun buildOcrTextRegions(results: List<OCRResult>): List<OcrTextRegion> =
-    results.mapIndexedNotNull { index, result ->
+internal fun buildOcrTextRegions(results: List<OCRResult>): List<OcrTextRegion> {
+    var nextCharacterId = 0
+    return results.mapIndexedNotNull { index, result ->
         val text = result.text.trim()
         if (text.isEmpty()) return@mapIndexedNotNull null
         val points = result.box.points
+        val characters = result.characterResults.mapNotNull { character ->
+            if (character.text.isEmpty() || character.box.points.size != 4) {
+                null
+            } else {
+                OcrCharacterRegion(
+                    id = nextCharacterId++,
+                    text = character.text,
+                    quadrilateral = character.box.points.map { Offset(it.x, it.y) },
+                    confidence = character.confidence,
+                    isVertical = character.isVertical,
+                )
+            }
+        }
         OcrTextRegion(
             id = index,
             text = text,
@@ -118,8 +155,10 @@ internal fun buildOcrTextRegions(results: List<OCRResult>): List<OcrTextRegion> 
             top = points.minOf { it.y },
             right = points.maxOf { it.x },
             bottom = points.maxOf { it.y },
+            characters = characters,
         )
     }
+}
 
 internal fun groupOcrTextRegions(input: List<OcrTextRegion>): List<OcrTextLine> {
     if (input.isEmpty()) return emptyList()
@@ -221,6 +260,8 @@ fun CanvasApp(
     var ocrRegions by remember { mutableStateOf<List<OcrTextRegion>>(emptyList()) }
     var ocrLoading by remember { mutableStateOf(false) }
     var ocrError by remember { mutableStateOf(false) }
+    var textReplacementLoading by remember { mutableStateOf(false) }
+    var textReplacementError by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
 
     fun extractText() {
@@ -255,6 +296,62 @@ fun CanvasApp(
             } finally {
                 runCatching { recognizer?.release() }
                 ocrLoading = false
+            }
+        }
+    }
+
+    fun replaceOcrCharacters(
+        sourceImage: ImageBitmap,
+        selectedCharacters: List<OcrCharacterRegion>,
+        replacements: List<String>,
+    ) {
+        if (textReplacementLoading || selectedCharacters.isEmpty() ||
+            selectedCharacters.size != replacements.size
+        ) return
+
+        textReplacementLoading = true
+        textReplacementError = false
+        ocrScope.launch {
+            var engine: LaMaInpaintingEngine? = null
+            try {
+                // Save the exact source crop and estimated glyph style before the background is removed.
+                val snapshots = withContext(Dispatchers.Default) {
+                    captureTextCharacterSnapshots(sourceImage, selectedCharacters)
+                }
+                engine = withContext(Dispatchers.IO) {
+                    LaMaInpaintingEngine.create(context)
+                }
+                val repairedPatch = withContext(Dispatchers.Default) {
+                    engine!!.eraseRectangles(
+                        image = sourceImage,
+                        rectangles = snapshots.map { it.bounds },
+                    )
+                }
+                val replacementPatch = withContext(Dispatchers.Default) {
+                    renderTextReplacementPatch(
+                        repaired = repairedPatch,
+                        snapshots = snapshots,
+                        replacements = replacements,
+                    )
+                }
+
+                editViewModel.addAction(
+                    Action.Drawing.TextReplacement(
+                        text = replacements.joinToString(separator = ""),
+                        patchBitmap = replacementPatch,
+                        patchOffset = repairedPatch.offset,
+                        originalCharacters = snapshots,
+                    )
+                )
+                ocrResultImage = null
+                ocrRegions = emptyList()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                textReplacementError = true
+            } finally {
+                runCatching { engine?.close() }
+                textReplacementLoading = false
             }
         }
     }
@@ -320,6 +417,32 @@ fun CanvasApp(
                     },
                     onCopyText = { text ->
                         clipboardManager.setText(AnnotatedString(text))
+                    },
+                    onReplaceCharacters = { selected, replacements ->
+                        replaceOcrCharacters(image, selected, replacements)
+                    },
+                    isReplacementProcessing = textReplacementLoading,
+                )
+            }
+
+            if (textReplacementLoading) {
+                AlertDialog(
+                    onDismissRequest = {},
+                    title = { Text("文字替换") },
+                    text = { CircularProgressIndicator() },
+                    confirmButton = {},
+                )
+            }
+
+            if (textReplacementError) {
+                AlertDialog(
+                    onDismissRequest = { textReplacementError = false },
+                    title = { Text("文字替换失败") },
+                    text = { Text("无法完成所选字符的背景修复或绘制，请缩小选择范围后重试。") },
+                    confirmButton = {
+                        TextButton(onClick = { textReplacementError = false }) {
+                            Text(stringResource(R.string.close))
+                        }
                     },
                 )
             }

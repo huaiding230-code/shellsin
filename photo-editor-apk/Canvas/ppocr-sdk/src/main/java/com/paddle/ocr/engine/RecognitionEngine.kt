@@ -29,6 +29,8 @@ class RecognitionEngine(
         val postprocessMs: Long,
         val timeMs: Long,
         val inputShape: List<Int>,
+        val characterSpans: List<List<CTCDecoder.CharacterSpan>>,
+        val characterTimeSteps: Int,
     )
 
     fun recognize(crops: List<Mat>): RecognitionResult {
@@ -56,6 +58,8 @@ class RecognitionEngine(
             postprocessMs = postprocessMs,
             timeMs = timeMs,
             inputShape = inputShape,
+            characterSpans = CTCDecoder.decodeWithSpans(outputData, outputShape, characterList),
+            characterTimeSteps = outputShape[1].toInt(),
         )
     }
 }

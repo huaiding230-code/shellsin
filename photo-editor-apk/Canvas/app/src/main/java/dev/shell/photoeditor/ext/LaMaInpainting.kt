@@ -13,6 +13,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -81,8 +82,23 @@ class LaMaInpaintingEngine private constructor(
         image: ImageBitmap,
         points: List<IntOffset>,
         brushSize: Float,
+    ): EraserPatch = eraseInternal(image, points, brushSize, null)
+
+    /** Inpaint independent OCR glyph rectangles with one shared model session. */
+    fun eraseRectangles(
+        image: ImageBitmap,
+        rectangles: List<androidx.compose.ui.unit.IntRect>,
+    ): EraserPatch = eraseInternal(image, emptyList(), 1f, rectangles)
+
+    private fun eraseInternal(
+        image: ImageBitmap,
+        points: List<IntOffset>,
+        brushSize: Float,
+        rectangles: List<androidx.compose.ui.unit.IntRect>?,
     ): EraserPatch {
-        require(points.isNotEmpty()) { "An erase stroke must contain points" }
+        require(if (rectangles != null) rectangles.isNotEmpty() else points.isNotEmpty()) {
+            "No text regions were selected"
+        }
 
         val source = image.asAndroidBitmap()
         require(!source.isRecycled && source.width > 0 && source.height > 0) {
@@ -91,13 +107,17 @@ class LaMaInpaintingEngine private constructor(
 
         val strokeWidth = brushSize.coerceAtLeast(1f)
         val margin = max(CONTEXT_MARGIN, (strokeWidth * 3f).roundToInt())
-        val left = floor(points.minOf { it.x } - margin.toFloat())
+        val minX = rectangles?.minOf { it.left } ?: points.minOf { it.x }
+        val minY = rectangles?.minOf { it.top } ?: points.minOf { it.y }
+        val maxX = rectangles?.maxOf { it.right } ?: points.maxOf { it.x }
+        val maxY = rectangles?.maxOf { it.bottom } ?: points.maxOf { it.y }
+        val left = floor(minX - margin.toFloat())
             .toInt().coerceIn(0, source.width - 1)
-        val top = floor(points.minOf { it.y } - margin.toFloat())
+        val top = floor(minY - margin.toFloat())
             .toInt().coerceIn(0, source.height - 1)
-        val right = ceil(points.maxOf { it.x } + margin.toFloat())
+        val right = ceil(maxX + margin.toFloat())
             .toInt().coerceIn(left + 1, source.width)
-        val bottom = ceil(points.maxOf { it.y } + margin.toFloat())
+        val bottom = ceil(maxY + margin.toFloat())
             .toInt().coerceIn(top + 1, source.height)
 
         val patchWidth = right - left
@@ -128,32 +148,56 @@ class LaMaInpaintingEngine private constructor(
 
         try {
             val maskCanvas = AndroidCanvas(maskBitmap)
-            val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = android.graphics.Color.WHITE
-                style = Paint.Style.STROKE
-                this.strokeWidth = strokeWidth + 8f
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-            }
-            if (points.all { it == points.first() }) {
-                maskCanvas.drawCircle(
-                    points.first().x - left.toFloat(),
-                    points.first().y - top.toFloat(),
-                    (strokeWidth + 8f) / 2f,
-                    Paint(maskPaint).apply { style = Paint.Style.FILL },
-                )
-            } else {
-                val path = Path().apply {
-                    moveTo(points.first().x - left.toFloat(), points.first().y - top.toFloat())
-                    points.drop(1).forEach { point ->
-                        lineTo(point.x - left.toFloat(), point.y - top.toFloat())
+            if (rectangles != null) {
+                val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = android.graphics.Color.WHITE
+                    style = Paint.Style.FILL
+                }
+                rectangles.forEach { rect ->
+                    val clippedLeft = rect.left.coerceIn(left, right)
+                    val clippedTop = rect.top.coerceIn(top, bottom)
+                    val clippedRight = rect.right.coerceIn(clippedLeft, right)
+                    val clippedBottom = rect.bottom.coerceIn(clippedTop, bottom)
+                    if (clippedRight > clippedLeft && clippedBottom > clippedTop) {
+                        maskCanvas.drawRect(
+                            RectF(
+                                (clippedLeft - left).toFloat(),
+                                (clippedTop - top).toFloat(),
+                                (clippedRight - left).toFloat(),
+                                (clippedBottom - top).toFloat(),
+                            ),
+                            fillPaint,
+                        )
                     }
                 }
-                maskCanvas.drawPath(path, maskPaint)
+            } else {
+                val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = android.graphics.Color.WHITE
+                    style = Paint.Style.STROKE
+                    this.strokeWidth = strokeWidth + 8f
+                    strokeCap = Paint.Cap.ROUND
+                    strokeJoin = Paint.Join.ROUND
+                }
+                if (points.all { it == points.first() }) {
+                    maskCanvas.drawCircle(
+                        points.first().x - left.toFloat(),
+                        points.first().y - top.toFloat(),
+                        (strokeWidth + 8f) / 2f,
+                        Paint(maskPaint).apply { style = Paint.Style.FILL },
+                    )
+                } else {
+                    val path = Path().apply {
+                        moveTo(points.first().x - left.toFloat(), points.first().y - top.toFloat())
+                        points.drop(1).forEach { point ->
+                            lineTo(point.x - left.toFloat(), point.y - top.toFloat())
+                        }
+                    }
+                    maskCanvas.drawPath(path, maskPaint)
+                }
             }
 
             val croppedImage = Bitmap.createBitmap(source, left, top, patchWidth, patchHeight)
-            sourceCrop = croppedImage
+            if (croppedImage !== source) sourceCrop = croppedImage
             val inferenceImage = Bitmap.createScaledBitmap(
                 croppedImage,
                 inputWidth,

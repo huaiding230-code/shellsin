@@ -298,6 +298,8 @@ class EditViewModel(application: Application) : AndroidViewModel(application) {
             drawImage(this@applyAction)
             drawAction(action)
         }
+        is Action.Drawing.TextReplacement ->
+            applyEraserPatch(action.patchBitmap, action.patchOffset)
         is Action.Drawing -> createEmptyBitmap(hasAlpha = true).draw {
             drawImage(this@applyAction)
             drawAction(action)
@@ -383,6 +385,10 @@ class EditViewModel(application: Application) : AndroidViewModel(application) {
                     strokeWidth = action.marker.strokeWidth,
                     blendMode = BlendMode.Clear,
                 )
+
+                is Action.Drawing.TextReplacement -> {
+                    // Replaced text is rendered into its immutable patch at creation time.
+                }
             }
         }
     }
