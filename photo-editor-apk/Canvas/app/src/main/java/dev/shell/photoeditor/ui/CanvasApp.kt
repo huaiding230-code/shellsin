@@ -5,9 +5,6 @@
 
 package dev.shell.photoeditor.ui
 
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import androidx.compose.ui.graphics.asAndroidBitmap
 import dev.shell.photoeditor.R
 import androidx.compose.animation.ExperimentalSharedTransitionApi
@@ -33,19 +30,27 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import com.paddle.ocr.EngineConfig
+import com.paddle.ocr.PaddleOCR
+import com.paddle.ocr.PaddleOCRConfig
+import com.paddle.ocr.util.OpenCVUtils
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.HistorySheet
 import dev.shell.photoeditor.ui.navigation.CanvasNavDisplay
 import dev.shell.photoeditor.ui.navigation.Screen
 import dev.shell.photoeditor.viewmodels.EditViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -56,6 +61,8 @@ fun CanvasApp(
     onSaveAs: () -> Unit,
     onShare: () -> Unit,
 ) {
+    val context = LocalContext.current.applicationContext
+    val ocrScope = rememberCoroutineScope()
     val isWritable by editViewModel.isWritable.collectAsState()
 
     val canUndo by editViewModel.canUndo.collectAsState()
@@ -79,14 +86,31 @@ fun CanvasApp(
         if (ocrLoading) return
         ocrLoading = true
         ocrError = false
-        val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
-        recognizer.process(InputImage.fromBitmap(bitmap, 0))
-            .addOnSuccessListener { result -> ocrText = result.text }
-            .addOnFailureListener { ocrError = true }
-            .addOnCompleteListener {
-                recognizer.close()
+
+        ocrScope.launch {
+            var recognizer: PaddleOCR? = null
+            try {
+                check(OpenCVUtils.init(context)) { "OpenCV could not be initialized" }
+                recognizer = PaddleOCR.create(
+                    context,
+                    PaddleOCRConfig(),
+                    EngineConfig(numThreads = 2),
+                )
+                val result = recognizer.recognize(bitmap)
+                ocrText = result.results
+                    .asSequence()
+                    .map { it.text.trim() }
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                ocrError = true
+            } finally {
+                runCatching { recognizer?.release() }
                 ocrLoading = false
             }
+        }
     }
 
     var currentCategory by remember { mutableStateOf<EditMode.Category?>(null) }

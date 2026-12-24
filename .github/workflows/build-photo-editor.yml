@@ -73,12 +73,23 @@ jobs:
           VERIFY_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$APK")"
           printf '%s\n' "$VERIFY_OUTPUT"
           printf '%s\n' "$VERIFY_OUTPUT" | grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true"
-          "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$APK" | grep -E "^package:|^native-code:"
+
+          BADGING_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$APK")"
+          printf '%s\n' "$BADGING_OUTPUT" | grep -F "package: name='dev.shell.photoeditor'"
+          NATIVE_LINE="$(printf '%s\n' "$BADGING_OUTPUT" | grep '^native-code:')"
+          printf '%s\n' "$NATIVE_LINE"
+          printf '%s\n' "$NATIVE_LINE" | grep -Fq "arm64-v8a"
+          printf '%s\n' "$NATIVE_LINE" | grep -Fq "armeabi-v7a"
+          ! printf '%s\n' "$NATIVE_LINE" | grep -Eq 'x86_64|x86'
+
+          unzip -l "$APK" | grep -F "assets/models/det/inference.onnx"
+          unzip -l "$APK" | grep -F "assets/models/rec/inference.onnx"
+          unzip -l "$APK" | grep -F "assets/models/rec/inference.yml"
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          name: photo-editor-apk-signed-release
+          name: photo-editor-apk-ppocrv6-signed-release
           path: photo-editor-apk/Canvas/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14

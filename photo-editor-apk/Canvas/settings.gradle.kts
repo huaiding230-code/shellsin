@@ -31,4 +31,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "PhotoEditor"
-include(":app")
+include(":app", ":ppocr-sdk")
