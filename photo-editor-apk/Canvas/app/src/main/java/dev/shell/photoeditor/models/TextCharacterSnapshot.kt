@@ -54,6 +54,7 @@ data class TextCharacterSnapshot(
     val sourceEdgePixelCount: Int,
     val sourceInkCoverage: Float,
     val sourceEdgeSoftness: Float,
+    val sourceEdgeBlurRadiusPx: Float, // 根据原始边缘过渡宽度估算的模糊半径。
     val sourceMeanEdgeCoverage: Float,
     val sourceInkPerimeterPx: Float,
     val sourceStrokeWidthPx: Float,
