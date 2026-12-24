@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - photo-editor-apk
+      - photo-editor-apk-cleanup-fix
     paths:
       - "photo-editor-apk/Canvas/**"
       - ".github/workflows/build-photo-editor.yml"
