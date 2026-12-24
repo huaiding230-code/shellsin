@@ -1128,9 +1128,15 @@ private fun median(values: List<Float>, fallback: Float): Float {
 /**
  * 档案逐字段回读结果。每个字段独立计算校验值；一个字段失败不会中断其他字段的读取。
  */
+private data class CharacterArchiveFieldValue(
+    val fingerprint: Long,
+    val summary: String,
+)
+
 private data class CharacterArchiveReadback(
     val fingerprint: Long,
     val fieldFingerprints: Map<String, Long>,
+    val fieldSummaries: Map<String, String>,
     val readErrors: Map<String, String>,
 )
 
@@ -1200,7 +1206,23 @@ private fun hashCharacterArchiveValue(value: Any?): Long {
     return hash
 }
 
-private fun hashOriginalCharacterCrop(snapshot: TextCharacterSnapshot): Long {
+private fun archiveFieldValue(value: Any?): CharacterArchiveFieldValue {
+    val fingerprint = hashCharacterArchiveValue(value)
+    val summary = when (value) {
+        null -> "null"
+        is ByteArray ->
+            "ByteArray(size=${value.size}, checksum=${formatCharacterArchiveHash(fingerprint)})"
+        is IntArray ->
+            "IntArray(size=${value.size}, checksum=${formatCharacterArchiveHash(fingerprint)})"
+        is String -> "String(length=${value.length}, value=${value.take(120)})"
+        else -> value.toString().take(220)
+    }
+    return CharacterArchiveFieldValue(fingerprint, summary)
+}
+
+private fun readOriginalCharacterCrop(
+    snapshot: TextCharacterSnapshot,
+): CharacterArchiveFieldValue {
     val crop = snapshot.originalCrop.asAndroidBitmap()
     require(!crop.isRecycled) { "原始裁剪图已释放" }
     require(crop.width == snapshot.cropWidthPx && crop.height == snapshot.cropHeightPx) {
@@ -1219,7 +1241,12 @@ private fun hashOriginalCharacterCrop(snapshot: TextCharacterSnapshot): Long {
     hash = mixCharacterArchiveHash(hash, crop.config?.name?.hashCode()?.toLong() ?: 0L)
     hash = mixCharacterArchiveHash(hash, pixels.size.toLong())
     pixels.forEach { hash = mixCharacterArchiveHash(hash, it.toLong()) }
-    return hash
+    return CharacterArchiveFieldValue(
+        fingerprint = hash,
+        summary = "Bitmap(width=${crop.width}, height=${crop.height}, " +
+            "density=${crop.density}, config=${crop.config}, pixels=${pixels.size}, " +
+            "checksum=${formatCharacterArchiveHash(hash)})",
+    )
 }
 
 /**
@@ -1232,41 +1259,44 @@ private fun readAllCharacterArchiveForRedraw(
     snapshot: TextCharacterSnapshot,
 ): CharacterArchiveReadback {
     val fieldFingerprints = linkedMapOf<String, Long>()
+    val fieldSummaries = linkedMapOf<String, String>()
     val readErrors = linkedMapOf<String, String>()
 
-    fun record(name: String, read: () -> Long) {
+    fun record(name: String, read: () -> CharacterArchiveFieldValue) {
         try {
-            fieldFingerprints[name] = read()
+            val value = read()
+            fieldFingerprints[name] = value.fingerprint
+            fieldSummaries[name] = value.summary
         } catch (failure: Exception) {
             val detail = failure.message?.takeIf { it.isNotBlank() } ?: "没有提供错误信息"
             readErrors[name] = "${failure.javaClass.simpleName}：$detail"
         }
     }
 
-    record("schemaVersion") { hashCharacterArchiveValue(snapshot.schemaVersion) }
-    record("originalText") { hashCharacterArchiveValue(snapshot.originalText) }
-    record("sourceImageWidthPx") { hashCharacterArchiveValue(snapshot.sourceImageWidthPx) }
-    record("sourceImageHeightPx") { hashCharacterArchiveValue(snapshot.sourceImageHeightPx) }
-    record("sourceBitmapConfig") { hashCharacterArchiveValue(snapshot.sourceBitmapConfig) }
-    record("sourceBitmapDensityDpi") { hashCharacterArchiveValue(snapshot.sourceBitmapDensityDpi) }
-    record("sourceAlphaMean") { hashCharacterArchiveValue(snapshot.sourceAlphaMean) }
-    record("sourceAlphaMin") { hashCharacterArchiveValue(snapshot.sourceAlphaMin) }
-    record("sourceAlphaMax") { hashCharacterArchiveValue(snapshot.sourceAlphaMax) }
-    record("sourceBounds") { hashCharacterArchiveValue(snapshot.sourceBounds) }
-    record("bounds") { hashCharacterArchiveValue(snapshot.bounds) }
-    record("quadrilateral") { hashCharacterArchiveValue(snapshot.quadrilateral) }
-    record("sourceCenter") { hashCharacterArchiveValue(snapshot.sourceCenter) }
-    record("cropOffset") { hashCharacterArchiveValue(snapshot.cropOffset) }
-    record("cropWidthPx") { hashCharacterArchiveValue(snapshot.cropWidthPx) }
-    record("cropHeightPx") { hashCharacterArchiveValue(snapshot.cropHeightPx) }
-    record("originalCrop") { hashOriginalCharacterCrop(snapshot) }
+    record("schemaVersion") { archiveFieldValue(snapshot.schemaVersion) }
+    record("originalText") { archiveFieldValue(snapshot.originalText) }
+    record("sourceImageWidthPx") { archiveFieldValue(snapshot.sourceImageWidthPx) }
+    record("sourceImageHeightPx") { archiveFieldValue(snapshot.sourceImageHeightPx) }
+    record("sourceBitmapConfig") { archiveFieldValue(snapshot.sourceBitmapConfig) }
+    record("sourceBitmapDensityDpi") { archiveFieldValue(snapshot.sourceBitmapDensityDpi) }
+    record("sourceAlphaMean") { archiveFieldValue(snapshot.sourceAlphaMean) }
+    record("sourceAlphaMin") { archiveFieldValue(snapshot.sourceAlphaMin) }
+    record("sourceAlphaMax") { archiveFieldValue(snapshot.sourceAlphaMax) }
+    record("sourceBounds") { archiveFieldValue(snapshot.sourceBounds) }
+    record("bounds") { archiveFieldValue(snapshot.bounds) }
+    record("quadrilateral") { archiveFieldValue(snapshot.quadrilateral) }
+    record("sourceCenter") { archiveFieldValue(snapshot.sourceCenter) }
+    record("cropOffset") { archiveFieldValue(snapshot.cropOffset) }
+    record("cropWidthPx") { archiveFieldValue(snapshot.cropWidthPx) }
+    record("cropHeightPx") { archiveFieldValue(snapshot.cropHeightPx) }
+    record("originalCrop") { readOriginalCharacterCrop(snapshot) }
     record("sourceInkMask") {
         val expected = snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
         require(expected in 1..Int.MAX_VALUE.toLong()) { "原始笔画遮罩对应的裁剪尺寸无效" }
         require(snapshot.sourceInkMask.size.toLong() == expected) {
             "原始笔画遮罩数量与裁剪图像素数量不一致"
         }
-        hashCharacterArchiveValue(snapshot.sourceInkMask)
+        archiveFieldValue(snapshot.sourceInkMask)
     }
     record("sourceEdgeCoverage") {
         val expected = snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
@@ -1274,66 +1304,66 @@ private fun readAllCharacterArchiveForRedraw(
         require(snapshot.sourceEdgeCoverage.size.toLong() == expected) {
             "边缘覆盖数组数量与裁剪图像素数量不一致"
         }
-        hashCharacterArchiveValue(snapshot.sourceEdgeCoverage)
+        archiveFieldValue(snapshot.sourceEdgeCoverage)
     }
-    record("sourceInkThreshold") { hashCharacterArchiveValue(snapshot.sourceInkThreshold) }
-    record("sourceInkBounds") { hashCharacterArchiveValue(snapshot.sourceInkBounds) }
-    record("inkBounds") { hashCharacterArchiveValue(snapshot.inkBounds) }
-    record("sourceInkCentroid") { hashCharacterArchiveValue(snapshot.sourceInkCentroid) }
-    record("sourceInkWidthPx") { hashCharacterArchiveValue(snapshot.sourceInkWidthPx) }
-    record("sourceInkHeightPx") { hashCharacterArchiveValue(snapshot.sourceInkHeightPx) }
-    record("sourceInkPixelCount") { hashCharacterArchiveValue(snapshot.sourceInkPixelCount) }
-    record("sourceEdgePixelCount") { hashCharacterArchiveValue(snapshot.sourceEdgePixelCount) }
-    record("sourceInkCoverage") { hashCharacterArchiveValue(snapshot.sourceInkCoverage) }
-    record("sourceEdgeSoftness") { hashCharacterArchiveValue(snapshot.sourceEdgeSoftness) }
-    record("sourceEdgeBlurRadiusPx") { hashCharacterArchiveValue(snapshot.sourceEdgeBlurRadiusPx) }
-    record("sourceMeanEdgeCoverage") { hashCharacterArchiveValue(snapshot.sourceMeanEdgeCoverage) }
-    record("sourceInkPerimeterPx") { hashCharacterArchiveValue(snapshot.sourceInkPerimeterPx) }
-    record("sourceStrokeWidthPx") { hashCharacterArchiveValue(snapshot.sourceStrokeWidthPx) }
-    record("sourceInkAspectRatio") { hashCharacterArchiveValue(snapshot.sourceInkAspectRatio) }
-    record("sourceTextColor") { hashCharacterArchiveValue(snapshot.sourceTextColor) }
-    record("sourceBackgroundColor") { hashCharacterArchiveValue(snapshot.sourceBackgroundColor) }
-    record("textColor") { hashCharacterArchiveValue(snapshot.textColor) }
-    record("sourceColorStdDev") { hashCharacterArchiveValue(snapshot.sourceColorStdDev) }
-    record("sourceMeanContrast") { hashCharacterArchiveValue(snapshot.sourceMeanContrast) }
-    record("sourceForegroundLuminance") { hashCharacterArchiveValue(snapshot.sourceForegroundLuminance) }
-    record("sourceBackgroundLuminance") { hashCharacterArchiveValue(snapshot.sourceBackgroundLuminance) }
-    record("sourceCellWidthPx") { hashCharacterArchiveValue(snapshot.sourceCellWidthPx) }
-    record("sourceCellHeightPx") { hashCharacterArchiveValue(snapshot.sourceCellHeightPx) }
-    record("slotWidth") { hashCharacterArchiveValue(snapshot.slotWidth) }
-    record("sourceAdvanceAxis") { hashCharacterArchiveValue(snapshot.sourceAdvanceAxis) }
-    record("sourceCrossAxis") { hashCharacterArchiveValue(snapshot.sourceCrossAxis) }
-    record("sourcePreviousNeighborGapPx") { hashCharacterArchiveValue(snapshot.sourcePreviousNeighborGapPx) }
-    record("sourceNextNeighborGapPx") { hashCharacterArchiveValue(snapshot.sourceNextNeighborGapPx) }
-    record("sourceLineBaselineProjectionPx") { hashCharacterArchiveValue(snapshot.sourceLineBaselineProjectionPx) }
-    record("baselineOffset") { hashCharacterArchiveValue(snapshot.baselineOffset) }
-    record("rotationDegrees") { hashCharacterArchiveValue(snapshot.rotationDegrees) }
-    record("confidence") { hashCharacterArchiveValue(snapshot.confidence) }
-    record("isVertical") { hashCharacterArchiveValue(snapshot.isVertical) }
-    record("fontFamily") { hashCharacterArchiveValue(snapshot.fontFamily) }
-    record("typefaceStyle") { hashCharacterArchiveValue(snapshot.typefaceStyle) }
-    record("fontMatchScore") { hashCharacterArchiveValue(snapshot.fontMatchScore) }
-    record("fontSize") { hashCharacterArchiveValue(snapshot.fontSize) }
-    record("sourceFontTextSizePx") { hashCharacterArchiveValue(snapshot.sourceFontTextSizePx) }
-    record("sourceFontAscentPx") { hashCharacterArchiveValue(snapshot.sourceFontAscentPx) }
-    record("sourceFontDescentPx") { hashCharacterArchiveValue(snapshot.sourceFontDescentPx) }
-    record("horizontalScale") { hashCharacterArchiveValue(snapshot.horizontalScale) }
-    record("verticalScale") { hashCharacterArchiveValue(snapshot.verticalScale) }
-    record("referenceStrokeWidthPx") { hashCharacterArchiveValue(snapshot.referenceStrokeWidthPx) }
-    record("rendererText") { hashCharacterArchiveValue(snapshot.rendererText) }
-    record("rendererTextSizePx") { hashCharacterArchiveValue(snapshot.rendererTextSizePx) }
-    record("rendererTextScaleXPx") { hashCharacterArchiveValue(snapshot.rendererTextScaleXPx) }
-    record("rendererStrokeWidthPx") { hashCharacterArchiveValue(snapshot.rendererStrokeWidthPx) }
-    record("rendererColor") { hashCharacterArchiveValue(snapshot.rendererColor) }
-    record("rendererAlpha") { hashCharacterArchiveValue(snapshot.rendererAlpha) }
-    record("rendererBaselinePx") { hashCharacterArchiveValue(snapshot.rendererBaselinePx) }
-    record("rendererRotationDegrees") { hashCharacterArchiveValue(snapshot.rendererRotationDegrees) }
-    record("rendererAntiAlias") { hashCharacterArchiveValue(snapshot.rendererAntiAlias) }
-    record("rendererSubpixelText") { hashCharacterArchiveValue(snapshot.rendererSubpixelText) }
-    record("rendererDither") { hashCharacterArchiveValue(snapshot.rendererDither) }
-    record("rendererFillAndStroke") { hashCharacterArchiveValue(snapshot.rendererFillAndStroke) }
-    record("rendererFakeBold") { hashCharacterArchiveValue(snapshot.rendererFakeBold) }
-    record("rendererSkewX") { hashCharacterArchiveValue(snapshot.rendererSkewX) }
+    record("sourceInkThreshold") { archiveFieldValue(snapshot.sourceInkThreshold) }
+    record("sourceInkBounds") { archiveFieldValue(snapshot.sourceInkBounds) }
+    record("inkBounds") { archiveFieldValue(snapshot.inkBounds) }
+    record("sourceInkCentroid") { archiveFieldValue(snapshot.sourceInkCentroid) }
+    record("sourceInkWidthPx") { archiveFieldValue(snapshot.sourceInkWidthPx) }
+    record("sourceInkHeightPx") { archiveFieldValue(snapshot.sourceInkHeightPx) }
+    record("sourceInkPixelCount") { archiveFieldValue(snapshot.sourceInkPixelCount) }
+    record("sourceEdgePixelCount") { archiveFieldValue(snapshot.sourceEdgePixelCount) }
+    record("sourceInkCoverage") { archiveFieldValue(snapshot.sourceInkCoverage) }
+    record("sourceEdgeSoftness") { archiveFieldValue(snapshot.sourceEdgeSoftness) }
+    record("sourceEdgeBlurRadiusPx") { archiveFieldValue(snapshot.sourceEdgeBlurRadiusPx) }
+    record("sourceMeanEdgeCoverage") { archiveFieldValue(snapshot.sourceMeanEdgeCoverage) }
+    record("sourceInkPerimeterPx") { archiveFieldValue(snapshot.sourceInkPerimeterPx) }
+    record("sourceStrokeWidthPx") { archiveFieldValue(snapshot.sourceStrokeWidthPx) }
+    record("sourceInkAspectRatio") { archiveFieldValue(snapshot.sourceInkAspectRatio) }
+    record("sourceTextColor") { archiveFieldValue(snapshot.sourceTextColor) }
+    record("sourceBackgroundColor") { archiveFieldValue(snapshot.sourceBackgroundColor) }
+    record("textColor") { archiveFieldValue(snapshot.textColor) }
+    record("sourceColorStdDev") { archiveFieldValue(snapshot.sourceColorStdDev) }
+    record("sourceMeanContrast") { archiveFieldValue(snapshot.sourceMeanContrast) }
+    record("sourceForegroundLuminance") { archiveFieldValue(snapshot.sourceForegroundLuminance) }
+    record("sourceBackgroundLuminance") { archiveFieldValue(snapshot.sourceBackgroundLuminance) }
+    record("sourceCellWidthPx") { archiveFieldValue(snapshot.sourceCellWidthPx) }
+    record("sourceCellHeightPx") { archiveFieldValue(snapshot.sourceCellHeightPx) }
+    record("slotWidth") { archiveFieldValue(snapshot.slotWidth) }
+    record("sourceAdvanceAxis") { archiveFieldValue(snapshot.sourceAdvanceAxis) }
+    record("sourceCrossAxis") { archiveFieldValue(snapshot.sourceCrossAxis) }
+    record("sourcePreviousNeighborGapPx") { archiveFieldValue(snapshot.sourcePreviousNeighborGapPx) }
+    record("sourceNextNeighborGapPx") { archiveFieldValue(snapshot.sourceNextNeighborGapPx) }
+    record("sourceLineBaselineProjectionPx") { archiveFieldValue(snapshot.sourceLineBaselineProjectionPx) }
+    record("baselineOffset") { archiveFieldValue(snapshot.baselineOffset) }
+    record("rotationDegrees") { archiveFieldValue(snapshot.rotationDegrees) }
+    record("confidence") { archiveFieldValue(snapshot.confidence) }
+    record("isVertical") { archiveFieldValue(snapshot.isVertical) }
+    record("fontFamily") { archiveFieldValue(snapshot.fontFamily) }
+    record("typefaceStyle") { archiveFieldValue(snapshot.typefaceStyle) }
+    record("fontMatchScore") { archiveFieldValue(snapshot.fontMatchScore) }
+    record("fontSize") { archiveFieldValue(snapshot.fontSize) }
+    record("sourceFontTextSizePx") { archiveFieldValue(snapshot.sourceFontTextSizePx) }
+    record("sourceFontAscentPx") { archiveFieldValue(snapshot.sourceFontAscentPx) }
+    record("sourceFontDescentPx") { archiveFieldValue(snapshot.sourceFontDescentPx) }
+    record("horizontalScale") { archiveFieldValue(snapshot.horizontalScale) }
+    record("verticalScale") { archiveFieldValue(snapshot.verticalScale) }
+    record("referenceStrokeWidthPx") { archiveFieldValue(snapshot.referenceStrokeWidthPx) }
+    record("rendererText") { archiveFieldValue(snapshot.rendererText) }
+    record("rendererTextSizePx") { archiveFieldValue(snapshot.rendererTextSizePx) }
+    record("rendererTextScaleXPx") { archiveFieldValue(snapshot.rendererTextScaleXPx) }
+    record("rendererStrokeWidthPx") { archiveFieldValue(snapshot.rendererStrokeWidthPx) }
+    record("rendererColor") { archiveFieldValue(snapshot.rendererColor) }
+    record("rendererAlpha") { archiveFieldValue(snapshot.rendererAlpha) }
+    record("rendererBaselinePx") { archiveFieldValue(snapshot.rendererBaselinePx) }
+    record("rendererRotationDegrees") { archiveFieldValue(snapshot.rendererRotationDegrees) }
+    record("rendererAntiAlias") { archiveFieldValue(snapshot.rendererAntiAlias) }
+    record("rendererSubpixelText") { archiveFieldValue(snapshot.rendererSubpixelText) }
+    record("rendererDither") { archiveFieldValue(snapshot.rendererDither) }
+    record("rendererFillAndStroke") { archiveFieldValue(snapshot.rendererFillAndStroke) }
+    record("rendererFakeBold") { archiveFieldValue(snapshot.rendererFakeBold) }
+    record("rendererSkewX") { archiveFieldValue(snapshot.rendererSkewX) }
 
     var fingerprint = CHARACTER_ARCHIVE_HASH_SEED
     fieldFingerprints.toSortedMap().forEach { (name, value) ->
@@ -1351,6 +1381,7 @@ private fun readAllCharacterArchiveForRedraw(
     return CharacterArchiveReadback(
         fingerprint = fingerprint,
         fieldFingerprints = fieldFingerprints,
+        fieldSummaries = fieldSummaries,
         readErrors = readErrors,
     )
 }
@@ -1370,7 +1401,16 @@ private fun verifyOriginalCharacterArchive(
     val failures = createArchiveReadExceptions(readback).toMutableList()
     val expected = snapshot.rendererReadbackFieldHashes
     val actual = readback.fieldFingerprints
+    val expectedSummaries = snapshot.rendererReadbackFieldSummaries
+    val actualSummaries = readback.fieldSummaries
 
+    if (expectedSummaries.isEmpty()) {
+        failures += IllegalStateException("缺少清理前保存的逐字段原值摘要表")
+    } else if (expectedSummaries.size != 77) {
+        failures += IllegalStateException(
+            "清理前逐字段原值摘要数量异常：应为 77，实际为 ${expectedSummaries.size}"
+        )
+    }
     if (expected.isEmpty()) {
         failures += IllegalStateException("缺少清理前保存的逐字段校验表")
     } else if (expected.size != 77) {
@@ -1381,6 +1421,11 @@ private fun verifyOriginalCharacterArchive(
     if (actual.size + readback.readErrors.size != 77) {
         failures += IllegalStateException(
             "本次完整回读数量异常：成功 ${actual.size} 项，失败 ${readback.readErrors.size} 项"
+        )
+    }
+    if (actualSummaries.size + readback.readErrors.size != 77) {
+        failures += IllegalStateException(
+            "本次原值摘要数量异常：成功 ${actualSummaries.size} 项，失败 ${readback.readErrors.size} 项"
         )
     }
 
@@ -1397,13 +1442,16 @@ private fun verifyOriginalCharacterArchive(
                 failures += IllegalStateException(
                     "字段 $field：本次没有生成读取结果；请查看该字段上方的具体读取异常。"
                 )
-            expectedHash != actualHash ->
+            expectedHash != actualHash -> {
+                val savedValue = expectedSummaries[field] ?: "清理前没有保存原值摘要"
+                val currentValue = actualSummaries[field] ?: "本次没有生成原值摘要"
                 failures += IllegalStateException(
-                    "字段 $field：读取动作已完成，但读出的内容与清理前保存值不同。" +
+                    "字段 $field：读取动作已完成，但内容与清理前保存值不同。" +
+                        "保存值：$savedValue；当前读取值：$currentValue。" +
                         "保存校验值=${formatCharacterArchiveHash(expectedHash)}，" +
-                        "当前校验值=${formatCharacterArchiveHash(actualHash)}。" +
-                        "这表示该字段内容在封存后发生变化，或保存/回读映射不一致。"
+                        "当前校验值=${formatCharacterArchiveHash(actualHash)}。"
                 )
+            }
         }
     }
 
@@ -1432,6 +1480,7 @@ private fun sealOriginalCharacterArchive(
     return snapshot.copy(
         rendererReadbackHash = readback.fingerprint,
         rendererReadbackFieldHashes = readback.fieldFingerprints,
+        rendererReadbackFieldSummaries = readback.fieldSummaries,
     )
 }
 
@@ -1812,6 +1861,7 @@ internal fun renderTextReplacementPatch(
         renderedSnapshots += renderedSnapshot.copy(
             rendererReadbackHash = renderedReadback.fingerprint,
             rendererReadbackFieldHashes = renderedReadback.fieldFingerprints,
+            rendererReadbackFieldSummaries = renderedReadback.fieldSummaries,
         )
     }
 
