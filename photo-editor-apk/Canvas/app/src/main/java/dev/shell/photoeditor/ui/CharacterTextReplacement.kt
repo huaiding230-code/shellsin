@@ -354,7 +354,7 @@ internal fun captureTextCharacterSnapshots(
                     edgePixelCount = reference.edgePixelCount,
                     density = reference.density,
                     inkPerimeterPx = reference.inkPerimeterPx,
-                    strokeWidthPx = reference.strokeWidthPx,
+                    strokeWidthPx = effectiveStrokeWidth,
                     edgeSoftness = reference.edgeSoftness,
                     edgeBlurRadiusPx = reference.edgeBlurRadiusPx,
                     meanEdgeCoverage = reference.meanEdgeCoverage,
@@ -2595,12 +2595,18 @@ private fun drawArchivedGlyphReferenceMask(
         reference.cropWidthPx, reference.cropHeightPx, Bitmap.Config.ARGB_8888,
     )
     try {
+        require(reference.edgeCoverage.size.toLong() == expectedPixels) {
+            "同字符原始边缘覆盖数组与裁剪像素数量不一致"
+        }
         val sourcePixels = IntArray(expectedPixels.toInt()) { index ->
-            if ((reference.inkMask[index].toInt() and 0xFF) >= 128) {
-                android.graphics.Color.WHITE
-            } else {
-                android.graphics.Color.TRANSPARENT
+            val isCore = (reference.inkMask[index].toInt() and 0xFF) >= 128
+            val archivedCoverage = reference.edgeCoverage[index].toInt() and 0xFF
+            val alpha = when {
+                isCore -> 255,
+                archivedCoverage >= 4 -> archivedCoverage,
+                else -> 0,
             }
+            (alpha shl 24) or 0x00FFFFFF
         }
         sourceMask.setPixels(sourcePixels, 0, reference.cropWidthPx, 0, 0,
             reference.cropWidthPx, reference.cropHeightPx)
@@ -2611,12 +2617,14 @@ private fun drawArchivedGlyphReferenceMask(
         val sourceRect = android.graphics.Rect(srcLeft, srcTop, srcRight, srcBottom)
         val targetWidth = expectedReplacementGlyphWidthFromArchive(snapshot, replacement) ?: return null
         val targetHeight = expectedReplacementGlyphHeightFromArchive(snapshot, replacement) ?: return null
-        val blurExtent = snapshot.sourceEdgeBlurRadiusPx.coerceAtLeast(0f)
-        val blurRadius = blurExtent / 3f
-        val appliedBlurRadius = if (blurRadius >= 0.05f) blurRadius else 0f
+        val referenceScale = targetHeight / reference.inkHeightPx.coerceAtLeast(1f)
+        val effectiveStrokeWidth = reference.strokeWidthPx * referenceScale
+        // 直接使用同字符模板原有的抗锯齿覆盖率，不再叠加被替换字符自身的模糊参数。
+        val blurExtent = reference.edgeBlurRadiusPx *
+            (targetHeight / reference.inkHeightPx.coerceAtLeast(1f))
+        val appliedBlurRadius = 0f
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
             color = android.graphics.Color.WHITE
-            if (appliedBlurRadius > 0f) maskFilter = BlurMaskFilter(appliedBlurRadius, BlurMaskFilter.Blur.NORMAL)
         }
         val centerCross = centerX * snapshot.sourceCrossAxis.x + centerY * snapshot.sourceCrossAxis.y
         var width = targetWidth
@@ -2663,7 +2671,7 @@ private fun drawArchivedGlyphReferenceMask(
             usedBaselineOffsetPx = snapshot.baselineOffset,
             pathBaselineAnchorPx = snapshot.baselineOffset + baselineShift,
             usedRotationDegrees = snapshot.rendererRotationDegrees,
-            actualPaintStrokeWidthPx = reference.strokeWidthPx,
+            actualPaintStrokeWidthPx = effectiveStrokeWidth,
             actualBlurFilterRadiusPx = appliedBlurRadius,
             actualInkWidthPx = measurement?.inkWidthPx ?: 0f,
             actualInkHeightPx = measurement?.inkHeightPx ?: 0f,
