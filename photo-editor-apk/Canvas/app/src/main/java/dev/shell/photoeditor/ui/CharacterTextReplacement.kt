@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import dev.shell.photoeditor.ext.EraserPatch
 import dev.shell.photoeditor.models.TextCharacterSnapshot
+import dev.shell.photoeditor.models.TextGlyphReference
 import dev.shell.photoeditor.models.TextStyleReferenceContext
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -141,8 +142,12 @@ internal fun captureTextCharacterSnapshots(
     image: ImageBitmap,
     characters: List<OcrCharacterRegion>,
     referenceCharacters: List<OcrCharacterRegion>,
+    replacements: List<String>,
 ): List<TextCharacterSnapshot> {
     require(characters.isNotEmpty()) { "No characters selected" }
+    require(characters.size == replacements.size) {
+        "Replacement character count does not match the selection"
+    }
 
     val source = image.asAndroidBitmap()
     // 目标字符使用已经左移的选中坐标；其余字符仍使用原始 OCR 坐标作为参考。
@@ -157,8 +162,18 @@ internal fun captureTextCharacterSnapshots(
             excludedIds = selectedCharacterIds,
         )
     }
+    // 在整张图片所有 OCR 字符中，按本次指定的新字符查找完全相同的样本。
+    // 只分析命中的同字符样本及同行样式参照，不对其他无关字符反复处理像素。
+    val imageGlyphCandidatesByTargetId = characters.mapIndexed { index, target ->
+        target.id to allCharacters.filter { candidate ->
+            candidate.id !in selectedCharacterIds &&
+                candidate.text == replacements[index] &&
+                candidate.isVertical == target.isVertical
+        }
+    }.toMap()
     val requiredIds = selectedCharacterIds +
-        neighboursById.values.flatten().map { it.id }
+        neighboursById.values.flatten().map { it.id } +
+        imageGlyphCandidatesByTargetId.values.flatten().map { it.id }
     val statsById = allCharacters
         .filter { it.id in requiredIds }
         .associate { character ->
@@ -263,6 +278,38 @@ internal fun captureTextCharacterSnapshots(
         val fallbackCellAdvance = if (character.isVertical) target.boxHeight else target.boxWidth
         val slotWidth = (if (nearestGap > 0f) nearestGap * 0.92f else fallbackCellAdvance)
             .coerceAtLeast(1f)
+
+        val savedImageGlyphReferences = imageGlyphCandidatesByTargetId[character.id].orEmpty().mapNotNull { candidate ->
+            val reference = statsById[candidate.id] ?: return@mapNotNull null
+            TextGlyphReference(
+                text = reference.character.text,
+                confidence = reference.character.confidence,
+                cropOffset = IntOffset(reference.bounds.left, reference.bounds.top),
+                cropWidthPx = reference.bounds.width,
+                cropHeightPx = reference.bounds.height,
+                inkMask = reference.inkMask.copyOf(),
+                edgeCoverage = reference.edgeCoverage.copyOf(),
+                inkBounds = reference.inkBounds,
+                inkWidthPx = reference.inkBounds.width,
+                inkHeightPx = reference.inkBounds.height,
+                inkDensity = reference.density,
+                strokeWidthPx = reference.strokeWidthPx,
+                edgeBlurRadiusPx = reference.edgeBlurRadiusPx,
+                edgeSoftness = reference.edgeSoftness,
+                meanEdgeCoverage = reference.meanEdgeCoverage,
+                meanContrast = reference.meanContrast,
+                color = reference.color,
+                backgroundColor = reference.backgroundColor,
+                colorStdDev = reference.colorStdDev,
+                foregroundLuminance = reference.foregroundLuminance,
+                backgroundLuminance = reference.backgroundLuminance,
+                isBold = reference.isBold,
+                angleDegrees = reference.angleDegrees,
+                cellWidthPx = reference.boxWidth,
+                cellHeightPx = reference.boxHeight,
+                isVertical = reference.character.isVertical,
+            )
+        }
 
         val rowCharacters = (neighbours + target).distinctBy { it.character.id }
         val rowBounds = rowCharacters.map { it.character.bounds }
@@ -454,6 +501,7 @@ internal fun captureTextCharacterSnapshots(
             rendererFakeBold = false,
             rendererSkewX = 0f,
             sourceReferenceContext = referenceStyleContext,
+            sourceImageGlyphReferences = savedImageGlyphReferences,
         )
         // 清理背景之前逐字段封存档案指纹，后续重绘逐项核对。
         sealOriginalCharacterArchive(snapshot)
@@ -1193,7 +1241,7 @@ private fun archiveReferenceContextValue(
             "背景 ${colorHex(context.backgroundColor.toArgb())}；原始像素 ${pixels.size}；校验 ${formatCharacterArchiveHash(hash)}",
     )
 }
-private fun archiveSameLineGlyphReferencesValue(
+private fun archiveImageGlyphReferencesValue(
     references: List<TextGlyphReference>,
 ): CharacterArchiveFieldValue {
     var hash = CHARACTER_ARCHIVE_HASH_SEED
@@ -1207,14 +1255,20 @@ private fun archiveSameLineGlyphReferencesValue(
             reference.inkMask.size.toLong() == expected &&
             reference.edgeCoverage.size.toLong() == expected
         ) { "同行字形遮罩/边缘数组尺寸不匹配：${reference.text}" }
-        mix(reference.text); mix(reference.cropOffset); mix(reference.cropWidthPx); mix(reference.cropHeightPx)
+        mix(reference.text); mix(reference.confidence); mix(reference.cropOffset)
+        mix(reference.cropWidthPx); mix(reference.cropHeightPx)
         mix(reference.inkMask); mix(reference.edgeCoverage); mix(reference.inkBounds)
-        mix(reference.inkWidthPx); mix(reference.inkHeightPx); mix(reference.strokeWidthPx)
-        mix(reference.edgeBlurRadiusPx); mix(reference.isVertical)
+        mix(reference.inkWidthPx); mix(reference.inkHeightPx); mix(reference.inkDensity)
+        mix(reference.strokeWidthPx); mix(reference.edgeBlurRadiusPx)
+        mix(reference.edgeSoftness); mix(reference.meanEdgeCoverage); mix(reference.meanContrast)
+        mix(reference.color); mix(reference.backgroundColor); mix(reference.colorStdDev)
+        mix(reference.foregroundLuminance); mix(reference.backgroundLuminance)
+        mix(reference.isBold); mix(reference.angleDegrees); mix(reference.cellWidthPx)
+        mix(reference.cellHeightPx); mix(reference.isVertical)
     }
     return CharacterArchiveFieldValue(
         fingerprint = hash,
-        summary = "同行可复制目标字形 ${references.size} 个：" +
+        summary = "整张图片 OCR 中可复制的目标字符样本 ${references.size} 个：" +
             references.joinToString { "「${it.text}」${it.cropWidthPx}×${it.cropHeightPx}px/墨迹${it.inkWidthPx}×${it.inkHeightPx}px" } +
             "；像素遮罩与边缘覆盖均已校验。",
     )
@@ -1255,7 +1309,7 @@ private fun readAllCharacterArchiveForRedraw(
     record("cropHeightPx") { archiveFieldValue(snapshot.cropHeightPx) }
     record("originalCrop") { readOriginalCharacterCrop(snapshot) }
     record("sourceReferenceContext") { archiveReferenceContextValue(snapshot.sourceReferenceContext) }
-    record("sourceLineGlyphReferences") { archiveSameLineGlyphReferencesValue(snapshot.sourceLineGlyphReferences) }
+    record("sourceImageGlyphReferences") { archiveImageGlyphReferencesValue(snapshot.sourceImageGlyphReferences) }
     record("sourceInkMask") {
         val expected = snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
         require(expected in 1..Int.MAX_VALUE.toLong()) { "原始笔画遮罩对应的裁剪尺寸无效" }
