@@ -252,8 +252,8 @@ internal fun OcrResultDialog(
                     characters = characters,
                     isProcessing = isReplacementProcessing,
                     onBack = { showReplacement = false },
-                    onReplace = { selected, replacements ->
-                        onReplaceCharacters(selected, characters, replacements)
+                    onReplace = { selected, references, replacements ->
+                        onReplaceCharacters(selected, references, replacements)
                     },
                 )
             } else {
