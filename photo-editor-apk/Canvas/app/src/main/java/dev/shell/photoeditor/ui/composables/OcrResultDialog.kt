@@ -48,11 +48,96 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import dev.shell.photoeditor.ui.OcrTextLine
 import dev.shell.photoeditor.ui.OcrTextRegion
-import dev.shell.photoeditor.ui.formatOcrRegions
 import dev.shell.photoeditor.ui.formatOcrTextLine
 import dev.shell.photoeditor.ui.groupOcrTextRegions
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+private enum class OcrSelectionMode {
+    ROW,
+    COLUMN,
+}
+
+private data class OcrColumnCluster(
+    val regions: MutableList<OcrTextRegion> = mutableListOf(),
+) {
+    val centerX: Float
+        get() = medianValue(regions.map { (it.left + it.right) / 2f })
+
+    val medianWidth: Float
+        get() = medianValue(regions.map { (it.right - it.left).coerceAtLeast(1f) })
+}
+
+private fun medianValue(values: List<Float>): Float {
+    val sorted = values.sorted()
+    if (sorted.isEmpty()) return 0f
+    val middle = sorted.size / 2
+    return if (sorted.size % 2 == 0) {
+        (sorted[middle - 1] + sorted[middle]) / 2f
+    } else {
+        sorted[middle]
+    }
+}
+
+private fun groupOcrTextColumns(input: List<OcrTextRegion>): List<OcrTextLine> {
+    if (input.isEmpty()) return emptyList()
+
+    val regions = input.sortedWith(
+        compareBy<OcrTextRegion> { (it.left + it.right) / 2f }.thenBy { it.top }
+    )
+    val clusters = mutableListOf<OcrColumnCluster>()
+
+    for (region in regions) {
+        val regionWidth = (region.right - region.left).coerceAtLeast(1f)
+        val match = clusters.mapNotNull { column ->
+            val centerDistance = abs((region.left + region.right) / 2f - column.centerX)
+            val tolerance = maxOf(6f, min(regionWidth, column.medianWidth) * 0.45f)
+            val overlapRatio = column.regions.maxOfOrNull { other ->
+                val overlap = (min(region.right, other.right) - maxOf(region.left, other.left))
+                    .coerceAtLeast(0f)
+                overlap / min(
+                    regionWidth,
+                    (other.right - other.left).coerceAtLeast(1f),
+                )
+            } ?: 0f
+
+            if (overlapRatio >= 0.35f || centerDistance <= tolerance) {
+                column to (centerDistance / tolerance)
+            } else {
+                null
+            }
+        }.minByOrNull { it.second }?.first
+
+        if (match != null) {
+            match.regions += region
+        } else {
+            clusters += OcrColumnCluster(mutableListOf(region))
+        }
+    }
+
+    return clusters
+        .sortedBy { it.centerX }
+        .mapIndexed { index, column ->
+            OcrTextLine(
+                id = index,
+                regions = column.regions.sortedWith(
+                    compareBy<OcrTextRegion> { it.top }.thenBy { it.left }
+                ),
+            )
+        }
+}
+
+private fun formatOcrColumn(column: OcrTextLine): String =
+    column.regions.sortedWith(
+        compareBy<OcrTextRegion> { it.top }.thenBy { it.left }
+    ).joinToString(separator = "") { it.text }.trim()
+
+private fun formatOcrGroup(group: OcrTextLine, mode: OcrSelectionMode): String =
+    when (mode) {
+        OcrSelectionMode.ROW -> formatOcrTextLine(group)
+        OcrSelectionMode.COLUMN -> formatOcrColumn(group)
+    }
 
 @Composable
 internal fun OcrResultDialog(
@@ -61,8 +146,14 @@ internal fun OcrResultDialog(
     onDismiss: () -> Unit,
     onCopyText: (String) -> Unit,
 ) {
-    val lines = remember(regions) { groupOcrTextRegions(regions) }
-    val selectedIds = remember(lines) { mutableStateListOf<Int>() }
+    var selectionMode by remember { mutableStateOf(OcrSelectionMode.ROW) }
+    val groups = remember(regions, selectionMode) {
+        when (selectionMode) {
+            OcrSelectionMode.ROW -> groupOcrTextRegions(regions)
+            OcrSelectionMode.COLUMN -> groupOcrTextColumns(regions)
+        }
+    }
+    val selectedIds = remember(regions) { mutableStateListOf<Int>() }
     var zoom by remember(bitmap) { mutableFloatStateOf(1f) }
     var pan by remember(bitmap) { mutableStateOf(Offset.Zero) }
     val currentZoom by rememberUpdatedState(zoom)
@@ -75,11 +166,17 @@ internal fun OcrResultDialog(
         pan = if (nextZoom <= 1f) Offset.Zero else pan * zoomRatio + panChange
     }
 
-    val selectedLines = lines.filter { it.id in selectedIds }
-    val selectedText = remember(selectedLines) {
-        selectedLines.joinToString("\n") { line -> formatOcrTextLine(line) }
+    // Keep the user's tap order; do not re-sort selected rows or columns by image position.
+    val selectedGroups = selectedIds.mapNotNull { selectedId ->
+        groups.firstOrNull { it.id == selectedId }
     }
-    val allText = remember(regions) { formatOcrRegions(regions) }
+    val selectedText = selectedGroups
+        .joinToString(separator = " ") { formatOcrGroup(it, selectionMode) }
+        .trim()
+    // Copy all follows the active row/column grouping and reading order.
+    val allText = groups
+        .joinToString(separator = " ") { formatOcrGroup(it, selectionMode) }
+        .trim()
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -99,7 +196,7 @@ internal fun OcrResultDialog(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("文字识别", color = Color.White)
                     Text(
-                        "点击整行选择 · 双指缩放 · 拖动查看",
+                        "当前按${if (selectionMode == OcrSelectionMode.ROW) "排" else "列"}选择 · 已选 ${selectedIds.size} 项",
                         color = Color(0xFFBDBDBD),
                     )
                 }
@@ -135,7 +232,7 @@ internal fun OcrResultDialog(
                     Canvas(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(bitmap, regions) {
+                            .pointerInput(bitmap, regions, selectionMode) {
                                 detectTapGestures { tap ->
                                     val fitScale = min(
                                         size.width / bitmap.width.toFloat(),
@@ -152,20 +249,37 @@ internal fun OcrResultDialog(
                                     )
                                     val sourceX = (imagePoint.x - baseLeft) / fitScale
                                     val sourceY = (imagePoint.y - baseTop) / fitScale
-                                    val hitSlopY = 10f / (fitScale * currentZoom)
-                                    val hit = if (
-                                        sourceX in 0f..bitmap.width.toFloat()
-                                    ) {
-                                        lines.asSequence()
-                                            .filter { line ->
-                                                sourceY >= line.top - hitSlopY &&
-                                                    sourceY <= line.bottom + hitSlopY
+                                    val hitSlop = 10f / (fitScale * currentZoom)
+
+                                    val hit = when (selectionMode) {
+                                        OcrSelectionMode.ROW -> {
+                                            if (sourceX in 0f..bitmap.width.toFloat()) {
+                                                groups.asSequence()
+                                                    .filter { group ->
+                                                        sourceY >= group.top - hitSlop &&
+                                                            sourceY <= group.bottom + hitSlop
+                                                    }
+                                                    .minByOrNull { group ->
+                                                        abs(sourceY - group.centerY)
+                                                    }
+                                            } else {
+                                                null
                                             }
-                                            .minByOrNull { line ->
-                                                kotlin.math.abs(sourceY - line.centerY)
+                                        }
+                                        OcrSelectionMode.COLUMN -> {
+                                            if (sourceY in 0f..bitmap.height.toFloat()) {
+                                                groups.asSequence()
+                                                    .filter { group ->
+                                                        sourceX >= group.left - hitSlop &&
+                                                            sourceX <= group.right + hitSlop
+                                                    }
+                                                    .minByOrNull { group ->
+                                                        abs(sourceX - (group.left + group.right) / 2f)
+                                                    }
+                                            } else {
+                                                null
                                             }
-                                    } else {
-                                        null
+                                        }
                                     }
 
                                     if (hit != null) {
@@ -206,10 +320,9 @@ internal fun OcrResultDialog(
                             ),
                         )
 
-                        lines.forEach { line ->
-                            val isSelected = line.id in selectedIds
-                            line.regions.forEach { region ->
-                                // 每个文字区域独立着色，不把整行空白区域一起覆盖。
+                        groups.forEach { group ->
+                            val isSelected = group.id in selectedIds
+                            group.regions.forEach { region ->
                                 val horizontalPadding = maxOf(1f, region.height * 0.06f)
                                 val verticalPadding = maxOf(1f, region.height * 0.05f)
                                 val regionLeft = (region.left - horizontalPadding).coerceAtLeast(0f)
@@ -243,47 +356,42 @@ internal fun OcrResultDialog(
                 }
             }
 
-            Column(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color(0xFF202020))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "已选中 ${selectedIds.size} 行",
-                        color = Color.White,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        onClick = { selectedIds.clear() },
-                        enabled = selectedIds.isNotEmpty(),
-                    ) {
-                        Text("清除选择")
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                OutlinedButton(
+                    onClick = {
+                        selectedIds.clear()
+                        selectionMode = if (selectionMode == OcrSelectionMode.ROW) {
+                            OcrSelectionMode.COLUMN
+                        } else {
+                            OcrSelectionMode.ROW
+                        }
+                    },
+                    modifier = Modifier.weight(0.8f),
                 ) {
-                    Button(
-                        onClick = { if (selectedText.isNotBlank()) onCopyText(selectedText) },
-                        enabled = selectedText.isNotBlank(),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("复制选中行")
-                    }
-                    OutlinedButton(
-                        onClick = { if (allText.isNotBlank()) onCopyText(allText) },
-                        enabled = allText.isNotBlank(),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("复制全部")
-                    }
+                    Text(if (selectionMode == OcrSelectionMode.ROW) "按列" else "按排")
+                }
+                Button(
+                    onClick = { if (selectedText.isNotBlank()) onCopyText(selectedText) },
+                    enabled = selectedText.isNotBlank(),
+                    modifier = Modifier.weight(1.1f),
+                ) {
+                    Text("复制选中")
+                }
+                OutlinedButton(
+                    onClick = { if (allText.isNotBlank()) onCopyText(allText) },
+                    enabled = allText.isNotBlank(),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("复制全部")
                 }
             }
         }
     }
 }
-
