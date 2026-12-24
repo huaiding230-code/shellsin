@@ -41,7 +41,6 @@ private data class CharacterInkStats(
     val inkHeight: Float,
     val density: Float,
     val isBold: Boolean,
-    val isItalic: Boolean,
     val center: Offset,
     val inkBottomCenter: Offset,
     val angleDegrees: Float,
@@ -234,7 +233,7 @@ internal fun captureTextCharacterSnapshots(
             originalCrop = originalCrop.asImageBitmap(),
             inkBounds = target.inkBounds,
             textColor = textColor,
-            fontSize = referenceInkHeight.coerceAtLeast(1f),
+            fontSize = target.inkHeight.coerceAtLeast(1f),
             fontFamily = typeface.family,
             typefaceStyle = typeface.style,
             rotationDegrees = groupAngle,
@@ -300,17 +299,32 @@ private fun replacementEraseBoundsFromBaseline(
         Offset(actualInkBounds.right, actualInkBounds.bottom),
         Offset(actualInkBounds.left, actualInkBounds.bottom),
     )
+    val inkAlong = inkCorners.map {
+        it.x * advanceAxis.x + it.y * advanceAxis.y
+    }
     val inkCross = inkCorners.map {
         it.x * baselineAxis.x + it.y * baselineAxis.y
     }
+
+    val leftLimit = previousPosition?.let { (it + targetPosition) / 2f + 0.75f }
+        ?: Float.NEGATIVE_INFINITY
+    val rightLimit = nextPosition?.let { (it + targetPosition) / 2f - 0.75f }
+        ?: Float.POSITIVE_INFINITY
+    val eraseLeft = min(safeLeft, (inkAlong.minOrNull() ?: safeLeft) - 1.5f)
+        .coerceAtLeast(leftLimit)
+    val eraseRight = max(safeRight, (inkAlong.maxOrNull() ?: safeRight) + 1.5f)
+        .coerceAtMost(rightLimit)
+
     val crossTop = min(topProjection, (inkCross.minOrNull() ?: topProjection) - 1.5f)
     val crossBottom = max(bottomProjection, (inkCross.maxOrNull() ?: bottomProjection) + 1.5f)
 
+    val finalLeft = if (eraseRight > eraseLeft) eraseLeft else safeLeft
+    val finalRight = if (eraseRight > eraseLeft) eraseRight else safeRight
     val corners = listOf(
-        Offset(safeLeft, crossTop),
-        Offset(safeRight, crossTop),
-        Offset(safeRight, crossBottom),
-        Offset(safeLeft, crossBottom),
+        Offset(finalLeft, crossTop),
+        Offset(finalRight, crossTop),
+        Offset(finalRight, crossBottom),
+        Offset(finalLeft, crossBottom),
     ).map { (along, across) ->
         Offset(
             advanceAxis.x * along + baselineAxis.x * across,
@@ -592,8 +606,6 @@ private fun analyzeCharacter(
         val inkWidth = inkBounds.width.coerceAtLeast(1f)
         val inkHeight = inkBounds.height.coerceAtLeast(1f)
         val density = inkPixels.size.toFloat() / (inkWidth * inkHeight).coerceAtLeast(1f)
-        val italic = false
-
         val silhouette = buildObservedSilhouette(
             contrasts = contrasts,
             threshold = threshold,
@@ -639,7 +651,6 @@ private fun analyzeCharacter(
             inkHeight = inkHeight,
             density = density,
             isBold = density >= 0.20f,
-            isItalic = italic,
             center = center,
             inkBottomCenter = inkBottomCenter,
             angleDegrees = angle,
@@ -743,12 +754,7 @@ private fun matchTypeface(
         "sans-serif-smallcaps",
         "sans-serif-thin",
     )
-    val styles = listOf(
-        Typeface.NORMAL,
-        Typeface.BOLD,
-        Typeface.ITALIC,
-        Typeface.BOLD_ITALIC,
-    )
+    val styles = listOf(Typeface.NORMAL, Typeface.BOLD)
 
     var best = TypefaceMatch("sans-serif", fallbackStyle)
     var bestScore = Float.NEGATIVE_INFINITY
@@ -771,9 +777,6 @@ private fun matchTypeface(
             }
             if (used > 0) {
                 score /= used
-                if (style == Typeface.ITALIC || style == Typeface.BOLD_ITALIC) {
-                    score -= 0.025f
-                }
                 if (score > bestScore) {
                     bestScore = score
                     best = TypefaceMatch(family, style)

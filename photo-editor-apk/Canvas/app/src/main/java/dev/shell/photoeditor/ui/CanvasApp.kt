@@ -317,27 +317,33 @@ fun CanvasApp(
         ocrScope.launch {
             var engine: LaMaInpaintingEngine? = null
             try {
-                // Save the exact source crop and estimated glyph style before the background is removed.
-                val snapshots = withContext(Dispatchers.Default) {
+                // Capture original glyph position/style before it is erased.
+                val replacementPlan = withContext(Dispatchers.Default) {
                     captureTextCharacterSnapshots(
                         image = sourceImage,
                         characters = selectedCharacters,
                         referenceCharacters = referenceCharacters,
                     )
                 }
+
                 engine = withContext(Dispatchers.IO) {
                     LaMaInpaintingEngine.create(context)
                 }
-                val repairedPatch = withContext(Dispatchers.Default) {
+
+                // Stage 1: use the same AI eraser as the manual Eraser tool to remove the
+                // complete selected character cells and reconstruct the surrounding background.
+                val cleanBackground = withContext(Dispatchers.Default) {
                     engine!!.eraseRectangles(
                         image = sourceImage,
-                        rectangles = snapshots.map { it.bounds },
+                        rectangles = replacementPlan.map { it.bounds },
                     )
                 }
+
+                // Stage 2: draw only the replacement glyphs on the repaired background.
                 val replacementPatch = withContext(Dispatchers.Default) {
                     renderTextReplacementPatch(
-                        repaired = repairedPatch,
-                        snapshots = snapshots,
+                        repaired = cleanBackground,
+                        snapshots = replacementPlan,
                         replacements = replacements,
                     )
                 }
