@@ -12,6 +12,9 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.google.mlkit.vision.text.Text as VisionText
 import androidx.compose.ui.graphics.asAndroidBitmap
 import dev.shell.photoeditor.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.rememberScrollState
@@ -35,21 +38,27 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import android.graphics.Bitmap
 import android.graphics.Rect
+import android.util.Log
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.HistorySheet
 import dev.shell.photoeditor.ui.navigation.CanvasNavDisplay
 import dev.shell.photoeditor.ui.navigation.Screen
 import dev.shell.photoeditor.viewmodels.EditViewModel
+
+private const val OCR_LOG_TAG = "PhotoEditorOCR"
 
 @OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -78,48 +87,154 @@ fun CanvasApp(
     val clipboardManager = LocalClipboardManager.current
 
     fun extractText() {
-        val bitmap = finalResultBitmap?.asAndroidBitmap() ?: return
         if (ocrLoading) return
+
+        val sourceBitmap = finalResultBitmap?.asAndroidBitmap()
+        if (sourceBitmap == null || sourceBitmap.isRecycled) {
+            ocrText = null
+            ocrError = true
+            return
+        }
 
         ocrLoading = true
         ocrError = false
+        ocrText = null
 
-        val inputImage = InputImage.fromBitmap(bitmap, 0)
-        val chineseRecognizer = TextRecognition.getClient(
-            ChineseTextRecognizerOptions.Builder().build()
-        )
-        val latinRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        ocrScope.launch {
+            val inputBitmap = try {
+                withContext(Dispatchers.Default) {
+                    val maxDimension = max(sourceBitmap.width, sourceBitmap.height)
+                    val resizedBitmap = if (maxDimension > 3072) {
+                        val scale = 3072f / maxDimension
+                        Bitmap.createScaledBitmap(
+                            sourceBitmap,
+                            (sourceBitmap.width * scale).roundToInt().coerceAtLeast(1),
+                            (sourceBitmap.height * scale).roundToInt().coerceAtLeast(1),
+                            true,
+                        )
+                    } else {
+                        sourceBitmap
+                    }
 
-        var chineseResult: VisionText? = null
-        var latinResult: VisionText? = null
-        var completedCount = 0
+                    try {
+                        // ML Kit's Bitmap backend requires ARGB_8888. Always create a
+                        // dedicated copy so wide-gamut / hardware-backed source images
+                        // are never passed straight into InputImage.fromBitmap().
+                        val normalized = resizedBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                            ?: throw IllegalStateException("Unable to convert OCR bitmap to ARGB_8888")
+                        if (normalized.config != Bitmap.Config.ARGB_8888) {
+                            normalized.recycle()
+                            throw IllegalStateException("OCR bitmap is not ARGB_8888")
+                        }
+                        normalized
+                    } finally {
+                        if (resizedBitmap !== sourceBitmap && !resizedBitmap.isRecycled) {
+                            resizedBitmap.recycle()
+                        }
+                    }
+                }
+            } catch (exception: Exception) {
+                Log.e(OCR_LOG_TAG, "Unable to prepare OCR bitmap", exception)
+                ocrLoading = false
+                ocrError = true
+                return@launch
+            }
 
-        fun finishOneRecognizer() {
-            completedCount++
-            if (completedCount != 2) return
+            val inputImage = try {
+                InputImage.fromBitmap(inputBitmap, 0)
+            } catch (exception: Exception) {
+                Log.e(OCR_LOG_TAG, "Unable to create OCR input image", exception)
+                if (!inputBitmap.isRecycled) inputBitmap.recycle()
+                ocrLoading = false
+                ocrError = true
+                return@launch
+            }
 
-            val chinese = chineseResult
-            val latin = latinResult
-            val merged = formatOcrLines(chinese, latin)
+            var chineseResult: VisionText? = null
+            var latinResult: VisionText? = null
 
-            ocrText = merged
-            ocrError = chinese == null && latin == null
-            chineseRecognizer.close()
-            latinRecognizer.close()
-            ocrLoading = false
+            val chineseRecognizer = try {
+                TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+            } catch (exception: Exception) {
+                Log.e(OCR_LOG_TAG, "Unable to create Chinese recognizer", exception)
+                null
+            }
+            val latinRecognizer = try {
+                TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            } catch (exception: Exception) {
+                Log.e(OCR_LOG_TAG, "Unable to create Latin recognizer", exception)
+                null
+            }
+
+            val expectedCompletions =
+                (if (chineseRecognizer != null) 1 else 0) +
+                (if (latinRecognizer != null) 1 else 0)
+
+            if (expectedCompletions == 0) {
+                if (!inputBitmap.isRecycled) inputBitmap.recycle()
+                ocrLoading = false
+                ocrError = true
+                return@launch
+            }
+
+            var completedCount = 0
+            var finished = false
+
+            fun finishOneRecognizer() {
+                completedCount++
+                if (finished || completedCount < expectedCompletions) return
+                finished = true
+
+                try {
+                    ocrText = formatOcrLines(chineseResult, latinResult)
+                    ocrError = chineseResult == null && latinResult == null
+                } catch (exception: Exception) {
+                    Log.e(OCR_LOG_TAG, "Unable to format OCR result", exception)
+                    ocrText = null
+                    ocrError = true
+                } finally {
+                    if (!inputBitmap.isRecycled) inputBitmap.recycle()
+                    ocrLoading = false
+                }
+            }
+
+            chineseRecognizer?.let { recognizer ->
+                try {
+                    recognizer.process(inputImage)
+                        .addOnSuccessListener { chineseResult = it }
+                        .addOnFailureListener {
+                            Log.e(OCR_LOG_TAG, "Chinese OCR failed", it)
+                        }
+                        .addOnCompleteListener {
+                            runCatching { recognizer.close() }
+                            finishOneRecognizer()
+                        }
+                } catch (exception: Exception) {
+                    Log.e(OCR_LOG_TAG, "Chinese OCR threw an exception", exception)
+                    runCatching { recognizer.close() }
+                    finishOneRecognizer()
+                }
+            }
+
+            latinRecognizer?.let { recognizer ->
+                try {
+                    recognizer.process(inputImage)
+                        .addOnSuccessListener { latinResult = it }
+                        .addOnFailureListener {
+                            Log.e(OCR_LOG_TAG, "Latin OCR failed", it)
+                        }
+                        .addOnCompleteListener {
+                            runCatching { recognizer.close() }
+                            finishOneRecognizer()
+                        }
+                } catch (exception: Exception) {
+                    Log.e(OCR_LOG_TAG, "Latin OCR threw an exception", exception)
+                    runCatching { recognizer.close() }
+                    finishOneRecognizer()
+                }
+            }
         }
-
-        chineseRecognizer.process(inputImage)
-            .addOnSuccessListener { chineseResult = it }
-            .addOnFailureListener { }
-            .addOnCompleteListener { finishOneRecognizer() }
-
-        latinRecognizer.process(inputImage)
-            .addOnSuccessListener { latinResult = it }
-            .addOnFailureListener { }
-            .addOnCompleteListener { finishOneRecognizer() }
     }
-
     var currentCategory by remember { mutableStateOf<EditMode.Category?>(null) }
 
     val navigationBackStack = remember { mutableStateListOf<Screen>(Screen.Home) }
