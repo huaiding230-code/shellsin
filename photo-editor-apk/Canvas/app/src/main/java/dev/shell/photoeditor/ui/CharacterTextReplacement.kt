@@ -171,18 +171,23 @@ internal fun captureTextCharacterSnapshots(
                 candidate.isVertical == target.isVertical
         }
     }.toMap()
+    val imageGlyphCandidateIds = imageGlyphCandidatesByTargetId.values
+        .flatten()
+        .mapTo(mutableSetOf()) { it.id }
     val requiredIds = selectedCharacterIds +
         neighboursById.values.flatten().map { it.id } +
-        imageGlyphCandidatesByTargetId.values.flatten().map { it.id }
+        imageGlyphCandidateIds
     val statsById = allCharacters
         .filter { it.id in requiredIds }
         .associate { character ->
-            // 选中字符的原始像素裁剪框额外向四周扩展，避免 OCR 框漏掉边缘笔画。
-            // 未选中的邻字仍按原始框分析，避免把邻字笔画混进样式参考。
-            val cropPadding = if (character.id in selectedCharacterIds) {
-                max(2, (character.bounds.height * 0.10f).roundToInt())
-            } else {
-                0
+            // 选中字保留少量背景边距；作为同字符模板的候选要扩大搜索窗，
+            // 用像素连通域找回被 OCR 框截掉的上下笔画，而不是照抄不完整框。
+            val cropPadding = when {
+                character.id in imageGlyphCandidateIds ->
+                    max(4, (character.bounds.height * 0.30f).roundToInt())
+                character.id in selectedCharacterIds ->
+                    max(2, (character.bounds.height * 0.10f).roundToInt())
+                else -> 0
             }
             character.id to analyzeCharacter(source, character, cropPadding)
         }
@@ -334,8 +339,13 @@ internal fun captureTextCharacterSnapshots(
             )
             val inkBottomProjection = reference.inkBottomCenter.x * sampleCrossAxis.x +
                 reference.inkBottomCenter.y * sampleCrossAxis.y
-            val bottomOffsetFromBaseline = if (candidate.isVertical) 0f
-                else (inkBottomProjection - sampleBaseline).coerceAtLeast(0f)
+            val bottomOffsetFromBaseline = if (
+                candidate.isVertical || candidate.text.singleOrNull()?.isDigit() == true
+            ) {
+                0f
+            } else {
+                (inkBottomProjection - sampleBaseline).coerceAtLeast(0f)
+            }
             TextGlyphReference(
                 text = reference.character.text,
                 confidence = reference.character.confidence,
@@ -933,22 +943,96 @@ private fun analyzeCharacter(
         val thresholdDistance = max(18f, max(otsuThreshold.toFloat(), backgroundNoiseFloor))
         val threshold = (thresholdDistance * thresholdDistance).roundToInt()
 
+        val rawInkMask = BooleanArray(contrasts.size) { contrasts[it] >= threshold }
+        val filteredInkMask = BooleanArray(contrasts.size)
+        if (character.text.singleOrNull()?.isDigit() == true) {
+            data class InkComponent(
+                val pixels: IntArray,
+                val left: Int,
+                val top: Int,
+                val right: Int,
+                val bottom: Int,
+            )
+            val visited = BooleanArray(rawInkMask.size)
+            val components = ArrayList<InkComponent>()
+            for (startIndex in rawInkMask.indices) {
+                if (!rawInkMask[startIndex] || visited[startIndex]) continue
+                val queue = java.util.ArrayDeque<Int>()
+                val members = ArrayList<Int>()
+                var componentLeft = width
+                var componentTop = height
+                var componentRight = -1
+                var componentBottom = -1
+                queue.addLast(startIndex)
+                visited[startIndex] = true
+                while (queue.isNotEmpty()) {
+                    val current = queue.removeFirst()
+                    members += current
+                    val x = current % width
+                    val y = current / width
+                    componentLeft = min(componentLeft, x)
+                    componentTop = min(componentTop, y)
+                    componentRight = max(componentRight, x)
+                    componentBottom = max(componentBottom, y)
+                    for (dy in -1..1) {
+                        val ny = y + dy
+                        if (ny !in 0 until height) continue
+                        for (dx in -1..1) {
+                            if (dx == 0 && dy == 0) continue
+                            val nx = x + dx
+                            if (nx !in 0 until width) continue
+                            val neighbourIndex = ny * width + nx
+                            if (rawInkMask[neighbourIndex] && !visited[neighbourIndex]) {
+                                visited[neighbourIndex] = true
+                                queue.addLast(neighbourIndex)
+                            }
+                        }
+                    }
+                }
+                components += InkComponent(
+                    pixels = members.toIntArray(),
+                    left = componentLeft,
+                    top = componentTop,
+                    right = componentRight + 1,
+                    bottom = componentBottom + 1,
+                )
+            }
+            val mainComponent = components.maxByOrNull { it.pixels.size }
+            if (mainComponent != null) {
+                // 数字应是单一连通字形。只保留主笔画及 2px 内紧邻的断开部分，
+                // 排除 OCR 框里误带进来的下一个数字碎片。
+                components.forEach { component ->
+                    val gapX = max(
+                        0,
+                        max(mainComponent.left - component.right, component.left - mainComponent.right),
+                    )
+                    val gapY = max(
+                        0,
+                        max(mainComponent.top - component.bottom, component.top - mainComponent.bottom),
+                    )
+                    if (component === mainComponent || hypot(gapX.toFloat(), gapY.toFloat()) <= 2.1f) {
+                        component.pixels.forEach { filteredInkMask[it] = true }
+                    }
+                }
+            }
+        } else {
+            rawInkMask.copyInto(filteredInkMask)
+        }
+
         var inkLeft = width
         var inkTop = height
         var inkRight = -1
         var inkBottom = -1
         val inkPixels = ArrayList<Int>()
-
-        for (index in pixels.indices) {
-            if (contrasts[index] >= threshold) {
-                val x = index % width
-                val y = index / width
-                inkLeft = min(inkLeft, x)
-                inkTop = min(inkTop, y)
-                inkRight = max(inkRight, x)
-                inkBottom = max(inkBottom, y)
-                inkPixels += pixels[index]
-            }
+        for (index in filteredInkMask.indices) {
+            if (!filteredInkMask[index]) continue
+            val x = index % width
+            val y = index / width
+            inkLeft = min(inkLeft, x)
+            inkTop = min(inkTop, y)
+            inkRight = max(inkRight, x)
+            inkBottom = max(inkBottom, y)
+            inkPixels += pixels[index]
         }
 
         val hasInk = inkRight >= inkLeft && inkBottom >= inkTop
@@ -984,7 +1068,7 @@ private fun analyzeCharacter(
         val inkPixelCount = inkPixels.size
         val density = inkPixelCount.toFloat() / (inkWidth * inkHeight).coerceAtLeast(1f)
         val inkMask = ByteArray(contrasts.size) { index ->
-            if (contrasts[index] >= threshold) 0xFF.toByte() else 0
+            if (filteredInkMask[index]) 0xFF.toByte() else 0
         }
         val meanContrast = contrasts.asSequence()
             .filter { it >= threshold }
