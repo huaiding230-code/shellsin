@@ -33,8 +33,6 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-private const val MAX_STYLE_REFERENCES = 6
-
 private fun colorHex(color: Int): String =
     "#" + Integer.toHexString(color and 0x00FFFFFF).uppercase().padStart(6, '0')
 
@@ -700,9 +698,7 @@ private fun findNearbyReferenceCharacters(
                 distance(candidatePoints[0], candidatePoints[3])
             }.coerceAtLeast(1f)
             val lineTolerance = max(6f, (targetCrossSize + candidateCrossSize) * 0.42f)
-            val maxNeighbourDistance = max(advanceLength, candidateLength) * 5.5f
-
-            if (along <= 1f || along > maxNeighbourDistance || across > lineTolerance) {
+            if (along <= 1f || across > lineTolerance) {
                 null
             } else {
                 val score = along / max(advanceLength, candidateLength) +
@@ -711,7 +707,6 @@ private fun findNearbyReferenceCharacters(
             }
         }
         .sortedBy { it.second }
-        .take(MAX_STYLE_REFERENCES)
         .map { it.first }
         .toList()
 }
