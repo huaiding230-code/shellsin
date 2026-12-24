@@ -167,15 +167,16 @@ internal fun captureTextCharacterSnapshots(
         sizingPaint.getTextBounds("0", 0, 1, zeroBounds)
         val zeroHeight = zeroBounds.height().coerceAtLeast(1).toFloat()
         sizingPaint.textSize = 100f * referenceInkHeight.coerceAtLeast(1f) / zeroHeight
-        val horizontalScale = median(
-            styleReferences.map { reference ->
-                val glyphBounds = android.graphics.Rect()
-                val glyph = reference.character.text
-                sizingPaint.getTextBounds(glyph, 0, glyph.length, glyphBounds)
-                reference.inkBounds.width / glyphBounds.width().coerceAtLeast(1).toFloat()
-            },
-            1f,
+        // 横向比例只按当前目标字符的原始墨迹宽度计算，不借用相邻字符的宽度。
+        val targetGlyphBounds = android.graphics.Rect()
+        sizingPaint.getTextBounds(
+            target.character.text,
+            0,
+            target.character.text.length,
+            targetGlyphBounds,
         )
+        val horizontalScale = target.inkBounds.width /
+            targetGlyphBounds.width().coerceAtLeast(1).toFloat()
         val fontMetrics = sizingPaint.fontMetrics
         // 每个被替换字符保留自己的原始笔画厚度，不用整行中位数覆盖。
         val referenceStrokeWidth = target.strokeWidthPx
