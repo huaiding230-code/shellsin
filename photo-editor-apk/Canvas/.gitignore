@@ -9,3 +9,5 @@
 .cxx
 local.properties
 /ppocr-sdk/src/main/assets/models/
+/app/src/main/assets/models/inpaint/
+/app/src/main/assets/licenses/

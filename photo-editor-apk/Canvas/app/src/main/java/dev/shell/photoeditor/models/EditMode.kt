@@ -6,6 +6,7 @@
 package dev.shell.photoeditor.models
 
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.BrightnessMedium
 import androidx.compose.material.icons.filled.Contrast
 import androidx.compose.material.icons.filled.Crop
@@ -47,6 +48,9 @@ enum class EditMode(val category: Category) {
 
     /** Pixelate selected parts of the image. */
     MOSAIC(Category.DRAWING),
+
+    /** Erase marked image content with local AI inpainting. */
+    ERASER(Category.DRAWING),
 
     /**
      * Add text overlay.
@@ -90,6 +94,7 @@ enum class EditMode(val category: Category) {
             MARKER -> R.string.edit_mode_marker
             HIGHLIGHTER -> R.string.edit_mode_highlighter
             MOSAIC -> R.string.edit_mode_mosaic
+            ERASER -> R.string.edit_mode_eraser
             TEXT -> R.string.edit_mode_text
             BRIGHTNESS -> R.string.edit_mode_brightness
             CONTRAST -> R.string.edit_mode_contrast
@@ -107,6 +112,7 @@ enum class EditMode(val category: Category) {
             MARKER -> ImageVector.vectorResource(R.drawable.ic_ink_pen)
             HIGHLIGHTER -> ImageVector.vectorResource(R.drawable.ic_ink_highlighter)
             MOSAIC -> Icons.Filled.GridOn
+            ERASER -> Icons.Filled.AutoFixHigh
             TEXT -> Icons.Filled.TextFields
             BRIGHTNESS -> Icons.Filled.BrightnessMedium
             CONTRAST -> Icons.Filled.Contrast

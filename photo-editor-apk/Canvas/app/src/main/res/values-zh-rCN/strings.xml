@@ -81,4 +81,6 @@
     <string name="ocr_empty">没有识别到文字</string>
     <string name="copy_text">复制</string>
     <string name="ocr_failed">文字识别失败</string>
+    <string name="edit_mode_eraser">智能擦除</string>
+    <string name="eraser_failed">智能擦除失败，请重试。</string>
 </resources>

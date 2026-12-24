@@ -6,6 +6,7 @@
 package dev.shell.photoeditor.models
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -143,6 +144,8 @@ sealed interface Action {
          */
         data class Eraser(
             val marker: Marker,
+            val patchBitmap: ImageBitmap? = null,
+            val patchOffset: IntOffset = IntOffset.Zero,
         ) : Drawing
 
         /** Pixelate the image through a rounded brush stroke. */

@@ -85,6 +85,8 @@ jobs:
           unzip -l "$APK" | grep -F "assets/models/det/inference.onnx"
           unzip -l "$APK" | grep -F "assets/models/rec/inference.onnx"
           unzip -l "$APK" | grep -F "assets/models/rec/inference.yml"
+          unzip -l "$APK" | grep -F "assets/models/inpaint/lama_fp16w.onnx"
+          unzip -l "$APK" | grep -F "assets/licenses/LaMa-APACHE-2.0.txt"
 
       - name: Upload APK
         uses: actions/upload-artifact@v7

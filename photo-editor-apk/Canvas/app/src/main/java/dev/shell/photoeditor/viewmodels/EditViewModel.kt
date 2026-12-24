@@ -60,6 +60,7 @@ import dev.shell.photoeditor.ext.applyGrey
 import dev.shell.photoeditor.ext.applySepia
 import dev.shell.photoeditor.ext.size
 import dev.shell.photoeditor.ext.applyMosaic
+import dev.shell.photoeditor.ext.applyEraserPatch
 import dev.shell.photoeditor.models.Action
 import dev.shell.photoeditor.models.HistoryList
 
@@ -291,6 +292,12 @@ class EditViewModel(application: Application) : AndroidViewModel(application) {
         is Action.Transformation.Rotation -> rotateBy(action.rotation)
         is Action.Transformation.Mirror -> mirror(action.horizontal, action.vertical)
         is Action.Drawing.Mosaic -> applyMosaic(action.points, action.brushSize, action.blockSize)
+        is Action.Drawing.Eraser -> action.patchBitmap?.let {
+            applyEraserPatch(it, action.patchOffset)
+        } ?: createEmptyBitmap(hasAlpha = true).draw {
+            drawImage(this@applyAction)
+            drawAction(action)
+        }
         is Action.Drawing -> createEmptyBitmap(hasAlpha = true).draw {
             drawImage(this@applyAction)
             drawAction(action)

@@ -28,6 +28,7 @@ import dev.shell.photoeditor.ui.screens.HomeScreen
 import dev.shell.photoeditor.ui.screens.CropScreen
 import dev.shell.photoeditor.ui.screens.ImageAdjustmentScreen
 import dev.shell.photoeditor.ui.screens.FiltersScreen
+import dev.shell.photoeditor.ui.screens.EraserScreen
 import dev.shell.photoeditor.ui.screens.HighlighterScreen
 import dev.shell.photoeditor.ui.screens.MarkerScreen
 import dev.shell.photoeditor.ui.screens.MosaicScreen
@@ -95,6 +96,12 @@ fun CanvasNavDisplay(
                 )
 
                 EditMode.MOSAIC -> MosaicScreen(
+                    imageBitmap = finalResultBitmap,
+                    onAddAction = onAddAction,
+                    onCancel = navigationBackStack::removeLastOrNull,
+                )
+
+                EditMode.ERASER -> EraserScreen(
                     imageBitmap = finalResultBitmap,
                     onAddAction = onAddAction,
                     onCancel = navigationBackStack::removeLastOrNull,
