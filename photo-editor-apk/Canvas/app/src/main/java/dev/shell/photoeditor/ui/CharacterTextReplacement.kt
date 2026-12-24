@@ -2521,9 +2521,30 @@ private fun imageGlyphReferenceScore(
     val rawAngle = abs(reference.angleDegrees - targetAngle) % 180f
     val angleError = min(rawAngle, 180f - rawAngle) / 90f
     val boldPenalty = if (context != null && reference.isBold != context.isBold) 0.20f else 0f
+
+    // 同图取样时先选同一视觉行/列的真实字形，优先保留当前文字的透视、字号和基线。
+    // 只把位置作为次级评分：若同一行没有合适样本，仍允许从整张图片其它位置取样。
+    val sampleCenter = Offset(
+        reference.cropOffset.x + reference.inkBounds.center.x,
+        reference.cropOffset.y + reference.inkBounds.center.y,
+    )
+    val deltaX = sampleCenter.x - snapshot.sourceCenter.x
+    val deltaY = sampleCenter.y - snapshot.sourceCenter.y
+    val crossDistance = abs(
+        deltaX * snapshot.sourceCrossAxis.x + deltaY * snapshot.sourceCrossAxis.y
+    )
+    val advanceDistance = abs(
+        deltaX * snapshot.sourceAdvanceAxis.x + deltaY * snapshot.sourceAdvanceAxis.y
+    )
+    val lineDistancePenalty =
+        (crossDistance / targetHeight).coerceIn(0f, 4f) * 0.9f
+    val nearbyGlyphPenalty =
+        (advanceDistance / targetHeight).coerceIn(0f, 8f) * 0.035f
+
     return heightError * 1.2f + strokeError * 2f + colorError * 1.5f +
         blurError * 0.5f + softnessError * 0.6f + angleError * 0.35f +
-        boldPenalty + (1f - reference.confidence.coerceIn(0f, 1f)) * 0.05f
+        boldPenalty + lineDistancePenalty + nearbyGlyphPenalty +
+        (1f - reference.confidence.coerceIn(0f, 1f)) * 0.05f
 }
 
 private fun matchingImageGlyphReference(
