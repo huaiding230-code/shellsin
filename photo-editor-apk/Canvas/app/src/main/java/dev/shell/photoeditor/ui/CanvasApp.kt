@@ -346,7 +346,7 @@ fun CanvasApp(
 
                 replacementStage = "绘制替换数字"
                 // Stage 2: keep the existing glyph matching and replacement drawing pipeline unchanged.
-                val replacementPatch = withContext(Dispatchers.Default) {
+                val renderedReplacement = withContext(Dispatchers.Default) {
                     renderTextReplacementPatch(
                         repaired = cleanBackground,
                         snapshots = replacementPlan,
@@ -357,9 +357,9 @@ fun CanvasApp(
                 editViewModel.addAction(
                     Action.Drawing.TextReplacement(
                         text = replacements.joinToString(separator = ""),
-                        patchBitmap = replacementPatch,
+                        patchBitmap = renderedReplacement.bitmap,
                         patchOffset = cleanBackground.offset,
-                        originalCharacters = replacementPlan,
+                        originalCharacters = renderedReplacement.snapshots,
                     )
                 )
                 ocrResultImage = null

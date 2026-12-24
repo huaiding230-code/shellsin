@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import dev.shell.photoeditor.ext.EraserPatch
 import dev.shell.photoeditor.models.TextCharacterSnapshot
@@ -69,6 +70,11 @@ private data class TypefaceMatch(
     val family: String,
     val style: Int,
     val similarity: Float,
+)
+
+internal data class TextReplacementRenderResult(
+    val bitmap: ImageBitmap,
+    val snapshots: List<TextCharacterSnapshot>,
 )
 
 /**
@@ -336,7 +342,18 @@ internal fun captureTextCharacterSnapshots(
             horizontalScale = horizontalScale,
             verticalScale = 1f,
             referenceStrokeWidthPx = referenceStrokeWidth,
+            rendererText = "",
+            rendererTextSizePx = 0f,
+            rendererTextScaleXPx = 1f,
             rendererStrokeWidthPx = 0f,
+            rendererColor = target.color.toArgb(),
+            rendererAlpha = 255,
+            rendererBaselinePx = 0f,
+            rendererRotationDegrees = groupAngle,
+            rendererAntiAlias = true,
+            rendererSubpixelText = true,
+            rendererDither = true,
+            rendererFillAndStroke = false,
             rendererFakeBold = false,
             rendererSkewX = 0f,
         )
@@ -608,14 +625,6 @@ private fun findNearbyReferenceCharacters(
         .toList()
 }
 
-private fun meanContrastForCoverage(contrasts: IntArray, threshold: Int): Float {
-    val values = contrasts.asSequence()
-        .filter { it >= threshold }
-        .map { sqrt(it.toFloat()) }
-        .toList()
-    return values.average().takeIf { it.isFinite() }?.toFloat() ?: 1f
-}
-
 private fun analyzeCharacter(
     source: Bitmap,
     character: OcrCharacterRegion,
@@ -733,12 +742,21 @@ private fun analyzeCharacter(
         val inkMask = ByteArray(contrasts.size) { index ->
             if (contrasts[index] >= threshold) 0xFF.toByte() else 0
         }
+        val meanContrast = contrasts.asSequence()
+            .filter { it >= threshold }
+            .map { sqrt(it.toFloat()) }
+            .average()
+            .takeIf { it.isFinite() }?.toFloat() ?: 0f
         val edgeSoftThreshold = max(28 * 28, (threshold * 0.20f).toInt())
         val edgePixelCount = contrasts.count { it >= edgeSoftThreshold && it < threshold }
         val edgeCoverage = ByteArray(contrasts.size) { index ->
-            val magnitude = sqrt(contrasts[index].toFloat())
-            (magnitude / max(meanContrastForCoverage(contrasts, threshold), 1f) * 255f)
-                .roundToInt().coerceIn(0, 255).toByte()
+            val contrast = contrasts[index]
+            if (contrast < edgeSoftThreshold) {
+                0
+            } else {
+                (sqrt(contrast.toFloat()) / meanContrast.coerceAtLeast(1f) * 255f)
+                    .roundToInt().coerceIn(0, 255).toByte()
+            }
         }
         val meanEdgeCoverage = edgeCoverage.asSequence()
             .map { it.toInt() and 0xFF }
@@ -780,11 +798,6 @@ private fun analyzeCharacter(
         }
         val edgeSoftness = edgePixelCount.toFloat() /
             (edgePixelCount + inkPixelCount).coerceAtLeast(1)
-        val meanContrast = contrasts.asSequence()
-            .filter { it >= threshold }
-            .map { sqrt(it.toFloat()) }
-            .average()
-            .takeIf { it.isFinite() }?.toFloat() ?: 0f
         val foregroundLuminance = luminance(
             (color.toArgb() shr 16) and 0xFF,
             (color.toArgb() shr 8) and 0xFF,
@@ -1076,7 +1089,7 @@ internal fun renderTextReplacementPatch(
     repaired: EraserPatch,
     snapshots: List<TextCharacterSnapshot>,
     replacements: List<String>,
-): ImageBitmap {
+): TextReplacementRenderResult {
     require(snapshots.isNotEmpty() && snapshots.size == replacements.size) {
         "Replacement character count does not match the selection"
     }
@@ -1085,6 +1098,7 @@ internal fun renderTextReplacementPatch(
     val output = patchSource.copy(Bitmap.Config.ARGB_8888, true)
         ?: throw IllegalStateException("Could not create replacement patch")
     val canvas = AndroidCanvas(output)
+    val renderedSnapshots = mutableListOf<TextCharacterSnapshot>()
 
     snapshots.zip(replacements).forEach { (snapshot, replacement) ->
         val quad = snapshot.quadrilateral
@@ -1141,9 +1155,29 @@ internal fun renderTextReplacementPatch(
         canvas.rotate(snapshot.rotationDegrees)
         canvas.drawText(replacement, 0f, baseline, paint)
         canvas.restore()
+
+        renderedSnapshots += snapshot.copy(
+            rendererText = replacement,
+            rendererTextSizePx = paint.textSize,
+            rendererTextScaleXPx = paint.textScaleX,
+            rendererStrokeWidthPx = paint.strokeWidth,
+            rendererColor = paint.color,
+            rendererAlpha = paint.alpha,
+            rendererBaselinePx = baseline,
+            rendererRotationDegrees = snapshot.rotationDegrees,
+            rendererAntiAlias = paint.isAntiAlias,
+            rendererSubpixelText = (paint.flags and Paint.SUBPIXEL_TEXT_FLAG) != 0,
+            rendererDither = paint.isDither,
+            rendererFillAndStroke = paint.style == Paint.Style.FILL_AND_STROKE,
+            rendererFakeBold = paint.isFakeBoldText,
+            rendererSkewX = paint.textSkewX,
+        )
     }
 
-    return output.asImageBitmap()
+    return TextReplacementRenderResult(
+        bitmap = output.asImageBitmap(),
+        snapshots = renderedSnapshots,
+    )
 }
 
 
