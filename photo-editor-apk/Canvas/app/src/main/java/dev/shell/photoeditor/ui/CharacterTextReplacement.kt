@@ -1781,6 +1781,7 @@ private fun auditReplacementPixelLayer(
     expectedGlyphWidthPx: Float?,
     expectedGlyphHeightPx: Float?,
     expectedGlyphBottomOffsetPx: Float?,
+    expectEmptyGlyph: Boolean,
 ): ReplacementPixelAudit {
     val outputWidth = pixelLayer.width
     val outputHeight = pixelLayer.height
@@ -1920,7 +1921,7 @@ private fun auditReplacementPixelLayer(
     }
 
     val issues = mutableListOf<String>()
-    if (maskPixelsCount == 0 || visiblePixels == 0) {
+    if (!expectEmptyGlyph && (maskPixelsCount == 0 || visiblePixels == 0)) {
         issues += "字形没有生成可见像素。"
     }
     if (alphaMismatchPixels > 0) {
@@ -2000,13 +2001,13 @@ private fun auditReplacementPixelLayer(
     if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 1f) {
         issues += "实际字形底部没有对齐相邻字符保存的基线（已计入该字形下伸笔画）：目标投影 ${expectedGlyphBottomProjection}px，像素实测 ${maxCross}px，偏差 ${baselineDelta}px。"
     }
-    if (!isOriginalGlyph && snapshot.referenceStrokeWidthPx > 0f &&
+    if (!isOriginalGlyph && !expectEmptyGlyph && snapshot.referenceStrokeWidthPx > 0f &&
         abs(actualStrokeWidth - snapshot.referenceStrokeWidthPx) >
         max(0.75f, snapshot.referenceStrokeWidthPx * 0.20f)
     ) {
         issues += "最终像素笔画粗细与封存参考值不符：目标 ${snapshot.referenceStrokeWidthPx}px，像素实测 ${actualStrokeWidth}px。"
     }
-    if (!isOriginalGlyph &&
+    if (!isOriginalGlyph && !expectEmptyGlyph &&
         abs(actualBlurRadius - snapshot.sourceEdgeBlurRadiusPx) > 0.30f
     ) {
         issues += "最终像素边缘扩散与封存值不符：目标 ${snapshot.sourceEdgeBlurRadiusPx}px，像素实测 ${actualBlurRadius}px。"
@@ -2031,6 +2032,8 @@ private fun auditReplacementPixelLayer(
     }
     val summary = if (isOriginalGlyph) {
         "原字形像素：封存实心遮罩 $maskPixelsCount；输出可见像素 $visiblePixels；遮罩差异 $maskMismatchPixels；边缘/颜色像素差异 $alphaMismatchPixels/$colorMismatchPixels；输出边界 $bounds。"
+    } else if (expectEmptyGlyph) {
+        "空白字符：按替换要求不生成字形像素；输出可见像素 $visiblePixels。"
     } else {
         val edgePixels = maskPixels.count { alpha ->
             val value = (alpha ushr 24) and 0xFF
@@ -2542,6 +2545,9 @@ internal fun renderTextReplacementPatch(
         val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
         val isOriginalGlyph = replacement == snapshot.originalText
+        val isEmptyGlyph = replacement.singleOrNull()?.let {
+            LOCAL_VECTOR_GLYPHS[it]?.pathData?.isEmpty()
+        } == true
         val maskBitmap = Bitmap.createBitmap(output.width, output.height, Bitmap.Config.ARGB_8888)
         val maskPixels = IntArray(output.width * output.height)
         var drawnGlyphMetrics: LocalGlyphRenderMetrics? = null
@@ -2601,17 +2607,18 @@ internal fun renderTextReplacementPatch(
                     isOriginalGlyph = isOriginalGlyph,
                     patchOffset = repaired.offset,
                     sourcePixelCoverage = edgeProfile.sourcePixelCoverage,
-                    expectedGlyphWidthPx = if (isOriginalGlyph) {
+                    expectedGlyphWidthPx = if (isOriginalGlyph || isEmptyGlyph) {
                         null
                     } else {
                         expectedReplacementGlyphWidthFromArchive(snapshot, replacement)
                     },
-                    expectedGlyphHeightPx = if (isOriginalGlyph) null else snapshot.fontSize,
-                    expectedGlyphBottomOffsetPx = if (isOriginalGlyph) {
+                    expectedGlyphHeightPx = if (isOriginalGlyph || isEmptyGlyph) null else snapshot.fontSize,
+                    expectedGlyphBottomOffsetPx = if (isOriginalGlyph || isEmptyGlyph) {
                         null
                     } else {
                         glyphMetrics?.descenderExtentPx
                     },
+                    expectEmptyGlyph = isEmptyGlyph,
                 )
                 reportChecks += "$label：${audit.summary}"
                 audit.issues.forEach { reportIssues += "$label：$it" }
@@ -2640,6 +2647,9 @@ internal fun renderTextReplacementPatch(
                 if (actualMetrics == null) {
                     parameterIssues += "没有取得实际矢量绘制调用参数。"
                 } else {
+                    if (!isEmptyGlyph && !actualMetrics.calibrationConverged) {
+                        parameterIssues += "该字符经过 ${actualMetrics.calibrationIterations} 次像素反馈校准仍未同时达到目标宽高和底边，必须按最终像素结果继续定位，不能视为重绘成功。"
+                    }
                     if (actualMetrics.usedFontSizePx != snapshot.fontSize.coerceAtLeast(1f)) {
                         parameterIssues += "绘制调用字号与原始档案不一致：保存 ${snapshot.fontSize}px，实际调用 ${actualMetrics.usedFontSizePx}px。"
                     }
