@@ -19,6 +19,54 @@ import androidx.compose.ui.unit.IntRect
  * 后续出错时，可以对照这份档案判断问题来自参数采集、背景清理还是文字重绘。
  * 所有几何尺寸和像素坐标均以原图像素为单位，明确标注 local 的项目除外。
  */
+
+/**
+ * 清理前从同一文字行中保存的未修改字符样本。
+ * 保存完整裁剪像素、墨迹遮罩、边缘覆盖和几何/风格测量，
+ * 供替换字符使用同字形模板，并对最终栅格结果做整幅字形比较。
+ */
+data class TextGlyphStyleReference(
+    val text: String,
+    val confidence: Float,
+    val isVertical: Boolean,
+    val cropOffset: IntOffset,
+    val cropWidthPx: Int,
+    val cropHeightPx: Int,
+    val originalCrop: ImageBitmap,
+    val sourceAlphaMean: Float,
+    val sourceAlphaMin: Int,
+    val sourceAlphaMax: Int,
+    val inkMask: ByteArray,
+    val edgeCoverage: ByteArray,
+    val inkThreshold: Int,
+    val inkBounds: Rect,
+    val inkWidthPx: Float,
+    val inkHeightPx: Float,
+    val inkPixelCount: Int,
+    val edgePixelCount: Int,
+    val density: Float,
+    val inkPerimeterPx: Float,
+    val strokeWidthPx: Float,
+    val edgeSoftness: Float,
+    val edgeBlurRadiusPx: Float,
+    val meanEdgeCoverage: Float,
+    val meanContrast: Float,
+    val color: Color,
+    val backgroundColor: Color,
+    val colorStdDev: Float,
+    val foregroundLuminance: Float,
+    val backgroundLuminance: Float,
+    val inkCentroid: Offset,
+    val isBold: Boolean,
+    val center: Offset,
+    val inkBottomCenter: Offset,
+    val advanceAxis: Offset,
+    val crossAxis: Offset,
+    val angleDegrees: Float,
+    val boxWidth: Float,
+    val boxHeight: Float,
+)
+
 data class TextCharacterSnapshot(
     val schemaVersion: Int,
     val originalText: String,
@@ -108,6 +156,9 @@ data class TextCharacterSnapshot(
     val rendererFillAndStroke: Boolean,
     val rendererFakeBold: Boolean,
     val rendererSkewX: Float,
+
+    // 同行未修改字符的完整原始样本；新字符优先参考同字符的真实字形，而不是手绘通用路径。
+    val sourceStyleReferences: List<TextGlyphStyleReference> = emptyList(),
 
     // 清理背景前封存的完整档案指纹；重绘前重新读取全部数据并逐项校验。
     val rendererReadbackHash: Long = 0L,
