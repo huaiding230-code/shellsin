@@ -1432,6 +1432,7 @@ private fun buildSourceEdgeCoverageProfile(
             coverageByHalfPixelBin = floatArrayOf(0f, 255f),
             outsideExtentPx = 0f,
             distanceScale = 1f,
+            solidThresholdAlpha = solidThresholdAlpha,
         )
     }
     for (index in profile.indices) {
