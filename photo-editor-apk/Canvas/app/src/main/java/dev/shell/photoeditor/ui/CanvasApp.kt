@@ -12,6 +12,10 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import dev.shell.photoeditor.R
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,8 +36,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.dp
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.HistorySheet
@@ -66,6 +72,7 @@ fun CanvasApp(
     var ocrLoading by remember { mutableStateOf(false) }
     var ocrError by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
+    val ocrResultMaxHeight = LocalConfiguration.current.screenHeightDp.dp * 0.72f
 
     fun extractText() {
         val bitmap = finalResultBitmap?.asAndroidBitmap() ?: return
@@ -142,7 +149,15 @@ fun CanvasApp(
                 AlertDialog(
                     onDismissRequest = { ocrText = null; ocrError = false },
                     title = { Text(stringResource(R.string.ocr_result)) },
-                    text = { SelectionContainer { Text(resultText) } },
+                    text = {
+                        Column(
+                            modifier = Modifier
+                                .heightIn(max = ocrResultMaxHeight)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            SelectionContainer { Text(resultText) }
+                        }
+                    },
                     confirmButton = {
                         TextButton(onClick = {
                             clipboardManager.setText(AnnotatedString(resultText))
