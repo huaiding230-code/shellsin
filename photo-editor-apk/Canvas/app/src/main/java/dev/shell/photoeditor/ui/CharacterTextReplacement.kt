@@ -6,6 +6,7 @@
 package dev.shell.photoeditor.ui
 
 import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
 import android.graphics.Typeface
@@ -53,6 +54,7 @@ private data class CharacterInkStats(
     val inkPerimeterPx: Float,
     val strokeWidthPx: Float,
     val edgeSoftness: Float,
+    val edgeBlurRadiusPx: Float,
     val meanEdgeCoverage: Float,
     val meanContrast: Float,
     val backgroundColor: Color,
@@ -227,23 +229,11 @@ internal fun captureTextCharacterSnapshots(
             .filter { it > 0f }
             .minOrNull() ?: target.boxWidth
 
-        val neighbourGlyphWidth = median(
-            styleReferences.map { it.inkBounds.width },
-            target.inkBounds.width,
-        )
-        val referenceCellWidth = median(
-            styleReferences.map { it.boxWidth },
-            target.boxWidth,
-        )
-        val availableCellWidth = if (character.isVertical) {
-            referenceCellWidth
-        } else {
-            min(referenceCellWidth, nearestGap * 0.92f)
-        }
-        val slotWidth = min(
-            neighbourGlyphWidth * 1.08f,
-            availableCellWidth,
-        ).coerceAtLeast(1f)
+        // 新字符的可用宽度按相邻字符中心间距计算，不再按原字符笔画宽度限制。
+        // 这样原字符即使是很窄的“1”或“5”，也不会把替换数字一起压窄。
+        val fallbackCellAdvance = if (character.isVertical) target.boxHeight else target.boxWidth
+        val slotWidth = (if (nearestGap > 0f) nearestGap * 0.92f else fallbackCellAdvance)
+            .coerceAtLeast(1f)
 
         val left = target.bounds.left.coerceIn(0, source.width - 1)
         val top = target.bounds.top.coerceIn(0, source.height - 1)
@@ -316,6 +306,7 @@ internal fun captureTextCharacterSnapshots(
             sourceEdgePixelCount = target.edgePixelCount,
             sourceInkCoverage = target.density,
             sourceEdgeSoftness = target.edgeSoftness,
+            sourceEdgeBlurRadiusPx = target.edgeBlurRadiusPx,
             sourceMeanEdgeCoverage = target.meanEdgeCoverage,
             sourceInkPerimeterPx = target.inkPerimeterPx,
             sourceStrokeWidthPx = target.strokeWidthPx,
@@ -824,6 +815,10 @@ private fun analyzeCharacter(
         } else {
             min(inkWidth, inkHeight).coerceAtLeast(0.5f)
         }
+        // 用原图部分覆盖像素的总宽度与实心笔画周长估算边缘过渡宽度。
+        // 锐利边缘接近一个像素；模糊边缘会形成更宽的过渡带。
+        val edgeTransitionWidthPx = edgePixelCount.toFloat() / inkPerimeterPx.coerceAtLeast(1f)
+        val edgeBlurRadiusPx = ((edgeTransitionWidthPx - 1f) * 0.5f).coerceIn(0f, 2.5f)
         val edgeSoftness = edgePixelCount.toFloat() /
             (edgePixelCount + inkPixelCount).coerceAtLeast(1)
         val foregroundLuminance = luminance(
@@ -899,6 +894,7 @@ private fun analyzeCharacter(
             inkPerimeterPx = inkPerimeterPx,
             strokeWidthPx = strokeWidthPx,
             edgeSoftness = edgeSoftness,
+            edgeBlurRadiusPx = edgeBlurRadiusPx,
             meanEdgeCoverage = meanEdgeCoverage,
             meanContrast = meanContrast,
             backgroundColor = backgroundColor,
@@ -1165,13 +1161,20 @@ internal fun renderTextReplacementPatch(
             paint.strokeWidth = additionalStroke
         }
 
-        // 字符宽度适配只调整横向缩放，不缩小 textSize。
-        // 因此不会再因为某个字符太宽，就把它单独缩得比其他数字更矮。
+        // 只在新字符超过真实字符间距时调整横向缩放，不改变字号和纵向高度。
+        // 描边总共向左右各扩展半个笔画宽度，因此宽度预算只扣除一个 strokeWidth。
         val maximumWidth = snapshot.slotWidth.coerceAtLeast(1f) * 0.96f
-        val measuredWidth = paint.measureText(replacement) + paint.strokeWidth * 2f
-        if (measuredWidth > maximumWidth) {
-            val availableWidth = (maximumWidth - paint.strokeWidth * 2f).coerceAtLeast(1f)
-            paint.textScaleX *= availableWidth / measuredWidth
+        val measuredGlyphWidth = paint.measureText(replacement)
+        val availableGlyphWidth = (maximumWidth - paint.strokeWidth).coerceAtLeast(1f)
+        if (measuredGlyphWidth > availableGlyphWidth) {
+            paint.textScaleX *= availableGlyphWidth / measuredGlyphWidth
+        }
+
+        // 按原字符实测的边缘过渡宽度给新数字增加同等程度的模糊。
+        // 原图本身清晰时不加滤镜；原图边缘较糊时，不再输出明显更锐利的数字。
+        val sourceBlurRadius = snapshot.sourceEdgeBlurRadiusPx.coerceIn(0f, 2.5f)
+        if (sourceBlurRadius >= 0.12f) {
+            paint.maskFilter = BlurMaskFilter(sourceBlurRadius, BlurMaskFilter.Blur.NORMAL)
         }
 
         val baseline = if (snapshot.isVertical) {
