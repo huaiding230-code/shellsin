@@ -7,6 +7,7 @@ package dev.shell.photoeditor.ui
 
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.google.mlkit.vision.text.Text as VisionText
@@ -42,9 +43,12 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import android.graphics.Bitmap
 import android.graphics.Rect
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.ceil
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.HistorySheet
@@ -94,24 +98,17 @@ fun CanvasApp(
             return
         }
 
-        val inputImage = try {
-            InputImage.fromBitmap(bitmap, 0)
-        } catch (_: Exception) {
-            ocrText = null
-            ocrError = true
-            return
-        }
-
         ocrLoading = true
         ocrError = false
 
-        var chineseResult: VisionText? = null
-        var latinResult: VisionText? = null
+        val supplementalTiles = createOcrTiles(bitmap)
+        val chineseResults = mutableListOf<OcrTileResult>()
+        val latinResults = mutableListOf<OcrTileResult>()
 
         fun finishRecognition() {
             try {
-                ocrText = formatOcrLines(chineseResult, latinResult)
-                ocrError = chineseResult == null && latinResult == null
+                ocrText = formatOcrLines(chineseResults, latinResults)
+                ocrError = chineseResults.isEmpty() && latinResults.isEmpty()
             } catch (_: Exception) {
                 ocrText = null
                 ocrError = true
@@ -120,8 +117,94 @@ fun CanvasApp(
             }
         }
 
-        // Run the two bundled recognizers one after another. Keeping both model
-        // tasks alive at once needlessly raises peak memory use on large photos.
+        // Process one image region at a time. Temporary crop bitmaps are released
+        // after ML Kit finishes with them, avoiding a queue of full-resolution copies.
+        fun runRecognizer(
+            recognizer: TextRecognizer,
+            destination: MutableList<OcrTileResult>,
+            onComplete: () -> Unit,
+        ) {
+            val regions = buildList {
+                add(OcrTile(0, 0, bitmap.width, bitmap.height))
+                addAll(supplementalTiles)
+            }
+            var regionIndex = 0
+
+            fun processNextRegion() {
+                if (regionIndex >= regions.size) {
+                    try {
+                        recognizer.close()
+                    } catch (_: Exception) {
+                    }
+                    onComplete()
+                    return
+                }
+
+                val region = regions[regionIndex++]
+                val regionBitmap = try {
+                    if (region.left == 0 &&
+                        region.top == 0 &&
+                        region.width == bitmap.width &&
+                        region.height == bitmap.height
+                    ) {
+                        bitmap
+                    } else {
+                        Bitmap.createBitmap(
+                            bitmap,
+                            region.left,
+                            region.top,
+                            region.width,
+                            region.height,
+                        )
+                    }
+                } catch (_: Exception) {
+                    processNextRegion()
+                    return
+                }
+                val isTemporary = regionBitmap !== bitmap
+
+                val inputImage = try {
+                    InputImage.fromBitmap(regionBitmap, 0)
+                } catch (_: Exception) {
+                    if (isTemporary && !regionBitmap.isRecycled) {
+                        regionBitmap.recycle()
+                    }
+                    processNextRegion()
+                    return
+                }
+
+                try {
+                    recognizer.process(inputImage).addOnCompleteListener { task ->
+                        try {
+                            if (task.isSuccessful) {
+                                task.result?.let { result ->
+                                    destination += OcrTileResult(
+                                        result = result,
+                                        offsetX = region.left,
+                                        offsetY = region.top,
+                                    )
+                                }
+                            }
+                        } catch (_: Exception) {
+                            // Keep successful results from the other regions.
+                        } finally {
+                            if (isTemporary && !regionBitmap.isRecycled) {
+                                regionBitmap.recycle()
+                            }
+                            processNextRegion()
+                        }
+                    }
+                } catch (_: Exception) {
+                    if (isTemporary && !regionBitmap.isRecycled) {
+                        regionBitmap.recycle()
+                    }
+                    processNextRegion()
+                }
+            }
+
+            processNextRegion()
+        }
+
         fun runLatinRecognition() {
             val recognizer = try {
                 TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -130,29 +213,7 @@ fun CanvasApp(
                 return
             }
 
-            try {
-                recognizer.process(inputImage).addOnCompleteListener { task ->
-                    try {
-                        if (task.isSuccessful) {
-                            latinResult = task.result
-                        }
-                    } catch (_: Exception) {
-                        // Preserve the Chinese result if the supplementary pass fails.
-                    } finally {
-                        try {
-                            recognizer.close()
-                        } catch (_: Exception) {
-                        }
-                        finishRecognition()
-                    }
-                }
-            } catch (_: Exception) {
-                try {
-                    recognizer.close()
-                } catch (_: Exception) {
-                }
-                finishRecognition()
-            }
+            runRecognizer(recognizer, latinResults, ::finishRecognition)
         }
 
         val chineseRecognizer = try {
@@ -164,29 +225,7 @@ fun CanvasApp(
             return
         }
 
-        try {
-            chineseRecognizer.process(inputImage).addOnCompleteListener { task ->
-                try {
-                    if (task.isSuccessful) {
-                        chineseResult = task.result
-                    }
-                } catch (_: Exception) {
-                    // Continue with the Latin recognizer if this pass fails.
-                } finally {
-                    try {
-                        chineseRecognizer.close()
-                    } catch (_: Exception) {
-                    }
-                    runLatinRecognition()
-                }
-            }
-        } catch (_: Exception) {
-            try {
-                chineseRecognizer.close()
-            } catch (_: Exception) {
-            }
-            runLatinRecognition()
-        }
+        runRecognizer(chineseRecognizer, chineseResults, ::runLatinRecognition)
     }
 
     var currentCategory by remember { mutableStateOf<EditMode.Category?>(null) }
@@ -285,6 +324,23 @@ fun CanvasApp(
 }
 
 
+
+private const val OCR_TILE_SIZE = 1600
+private const val OCR_TILE_OVERLAP = 320
+
+private data class OcrTile(
+    val left: Int,
+    val top: Int,
+    val width: Int,
+    val height: Int,
+)
+
+private data class OcrTileResult(
+    val result: VisionText,
+    val offsetX: Int,
+    val offsetY: Int,
+)
+
 private data class RecognizedLine(
     val text: String,
     val bounds: Rect?,
@@ -292,40 +348,113 @@ private data class RecognizedLine(
     val order: Int,
 )
 
-private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
+/**
+ * Adds overlapping image regions as a second OCR pass.
+ * The original full image is always processed first to preserve long lines and layout.
+ */
+private fun createOcrTiles(bitmap: Bitmap): List<OcrTile> {
+    fun splitAxis(length: Int): List<Pair<Int, Int>> {
+        if (length <= OCR_TILE_SIZE) return listOf(0 to length)
+
+        val tileCount = ceil(
+            (length - OCR_TILE_OVERLAP).toDouble() /
+                (OCR_TILE_SIZE - OCR_TILE_OVERLAP)
+        ).toInt().coerceAtLeast(2)
+        val lastStart = length - OCR_TILE_SIZE
+
+        return (0 until tileCount).map { index ->
+            val start = (
+                lastStart.toDouble() * index / (tileCount - 1)
+            ).roundToInt()
+            start to OCR_TILE_SIZE
+        }.distinctBy { it.first }
+    }
+
+    val horizontalTiles = splitAxis(bitmap.width)
+    val verticalTiles = splitAxis(bitmap.height)
+
+    if (horizontalTiles.size == 1 && verticalTiles.size == 1) {
+        return emptyList()
+    }
+
+    return buildList {
+        verticalTiles.forEach { (top, height) ->
+            horizontalTiles.forEach { (left, width) ->
+                add(OcrTile(left, top, width, height))
+            }
+        }
+    }
+}
+
+private fun formatOcrLines(
+    chinese: List<OcrTileResult>,
+    latin: List<OcrTileResult>,
+): String {
     val candidates = mutableListOf<RecognizedLine>()
     var nextOrder = 0
 
-    fun collect(result: VisionText?) {
-        if (result == null) return
-        var collectedLines = 0
+    fun collect(results: List<OcrTileResult>) {
+        results.forEach { tileResult ->
+            val result = tileResult.result
+            var collectedLines = 0
+            var collectedBlockFallbacks = 0
 
-        result.textBlocks.forEach { block ->
-            block.lines.forEach { line ->
-                val text = line.text.replace(Regex("[\\t ]+"), " ").trim()
-                if (text.isNotEmpty()) {
-                    val lineBounds = line.boundingBox?.let { Rect(it) }
-                    val bounds = lineBounds ?: block.boundingBox?.let { Rect(it) }
-                    candidates += RecognizedLine(
-                        text = text,
-                        bounds = bounds,
-                        hasLineBounds = lineBounds != null,
-                        order = nextOrder++,
-                    )
-                    collectedLines++
+            result.textBlocks.forEach { block ->
+                val linesInBlock = block.lines
+                if (linesInBlock.isNotEmpty()) {
+                    linesInBlock.forEach { line ->
+                        val text = line.text.replace(Regex("[\\t ]+"), " ").trim()
+                        if (text.isNotEmpty()) {
+                            val bounds = line.boundingBox?.let {
+                                Rect(it).apply {
+                                    offset(tileResult.offsetX, tileResult.offsetY)
+                                }
+                            } ?: block.boundingBox?.let {
+                                Rect(it).apply {
+                                    offset(tileResult.offsetX, tileResult.offsetY)
+                                }
+                            }
+                            candidates += RecognizedLine(
+                                text = text,
+                                bounds = bounds,
+                                hasLineBounds = line.boundingBox != null,
+                                order = nextOrder++,
+                            )
+                            collectedLines++
+                        }
+                    }
+                } else {
+                    // Some OCR results expose a block text without child lines.
+                    val blockText = block.text.replace(Regex("[\\t ]+"), " ").trim()
+                    if (blockText.isNotEmpty()) {
+                        val bounds = block.boundingBox?.let {
+                            Rect(it).apply {
+                                offset(tileResult.offsetX, tileResult.offsetY)
+                            }
+                        }
+                        candidates += RecognizedLine(
+                            text = blockText,
+                            bounds = bounds,
+                            hasLineBounds = false,
+                            order = nextOrder++,
+                        )
+                        collectedBlockFallbacks++
+                    }
                 }
             }
-        }
 
-        // ML Kit's full result text is the fallback when it returns text but no
-        // usable text blocks/lines. Never turn a non-empty result into an empty string.
-        if (collectedLines == 0 && result.text.isNotBlank()) {
-            candidates += RecognizedLine(
-                text = result.text.replace(Regex("[\\t ]+"), " ").trim(),
-                bounds = null,
-                hasLineBounds = false,
-                order = nextOrder++,
-            )
+            // Preserve the API's complete text if it returned no usable block/line tree.
+            if (collectedLines == 0 &&
+                collectedBlockFallbacks == 0 &&
+                result.text.isNotBlank()
+            ) {
+                candidates += RecognizedLine(
+                    text = result.text.replace(Regex("[\\t ]+"), " ").trim(),
+                    bounds = null,
+                    hasLineBounds = false,
+                    order = nextOrder++,
+                )
+            }
         }
     }
 
@@ -341,10 +470,10 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
         val bottom = min(first.bottom, second.bottom)
         if (right <= left || bottom <= top) return 0f
 
-        val intersection = (right - left).toFloat() * (bottom - top)
-        val firstArea = max(1, first.width()) * max(1, first.height())
-        val secondArea = max(1, second.width()) * max(1, second.height())
-        return intersection / min(firstArea, secondArea).toFloat()
+        val intersection = (right - left).toLong() * (bottom - top).toLong()
+        val firstArea = max(1, first.width()).toLong() * max(1, first.height()).toLong()
+        val secondArea = max(1, second.width()).toLong() * max(1, second.height()).toLong()
+        return intersection.toFloat() / min(firstArea, secondArea).toFloat()
     }
 
     fun normalized(text: String): String =
@@ -357,10 +486,12 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
     }
 
     fun quality(line: RecognizedLine): Int =
-        line.text.count { it.isLetterOrDigit() } * 10 + line.text.length
+        line.text.count { it.isLetterOrDigit() } * 10 +
+            line.text.length +
+            if (line.hasLineBounds) 100_000 else 0
 
-    // Only exact same text with two precise line boxes can be removed as a duplicate.
-    // Different fragments, including short overlapping fragments, are always retained.
+    // Only remove identical text occupying the same image area.
+    // Partial or differently recognized text is retained rather than discarded.
     val uniqueLines = mutableListOf<RecognizedLine>()
     candidates.sortedWith(
         compareBy<RecognizedLine>(
@@ -372,9 +503,7 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
         val duplicateIndex = uniqueLines.indexOfFirst { existing ->
             val first = existing.bounds
             val second = candidate.bounds
-            existing.hasLineBounds &&
-                candidate.hasLineBounds &&
-                first != null &&
+            first != null &&
                 second != null &&
                 overlapRatio(first, second) >= 0.35f &&
                 isSameText(existing.text, candidate.text)
@@ -394,6 +523,7 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
             { it.order },
         )
     )
+
     return buildString {
         var previous: RecognizedLine? = null
         ordered.forEach { line ->
