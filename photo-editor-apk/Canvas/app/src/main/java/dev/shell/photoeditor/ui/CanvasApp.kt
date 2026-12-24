@@ -219,7 +219,6 @@ fun CanvasApp(
 private data class RecognizedLine(
     val text: String,
     val bounds: Rect,
-    val cjkCharacters: Int,
 )
 
 private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
@@ -229,14 +228,10 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
         result?.textBlocks?.forEach { block ->
             block.lines.forEach { line ->
                 val text = line.text.replace(Regex("[\\t ]+"), " ").trim()
-                val bounds = line.boundingBox
-                if (text.isNotEmpty() && bounds != null) {
-                    val cjkCount = text.count {
-                        it.code in 0x3400..0x4DBF ||
-                            it.code in 0x4E00..0x9FFF ||
-                            it.code in 0xF900..0xFAFF
-                    }
-                    candidates += RecognizedLine(text, Rect(bounds), cjkCount)
+                if (text.isNotEmpty()) {
+                    // Do not discard recognized text only because ML Kit omitted its bounds.
+                    val bounds = line.boundingBox ?: block.boundingBox ?: Rect()
+                    candidates += RecognizedLine(text, Rect(bounds))
                 }
             }
         }
@@ -260,23 +255,33 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
         return intersection / min(firstArea, secondArea).toFloat()
     }
 
+    fun normalized(text: String): String =
+        text.lowercase().filter { it.isLetterOrDigit() }
+
     fun quality(line: RecognizedLine): Int {
-        val usefulCharacters = line.text.count { it.isLetterOrDigit() }
-        // Prefer the recognition that preserves more actual text. CJK is only a
-        // small tie-breaker, so Chinese output cannot hide Latin letters or digits.
-        return usefulCharacters * 10 + line.text.length + line.cjkCharacters * 2
+        // Prefer the line with more recognized content, not a particular script model.
+        return line.text.count { it.isLetterOrDigit() } * 10 + line.text.length
     }
 
-    // Both script models often find the same line. Keep the Chinese model's CJK output,
-    // otherwise prefer the Latin model's spelling and digit recognition.
+    // Bounding-box overlap alone is not enough to call two results duplicates:
+    // it can represent two different fragments that must both be kept.
     val uniqueLines = mutableListOf<RecognizedLine>()
     candidates.sortedWith(compareBy({ it.bounds.top }, { it.bounds.left })).forEach { candidate ->
-        val duplicateIndex = uniqueLines.indexOfFirst {
-            overlapRatio(it.bounds, candidate.bounds) >= 0.62f
+        val candidateText = normalized(candidate.text)
+        val duplicateIndex = uniqueLines.indexOfFirst { existing ->
+            val existingText = normalized(existing.text)
+            val sameContent = candidateText.isNotEmpty() &&
+                existingText.isNotEmpty() &&
+                (candidateText == existingText ||
+                    candidateText.contains(existingText) ||
+                    existingText.contains(candidateText))
+            sameContent && overlapRatio(existing.bounds, candidate.bounds) >= 0.35f
         }
+
         if (duplicateIndex < 0) {
             uniqueLines += candidate
         } else if (quality(candidate) > quality(uniqueLines[duplicateIndex])) {
+            // Keep the more complete version when both models found the same line.
             uniqueLines[duplicateIndex] = candidate
         }
     }
