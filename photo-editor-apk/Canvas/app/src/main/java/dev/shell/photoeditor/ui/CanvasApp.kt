@@ -264,6 +264,7 @@ fun CanvasApp(
     var ocrError by remember { mutableStateOf(false) }
     var textReplacementLoading by remember { mutableStateOf(false) }
     var textReplacementError by remember { mutableStateOf(false) }
+    var textReplacementErrorMessage by remember { mutableStateOf("") }
     val clipboardManager = LocalClipboardManager.current
 
     fun extractText() {
@@ -314,8 +315,10 @@ fun CanvasApp(
 
         textReplacementLoading = true
         textReplacementError = false
+        textReplacementErrorMessage = ""
         ocrScope.launch {
             var engine: GaRNetInpaintingEngine? = null
+            var replacementStage = "读取字符信息"
             try {
                 // Capture original glyph position/style before it is erased.
                 val replacementPlan = withContext(Dispatchers.Default) {
@@ -326,10 +329,12 @@ fun CanvasApp(
                     )
                 }
 
+                replacementStage = "下载并加载 GaRNet 模型"
                 engine = withContext(Dispatchers.IO) {
                     GaRNetInpaintingEngine.create(context)
                 }
 
+                replacementStage = "GaRNet 文字清理"
                 // Stage 1: use the dedicated GaRNet scene-text model to reconstruct the selected
                 // character cells. Manual brush erasing remains on the separate LaMa engine.
                 val cleanBackground = withContext(Dispatchers.Default) {
@@ -339,6 +344,7 @@ fun CanvasApp(
                     )
                 }
 
+                replacementStage = "绘制替换数字"
                 // Stage 2: keep the existing glyph matching and replacement drawing pipeline unchanged.
                 val replacementPatch = withContext(Dispatchers.Default) {
                     renderTextReplacementPatch(
@@ -360,7 +366,8 @@ fun CanvasApp(
                 ocrRegions = emptyList()
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Throwable) {
+            } catch (failure: Throwable) {
+                textReplacementErrorMessage = "$replacementStage：${failure.message ?: failure.javaClass.simpleName}"
                 textReplacementError = true
             } finally {
                 runCatching { engine?.close() }
@@ -451,7 +458,7 @@ fun CanvasApp(
                 AlertDialog(
                     onDismissRequest = { textReplacementError = false },
                     title = { Text("文字替换失败") },
-                    text = { Text("无法完成所选字符的背景修复或绘制，请缩小选择范围后重试。") },
+                    text = { Text(textReplacementErrorMessage.ifBlank { "无法完成文字替换。" }) },
                     confirmButton = {
                         TextButton(onClick = { textReplacementError = false }) {
                             Text(stringResource(R.string.close))
