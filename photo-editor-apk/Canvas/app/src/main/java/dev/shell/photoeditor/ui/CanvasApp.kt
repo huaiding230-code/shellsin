@@ -34,7 +34,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.unit.dp
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.HistorySheet
@@ -102,7 +101,6 @@ fun CanvasApp(
                         onShare = onShare,
                         hasHistory = history.allElements.isNotEmpty(),
                         onShowHistory = { showHistory = true },
-                        canExtractText = finalResultBitmap != null,
                         onExtractText = ::extractText,
                     )
                 },

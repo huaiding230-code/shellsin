@@ -8,13 +8,6 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-val releaseStorePath = providers.gradleProperty("release.storeFile").orNull
-val releaseStorePassword = providers.gradleProperty("release.storePassword").orNull
-val releaseKeyAlias = providers.gradleProperty("release.keyAlias").orNull
-val releaseKeyPassword = providers.gradleProperty("release.keyPassword").orNull
-val appVersionCode = providers.gradleProperty("appVersionCode").orNull?.toIntOrNull() ?: 3
-val appVersionName = providers.gradleProperty("appVersionName").orNull ?: "1.0.2"
-
 android {
     namespace = "dev.shell.photoeditor"
     compileSdk {
@@ -23,29 +16,19 @@ android {
         }
     }
 
-    signingConfigs {
-        create("release") {
-            storeFile = releaseStorePath?.let { file(it) }
-            storePassword = releaseStorePassword
-            keyAlias = releaseKeyAlias
-            keyPassword = releaseKeyPassword
-        }
-    }
-
     defaultConfig {
         applicationId = "dev.shell.photoeditor"
         minSdk = 36
         targetSdk = 37
         ndk {
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
-        versionCode = appVersionCode
-        versionName = appVersionName
+        versionCode = 1
+        versionName = "1.0"
     }
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
             // Enables code shrinking, obfuscation, and optimization.
             isMinifyEnabled = true
 
@@ -93,3 +76,4 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
+

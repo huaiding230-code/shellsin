@@ -33,51 +33,20 @@ jobs:
       - name: Install Android 17 SDK
         run: sdkmanager --channel=1 "platforms;android-37.0" "build-tools;37.0.0"
 
-      - name: Build signed arm64 release APK
+      - name: Build debug APK
         working-directory: photo-editor-apk/Canvas
-        env:
-          LAUNCHER9_KEYSTORE_BASE64: ${{ secrets.LAUNCHER9_KEYSTORE_BASE64 }}
-          LAUNCHER9_KEYSTORE_PASSWORD: ${{ secrets.LAUNCHER9_KEYSTORE_PASSWORD }}
-          LAUNCHER9_KEY_ALIAS: ${{ secrets.LAUNCHER9_KEY_ALIAS }}
-          LAUNCHER9_KEY_PASSWORD: ${{ secrets.LAUNCHER9_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          : "${LAUNCHER9_KEYSTORE_BASE64:?Missing LAUNCHER9_KEYSTORE_BASE64 secret}"
-          : "${LAUNCHER9_KEYSTORE_PASSWORD:?Missing LAUNCHER9_KEYSTORE_PASSWORD secret}"
-          : "${LAUNCHER9_KEY_ALIAS:?Missing LAUNCHER9_KEY_ALIAS secret}"
-          : "${LAUNCHER9_KEY_PASSWORD:?Missing LAUNCHER9_KEY_PASSWORD secret}"
-
-          KEYSTORE_PATH="$RUNNER_TEMP/launcher9-release.jks"
-          printf '%s' "$LAUNCHER9_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-          chmod 600 "$KEYSTORE_PATH"
-          test -s "$KEYSTORE_PATH"
-          keytool -list -keystore "$KEYSTORE_PATH" \
-            -storepass "$LAUNCHER9_KEYSTORE_PASSWORD" \
-            -alias "$LAUNCHER9_KEY_ALIAS" >/dev/null
-
-          APP_VERSION_CODE=$((GITHUB_RUN_NUMBER + 3))
-          APP_VERSION_NAME="1.0.$((GITHUB_RUN_NUMBER + 2))"
-          echo "Building Photo Editor $APP_VERSION_NAME ($APP_VERSION_CODE)"
-
           chmod +x gradlew
-          ./gradlew --no-daemon assembleRelease \
-            -PappVersionCode="$APP_VERSION_CODE" \
-            -PappVersionName="$APP_VERSION_NAME" \
-            -Prelease.storeFile="$KEYSTORE_PATH" \
-            -Prelease.storePassword="$LAUNCHER9_KEYSTORE_PASSWORD" \
-            -Prelease.keyAlias="$LAUNCHER9_KEY_ALIAS" \
-            -Prelease.keyPassword="$LAUNCHER9_KEY_PASSWORD"
-
-          APK="app/build/outputs/apk/release/app-release.apk"
+          ./gradlew --no-daemon assembleDebug
+          APK="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
-          VERIFY_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$APK")"
-          printf '%s\n' "$VERIFY_OUTPUT"
-          printf '%s\n' "$VERIFY_OUTPUT" | grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true"
+          ls -lh "$APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          name: photo-editor-apk-arm64-release
-          path: photo-editor-apk/Canvas/app/build/outputs/apk/release/app-release.apk
+          name: photo-editor-apk-debug
+          path: photo-editor-apk/Canvas/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14

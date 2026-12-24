@@ -298,6 +298,7 @@ class EditViewModel(application: Application) : AndroidViewModel(application) {
     }
 
 
+
     private fun DrawScope.drawAction(action: Action) {
         when (action) {
             is Action.Adjustment -> when (action) {
