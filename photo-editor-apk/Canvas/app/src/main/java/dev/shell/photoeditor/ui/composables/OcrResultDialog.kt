@@ -196,7 +196,11 @@ internal fun OcrResultDialog(
     regions: List<OcrTextRegion>,
     onDismiss: () -> Unit,
     onCopyText: (String) -> Unit,
-    onReplaceCharacters: (List<OcrCharacterRegion>, List<String>) -> Unit,
+    onReplaceCharacters: (
+        List<OcrCharacterRegion>,
+        List<OcrCharacterRegion>,
+        List<String>,
+    ) -> Unit,
     isReplacementProcessing: Boolean,
 ) {
     var showReplacement by remember(bitmap) { mutableStateOf(false) }
@@ -248,7 +252,9 @@ internal fun OcrResultDialog(
                     characters = characters,
                     isProcessing = isReplacementProcessing,
                     onBack = { showReplacement = false },
-                    onReplace = onReplaceCharacters,
+                    onReplace = { selected, replacements ->
+                        onReplaceCharacters(selected, characters, replacements)
+                    },
                 )
             } else {
             Row(

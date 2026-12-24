@@ -55,7 +55,11 @@ internal fun CharacterReplacementContent(
     characters: List<OcrCharacterRegion>,
     isProcessing: Boolean,
     onBack: () -> Unit,
-    onReplace: (List<OcrCharacterRegion>, List<String>) -> Unit,
+    onReplace: (
+        List<OcrCharacterRegion>,
+        List<OcrCharacterRegion>,
+        List<String>,
+    ) -> Unit,
 ) {
     val selectedIds = remember(characters) { mutableStateListOf<Int>() }
     var replacementText by remember(characters) { mutableStateOf("") }
@@ -90,7 +94,7 @@ internal fun CharacterReplacementContent(
             Column(modifier = Modifier.weight(1f)) {
                 Text("文字替换", color = Color.White)
                 Text(
-                    "点选单个字符，可连续多选 · 已选 ${selected.size} 个",
+                    "只选要修改的字符，自动参考相邻字形 · 已选 ${selected.size} 个",
                     color = Color(0xFFBDBDBD),
                 )
             }
@@ -230,7 +234,9 @@ internal fun CharacterReplacementContent(
                     Text("清空选择")
                 }
                 Button(
-                    onClick = { onReplace(selected, replacementCharacters) },
+                    onClick = {
+                        onReplace(selected, characters, replacementCharacters)
+                    },
                     enabled = !isProcessing && countMatches,
                     modifier = Modifier.weight(1.2f),
                 ) {

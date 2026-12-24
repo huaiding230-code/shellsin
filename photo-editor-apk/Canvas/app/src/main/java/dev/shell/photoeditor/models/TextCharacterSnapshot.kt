@@ -29,4 +29,6 @@ data class TextCharacterSnapshot(
     val rotationDegrees: Float,
     val confidence: Float,
     val isVertical: Boolean,
+    val baselineOffset: Float,
+    val slotWidth: Float,
 )

@@ -62,6 +62,7 @@ internal data class OcrCharacterRegion(
     val quadrilateral: List<Offset>,
     val confidence: Float,
     val isVertical: Boolean,
+    val regionId: Int,
 ) {
     val bounds: IntRect
         get() = IntRect(
@@ -145,6 +146,7 @@ internal fun buildOcrTextRegions(results: List<OCRResult>): List<OcrTextRegion> 
                     quadrilateral = character.box.points.map { Offset(it.x, it.y) },
                     confidence = character.confidence,
                     isVertical = character.isVertical,
+                    regionId = index,
                 )
             }
         }
@@ -303,6 +305,7 @@ fun CanvasApp(
     fun replaceOcrCharacters(
         sourceImage: ImageBitmap,
         selectedCharacters: List<OcrCharacterRegion>,
+        referenceCharacters: List<OcrCharacterRegion>,
         replacements: List<String>,
     ) {
         if (textReplacementLoading || selectedCharacters.isEmpty() ||
@@ -316,7 +319,11 @@ fun CanvasApp(
             try {
                 // Save the exact source crop and estimated glyph style before the background is removed.
                 val snapshots = withContext(Dispatchers.Default) {
-                    captureTextCharacterSnapshots(sourceImage, selectedCharacters)
+                    captureTextCharacterSnapshots(
+                        image = sourceImage,
+                        characters = selectedCharacters,
+                        referenceCharacters = referenceCharacters,
+                    )
                 }
                 engine = withContext(Dispatchers.IO) {
                     LaMaInpaintingEngine.create(context)
@@ -418,8 +425,8 @@ fun CanvasApp(
                     onCopyText = { text ->
                         clipboardManager.setText(AnnotatedString(text))
                     },
-                    onReplaceCharacters = { selected, replacements ->
-                        replaceOcrCharacters(image, selected, replacements)
+                    onReplaceCharacters = { selected, references, replacements ->
+                        replaceOcrCharacters(image, selected, references, replacements)
                     },
                     isReplacementProcessing = textReplacementLoading,
                 )
