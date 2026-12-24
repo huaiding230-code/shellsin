@@ -114,4 +114,7 @@ data class TextCharacterSnapshot(
 
     // 清理前逐字段封存的校验值；用于独立定位具体哪一项数据发生变化。
     val rendererReadbackFieldHashes: Map<String, Long> = emptyMap(),
+
+    // 保存每个字段的简短原值摘要；大数组和位图只保存尺寸、像素数与内容校验。
+    val rendererReadbackFieldSummaries: Map<String, String> = emptyMap(),
 )
