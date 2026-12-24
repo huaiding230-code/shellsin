@@ -22,8 +22,6 @@ import androidx.compose.ui.unit.IntOffset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.nio.FloatBuffer
 import java.security.MessageDigest
 import kotlin.math.ceil
@@ -35,9 +33,8 @@ import kotlin.math.roundToInt
 /**
  * Dedicated scene-text removal engine for OCR character replacement.
  *
- * The 512x512 ONNX model is downloaded only when text replacement is first used.
- * It is kept under noBackupFilesDir, so ordinary APK updates do not download it again.
- * Manual brush erasing remains on the separate LaMa engine.
+ * The 512x512 ONNX model is packaged in the APK and copied to private app storage.
+ * Runtime network access is not required. Manual brush erasing remains on LaMa.
  */
 class GaRNetInpaintingEngine private constructor(
     private val environment: OrtEnvironment,
@@ -50,9 +47,7 @@ class GaRNetInpaintingEngine private constructor(
         private const val CONTEXT_MARGIN = 160
         private const val MAX_PATCH_PIXELS = 16_000_000L
 
-        // Download through GitHub's release-asset API, not the github.com browser URL.
-        private const val MODEL_URL =
-            "https://api.github.com/repos/huaiding230-code/shellsin/releases/assets/933993282"
+        private const val MODEL_ASSET = "models/garnet/garnet_512.onnx"
         private const val MODEL_SHA256 =
             "1718dcacb8c3f406c57f617a531f0cbaeeccd7083b7dfabc7df4fd6d077601d0"
 
@@ -89,9 +84,6 @@ class GaRNetInpaintingEngine private constructor(
             }
 
             val modelFile = File(modelDirectory, "garnet_512.onnx")
-
-            // Validate the cached model against the pinned release digest. A sidecar
-            // checksum file or a network request is not needed on subsequent launches.
             if (modelFile.isFile &&
                 modelFile.length() >= MODEL_MIN_BYTES &&
                 sha256(modelFile) == MODEL_SHA256
@@ -102,41 +94,24 @@ class GaRNetInpaintingEngine private constructor(
             val temporary = File(modelDirectory, "garnet_512.onnx.part")
             temporary.delete()
 
-            val connection = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 30_000
-                readTimeout = 600_000
-                instanceFollowRedirects = true
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", "PhotoEditor-GaRNet")
-                setRequestProperty("Accept", "application/octet-stream")
-                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-            }
-
-            try {
-                val responseCode = connection.responseCode
-                require(responseCode == HttpURLConnection.HTTP_OK) {
-                    "GaRNet model download failed (HTTP $responseCode)"
+            // The model is bundled in the APK. Copy it locally once so ONNX Runtime
+            // can open a filesystem path; no network request is made on the device.
+            context.assets.open(MODEL_ASSET).buffered().use { input ->
+                temporary.outputStream().buffered().use { output ->
+                    input.copyTo(output, 256 * 1024)
                 }
-                connection.inputStream.buffered().use { input ->
-                    temporary.outputStream().buffered().use { output ->
-                        input.copyTo(output, 256 * 1024)
-                    }
-                }
-            } finally {
-                connection.disconnect()
             }
 
             require(temporary.isFile && temporary.length() >= MODEL_MIN_BYTES) {
-                "The downloaded GaRNet model is incomplete"
+                "The bundled GaRNet model is incomplete"
             }
-            val actualChecksum = sha256(temporary)
-            require(actualChecksum == MODEL_SHA256) {
-                "GaRNet model checksum mismatch"
+            require(sha256(temporary) == MODEL_SHA256) {
+                "The bundled GaRNet model checksum mismatch"
             }
 
             if (modelFile.exists()) modelFile.delete()
             check(temporary.renameTo(modelFile)) {
-                "Unable to install the GaRNet model"
+                "Unable to install the bundled GaRNet model"
             }
             return modelFile
         }
