@@ -1367,14 +1367,6 @@ private fun buildSourceEdgeCoverageProfile(
     } else {
         128
     }
-    val projectionWeight = if (vectorLengthSquared > 1f) {
-        (snapshot.sourceMeanContrast /
-            (snapshot.sourceMeanContrast + snapshot.sourceColorStdDev + 1f))
-            .coerceIn(0f, 1f)
-    } else {
-        0f
-    }
-
     val signedDistances = FloatArray(pixelCount)
     var firstBin = Int.MAX_VALUE
     var lastBin = Int.MIN_VALUE
@@ -1405,18 +1397,9 @@ private fun buildSourceEdgeCoverageProfile(
         val storedCoverage = (snapshot.sourceEdgeCoverage[index].toInt() and 0xFF).toFloat()
         val pixel = originalPixels[index]
         val pixelAlpha = ((pixel ushr 24) and 0xFF) / 255f
-        val projection = if (vectorLengthSquared > 1f) {
-            val red = ((pixel ushr 16) and 0xFF) - backgroundRed
-            val green = ((pixel ushr 8) and 0xFF) - backgroundGreen
-            val blue = (pixel and 0xFF) - backgroundBlue
-            (((red * vectorRed + green * vectorGreen + blue * vectorBlue) /
-                vectorLengthSquared).coerceIn(0f, 1f) * 255f)
-        } else {
-            storedCoverage
-        }
-        val coverage = (
-            storedCoverage * (1f - projectionWeight) + projection * projectionWeight
-            ) * pixelAlpha
+        // 已保存的覆盖率是原字符逐像素测量结果，重绘时不再用颜色投影重新估算。
+        // 原始像素 alpha 只负责保留该位置本身的透明度。
+        val coverage = storedCoverage * pixelAlpha
         val bin = (signedDistances[index] * 2f).roundToInt() - firstBin
         sums[bin] += coverage
         counts[bin]++
