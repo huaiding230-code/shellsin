@@ -8,11 +8,27 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val releaseStorePath = providers.gradleProperty("release.storeFile").orNull
+val releaseStorePassword = providers.gradleProperty("release.storePassword").orNull
+val releaseKeyAlias = providers.gradleProperty("release.keyAlias").orNull
+val releaseKeyPassword = providers.gradleProperty("release.keyPassword").orNull
+val appVersionCode = providers.gradleProperty("appVersionCode").orNull?.toIntOrNull() ?: 3
+val appVersionName = providers.gradleProperty("appVersionName").orNull ?: "1.0.2"
+
 android {
     namespace = "dev.shell.photoeditor"
     compileSdk {
         version = release(37) {
             minorApiLevel = 0
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            storeFile = releaseStorePath?.let { file(it) }
+            storePassword = releaseStorePassword
+            keyAlias = releaseKeyAlias
+            keyPassword = releaseKeyPassword
         }
     }
 
@@ -23,18 +39,15 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
     }
 
     buildTypes {
         release {
-            // Enables code shrinking, obfuscation, and optimization.
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
-
-            // Enables resource shrinking.
             isShrinkResources = true
-
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -42,7 +55,6 @@ android {
         }
 
         debug {
-            // Append .dev to package name so we won't conflict with AOSP build.
             applicationIdSuffix = ".dev"
         }
     }
@@ -76,4 +88,3 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
-
