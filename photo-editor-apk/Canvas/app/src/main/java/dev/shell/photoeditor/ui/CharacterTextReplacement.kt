@@ -175,12 +175,10 @@ internal fun captureTextCharacterSnapshots(
                 reference.inkBounds.width / glyphBounds.width().coerceAtLeast(1).toFloat()
             },
             1f,
-        ).coerceIn(0.65f, 1.6f)
-        val fontMetrics = sizingPaint.fontMetrics
-        val referenceStrokeWidth = median(
-            styleReferences.map { it.strokeWidthPx },
-            target.strokeWidthPx,
         )
+        val fontMetrics = sizingPaint.fontMetrics
+        // 每个被替换字符保留自己的原始笔画厚度，不用整行中位数覆盖。
+        val referenceStrokeWidth = target.strokeWidthPx
 
         val groupAngle = median(
             styleReferences.map { it.angleDegrees },
@@ -818,7 +816,7 @@ private fun analyzeCharacter(
         // 用原图部分覆盖像素的总宽度与实心笔画周长估算边缘过渡宽度。
         // 锐利边缘接近一个像素；模糊边缘会形成更宽的过渡带。
         val edgeTransitionWidthPx = edgePixelCount.toFloat() / inkPerimeterPx.coerceAtLeast(1f)
-        val edgeBlurRadiusPx = ((edgeTransitionWidthPx - 1f) * 0.5f).coerceIn(0f, 2.5f)
+        val edgeBlurRadiusPx = ((edgeTransitionWidthPx - 1f) * 0.5f).coerceAtLeast(0f)
         val edgeSoftness = edgePixelCount.toFloat() /
             (edgePixelCount + inkPixelCount).coerceAtLeast(1)
         val foregroundLuminance = luminance(
@@ -1132,54 +1130,46 @@ internal fun renderTextReplacementPatch(
         val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
 
+        // 直接恢复采集阶段保存的绘制参数；不在重绘时重新估算字号或宽度。
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            // 使用背景清理前记录的该字符原始颜色，不使用清理后重新猜测的颜色。
             color = snapshot.sourceTextColor.toArgb()
             typeface = Typeface.create(snapshot.fontFamily, snapshot.typefaceStyle)
             textAlign = Paint.Align.CENTER
-            isDither = true
-            isAntiAlias = true
-            textSize = 100f
+            isDither = snapshot.rendererDither
+            isAntiAlias = snapshot.rendererAntiAlias
+            textSize = snapshot.sourceFontTextSizePx
+            textScaleX = snapshot.horizontalScale
+            isFakeBoldText = snapshot.rendererFakeBold
+            textSkewX = snapshot.rendererSkewX
+            alpha = snapshot.rendererAlpha
         }
 
-        // 同一行中的替换字符使用统一的行高字号。
-        // 不再根据冒号自身很短的笔画高度计算字号，避免冒号被异常放大。
-        val referenceBounds = android.graphics.Rect()
-        paint.getTextBounds("0", 0, 1, referenceBounds)
-        val referenceHeight = referenceBounds.height().coerceAtLeast(1).toFloat()
-        paint.textSize = 100f * snapshot.fontSize.coerceAtLeast(1f) / referenceHeight
-        paint.textScaleX = snapshot.horizontalScale.coerceIn(0.65f, 1.6f)
-
-        // 将新字体的笔画厚度与原图记录的参考笔画厚度进行比较，只补足不足的描边厚度。
-        // 原始像素覆盖率和边缘参数仍保存在档案中；绘制时保持抗锯齿，
-        // 使替换字符按原图像素分辨率平滑栅格化。
-        val measuredStrokeWidth = estimateAverageStrokeWidth(paint)
+        // 只测量当前替换字形本身，以原字符保存的笔画厚度为目标。
+        val measuredStrokeWidth = estimateAverageStrokeWidth(paint, replacement)
         val additionalStroke =
-            ((snapshot.referenceStrokeWidthPx - measuredStrokeWidth) / 2f).coerceAtLeast(0f)
-        if (additionalStroke > 0.08f) {
+            ((snapshot.sourceStrokeWidthPx - measuredStrokeWidth) / 2f).coerceAtLeast(0f)
+        if (additionalStroke > 0f) {
             paint.style = Paint.Style.FILL_AND_STROKE
             paint.strokeWidth = additionalStroke
         }
 
-        // 只在新字符超过真实字符间距时调整横向缩放，不改变字号和纵向高度。
-        // 描边总共向左右各扩展半个笔画宽度，因此宽度预算只扣除一个 strokeWidth。
-        val maximumWidth = snapshot.slotWidth.coerceAtLeast(1f) * 0.96f
-        val measuredGlyphWidth = paint.measureText(replacement)
-        val availableGlyphWidth = (maximumWidth - paint.strokeWidth).coerceAtLeast(1f)
-        if (measuredGlyphWidth > availableGlyphWidth) {
-            paint.textScaleX *= availableGlyphWidth / measuredGlyphWidth
+        // 从清理前保存的完整边缘覆盖数据恢复边缘过渡宽度。
+        val archivedEdgePixelCount = snapshot.sourceEdgeCoverage.count {
+            (it.toInt() and 0xFF) in 1..254
         }
-
-        // 按原字符实测的边缘过渡宽度给新数字增加同等程度的模糊。
-        // 原图本身清晰时不加滤镜；原图边缘较糊时，不再输出明显更锐利的数字。
-        val sourceBlurRadius = snapshot.sourceEdgeBlurRadiusPx.coerceIn(0f, 2.5f)
-        if (sourceBlurRadius >= 0.12f) {
+        val archivedEdgeWidth = archivedEdgePixelCount.toFloat() /
+            snapshot.sourceInkPerimeterPx.coerceAtLeast(1f)
+        val sourceBlurRadius = max(
+            snapshot.sourceEdgeBlurRadiusPx,
+            ((archivedEdgeWidth - 1f) * 0.5f).coerceAtLeast(0f),
+        )
+        if (sourceBlurRadius > 0f) {
             paint.maskFilter = BlurMaskFilter(sourceBlurRadius, BlurMaskFilter.Blur.NORMAL)
         }
 
+        // 基线、字体上下参数、横纵比例均直接读取字符清理前保存的值。
         val baseline = if (snapshot.isVertical) {
-            val metrics = paint.fontMetrics
-            -(metrics.ascent + metrics.descent) / 2f
+            (snapshot.sourceFontAscentPx - snapshot.sourceFontDescentPx) / 2f
         } else {
             snapshot.baselineOffset
         }
@@ -1187,6 +1177,8 @@ internal fun renderTextReplacementPatch(
         canvas.save()
         canvas.translate(centerX, centerY)
         canvas.rotate(snapshot.rotationDegrees)
+        canvas.scale(1f, snapshot.verticalScale)
+        // slotWidth 只用于背景清理范围，不再参与替换字形宽度压缩。
         canvas.drawText(replacement, 0f, baseline, paint)
         canvas.restore()
 
@@ -1216,7 +1208,7 @@ internal fun renderTextReplacementPatch(
 
 
 /** 通过渲染参考数字“0”的像素面积和边缘周长，估算当前字体的平均笔画厚度。 */
-private fun estimateAverageStrokeWidth(sourcePaint: Paint): Float {
+private fun estimateAverageStrokeWidth(sourcePaint: Paint, text: String): Float {
     val paint = Paint(sourcePaint).apply {
         color = android.graphics.Color.WHITE
         style = Paint.Style.FILL
@@ -1224,7 +1216,7 @@ private fun estimateAverageStrokeWidth(sourcePaint: Paint): Float {
         alpha = 255
     }
     val bounds = android.graphics.Rect()
-    paint.getTextBounds("0", 0, 1, bounds)
+    paint.getTextBounds(text, 0, text.length, bounds)
     if (bounds.width() <= 0 || bounds.height() <= 0) return 1f
 
     val padding = 8
@@ -1233,7 +1225,7 @@ private fun estimateAverageStrokeWidth(sourcePaint: Paint): Float {
     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
     try {
         AndroidCanvas(bitmap).drawText(
-            "0",
+            text,
             padding.toFloat() - bounds.left,
             padding.toFloat() - bounds.top,
             paint,
