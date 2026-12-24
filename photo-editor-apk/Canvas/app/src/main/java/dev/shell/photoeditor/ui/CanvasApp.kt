@@ -200,12 +200,12 @@ fun CanvasApp(
                 recognizer = PaddleOCR.create(
                     context,
                     PaddleOCRConfig(
-                        detLimitSideLen = 1920,
-                        detLimitType = "max",
-                        detMaxSideLimit = 2048,
-                        recBatchSize = 8,
+                        detLimitSideLen = 64,
+                        detLimitType = "min",
+                        detMaxSideLimit = 4000,
+                        recBatchSize = 1,
                     ),
-                    EngineConfig(numThreads = 4),
+                    EngineConfig(numThreads = 2),
                 )
                 val result = recognizer.recognize(bitmap)
                 ocrText = formatOcrResults(result.results)
