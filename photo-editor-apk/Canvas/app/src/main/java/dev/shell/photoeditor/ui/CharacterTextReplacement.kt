@@ -1429,29 +1429,37 @@ private fun verifyOriginalCharacterArchive(
         )
     }
 
-    (expected.keys + actual.keys).toSortedSet().forEach { field ->
+    (
+        expected.keys + actual.keys + expectedSummaries.keys + actualSummaries.keys
+    ).toSortedSet().forEach { field ->
         if (field in readback.readErrors) return@forEach
         val expectedHash = expected[field]
         val actualHash = actual[field]
-        when {
+        val savedValue = expectedSummaries[field]
+        val currentValue = actualSummaries[field]
+        val mismatch = when {
             expectedHash == null ->
-                failures += IllegalStateException(
-                    "字段 $field：清理前没有保存该字段的校验记录；保存校验表中缺少此字段。"
-                )
+                "清理前没有保存该字段的校验记录。"
             actualHash == null ->
-                failures += IllegalStateException(
-                    "字段 $field：本次没有生成读取结果；请查看该字段上方的具体读取异常。"
-                )
-            expectedHash != actualHash -> {
-                val savedValue = expectedSummaries[field] ?: "清理前没有保存原值摘要"
-                val currentValue = actualSummaries[field] ?: "本次没有生成原值摘要"
-                failures += IllegalStateException(
-                    "字段 $field：读取动作已完成，但内容与清理前保存值不同。" +
-                        "保存值：$savedValue；当前读取值：$currentValue。" +
-                        "保存校验值=${formatCharacterArchiveHash(expectedHash)}，" +
-                        "当前校验值=${formatCharacterArchiveHash(actualHash)}。"
-                )
+                "本次没有生成该字段的校验结果。"
+            savedValue == null ->
+                "清理前没有保存该字段的原值摘要。"
+            currentValue == null ->
+                "本次没有生成该字段的原值摘要。"
+            expectedHash != actualHash || savedValue != currentValue -> {
+                val difference = if (expectedHash != actualHash) {
+                    "字段内容校验值不同"
+                } else {
+                    "字段摘要不同但校验值相同，请检查该字段的摘要/校验实现"
+                }
+                "$difference。保存值：$savedValue；当前读取值：$currentValue。" +
+                    "保存校验值=${formatCharacterArchiveHash(expectedHash)}，" +
+                    "当前校验值=${formatCharacterArchiveHash(actualHash)}。"
             }
+            else -> null
+        }
+        if (mismatch != null) {
+            failures += IllegalStateException("字段 $field：$mismatch")
         }
     }
 
@@ -1473,7 +1481,17 @@ private fun sealOriginalCharacterArchive(
     snapshot: TextCharacterSnapshot,
 ): TextCharacterSnapshot {
     val readback = readAllCharacterArchiveForRedraw(snapshot)
-    val failures = createArchiveReadExceptions(readback)
+    val failures = createArchiveReadExceptions(readback).toMutableList()
+    if (readback.fieldFingerprints.size != 77) {
+        failures += IllegalStateException(
+            "保存档案时成功生成的字段校验值应为 77 项，实际为 ${readback.fieldFingerprints.size} 项。"
+        )
+    }
+    if (readback.fieldSummaries.size != 77) {
+        failures += IllegalStateException(
+            "保存档案时成功生成的字段原值摘要应为 77 项，实际为 ${readback.fieldSummaries.size} 项。"
+        )
+    }
     if (failures.isNotEmpty()) {
         throw CharacterArchiveMismatchException(failures)
     }
