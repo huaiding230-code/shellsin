@@ -1861,6 +1861,61 @@ private fun estimateStrokeWidthFromCrossSections(
     return sorted[sorted.size / 2]
 }
 
+private data class GlyphMaskComparison(
+    val similarity: Float,
+    val intersectionOverUnion: Float,
+    val differingSamples: Int,
+    val totalSamples: Int,
+)
+
+private fun compareOutputGlyphMaskToArchivedReference(
+    maskPixels: IntArray,
+    outputWidth: Int,
+    outputHeight: Int,
+    reference: TextGlyphStyleReference,
+): GlyphMaskComparison? {
+    val required = reference.cropWidthPx.toLong() * reference.cropHeightPx
+    if (required <= 0L || required > Int.MAX_VALUE || reference.inkMask.size.toLong() != required) return null
+    var left = outputWidth; var top = outputHeight; var right = -1; var bottom = -1
+    for (index in maskPixels.indices) {
+        if (((maskPixels[index] ushr 24) and 0xFF) < 128) continue
+        val x = index % outputWidth; val y = index / outputWidth
+        left = min(left, x); top = min(top, y); right = max(right, x); bottom = max(bottom, y)
+    }
+    if (right < left || bottom < top) return null
+    val srcL = reference.inkBounds.left.toInt().coerceIn(0, reference.cropWidthPx - 1)
+    val srcT = reference.inkBounds.top.toInt().coerceIn(0, reference.cropHeightPx - 1)
+    val srcR = reference.inkBounds.right.roundToInt().coerceIn(srcL + 1, reference.cropWidthPx)
+    val srcB = reference.inkBounds.bottom.roundToInt().coerceIn(srcT + 1, reference.cropHeightPx)
+    val srcW = srcR - srcL; val srcH = srcB - srcT
+    val outW = right - left + 1; val outH = bottom - top + 1
+    if (srcW <= 0 || srcH <= 0) return null
+    val size = 48
+    var intersection = 0; var union = 0; var differences = 0
+    for (gy in 0 until size) for (gx in 0 until size) {
+        val sx = srcL + ((gx + 0.5f) / size * srcW).toInt()
+        val sy = srcT + ((gy + 0.5f) / size * srcH).toInt()
+        val ox = left + ((gx + 0.5f) / size * outW).toInt()
+        val oy = top + ((gy + 0.5f) / size * outH).toInt()
+        val sourceInk = (reference.inkMask[
+            sy.coerceIn(0, reference.cropHeightPx - 1) * reference.cropWidthPx +
+                sx.coerceIn(0, reference.cropWidthPx - 1)
+        ].toInt() and 0xFF) >= 128
+        val outputInk = (((maskPixels[
+            oy.coerceIn(0, outputHeight - 1) * outputWidth + ox.coerceIn(0, outputWidth - 1)
+        ] ushr 24) and 0xFF) >= 128)
+        if (sourceInk && outputInk) intersection++
+        if (sourceInk || outputInk) union++
+        if (sourceInk != outputInk) differences++
+    }
+    val iou = if (union > 0) intersection.toFloat() / union else 1f
+    return GlyphMaskComparison(
+        similarity = 1f - differences.toFloat() / (size * size),
+        intersectionOverUnion = iou,
+        differingSamples = differences,
+        totalSamples = size * size,
+    )
+}
 private data class ReplacementPixelAudit(
     val summary: String,
     val issues: List<String>,
@@ -1877,6 +1932,7 @@ private fun auditReplacementPixelLayer(
     expectedGlyphHeightPx: Float?,
     expectedGlyphBottomOffsetPx: Float?,
     expectEmptyGlyph: Boolean,
+    archivedGlyphReference: TextGlyphStyleReference?,
 ): ReplacementPixelAudit {
     val outputWidth = pixelLayer.width
     val outputHeight = pixelLayer.height
@@ -2016,6 +2072,21 @@ private fun auditReplacementPixelLayer(
     }
 
     val issues = mutableListOf<String>()
+    val shapeComparison = if (!isOriginalGlyph && !expectEmptyGlyph) {
+        archivedGlyphReference?.let {
+            compareOutputGlyphMaskToArchivedReference(maskPixels, outputWidth, outputHeight, it)
+        }
+    } else null
+    if (!isOriginalGlyph && !expectEmptyGlyph && archivedGlyphReference == null) {
+        issues += "没有清理前保存的同字符真实字形样本，无法比较完整字体轮廓；不能判定字体重绘正确。"
+    }
+    if (!isOriginalGlyph && !expectEmptyGlyph && archivedGlyphReference != null && shapeComparison == null) {
+        issues += "同字符原始字形样本无法完成轮廓比较，不能判定字体重绘正确。"
+    }
+    if (shapeComparison != null && shapeComparison.intersectionOverUnion < 0.88f) {
+        issues += "最终完整字形与清理前同字符样本存在结构差异：轮廓 IoU ${shapeComparison.intersectionOverUnion}；" +
+            "归一化采样差异 ${shapeComparison.differingSamples}/${shapeComparison.totalSamples}。"
+    }
     if (!expectEmptyGlyph && (maskPixelsCount == 0 || visiblePixels == 0)) {
         issues += "字形没有生成可见像素。"
     }
@@ -2134,7 +2205,9 @@ private fun auditReplacementPixelLayer(
             val value = (alpha ushr 24) and 0xFF
             value in 1..249
         }
-        "新字形像素实测：覆盖 $maskPixelsCount 像素；可见 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${snapshot.referenceStrokeWidthPx}/${actualStrokeWidth}px；目标/实测边缘扩散 ${snapshot.sourceEdgeBlurRadiusPx}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
+        "新字形像素实测：覆盖 $maskPixelsCount 像素；可见 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；" +
+            "同字符模板「${archivedGlyphReference?.text ?: "无"}」轮廓相似度 ${shapeComparison?.similarity ?: -1f}，IoU ${shapeComparison?.intersectionOverUnion ?: -1f}；" +
+            "轮廓差异采样点 ${shapeComparison?.differingSamples ?: -1}/${shapeComparison?.totalSamples ?: 0}；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${snapshot.referenceStrokeWidthPx}/${actualStrokeWidth}px；目标/实测边缘扩散 ${snapshot.sourceEdgeBlurRadiusPx}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
     }
     return ReplacementPixelAudit(summary, issues)
 }
@@ -2866,6 +2939,8 @@ internal fun renderTextReplacementPatch(
                         glyphMetrics?.descenderExtentPx
                     },
                     expectEmptyGlyph = isEmptyGlyph,
+                    archivedGlyphReference = if (isOriginalGlyph || isEmptyGlyph) null
+                        else matchingArchivedGlyphReference(snapshot, replacement),
                 )
                 reportChecks += "$label：${audit.summary}"
                 audit.issues.forEach { reportIssues += "$label：$it" }
