@@ -138,7 +138,7 @@ internal fun captureTextCharacterSnapshots(
             typefaceSilhouetteCache,
         )
         val sizingPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            typeface = Typeface.create(typeface.family, typeface.style)
+            this.typeface = Typeface.create(typeface.family, typeface.style)
             textSize = 100f
         }
         val zeroBounds = android.graphics.Rect()
@@ -850,7 +850,7 @@ private fun matchTypeface(
     )
     val styles = listOf(Typeface.NORMAL, Typeface.BOLD)
 
-    var best = TypefaceMatch("sans-serif", fallbackStyle)
+    var best = TypefaceMatch("sans-serif", fallbackStyle, 0f)
     var bestScore = Float.NEGATIVE_INFINITY
 
     for (family in families) {
