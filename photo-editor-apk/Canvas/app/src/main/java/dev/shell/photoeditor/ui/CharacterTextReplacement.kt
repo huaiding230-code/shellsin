@@ -8,7 +8,7 @@ package dev.shell.photoeditor.ui
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
-import android.graphics.Typeface
+import android.graphics.Path
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -30,9 +30,6 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-private const val SHAPE_WIDTH = 64
-private const val SHAPE_HEIGHT = 48
-private const val SHAPE_GLYPH_HEIGHT = 40
 private const val MAX_STYLE_REFERENCES = 6
 
 private data class CharacterInkStats(
@@ -67,13 +64,6 @@ private data class CharacterInkStats(
     val angleDegrees: Float,
     val boxWidth: Float,
     val boxHeight: Float,
-    val silhouette: BooleanArray,
-)
-
-private data class TypefaceMatch(
-    val family: String,
-    val style: Int,
-    val similarity: Float,
 )
 
 internal data class TextReplacementRenderResult(
@@ -121,7 +111,6 @@ internal fun captureTextCharacterSnapshots(
             }
             character.id to analyzeCharacter(source, character, cropPadding)
         }
-    val typefaceSilhouetteCache = mutableMapOf<Triple<String, Int, String>, BooleanArray>()
 
     return characters.map { character ->
         val target = statsById[character.id]
@@ -154,41 +143,7 @@ internal fun captureTextCharacterSnapshots(
             android.graphics.Color.rgb(red.toInt(), green.toInt(), blue.toInt())
         )
 
-        val estimatedBold = median(
-            styleReferences.map { if (it.isBold) 1f else 0f },
-            if (target.isBold) 1f else 0f,
-        ) >= 0.5f
-        // 只有邻字去除整行倾斜后确实符合斜体轮廓，才选择斜体。
-        // 直接使用原始像素上下边缘的重心，会把整行旋转误判成字体倾斜。
-        val fallbackStyle = if (estimatedBold) Typeface.BOLD else Typeface.NORMAL
-
-        // 将相邻字符的实际像素轮廓与 Android 已安装字体逐一比较，寻找最接近的字体。
-        // 参考字符的文字内容已由 OCR 提供，比单纯根据笔画密度猜测字体更可靠。
-        val typeface = matchTypeface(
-            styleReferences,
-            fallbackStyle,
-            typefaceSilhouetteCache,
-        )
-        val sizingPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            this.typeface = Typeface.create(typeface.family, typeface.style)
-            textSize = 100f
-        }
-        val zeroBounds = android.graphics.Rect()
-        sizingPaint.getTextBounds("0", 0, 1, zeroBounds)
-        val zeroHeight = zeroBounds.height().coerceAtLeast(1).toFloat()
-        sizingPaint.textSize = 100f * referenceInkHeight.coerceAtLeast(1f) / zeroHeight
-        // 横向比例只按当前目标字符的原始墨迹宽度计算，不借用相邻字符的宽度。
-        val targetGlyphBounds = android.graphics.Rect()
-        sizingPaint.getTextBounds(
-            target.character.text,
-            0,
-            target.character.text.length,
-            targetGlyphBounds,
-        )
-        val horizontalScale = target.inkBounds.width /
-            targetGlyphBounds.width().coerceAtLeast(1).toFloat()
-        val fontMetrics = sizingPaint.fontMetrics
-        // 每个被替换字符保留自己的原始笔画厚度，不用整行中位数覆盖。
+        // 不匹配系统字体。原字符使用封存的真实像素轮廓，新数字使用独立矢量笔画。
         val referenceStrokeWidth = target.strokeWidthPx
 
         val groupAngle = median(
@@ -340,14 +295,14 @@ internal fun captureTextCharacterSnapshots(
             rotationDegrees = groupAngle,
             confidence = character.confidence,
             isVertical = character.isVertical,
-            fontFamily = typeface.family,
-            typefaceStyle = typeface.style,
-            fontMatchScore = typeface.similarity,
+            fontFamily = "saved-pixel-mask/vector-digit",
+            typefaceStyle = 0,
+            fontMatchScore = 1f,
             fontSize = referenceInkHeight.coerceAtLeast(1f),
-            sourceFontTextSizePx = sizingPaint.textSize,
-            sourceFontAscentPx = -fontMetrics.ascent,
-            sourceFontDescentPx = fontMetrics.descent,
-            horizontalScale = horizontalScale,
+            sourceFontTextSizePx = referenceInkHeight.coerceAtLeast(1f),
+            sourceFontAscentPx = referenceInkHeight.coerceAtLeast(1f),
+            sourceFontDescentPx = 0f,
+            horizontalScale = 1f,
             verticalScale = 1f,
             referenceStrokeWidthPx = referenceStrokeWidth,
             rendererText = "",
@@ -852,15 +807,6 @@ private fun analyzeCharacter(
             sqrt(variance).toFloat()
         }
 
-        val silhouette = buildObservedSilhouette(
-            contrasts = contrasts,
-            threshold = threshold,
-            width = width,
-            originX = left,
-            originY = top,
-            character = character,
-        )
-
         val points = character.quadrilateral
         val angle = Math.toDegrees(
             atan2(
@@ -921,185 +867,10 @@ private fun analyzeCharacter(
             angleDegrees = angle,
             boxWidth = boxWidth,
             boxHeight = distance(points[0], points[3]).coerceAtLeast(1f),
-            silhouette = silhouette,
         )
     } finally {
         crop.recycle()
     }
-}
-
-/** 将观察到的字形缩放到统一高度，同时保留宽高比例，用于字体轮廓比较。 */
-private fun buildObservedSilhouette(
-    contrasts: IntArray,
-    threshold: Int,
-    width: Int,
-    originX: Int,
-    originY: Int,
-    character: OcrCharacterRegion,
-): BooleanArray {
-    val output = BooleanArray(SHAPE_WIDTH * SHAPE_HEIGHT)
-    val quad = character.quadrilateral
-    if (quad.size != 4) return output
-
-    // 比较字体轮廓前，先把原字符像素旋转回字符自身的基线方向。
-    // 这样可以去除照片或整行文字的倾斜，同时保留字体本身真正的斜体角度。
-    val center = centerOf(quad)
-    val angle = atan2(
-        (quad[1].y - quad[0].y).toDouble(),
-        (quad[1].x - quad[0].x).toDouble(),
-    ).toFloat()
-    val cosine = cos(angle)
-    val sine = sin(angle)
-
-    val coordinates = ArrayList<Pair<Float, Float>>()
-    var minX = Float.POSITIVE_INFINITY
-    var minY = Float.POSITIVE_INFINITY
-    var maxX = Float.NEGATIVE_INFINITY
-    var maxY = Float.NEGATIVE_INFINITY
-
-    for (index in contrasts.indices) {
-        if (contrasts[index] < threshold) continue
-        val x = index % width
-        val y = index / width
-        val dx = originX + x + 0.5f - center.x
-        val dy = originY + y + 0.5f - center.y
-        val localX = dx * cosine + dy * sine
-        val localY = -dx * sine + dy * cosine
-        coordinates += localX to localY
-        minX = min(minX, localX)
-        minY = min(minY, localY)
-        maxX = max(maxX, localX)
-        maxY = max(maxY, localY)
-    }
-
-    if (coordinates.isEmpty()) return output
-
-    val inkWidth = (maxX - minX).coerceAtLeast(1f)
-    val inkHeight = (maxY - minY).coerceAtLeast(1f)
-    val scale = min(
-        56f / inkWidth,
-        SHAPE_GLYPH_HEIGHT.toFloat() / inkHeight,
-    )
-    val scaledWidth = (inkWidth * scale).roundToInt().coerceAtLeast(1)
-    val scaledHeight = (inkHeight * scale).roundToInt().coerceAtLeast(1)
-    val offsetX = (SHAPE_WIDTH - scaledWidth) / 2
-    val offsetY = (SHAPE_HEIGHT - scaledHeight) / 2
-
-    coordinates.forEach { (x, y) ->
-        val outX = (offsetX + (x - minX) * scale)
-            .toInt().coerceIn(0, SHAPE_WIDTH - 1)
-        val outY = (offsetY + (y - minY) * scale)
-            .toInt().coerceIn(0, SHAPE_HEIGHT - 1)
-        output[outY * SHAPE_WIDTH + outX] = true
-    }
-    return output
-}
-/**
- * 将已知相邻字符的实际像素轮廓与系统字体渲染结果进行比较，找出最接近的字体。
- * 替换字符随后使用该字体系列和字重绘制。
- */
-private fun matchTypeface(
-    references: List<CharacterInkStats>,
-    fallbackStyle: Int,
-    silhouetteCache: MutableMap<Triple<String, Int, String>, BooleanArray>,
-): TypefaceMatch {
-    val usableReferences = references.filter {
-        it.character.text.isNotBlank() && it.silhouette.any { pixel -> pixel }
-    }
-    if (usableReferences.isEmpty()) return TypefaceMatch("sans-serif", fallbackStyle, 0f)
-
-    val families = listOf(
-        "sans-serif",
-        "sans-serif-condensed",
-        "sans-serif-light",
-        "sans-serif-medium",
-        "sans-serif-black",
-        "serif",
-        "monospace",
-        "casual",
-        "sans-serif-smallcaps",
-        "sans-serif-thin",
-    )
-    val styles = listOf(Typeface.NORMAL, Typeface.BOLD)
-
-    var best = TypefaceMatch("sans-serif", fallbackStyle, 0f)
-    var bestScore = Float.NEGATIVE_INFINITY
-
-    for (family in families) {
-        for (style in styles) {
-            var score = 0f
-            var used = 0
-            for (reference in usableReferences) {
-                val cacheKey = Triple(family, style, reference.character.text)
-                val candidate = silhouetteCache.getOrPut(cacheKey) {
-                    renderTypefaceSilhouette(
-                        text = reference.character.text,
-                        family = family,
-                        style = style,
-                    )
-                }
-                score += silhouetteSimilarity(reference.silhouette, candidate)
-                used++
-            }
-            if (used > 0) {
-                score /= used
-                if (score > bestScore) {
-                    bestScore = score
-                    best = TypefaceMatch(family, style, score)
-                }
-            }
-        }
-    }
-    return best
-}
-
-private fun renderTypefaceSilhouette(
-    text: String,
-    family: String,
-    style: Int,
-): BooleanArray {
-    val bitmap = Bitmap.createBitmap(SHAPE_WIDTH, SHAPE_HEIGHT, Bitmap.Config.ARGB_8888)
-    try {
-        val canvas = AndroidCanvas(bitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            color = android.graphics.Color.WHITE
-            typeface = Typeface.create(family, style)
-            textSize = 100f
-        }
-        val bounds = android.graphics.Rect()
-        paint.getTextBounds(text, 0, text.length, bounds)
-        if (bounds.height() <= 0) return BooleanArray(SHAPE_WIDTH * SHAPE_HEIGHT)
-
-        val scale = min(
-            SHAPE_GLYPH_HEIGHT.toFloat() / bounds.height().toFloat(),
-            56f / bounds.width().coerceAtLeast(1).toFloat(),
-        )
-        paint.textSize *= scale
-        paint.getTextBounds(text, 0, text.length, bounds)
-        val x = SHAPE_WIDTH / 2f - bounds.exactCenterX()
-        val baseline = SHAPE_HEIGHT / 2f - bounds.exactCenterY()
-        canvas.drawText(text, x, baseline, paint)
-
-        val pixels = IntArray(SHAPE_WIDTH * SHAPE_HEIGHT)
-        bitmap.getPixels(pixels, 0, SHAPE_WIDTH, 0, 0, SHAPE_WIDTH, SHAPE_HEIGHT)
-        return BooleanArray(pixels.size) { index ->
-            ((pixels[index] ushr 24) and 0xFF) > 48
-        }
-    } finally {
-        bitmap.recycle()
-    }
-}
-
-private fun silhouetteSimilarity(first: BooleanArray, second: BooleanArray): Float {
-    var intersection = 0
-    var union = 0
-    for (index in first.indices) {
-        if (first[index] || second[index]) {
-            union++
-            if (first[index] && second[index]) intersection++
-        }
-    }
-    return if (union == 0) 0f else intersection.toFloat() / union.toFloat()
 }
 
 private fun centerOf(points: List<Offset>): Offset = Offset(
@@ -1508,6 +1279,7 @@ private data class SourceEdgeCoverageProfile(
     val outsideExtentPx: Float,
     val distanceScale: Float,
     val solidThresholdAlpha: Int,
+    val sourcePixelCoverage: FloatArray? = null,
 ) {
     fun sample(signedDistancePx: Float): Int {
         if (coverageByHalfPixelBin.size == 1) {
@@ -1570,6 +1342,11 @@ private fun buildSourceEdgeCoverageProfile(
     require(!original.isRecycled && original.width == width && original.height == height)
     val originalPixels = IntArray(pixelCount)
     original.getPixels(originalPixels, 0, width, 0, 0, width, height)
+    val sourcePixelCoverage = FloatArray(pixelCount) { index ->
+        val stored = (snapshot.sourceEdgeCoverage[index].toInt() and 0xFF).toFloat()
+        val alpha = ((originalPixels[index] ushr 24) and 0xFF) / 255f
+        stored * alpha
+    }
 
     val sourceMask = BooleanArray(pixelCount) {
         (snapshot.sourceInkMask[it].toInt() and 0xFF) >= 128
@@ -1582,6 +1359,7 @@ private fun buildSourceEdgeCoverageProfile(
             outsideExtentPx = 0f,
             distanceScale = 1f,
             solidThresholdAlpha = 128,
+            sourcePixelCoverage = sourcePixelCoverage,
         )
     }
 
@@ -1632,12 +1410,7 @@ private fun buildSourceEdgeCoverageProfile(
     val sums = FloatArray(binCount)
     val counts = IntArray(binCount)
     for (index in 0 until pixelCount) {
-        val storedCoverage = (snapshot.sourceEdgeCoverage[index].toInt() and 0xFF).toFloat()
-        val pixel = originalPixels[index]
-        val pixelAlpha = ((pixel ushr 24) and 0xFF) / 255f
-        // 已保存的覆盖率是原字符逐像素测量结果，重绘时不再用颜色投影重新估算。
-        // 原始像素 alpha 只负责保留该位置本身的透明度。
-        val coverage = storedCoverage * pixelAlpha
+        val coverage = sourcePixelCoverage[index]
         val bin = (signedDistances[index] * 2f).roundToInt() - firstBin
         sums[bin] += coverage
         counts[bin]++
@@ -1654,6 +1427,7 @@ private fun buildSourceEdgeCoverageProfile(
             outsideExtentPx = 0f,
             distanceScale = 1f,
             solidThresholdAlpha = solidThresholdAlpha,
+            sourcePixelCoverage = sourcePixelCoverage,
         )
     }
     for (index in profile.indices) {
@@ -1696,6 +1470,7 @@ private fun buildSourceEdgeCoverageProfile(
         outsideExtentPx = outsideExtent,
         distanceScale = distanceScale,
         solidThresholdAlpha = solidThresholdAlpha,
+        sourcePixelCoverage = sourcePixelCoverage,
     )
 }
 
@@ -1707,8 +1482,17 @@ private fun createReplacementPixelLayer(
     paintColor: Int,
     rendererAlpha: Int,
     profile: SourceEdgeCoverageProfile,
+    sourcePixelCoverage: FloatArray? = null,
+    sourceCropWidth: Int = 0,
+    sourceCropHeight: Int = 0,
+    sourceCropOutputLeft: Int = 0,
+    sourceCropOutputTop: Int = 0,
 ): Bitmap {
     val pixelCount = outputWidth * outputHeight
+    if (sourcePixelCoverage != null) {
+        require(sourceCropWidth > 0 && sourceCropHeight > 0)
+        require(sourcePixelCoverage.size == sourceCropWidth * sourceCropHeight)
+    }
     val solidMask = BooleanArray(pixelCount) {
         ((maskPixels[it] ushr 24) and 0xFF) >= profile.solidThresholdAlpha
     }
@@ -1755,7 +1539,17 @@ private fun createReplacementPixelLayer(
             val index = y * outputWidth + x
             val distance = sqrt(nearestDistanceSquared)
             val signedDistance = if (solidMask[index]) distance else -distance
-            val sourceCoverage = profile.sample(signedDistance)
+            val sourceCoverage = if (sourcePixelCoverage != null) {
+                val sourceX = x - sourceCropOutputLeft
+                val sourceY = y - sourceCropOutputTop
+                if (sourceX in 0 until sourceCropWidth && sourceY in 0 until sourceCropHeight) {
+                    sourcePixelCoverage[sourceY * sourceCropWidth + sourceX]
+                } else {
+                    0f
+                }
+            } else {
+                profile.sample(signedDistance).toFloat()
+            }
             val alpha = (sourceCoverage * alphaScale).roundToInt().coerceIn(0, 255)
             if (alpha > 0) outputPixels[index] = (alpha shl 24) or color
         }
@@ -1763,6 +1557,161 @@ private fun createReplacementPixelLayer(
 
     layer.setPixels(outputPixels, 0, outputWidth, 0, 0, outputWidth, outputHeight)
     return layer
+}
+
+/**
+ * 将清理前保存的原字形实心遮罩映射回原图坐标。
+ * 这里只恢复字形几何；颜色与每个像素的透明度仍经过统一的输出合成。
+ */
+private fun fillSavedSourceGlyphMask(
+    outputPixels: IntArray,
+    outputWidth: Int,
+    outputHeight: Int,
+    snapshot: TextCharacterSnapshot,
+    patchOffset: IntOffset,
+) {
+    val expected = snapshot.cropWidthPx * snapshot.cropHeightPx
+    require(snapshot.sourceInkMask.size == expected) {
+        "保存的原字形遮罩尺寸与原始裁剪图不一致"
+    }
+    var inkPixels = 0
+    val outputLeft = snapshot.cropOffset.x - patchOffset.x
+    val outputTop = snapshot.cropOffset.y - patchOffset.y
+    for (y in 0 until snapshot.cropHeightPx) {
+        for (x in 0 until snapshot.cropWidthPx) {
+            val sourceIndex = y * snapshot.cropWidthPx + x
+            if ((snapshot.sourceInkMask[sourceIndex].toInt() and 0xFF) < 128) continue
+            val outputX = outputLeft + x
+            val outputY = outputTop + y
+            if (outputX !in 0 until outputWidth || outputY !in 0 until outputHeight) continue
+            outputPixels[outputY * outputWidth + outputX] = -1
+            inkPixels++
+        }
+    }
+    check(inkPixels > 0) { "保存的原字形遮罩没有可用于还原的笔画像素" }
+}
+
+/**
+ * 新数字使用程序内矢量笔画路径，不依赖 Android 系统字体。
+ * 字高、字格宽度、笔画宽度、基线和旋转均从当前字符的原始档案读取。
+ */
+private fun drawVectorDigitMask(
+    canvas: AndroidCanvas,
+    snapshot: TextCharacterSnapshot,
+    replacement: String,
+    centerX: Float,
+    centerY: Float,
+) {
+    val digit = replacement.singleOrNull()
+    require(digit != null && digit in '0'..'9') {
+        "新字符目前仅支持 0～9 数字矢量重绘；原字符不受此限制"
+    }
+
+    val height = snapshot.fontSize.coerceAtLeast(1f)
+    val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
+    val widthRatio = when (digit) {
+        '1' -> 0.34f
+        '4' -> 0.58f
+        '0', '6', '8', '9' -> 0.62f
+        else -> 0.58f
+    }
+    val maxCellWidth = (snapshot.slotWidth * 0.88f).coerceAtLeast(strokeWidth * 2f)
+    val width = min(height * widthRatio, maxCellWidth).coerceAtLeast(strokeWidth * 2f)
+    val left = -width / 2f
+    val top = snapshot.baselineOffset - height
+    fun x(value: Float) = left + width * value
+    fun y(value: Float) = top + height * value
+
+    val path = Path()
+    when (digit) {
+        '0' -> {
+            path.moveTo(x(0.50f), y(0.035f))
+            path.cubicTo(x(0.23f), y(0.035f), x(0.075f), y(0.22f), x(0.075f), y(0.50f))
+            path.cubicTo(x(0.075f), y(0.79f), x(0.23f), y(0.965f), x(0.50f), y(0.965f))
+            path.cubicTo(x(0.77f), y(0.965f), x(0.925f), y(0.79f), x(0.925f), y(0.50f))
+            path.cubicTo(x(0.925f), y(0.22f), x(0.77f), y(0.035f), x(0.50f), y(0.035f))
+        }
+        '1' -> {
+            path.moveTo(x(0.28f), y(0.20f))
+            path.lineTo(x(0.53f), y(0.045f))
+            path.lineTo(x(0.53f), y(0.955f))
+            path.moveTo(x(0.25f), y(0.955f))
+            path.lineTo(x(0.78f), y(0.955f))
+        }
+        '2' -> {
+            path.moveTo(x(0.12f), y(0.23f))
+            path.cubicTo(x(0.17f), y(0.04f), x(0.42f), y(0.015f), x(0.64f), y(0.055f))
+            path.cubicTo(x(0.92f), y(0.11f), x(0.94f), y(0.34f), x(0.75f), y(0.52f))
+            path.cubicTo(x(0.57f), y(0.69f), x(0.28f), y(0.81f), x(0.12f), y(0.94f))
+            path.lineTo(x(0.90f), y(0.94f))
+        }
+        '3' -> {
+            path.moveTo(x(0.13f), y(0.16f))
+            path.cubicTo(x(0.34f), y(0.015f), x(0.75f), y(0.02f), x(0.86f), y(0.22f))
+            path.cubicTo(x(0.96f), y(0.40f), x(0.75f), y(0.49f), x(0.53f), y(0.50f))
+            path.cubicTo(x(0.77f), y(0.50f), x(0.94f), y(0.62f), x(0.87f), y(0.81f))
+            path.cubicTo(x(0.79f), y(1.00f), x(0.35f), y(1.00f), x(0.13f), y(0.83f))
+        }
+        '4' -> {
+            path.moveTo(x(0.69f), y(0.96f))
+            path.lineTo(x(0.69f), y(0.045f))
+            path.lineTo(x(0.08f), y(0.66f))
+            path.lineTo(x(0.92f), y(0.66f))
+        }
+        '5' -> {
+            path.moveTo(x(0.86f), y(0.06f))
+            path.lineTo(x(0.19f), y(0.06f))
+            path.lineTo(x(0.15f), y(0.45f))
+            path.cubicTo(x(0.34f), y(0.36f), x(0.77f), y(0.38f), x(0.86f), y(0.58f))
+            path.cubicTo(x(0.96f), y(0.82f), x(0.74f), y(0.98f), x(0.49f), y(0.96f))
+            path.cubicTo(x(0.31f), y(0.96f), x(0.17f), y(0.90f), x(0.10f), y(0.82f))
+        }
+        '6' -> {
+            path.moveTo(x(0.78f), y(0.075f))
+            path.cubicTo(x(0.55f), y(0.02f), x(0.34f), y(0.13f), x(0.20f), y(0.38f))
+            path.cubicTo(x(0.07f), y(0.62f), x(0.10f), y(0.87f), x(0.34f), y(0.95f))
+            path.cubicTo(x(0.58f), y(1.025f), x(0.85f), y(0.89f), x(0.86f), y(0.67f))
+            path.cubicTo(x(0.87f), y(0.45f), x(0.68f), y(0.35f), x(0.48f), y(0.39f))
+            path.cubicTo(x(0.29f), y(0.43f), x(0.15f), y(0.58f), x(0.14f), y(0.72f))
+        }
+        '7' -> {
+            path.moveTo(x(0.08f), y(0.06f))
+            path.lineTo(x(0.92f), y(0.06f))
+            path.lineTo(x(0.39f), y(0.96f))
+        }
+        '8' -> {
+            path.moveTo(x(0.50f), y(0.48f))
+            path.cubicTo(x(0.20f), y(0.48f), x(0.17f), y(0.30f), x(0.23f), y(0.17f))
+            path.cubicTo(x(0.30f), y(0.00f), x(0.70f), y(0.00f), x(0.77f), y(0.17f))
+            path.cubicTo(x(0.83f), y(0.30f), x(0.80f), y(0.48f), x(0.50f), y(0.48f))
+            path.moveTo(x(0.50f), y(0.48f))
+            path.cubicTo(x(0.16f), y(0.48f), x(0.10f), y(0.70f), x(0.20f), y(0.86f))
+            path.cubicTo(x(0.30f), y(1.04f), x(0.70f), y(1.04f), x(0.80f), y(0.86f))
+            path.cubicTo(x(0.90f), y(0.70f), x(0.84f), y(0.48f), x(0.50f), y(0.48f))
+        }
+        '9' -> {
+            path.moveTo(x(0.84f), y(0.42f))
+            path.cubicTo(x(0.84f), y(0.17f), x(0.67f), y(0.035f), x(0.47f), y(0.045f))
+            path.cubicTo(x(0.20f), y(0.055f), x(0.09f), y(0.26f), x(0.15f), y(0.45f))
+            path.cubicTo(x(0.21f), y(0.65f), x(0.52f), y(0.69f), x(0.72f), y(0.54f))
+            path.cubicTo(x(0.83f), y(0.46f), x(0.88f), y(0.31f), x(0.86f), y(0.20f))
+            path.cubicTo(x(0.87f), y(0.58f), x(0.79f), y(0.82f), x(0.60f), y(0.96f))
+        }
+    }
+
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = strokeWidth
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        isDither = true
+    }
+    canvas.save()
+    canvas.translate(centerX, centerY)
+    canvas.rotate(snapshot.rendererRotationDegrees)
+    canvas.drawPath(path, paint)
+    canvas.restore()
 }
 
 internal fun renderTextReplacementPatch(
@@ -1789,53 +1738,33 @@ internal fun renderTextReplacementPatch(
         val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
 
-        val rendererFlags =
-            (if (snapshot.rendererAntiAlias) Paint.ANTI_ALIAS_FLAG else 0) or
-                (if (snapshot.rendererSubpixelText) Paint.SUBPIXEL_TEXT_FLAG else 0)
-        val paint = Paint(rendererFlags).apply {
-            color = snapshot.rendererColor
-            typeface = Typeface.create(snapshot.fontFamily, snapshot.typefaceStyle)
-            textAlign = Paint.Align.CENTER
-            isDither = snapshot.rendererDither
-            isAntiAlias = snapshot.rendererAntiAlias
-            textSize = snapshot.sourceFontTextSizePx
-            textScaleX = snapshot.horizontalScale
-            isFakeBoldText = snapshot.rendererFakeBold
-            textSkewX = snapshot.rendererSkewX
-            alpha = 255
-            style = if (snapshot.rendererFillAndStroke) {
-                Paint.Style.FILL_AND_STROKE
-            } else {
-                Paint.Style.FILL
-            }
-            strokeWidth = snapshot.rendererStrokeWidthPx
-        }
-
-        val baseline = if (snapshot.isVertical) {
-            (snapshot.sourceFontAscentPx - snapshot.sourceFontDescentPx) / 2f
-        } else {
-            snapshot.baselineOffset
-        }
-
-        // 先只生成新字形的几何遮罩，不直接把系统字体的抗锯齿结果当作最终边缘。
+        // 不调用系统字体；原字符从封存的实心笔画遮罩读取，新数字使用自有矢量笔画路径。
+        // 两种遮罩随后都进入同一个边缘覆盖率映射和像素合成流程。
         val maskBitmap = Bitmap.createBitmap(output.width, output.height, Bitmap.Config.ARGB_8888)
+        val maskPixels = IntArray(output.width * output.height)
         try {
-            val maskCanvas = AndroidCanvas(maskBitmap)
-            val maskPaint = Paint(paint).apply { color = android.graphics.Color.WHITE }
-            maskCanvas.save()
-            maskCanvas.translate(centerX, centerY)
-            maskCanvas.rotate(snapshot.rendererRotationDegrees)
-            maskCanvas.scale(1f, snapshot.verticalScale)
-            // slotWidth 只用于背景清理范围，不参与替换字形宽度压缩。
-            maskCanvas.drawText(replacement, 0f, baseline, maskPaint)
-            maskCanvas.restore()
-
-            val maskPixels = IntArray(output.width * output.height)
-            maskBitmap.getPixels(
-                maskPixels, 0, output.width, 0, 0, output.width, output.height
-            )
-
-            // 使用清理前保存的每个原图像素和覆盖率，建立源字符边缘分布。
+            if (replacement == snapshot.originalText) {
+                fillSavedSourceGlyphMask(
+                    outputPixels = maskPixels,
+                    outputWidth = output.width,
+                    outputHeight = output.height,
+                    snapshot = snapshot,
+                    patchOffset = repaired.offset,
+                )
+            } else {
+                val maskCanvas = AndroidCanvas(maskBitmap)
+                drawVectorDigitMask(
+                    canvas = maskCanvas,
+                    snapshot = snapshot,
+                    replacement = replacement,
+                    centerX = centerX,
+                    centerY = centerY,
+                )
+                maskBitmap.getPixels(
+                    maskPixels, 0, output.width, 0, 0, output.width, output.height
+                )
+            }
+// 使用清理前保存的每个原图像素和覆盖率，建立源字符边缘分布。
             val edgeProfile = buildSourceEdgeCoverageProfile(snapshot)
             val pixelLayer = createReplacementPixelLayer(
                 outputWidth = output.width,
@@ -1844,6 +1773,15 @@ internal fun renderTextReplacementPatch(
                 paintColor = snapshot.rendererColor,
                 rendererAlpha = snapshot.rendererAlpha,
                 profile = edgeProfile,
+                sourcePixelCoverage = if (replacement == snapshot.originalText) {
+                    edgeProfile.sourcePixelCoverage
+                } else {
+                    null
+                },
+                sourceCropWidth = snapshot.cropWidthPx,
+                sourceCropHeight = snapshot.cropHeightPx,
+                sourceCropOutputLeft = snapshot.cropOffset.x - repaired.offset.x,
+                sourceCropOutputTop = snapshot.cropOffset.y - repaired.offset.y,
             )
             try {
                 canvas.drawBitmap(pixelLayer, 0f, 0f, null)
@@ -1856,19 +1794,19 @@ internal fun renderTextReplacementPatch(
 
         val renderedSnapshot = snapshot.copy(
             rendererText = replacement,
-            rendererTextSizePx = paint.textSize,
-            rendererTextScaleXPx = paint.textScaleX,
-            rendererStrokeWidthPx = paint.strokeWidth,
-            rendererColor = paint.color,
+            rendererTextSizePx = snapshot.fontSize,
+            rendererTextScaleXPx = 1f,
+            rendererStrokeWidthPx = snapshot.referenceStrokeWidthPx,
+            rendererColor = snapshot.rendererColor,
             rendererAlpha = snapshot.rendererAlpha,
-            rendererBaselinePx = baseline,
+            rendererBaselinePx = snapshot.baselineOffset,
             rendererRotationDegrees = snapshot.rendererRotationDegrees,
-            rendererAntiAlias = paint.isAntiAlias,
-            rendererSubpixelText = (paint.flags and Paint.SUBPIXEL_TEXT_FLAG) != 0,
-            rendererDither = paint.isDither,
-            rendererFillAndStroke = paint.style == Paint.Style.FILL_AND_STROKE,
-            rendererFakeBold = paint.isFakeBoldText,
-            rendererSkewX = paint.textSkewX,
+            rendererAntiAlias = true,
+            rendererSubpixelText = false,
+            rendererDither = snapshot.rendererDither,
+            rendererFillAndStroke = false,
+            rendererFakeBold = false,
+            rendererSkewX = 0f,
             rendererReadbackHash = 0L,
         )
         val renderedReadback = readAllCharacterArchiveForRedraw(renderedSnapshot)
