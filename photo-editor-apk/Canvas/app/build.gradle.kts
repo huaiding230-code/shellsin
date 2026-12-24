@@ -12,6 +12,8 @@ val releaseStorePath = providers.gradleProperty("release.storeFile").orNull
 val releaseStorePassword = providers.gradleProperty("release.storePassword").orNull
 val releaseKeyAlias = providers.gradleProperty("release.keyAlias").orNull
 val releaseKeyPassword = providers.gradleProperty("release.keyPassword").orNull
+val appVersionCode = providers.gradleProperty("appVersionCode").orNull?.toIntOrNull() ?: 3
+val appVersionName = providers.gradleProperty("appVersionName").orNull ?: "1.0.2"
 
 android {
     namespace = "dev.shell.photoeditor"
@@ -37,8 +39,8 @@ android {
         ndk {
             abiFilters += "arm64-v8a"
         }
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = appVersionCode
+        versionName = appVersionName
     }
 
     buildTypes {

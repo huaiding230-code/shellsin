@@ -55,8 +55,14 @@ jobs:
             -storepass "$LAUNCHER9_KEYSTORE_PASSWORD" \
             -alias "$LAUNCHER9_KEY_ALIAS" >/dev/null
 
+          APP_VERSION_CODE=$((GITHUB_RUN_NUMBER + 3))
+          APP_VERSION_NAME="1.0.$((GITHUB_RUN_NUMBER + 2))"
+          echo "Building Photo Editor $APP_VERSION_NAME ($APP_VERSION_CODE)"
+
           chmod +x gradlew
           ./gradlew --no-daemon assembleRelease \
+            -PappVersionCode="$APP_VERSION_CODE" \
+            -PappVersionName="$APP_VERSION_NAME" \
             -Prelease.storeFile="$KEYSTORE_PATH" \
             -Prelease.storePassword="$LAUNCHER9_KEYSTORE_PASSWORD" \
             -Prelease.keyAlias="$LAUNCHER9_KEY_ALIAS" \

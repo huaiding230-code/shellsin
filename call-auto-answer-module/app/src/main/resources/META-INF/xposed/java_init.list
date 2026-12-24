@@ -1,7 +1,0 @@
-dev.shell.callautoanswer.hook.CallAutoAnswerHook
-dev.shell.callautoanswer.hook.CallLogDisplayNumberModule
-dev.shell.callautoanswer.hook.CallLogGeoFallbackModule
-dev.shell.callautoanswer.hook.SmsSpoofModule
-dev.shell.callautoanswer.hook.CallLogSpecialNumberNameModule
-dev.shell.calendarlunar.hook.CalendarLunarHook
-dev.shell.callautoanswer.launchericons.hook.LauncherIconHook
