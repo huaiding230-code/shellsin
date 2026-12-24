@@ -49,6 +49,66 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+// 为单字符选框四周留出少量边距，避免 OCR 四边形贴着笔画边缘。
+private fun expandedCharacterQuadrilateral(
+    character: OcrCharacterRegion,
+): List<Offset> {
+    val points = character.quadrilateral
+    if (points.size != 4) return points
+
+    val center = Offset(
+        points.map { it.x }.average().toFloat(),
+        points.map { it.y }.average().toFloat(),
+    )
+    fun length(vector: Offset) = kotlin.math.hypot(vector.x, vector.y).coerceAtLeast(1f)
+    fun unit(vector: Offset): Offset {
+        val magnitude = length(vector)
+        return Offset(vector.x / magnitude, vector.y / magnitude)
+    }
+
+    val advanceVector = if (character.isVertical) {
+        Offset(points[3].x - points[0].x, points[3].y - points[0].y)
+    } else {
+        Offset(points[1].x - points[0].x, points[1].y - points[0].y)
+    }
+    val crossVector = if (character.isVertical) {
+        Offset(points[1].x - points[0].x, points[1].y - points[0].y)
+    } else {
+        Offset(points[3].x - points[0].x, points[3].y - points[0].y)
+    }
+    val advanceAxis = unit(advanceVector)
+    val crossAxis = unit(crossVector)
+    val advanceLength = if (character.isVertical) {
+        (length(Offset(points[3].x - points[0].x, points[3].y - points[0].y)) +
+            length(Offset(points[2].x - points[1].x, points[2].y - points[1].y))) / 2f
+    } else {
+        (length(Offset(points[1].x - points[0].x, points[1].y - points[0].y)) +
+            length(Offset(points[2].x - points[3].x, points[2].y - points[3].y))) / 2f
+    }
+    val crossLength = if (character.isVertical) {
+        (length(Offset(points[1].x - points[0].x, points[1].y - points[0].y)) +
+            length(Offset(points[2].x - points[3].x, points[2].y - points[3].y))) / 2f
+    } else {
+        (length(Offset(points[3].x - points[0].x, points[3].y - points[0].y)) +
+            length(Offset(points[2].x - points[1].x, points[2].y - points[1].y))) / 2f
+    }
+    val padding = maxOf(2f, crossLength * 0.10f)
+    val halfAdvance = advanceLength / 2f + padding
+    val halfCross = crossLength / 2f + padding
+
+    fun point(advance: Float, cross: Float) = Offset(
+        center.x + advanceAxis.x * advance + crossAxis.x * cross,
+        center.y + advanceAxis.y * advance + crossAxis.y * cross,
+    )
+
+    return listOf(
+        point(-halfAdvance, -halfCross),
+        point(halfAdvance, -halfCross),
+        point(halfAdvance, halfCross),
+        point(-halfAdvance, halfCross),
+    )
+}
+
 @Composable
 internal fun CharacterReplacementContent(
     bitmap: androidx.compose.ui.graphics.ImageBitmap,
@@ -134,10 +194,11 @@ internal fun CharacterReplacementContent(
                                 val sourceY = (imagePoint.y - baseTop) / fitScale
                                 val hit = characters.asSequence()
                                     .filter { character ->
-                                        val left = character.quadrilateral.minOf { it.x }
-                                        val top = character.quadrilateral.minOf { it.y }
-                                        val right = character.quadrilateral.maxOf { it.x }
-                                        val bottom = character.quadrilateral.maxOf { it.y }
+                                        val selectionQuad = expandedCharacterQuadrilateral(character)
+                                        val left = selectionQuad.minOf { it.x }
+                                        val top = selectionQuad.minOf { it.y }
+                                        val right = selectionQuad.maxOf { it.x }
+                                        val bottom = selectionQuad.maxOf { it.y }
                                         sourceX >= left && sourceX <= right &&
                                             sourceY >= top && sourceY <= bottom
                                     }
@@ -178,7 +239,7 @@ internal fun CharacterReplacementContent(
 
                     characters.forEach { character ->
                         val isSelected = character.id in selectedIds
-                        val points = character.quadrilateral
+                        val points = expandedCharacterQuadrilateral(character)
                         val path = Path().apply {
                             moveTo(left + points[0].x * scale, top + points[0].y * scale)
                             for (index in 1 until points.size) {
