@@ -206,11 +206,13 @@ internal fun captureTextCharacterSnapshots(
             val neighbourPositions = neighbours.map {
                 it.center.x * advanceAxis.x + it.center.y * advanceAxis.y
             }
+            // Use the complete OCR character box, not only high-contrast core pixels.
+            // This includes faint antialiased edges and strokes that thresholding can miss.
             val absoluteInkBounds = Rect(
-                left = target.bounds.left + target.inkBounds.left,
-                top = target.bounds.top + target.inkBounds.top,
-                right = target.bounds.left + target.inkBounds.right,
-                bottom = target.bounds.top + target.inkBounds.bottom,
+                left = target.bounds.left.toFloat(),
+                top = target.bounds.top.toFloat(),
+                right = target.bounds.right.toFloat(),
+                bottom = target.bounds.bottom.toFloat(),
             )
             replacementEraseBoundsFromBaseline(
                 targetCenter = targetCenter,
@@ -310,13 +312,16 @@ private fun replacementEraseBoundsFromBaseline(
         ?: Float.NEGATIVE_INFINITY
     val rightLimit = nextPosition?.let { (it + targetPosition) / 2f - 0.75f }
         ?: Float.POSITIVE_INFINITY
-    val eraseLeft = min(safeLeft, (inkAlong.minOrNull() ?: safeLeft) - 1.5f)
+    // OCR character boxes may exclude low-contrast antialiasing and outer stroke pixels.
+    // Add a small font-relative guard band, while retaining the midpoint limits to neighbours.
+    val eraseMargin = max(3f, glyphHeight.coerceAtLeast(1f) * 0.10f)
+    val eraseLeft = min(safeLeft, (inkAlong.minOrNull() ?: safeLeft) - eraseMargin)
         .coerceAtLeast(leftLimit)
-    val eraseRight = max(safeRight, (inkAlong.maxOrNull() ?: safeRight) + 1.5f)
+    val eraseRight = max(safeRight, (inkAlong.maxOrNull() ?: safeRight) + eraseMargin)
         .coerceAtMost(rightLimit)
 
-    val crossTop = min(topProjection, (inkCross.minOrNull() ?: topProjection) - 1.5f)
-    val crossBottom = max(bottomProjection, (inkCross.maxOrNull() ?: bottomProjection) + 1.5f)
+    val crossTop = min(topProjection, (inkCross.minOrNull() ?: topProjection) - eraseMargin)
+    val crossBottom = max(bottomProjection, (inkCross.maxOrNull() ?: bottomProjection) + eraseMargin)
 
     val finalLeft = if (eraseRight > eraseLeft) eraseLeft else safeLeft
     val finalRight = if (eraseRight > eraseLeft) eraseRight else safeRight
@@ -373,15 +378,16 @@ private fun replacementEraseBounds(
         Offset(-advanceAxis.y, advanceAxis.x)
     }
 
+    val eraseMargin = max(3f, min(slotWidth, glyphHeight).coerceAtLeast(1f) * 0.10f)
     val halfAdvance = if (character.isVertical) {
-        max(advanceLength / 2f, glyphHeight / 2f) + 1.5f
+        max(advanceLength / 2f, glyphHeight / 2f) + eraseMargin
     } else {
-        max(advanceLength / 2f, slotWidth / 2f) + 1.5f
+        max(advanceLength / 2f, slotWidth / 2f) + eraseMargin
     }
     val halfCross = if (character.isVertical) {
-        max(crossLength / 2f, slotWidth / 2f) + 1.5f
+        max(crossLength / 2f, slotWidth / 2f) + eraseMargin
     } else {
-        max(crossLength / 2f, glyphHeight / 2f) + 1.5f
+        max(crossLength / 2f, glyphHeight / 2f) + eraseMargin
     }
 
     val corners = listOf(
