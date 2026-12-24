@@ -13,6 +13,9 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -458,7 +461,14 @@ fun CanvasApp(
                 AlertDialog(
                     onDismissRequest = { textReplacementError = false },
                     title = { Text("文字替换失败") },
-                    text = { Text(textReplacementErrorMessage.ifBlank { "无法完成文字替换。" }) },
+                    text = {
+                        Text(
+                            text = textReplacementErrorMessage.ifBlank { "无法完成文字替换。" },
+                            modifier = Modifier
+                                .heightIn(max = 480.dp)
+                                .verticalScroll(rememberScrollState()),
+                        )
+                    },
                     confirmButton = {
                         TextButton(onClick = { textReplacementError = false }) {
                             Text(stringResource(R.string.close))
