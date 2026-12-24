@@ -2770,9 +2770,10 @@ private fun drawLocalVectorGlyphMask(
 
     val targetInkHeight = expectedReplacementGlyphHeightFromArchive(snapshot, replacement)
         ?: throw IllegalArgumentException("替换字符没有可用的档案高度参数")
-    val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
-    // 保存的是原字边缘扩散距离；Android BlurMaskFilter 的滤镜半径约为该值的 1/3。
-    val targetBlurExtent = snapshot.sourceEdgeBlurRadiusPx.coerceAtLeast(0f)
+    val rowStyle = snapshot.sourceReferenceContext
+    val strokeWidth = (rowStyle?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
+    // 找不到全图同字符时，矢量生成的笔画和边缘参数也从整行未选中字符读取。
+    val targetBlurExtent = (rowStyle?.edgeBlurRadiusPx ?: snapshot.sourceEdgeBlurRadiusPx).coerceAtLeast(0f)
     val blurFilterRadius = targetBlurExtent / 3f
     val normalizedPath = createLocalVectorGlyphPath(
         glyph = glyph,
@@ -2968,14 +2969,33 @@ internal fun renderTextReplacementPatch(
                 )
             } else {
                 val maskCanvas = AndroidCanvas(maskBitmap)
-                drawnGlyphMetrics = drawLocalVectorGlyphMask(
-                    canvas = maskCanvas,
-                    maskBitmap = maskBitmap,
-                    snapshot = snapshot,
-                    replacement = replacement,
-                    centerX = centerX,
-                    centerY = centerY,
-                )
+                val imageGlyphReference = matchingImageGlyphReference(snapshot, replacement)
+                drawnGlyphMetrics = if (imageGlyphReference != null) {
+                    drawImageGlyphReferenceMask(
+                        canvas = maskCanvas,
+                        maskBitmap = maskBitmap,
+                        snapshot = snapshot,
+                        replacement = replacement,
+                        centerX = centerX,
+                        centerY = centerY,
+                    ) ?: drawLocalVectorGlyphMask(
+                        canvas = maskCanvas,
+                        maskBitmap = maskBitmap,
+                        snapshot = snapshot,
+                        replacement = replacement,
+                        centerX = centerX,
+                        centerY = centerY,
+                    )
+                } else {
+                    drawLocalVectorGlyphMask(
+                        canvas = maskCanvas,
+                        maskBitmap = maskBitmap,
+                        snapshot = snapshot,
+                        replacement = replacement,
+                        centerX = centerX,
+                        centerY = centerY,
+                    )
+                }
                 maskBitmap.getPixels(
                     maskPixels, 0, output.width, 0, 0, output.width, output.height
                 )
@@ -3032,6 +3052,11 @@ internal fun renderTextReplacementPatch(
                 reportChecks += "$label：${audit.summary}"
                 audit.issues.forEach { reportIssues += "$label：$it" }
 
+                if (glyphMetrics?.renderMethod == "image-ocr-copy") {
+                    reportChecks += "$label：整张图片的 OCR 中找到目标字符「${glyphMetrics.copiedReferenceText}」，已复制其真实笔画与抗锯齿像素；参考样本风格评分 ${glyphMetrics.referenceSelectionScore}。"
+                } else if (!isOriginalGlyph && !isEmptyGlyph) {
+                    reportChecks += "$label：整张图片未找到目标字符的可用样本，使用本地矢量生成；绘制风格读取整行参照参数。"
+                }
                 val actualMetrics = glyphMetrics
                 val renderedSnapshot = snapshot.copy(
                     rendererText = replacement,
