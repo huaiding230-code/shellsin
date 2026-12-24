@@ -5,57 +5,90 @@
 
 package dev.shell.photoeditor.models
 
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 
 /**
- * Complete source-glyph record captured before background reconstruction.
+ * Full source-character archive captured before inpainting.
  *
- * originalCrop preserves the exact source pixels. The numeric metrics describe the glyph's
- * geometry, pixel coverage, stroke profile, edge softness, color and matched typeface so the
- * replacement renderer does not have to infer them after the original character is erased.
+ * originalCrop preserves the exact source pixels. The masks and metrics are a diagnostic and
+ * rendering record: they let us distinguish acquisition errors from cleanup and redraw errors.
+ * All geometric and pixel measurements are expressed in original-image pixels unless named local.
  */
 data class TextCharacterSnapshot(
+    val schemaVersion: Int,
     val originalText: String,
+
+    // Original source image and character geometry.
+    val sourceImageWidthPx: Int,
+    val sourceImageHeightPx: Int,
+    val sourceBounds: IntRect,
     val bounds: IntRect,
     val quadrilateral: List<Offset>,
+    val sourceCenter: Offset,
+    val cropOffset: IntOffset,
+    val cropWidthPx: Int,
+    val cropHeightPx: Int,
     val originalCrop: ImageBitmap,
+
+    // Pixel-exact source glyph information, indexed by cropWidthPx * cropHeightPx.
+    // 0 / 255 solid mask; edgeCoverage stores the measured edge coverage in 0..255.
+    val sourceInkMask: ByteArray,
+    val sourceEdgeCoverage: ByteArray,
+    val sourceInkThreshold: Int,
+    val sourceInkBounds: Rect,
     val inkBounds: Rect,
-    val textColor: Color,
+    val sourceInkCentroid: Offset,
+    val sourceInkWidthPx: Float,
+    val sourceInkHeightPx: Float,
+    val sourceInkPixelCount: Int,
+    val sourceEdgePixelCount: Int,
+    val sourceInkCoverage: Float,
+    val sourceEdgeSoftness: Float,
+    val sourceMeanEdgeCoverage: Float,
+    val sourceInkPerimeterPx: Float,
+    val sourceStrokeWidthPx: Float,
+    val sourceInkAspectRatio: Float,
+
+    // Color and contrast before cleanup.
     val sourceTextColor: Color,
-    /** Shared line reference ink height used as the replacement em-height. */
-    val fontSize: Float,
-    val fontFamily: String,
-    val typefaceStyle: Int,
+    val sourceBackgroundColor: Color,
+    val textColor: Color,
+    val sourceColorStdDev: Float,
+    val sourceMeanContrast: Float,
+    val sourceForegroundLuminance: Float,
+    val sourceBackgroundLuminance: Float,
+
+    // OCR cell, spacing, line geometry and baseline.
+    val sourceCellWidthPx: Float,
+    val sourceCellHeightPx: Float,
+    val slotWidth: Float,
+    val sourceAdvanceAxis: Offset,
+    val sourceCrossAxis: Offset,
+    val sourcePreviousNeighborGapPx: Float,
+    val sourceNextNeighborGapPx: Float,
+    val sourceLineBaselineProjectionPx: Float,
+    val baselineOffset: Float,
     val rotationDegrees: Float,
     val confidence: Float,
     val isVertical: Boolean,
-    val baselineOffset: Float,
-    /** Available character-cell width, measured before erasing. */
-    val slotWidth: Float,
-    /** Original glyph ink dimensions in source-image pixels. */
-    val sourceInkWidthPx: Float,
-    val sourceInkHeightPx: Float,
-    /** Original OCR cell dimensions in source-image pixels. */
-    val sourceCellWidthPx: Float,
-    val sourceCellHeightPx: Float,
-    /** Count of source pixels classified as solid glyph ink. */
-    val sourceInkPixelCount: Int,
-    /** Fraction of the glyph's ink bounding box occupied by solid ink pixels. */
-    val sourceInkCoverage: Float,
-    /** Approximate mean stroke thickness measured from the original pixel mask. */
-    val sourceStrokeWidthPx: Float,
-    /** Fraction of soft edge pixels around the solid glyph mask. */
-    val sourceEdgeSoftness: Float,
-    /** Mean RGB distance from the estimated local background to solid glyph pixels. */
-    val sourceMeanContrast: Float,
-    /** Line-level stroke width used to calibrate the replacement renderer. */
-    val referenceStrokeWidthPx: Float,
-    /** Line-level horizontal scaling measured against the matched typeface. */
-    val horizontalScale: Float,
-    /** Similarity score of the detected typeface against observed glyph silhouettes. */
+
+    // Matched font and actual renderer parameters.
+    val fontFamily: String,
+    val typefaceStyle: Int,
     val fontMatchScore: Float,
+    val fontSize: Float,
+    val sourceFontTextSizePx: Float,
+    val sourceFontAscentPx: Float,
+    val sourceFontDescentPx: Float,
+    val horizontalScale: Float,
+    val verticalScale: Float,
+    val referenceStrokeWidthPx: Float,
+    val rendererStrokeWidthPx: Float,
+    val rendererFakeBold: Boolean,
+    val rendererSkewX: Float,
 )

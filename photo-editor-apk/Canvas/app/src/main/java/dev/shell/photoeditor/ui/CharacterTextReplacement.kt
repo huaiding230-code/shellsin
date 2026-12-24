@@ -42,9 +42,20 @@ private data class CharacterInkStats(
     val inkHeight: Float,
     val density: Float,
     val inkPixelCount: Int,
+    val edgePixelCount: Int,
+    val inkMask: ByteArray,
+    val edgeCoverage: ByteArray,
+    val inkThreshold: Int,
+    val inkPerimeterPx: Float,
     val strokeWidthPx: Float,
     val edgeSoftness: Float,
+    val meanEdgeCoverage: Float,
     val meanContrast: Float,
+    val backgroundColor: Color,
+    val colorStdDev: Float,
+    val foregroundLuminance: Float,
+    val backgroundLuminance: Float,
+    val inkCentroid: Offset,
     val isBold: Boolean,
     val center: Offset,
     val inkBottomCenter: Offset,
@@ -147,11 +158,14 @@ internal fun captureTextCharacterSnapshots(
         sizingPaint.textSize = 100f * referenceInkHeight.coerceAtLeast(1f) / zeroHeight
         val horizontalScale = median(
             styleReferences.map { reference ->
-                reference.boxWidth /
-                    sizingPaint.measureText(reference.character.text).coerceAtLeast(1f)
+                val glyphBounds = android.graphics.Rect()
+                val glyph = reference.character.text
+                sizingPaint.getTextBounds(glyph, 0, glyph.length, glyphBounds)
+                reference.inkBounds.width / glyphBounds.width().coerceAtLeast(1).toFloat()
             },
             1f,
         ).coerceIn(0.65f, 1.6f)
+        val fontMetrics = sizingPaint.fontMetrics
         val referenceStrokeWidth = median(
             styleReferences.map { it.strokeWidthPx },
             target.strokeWidthPx,
@@ -196,10 +210,13 @@ internal fun captureTextCharacterSnapshots(
         val orderedPositions = groupStats
             .map { it.center.x * advanceAxis.x + it.center.y * advanceAxis.y }
             .sorted()
-        val nearestGap = orderedPositions
-            .filter { abs(it - targetPosition) > 1f }
-            .minOfOrNull { abs(it - targetPosition) }
-            ?: target.boxWidth
+        val previousPosition = orderedPositions.filter { it < targetPosition - 1f }.maxOrNull()
+        val nextPosition = orderedPositions.filter { it > targetPosition + 1f }.minOrNull()
+        val previousGap = previousPosition?.let { targetPosition - it } ?: 0f
+        val nextGap = nextPosition?.let { it - targetPosition } ?: 0f
+        val nearestGap = listOf(previousGap, nextGap)
+            .filter { it > 0f }
+            .minOrNull() ?: target.boxWidth
 
         val neighbourGlyphWidth = median(
             styleReferences.map { it.inkBounds.width },
@@ -261,35 +278,67 @@ internal fun captureTextCharacterSnapshots(
         }
 
         TextCharacterSnapshot(
+            schemaVersion = 3,
             originalText = character.text,
+            sourceImageWidthPx = source.width,
+            sourceImageHeightPx = source.height,
+            sourceBounds = IntRect(left, top, right, bottom),
             bounds = eraseBounds,
             quadrilateral = character.quadrilateral,
+            sourceCenter = target.center,
+            cropOffset = IntOffset(left, top),
+            cropWidthPx = right - left,
+            cropHeightPx = bottom - top,
             originalCrop = originalCrop.asImageBitmap(),
+            sourceInkMask = target.inkMask,
+            sourceEdgeCoverage = target.edgeCoverage,
+            sourceInkThreshold = target.inkThreshold,
+            sourceInkBounds = target.inkBounds,
             inkBounds = target.inkBounds,
-            textColor = textColor,
+            sourceInkCentroid = target.inkCentroid,
+            sourceInkWidthPx = target.inkBounds.width,
+            sourceInkHeightPx = target.inkBounds.height,
+            sourceInkPixelCount = target.inkPixelCount,
+            sourceEdgePixelCount = target.edgePixelCount,
+            sourceInkCoverage = target.density,
+            sourceEdgeSoftness = target.edgeSoftness,
+            sourceMeanEdgeCoverage = target.meanEdgeCoverage,
+            sourceInkPerimeterPx = target.inkPerimeterPx,
+            sourceStrokeWidthPx = target.strokeWidthPx,
+            sourceInkAspectRatio = target.inkBounds.width /
+                target.inkBounds.height.coerceAtLeast(1f),
             sourceTextColor = target.color,
-            // Use the median line glyph height, not this glyph's own ink height.
-            // This keeps a selected run (including punctuation) on one shared em size.
-            fontSize = referenceInkHeight.coerceAtLeast(1f),
-            fontFamily = typeface.family,
-            typefaceStyle = typeface.style,
+            sourceBackgroundColor = target.backgroundColor,
+            textColor = textColor,
+            sourceColorStdDev = target.colorStdDev,
+            sourceMeanContrast = target.meanContrast,
+            sourceForegroundLuminance = target.foregroundLuminance,
+            sourceBackgroundLuminance = target.backgroundLuminance,
+            sourceCellWidthPx = target.boxWidth,
+            sourceCellHeightPx = target.boxHeight,
+            slotWidth = slotWidth,
+            sourceAdvanceAxis = advanceAxis,
+            sourceCrossAxis = baselineAxis,
+            sourcePreviousNeighborGapPx = previousGap,
+            sourceNextNeighborGapPx = nextGap,
+            sourceLineBaselineProjectionPx = baselineProjection,
+            baselineOffset = baselineOffset,
             rotationDegrees = groupAngle,
             confidence = character.confidence,
             isVertical = character.isVertical,
-            baselineOffset = baselineOffset,
-            slotWidth = slotWidth,
-            sourceInkWidthPx = target.inkBounds.width,
-            sourceInkHeightPx = target.inkBounds.height,
-            sourceCellWidthPx = target.boxWidth,
-            sourceCellHeightPx = target.boxHeight,
-            sourceInkPixelCount = target.inkPixelCount,
-            sourceInkCoverage = target.density,
-            sourceStrokeWidthPx = target.strokeWidthPx,
-            sourceEdgeSoftness = target.edgeSoftness,
-            sourceMeanContrast = target.meanContrast,
-            referenceStrokeWidthPx = referenceStrokeWidth,
-            horizontalScale = horizontalScale,
+            fontFamily = typeface.family,
+            typefaceStyle = typeface.style,
             fontMatchScore = typeface.similarity,
+            fontSize = referenceInkHeight.coerceAtLeast(1f),
+            sourceFontTextSizePx = sizingPaint.textSize,
+            sourceFontAscentPx = -fontMetrics.ascent,
+            sourceFontDescentPx = fontMetrics.descent,
+            horizontalScale = horizontalScale,
+            verticalScale = 1f,
+            referenceStrokeWidthPx = referenceStrokeWidth,
+            rendererStrokeWidthPx = 0f,
+            rendererFakeBold = false,
+            rendererSkewX = 0f,
         )
     }
 }
@@ -559,6 +608,14 @@ private fun findNearbyReferenceCharacters(
         .toList()
 }
 
+private fun meanContrastForCoverage(contrasts: IntArray, threshold: Int): Float {
+    val values = contrasts.asSequence()
+        .filter { it >= threshold }
+        .map { sqrt(it.toFloat()) }
+        .toList()
+    return values.average().takeIf { it.isFinite() }?.toFloat() ?: 1f
+}
+
 private fun analyzeCharacter(
     source: Bitmap,
     character: OcrCharacterRegion,
@@ -598,6 +655,12 @@ private fun analyzeCharacter(
         val backgroundRed = medianChannel { (it ushr 16) and 0xFF }
         val backgroundGreen = medianChannel { (it ushr 8) and 0xFF }
         val backgroundBlue = medianChannel { it and 0xFF }
+        val backgroundColor = Color(
+            android.graphics.Color.rgb(backgroundRed, backgroundGreen, backgroundBlue)
+        )
+        fun luminance(red: Int, green: Int, blue: Int): Float =
+            (0.2126f * red + 0.7152f * green + 0.0722f * blue) / 255f
+        val backgroundLuminance = luminance(backgroundRed, backgroundGreen, backgroundBlue)
 
         val contrasts = IntArray(pixels.size)
         for (index in pixels.indices) {
@@ -667,6 +730,35 @@ private fun analyzeCharacter(
         val inkHeight = inkBounds.height.coerceAtLeast(1f)
         val inkPixelCount = inkPixels.size
         val density = inkPixelCount.toFloat() / (inkWidth * inkHeight).coerceAtLeast(1f)
+        val inkMask = ByteArray(contrasts.size) { index ->
+            if (contrasts[index] >= threshold) 0xFF.toByte() else 0
+        }
+        val edgeSoftThreshold = max(28 * 28, (threshold * 0.20f).toInt())
+        val edgePixelCount = contrasts.count { it >= edgeSoftThreshold && it < threshold }
+        val edgeCoverage = ByteArray(contrasts.size) { index ->
+            val magnitude = sqrt(contrasts[index].toFloat())
+            (magnitude / max(meanContrastForCoverage(contrasts, threshold), 1f) * 255f)
+                .roundToInt().coerceIn(0, 255).toByte()
+        }
+        val meanEdgeCoverage = edgeCoverage.asSequence()
+            .map { it.toInt() and 0xFF }
+            .filter { it > 0 }
+            .average().takeIf { it.isFinite() }?.toFloat() ?: 0f
+        var weightedX = 0f
+        var weightedY = 0f
+        var centroidWeight = 0f
+        for (index in contrasts.indices) {
+            if (contrasts[index] < threshold) continue
+            val weight = sqrt(contrasts[index].toFloat())
+            weightedX += (index % width + 0.5f) * weight
+            weightedY += (index / width + 0.5f) * weight
+            centroidWeight += weight
+        }
+        val inkCentroid = if (centroidWeight > 0f) {
+            Offset(weightedX / centroidWeight, weightedY / centroidWeight)
+        } else {
+            Offset(width / 2f, height / 2f)
+        }
 
         // Estimate mean stroke thickness from the solid mask's area/perimeter ratio.
         var perimeter = 0
@@ -680,20 +772,36 @@ private fun analyzeCharacter(
                 if (y == height - 1 || contrasts[index + width] < threshold) perimeter++
             }
         }
+        val inkPerimeterPx = perimeter.toFloat()
         val strokeWidthPx = if (perimeter > 0) {
             (2f * inkPixelCount / perimeter).coerceAtLeast(0.5f)
         } else {
             min(inkWidth, inkHeight).coerceAtLeast(0.5f)
         }
-        val softEdgeThreshold = max(28 * 28, (threshold * 0.20f).toInt())
-        val softEdgePixelCount = contrasts.count { it >= softEdgeThreshold && it < threshold }
-        val edgeSoftness = softEdgePixelCount.toFloat() /
-            (softEdgePixelCount + inkPixelCount).coerceAtLeast(1)
+        val edgeSoftness = edgePixelCount.toFloat() /
+            (edgePixelCount + inkPixelCount).coerceAtLeast(1)
         val meanContrast = contrasts.asSequence()
             .filter { it >= threshold }
             .map { sqrt(it.toFloat()) }
             .average()
             .takeIf { it.isFinite() }?.toFloat() ?: 0f
+        val foregroundLuminance = luminance(
+            (color.toArgb() shr 16) and 0xFF,
+            (color.toArgb() shr 8) and 0xFF,
+            color.toArgb() and 0xFF,
+        )
+        val colorStdDev = if (strongest.isEmpty()) 0f else {
+            val meanR = strongest.map { (it shr 16) and 0xFF }.average()
+            val meanG = strongest.map { (it shr 8) and 0xFF }.average()
+            val meanB = strongest.map { it and 0xFF }.average()
+            val variance = strongest.map { pixel ->
+                val dr = ((pixel shr 16) and 0xFF) - meanR
+                val dg = ((pixel shr 8) and 0xFF) - meanG
+                val db = (pixel and 0xFF) - meanB
+                (dr * dr + dg * dg + db * db) / 3.0
+            }.average()
+            sqrt(variance).toFloat()
+        }
 
         val silhouette = buildObservedSilhouette(
             contrasts = contrasts,
@@ -740,9 +848,20 @@ private fun analyzeCharacter(
             inkHeight = inkHeight,
             density = density,
             inkPixelCount = inkPixelCount,
+            edgePixelCount = edgePixelCount,
+            inkMask = inkMask,
+            edgeCoverage = edgeCoverage,
+            inkThreshold = threshold,
+            inkPerimeterPx = inkPerimeterPx,
             strokeWidthPx = strokeWidthPx,
             edgeSoftness = edgeSoftness,
+            meanEdgeCoverage = meanEdgeCoverage,
             meanContrast = meanContrast,
+            backgroundColor = backgroundColor,
+            colorStdDev = colorStdDev,
+            foregroundLuminance = foregroundLuminance,
+            backgroundLuminance = backgroundLuminance,
+            inkCentroid = inkCentroid,
             isBold = density >= 0.20f,
             center = center,
             inkBottomCenter = inkBottomCenter,
