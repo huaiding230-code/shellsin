@@ -17,7 +17,7 @@ val downloadPpOcrModels = tasks.register("downloadPpOcrModels") {
     outputs.dir(modelAssetsDir)
 
     doLast {
-        val root = modelAssetsDir.get().asFile
+        val root = modelAssetsDir.asFile
 
         fun sha256(file: File): String {
             val digest = MessageDigest.getInstance("SHA-256")
