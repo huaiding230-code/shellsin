@@ -281,6 +281,36 @@ internal fun captureTextCharacterSnapshots(
 
         val savedImageGlyphReferences = imageGlyphCandidatesByTargetId[character.id].orEmpty().mapNotNull { candidate ->
             val reference = statsById[candidate.id] ?: return@mapNotNull null
+            val samplePoints = candidate.quadrilateral
+            val sampleAdvanceVector = if (candidate.isVertical) {
+                Offset(samplePoints[3].x - samplePoints[0].x, samplePoints[3].y - samplePoints[0].y)
+            } else {
+                Offset(samplePoints[1].x - samplePoints[0].x, samplePoints[1].y - samplePoints[0].y)
+            }
+            val sampleAdvanceLength = hypot(sampleAdvanceVector.x, sampleAdvanceVector.y).coerceAtLeast(1f)
+            val sampleAdvanceAxis = Offset(sampleAdvanceVector.x / sampleAdvanceLength, sampleAdvanceVector.y / sampleAdvanceLength)
+            val sampleCrossAxis = if (candidate.isVertical) {
+                Offset(sampleAdvanceAxis.y, -sampleAdvanceAxis.x)
+            } else {
+                Offset(-sampleAdvanceAxis.y, sampleAdvanceAxis.x)
+            }
+            val sampleLineNeighbours = findNearbyReferenceCharacters(
+                target = candidate,
+                allCharacters = allCharacters,
+                excludedIds = selectedCharacterIds + candidate.id,
+            )
+            val sampleBaseline = median(
+                sampleLineNeighbours.map { neighbour ->
+                    (neighbour.quadrilateral[2].x + neighbour.quadrilateral[3].x) * 0.5f * sampleCrossAxis.x +
+                        (neighbour.quadrilateral[2].y + neighbour.quadrilateral[3].y) * 0.5f * sampleCrossAxis.y
+                },
+                (samplePoints[2].x + samplePoints[3].x) * 0.5f * sampleCrossAxis.x +
+                    (samplePoints[2].y + samplePoints[3].y) * 0.5f * sampleCrossAxis.y,
+            )
+            val inkBottomProjection = reference.inkBottomCenter.x * sampleCrossAxis.x +
+                reference.inkBottomCenter.y * sampleCrossAxis.y
+            val bottomOffsetFromBaseline = if (candidate.isVertical) 0f
+                else (inkBottomProjection - sampleBaseline).coerceAtLeast(0f)
             TextGlyphReference(
                 text = reference.character.text,
                 confidence = reference.character.confidence,
@@ -295,6 +325,7 @@ internal fun captureTextCharacterSnapshots(
                 inkDensity = reference.density,
                 strokeWidthPx = reference.strokeWidthPx,
                 edgeBlurRadiusPx = reference.edgeBlurRadiusPx,
+                bottomOffsetFromBaselinePx = bottomOffsetFromBaseline,
                 edgeSoftness = reference.edgeSoftness,
                 meanEdgeCoverage = reference.meanEdgeCoverage,
                 meanContrast = reference.meanContrast,
@@ -1260,7 +1291,7 @@ private fun archiveImageGlyphReferencesValue(
         mix(reference.inkMask); mix(reference.edgeCoverage); mix(reference.inkBounds)
         mix(reference.inkWidthPx); mix(reference.inkHeightPx); mix(reference.inkDensity)
         mix(reference.strokeWidthPx); mix(reference.edgeBlurRadiusPx)
-        mix(reference.edgeSoftness); mix(reference.meanEdgeCoverage); mix(reference.meanContrast)
+        mix(reference.bottomOffsetFromBaselinePx); mix(reference.edgeSoftness); mix(reference.meanEdgeCoverage); mix(reference.meanContrast)
         mix(reference.color); mix(reference.backgroundColor); mix(reference.colorStdDev)
         mix(reference.foregroundLuminance); mix(reference.backgroundLuminance)
         mix(reference.isBold); mix(reference.angleDegrees); mix(reference.cellWidthPx)
