@@ -11,6 +11,7 @@ import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.Text as VisionText
 import androidx.compose.ui.graphics.asAndroidBitmap
+import android.graphics.Bitmap
 import dev.shell.photoeditor.R
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.foundation.text.selection.SelectionContainer
