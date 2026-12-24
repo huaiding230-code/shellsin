@@ -630,7 +630,7 @@ private fun replacementEraseBoundsFromBaseline(
     )
     // 横向沿 OCR 字框清除旧字符的完整横向占位，避免淡色尾缘留在右侧；
     // 纵向始终只使用像素实测墨迹范围，避免 OCR 框跨行时擦到上一行。
-    val eraseAlong = eraseCellCorners.map {
+    val eraseAlong = (eraseCellCorners + inkCorners).map {
         it.x * advanceAxis.x + it.y * advanceAxis.y
     }
     val inkCross = inkCorners.map {
