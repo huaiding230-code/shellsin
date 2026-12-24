@@ -20,13 +20,13 @@ import androidx.compose.ui.unit.IntRect
  * 所有几何尺寸和像素坐标均以原图像素为单位，明确标注 local 的项目除外。
  */
 /**
- * 选中字符周边局部区域的样式参照。crop 是扩展后的周边像素，
- * 选中字符自身的 OCR 框在 crop 中已遮掉；这里仅保存环境与非形状样式约束。
+ * 同一文字行的样式参照。crop 保存整行原始像素，其中所有本次选中的字符框均已遮掉；
+ * 只记录整行字体样式和背景环境，不保存或复用被替换字符的原始轮廓。
  */
 data class TextStyleReferenceContext(
     val bounds: IntRect,
     val crop: ImageBitmap,
-    val marginMultiplier: Float,
+    val isWholeLine: Boolean,
     val referenceCharacterCount: Int,
     val inkHeightPx: Float,
     val inkWidthPx: Float,
@@ -137,7 +137,7 @@ data class TextCharacterSnapshot(
     val rendererFakeBold: Boolean,
     val rendererSkewX: Float,
 
-    // 选中区域周边 1.5 倍范围的原始参照像素及聚合样式参数，不包含选中字形本身。
+    // 整条同行的原始参照像素及聚合样式参数；本次所有选中字符均从参照图中遮掉。
     val sourceReferenceContext: TextStyleReferenceContext? = null,
 
     // 清理背景前封存的完整档案指纹；重绘前重新读取全部数据并逐项校验。
