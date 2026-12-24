@@ -2248,12 +2248,36 @@ private fun expectedReplacementGlyphWidthFromArchive(
     if (glyph.pathData.isEmpty()) return 0f
     val fontSize = snapshot.fontSize.coerceAtLeast(1f)
     val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
+    val normalizedPath = createLocalVectorGlyphPath(glyph, 0f, 0f, 1f, 1f)
+    val normalizedBounds = RectF()
+    normalizedPath.computeBounds(normalizedBounds, true)
+    // 只有几何上没有横向跨度的字符（如 i、!、|、.）才由描边本身决定字宽。
+    if (normalizedBounds.width() < 0.05f) return strokeWidth + 1f
     val glyphWidthFactor = glyph.widthEm / 0.66f
     val availableInkWidth = (snapshot.slotWidth * 0.88f).coerceAtLeast(strokeWidth * 2f)
     return min(
         fontSize * snapshot.horizontalScale * glyphWidthFactor,
         availableInkWidth,
     ).coerceAtLeast(strokeWidth + 1f)
+}
+
+private fun expectedReplacementGlyphHeightFromArchive(
+    snapshot: TextCharacterSnapshot,
+    replacement: String,
+): Float? {
+    val character = replacement.singleOrNull() ?: return null
+    val glyph = LOCAL_VECTOR_GLYPHS[character] ?: return null
+    if (glyph.pathData.isEmpty()) return 0f
+    val fontSize = snapshot.fontSize.coerceAtLeast(1f)
+    val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
+    // 字母和数字沿用同行实测字高；标点/符号按各自路径的纵向设计范围，
+    // 防止句点、冒号、横线等被错误拉伸成整行高度。
+    if (character.isLetterOrDigit()) return fontSize
+    val normalizedPath = createLocalVectorGlyphPath(glyph, 0f, 0f, 1f, 1f)
+    val normalizedBounds = RectF()
+    normalizedPath.computeBounds(normalizedBounds, true)
+    val designHeight = normalizedBounds.height().coerceIn(0f, 1f)
+    return max(strokeWidth + 1f, fontSize * designHeight)
 }
 
 private data class LocalGlyphMaskMeasurement(
@@ -2364,7 +2388,8 @@ private fun drawLocalVectorGlyphMask(
         )
     }
 
-    val targetInkHeight = snapshot.fontSize.coerceAtLeast(1f)
+    val targetInkHeight = expectedReplacementGlyphHeightFromArchive(snapshot, replacement)
+        ?: throw IllegalArgumentException("替换字符没有可用的档案高度参数")
     val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
     // 保存的是原字边缘扩散距离；Android BlurMaskFilter 的滤镜半径约为该值的 1/3。
     val targetBlurExtent = snapshot.sourceEdgeBlurRadiusPx.coerceAtLeast(0f)
@@ -2612,7 +2637,11 @@ internal fun renderTextReplacementPatch(
                     } else {
                         expectedReplacementGlyphWidthFromArchive(snapshot, replacement)
                     },
-                    expectedGlyphHeightPx = if (isOriginalGlyph || isEmptyGlyph) null else snapshot.fontSize,
+                    expectedGlyphHeightPx = if (isOriginalGlyph || isEmptyGlyph) {
+                        null
+                    } else {
+                        expectedReplacementGlyphHeightFromArchive(snapshot, replacement)
+                    },
                     expectedGlyphBottomOffsetPx = if (isOriginalGlyph || isEmptyGlyph) {
                         null
                     } else {
@@ -2650,8 +2679,12 @@ internal fun renderTextReplacementPatch(
                     if (!isEmptyGlyph && !actualMetrics.calibrationConverged) {
                         parameterIssues += "该字符经过 ${actualMetrics.calibrationIterations} 次像素反馈校准仍未同时达到目标宽高和底边，必须按最终像素结果继续定位，不能视为重绘成功。"
                     }
-                    if (actualMetrics.usedFontSizePx != snapshot.fontSize.coerceAtLeast(1f)) {
-                        parameterIssues += "绘制调用字号与原始档案不一致：保存 ${snapshot.fontSize}px，实际调用 ${actualMetrics.usedFontSizePx}px。"
+                    val archivedGlyphHeight = expectedReplacementGlyphHeightFromArchive(
+                        snapshot,
+                        replacement,
+                    ) ?: 0f
+                    if (actualMetrics.usedFontSizePx != archivedGlyphHeight) {
+                        parameterIssues += "绘制调用字高与原始档案推导目标不一致：目标 ${archivedGlyphHeight}px，实际调用 ${actualMetrics.usedFontSizePx}px。"
                     }
                     if (actualMetrics.usedHorizontalScale != snapshot.horizontalScale) {
                         parameterIssues += "绘制调用横向比例与原始档案不一致：保存 ${snapshot.horizontalScale}，实际调用 ${actualMetrics.usedHorizontalScale}。"
@@ -2668,7 +2701,7 @@ internal fun renderTextReplacementPatch(
                         parameterIssues += "实际 BlurMaskFilter 扩散参数与原始档案不一致：保存 ${snapshot.sourceEdgeBlurRadiusPx}px，按实际滤镜半径折算 ${actualBlurExtent}px。"
                     }
                     if (actualMetrics.usedBaselineOffsetPx != snapshot.baselineOffset) {
-                        parameterIssues += "实际路径基线锚点与原始档案不一致：保存 ${snapshot.baselineOffset}px，路径实测 ${actualMetrics.pathBaselineAnchorPx}px。"
+                        parameterIssues += "实际绘制输入基线偏移与原始档案不一致：保存 ${snapshot.baselineOffset}px，实际调用 ${actualMetrics.usedBaselineOffsetPx}px。"
                     }
                     if (actualMetrics.usedRotationDegrees != snapshot.rotationDegrees ||
                         actualMetrics.usedRotationDegrees != snapshot.rendererRotationDegrees
