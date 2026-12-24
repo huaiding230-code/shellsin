@@ -49,6 +49,18 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+// 选框和最终替换位置共用同一个左移量，避免框已左移但新字仍留在旧位置。
+private fun characterSelectionShiftLeftPx(character: OcrCharacterRegion): Float {
+    val points = character.quadrilateral
+    if (points.size != 4) return 0f
+    val crossVector = if (character.isVertical) {
+        Offset(points[1].x - points[0].x, points[1].y - points[0].y)
+    } else {
+        Offset(points[3].x - points[0].x, points[3].y - points[0].y)
+    }
+    return maxOf(2f, kotlin.math.hypot(crossVector.x, crossVector.y) * 0.04f)
+}
+
 // 为单字符选框四周留出少量边距，避免 OCR 四边形贴着笔画边缘。
 private fun expandedCharacterQuadrilateral(
     character: OcrCharacterRegion,
@@ -93,6 +105,7 @@ private fun expandedCharacterQuadrilateral(
             length(Offset(points[2].x - points[1].x, points[2].y - points[1].y))) / 2f
     }
     val padding = maxOf(2f, crossLength * 0.10f)
+    val shiftLeftPx = characterSelectionShiftLeftPx(character)
     val halfAdvance = advanceLength / 2f + padding
     val halfCross = crossLength / 2f + padding
 
@@ -106,7 +119,7 @@ private fun expandedCharacterQuadrilateral(
         point(halfAdvance, -halfCross),
         point(halfAdvance, halfCross),
         point(-halfAdvance, halfCross),
-    )
+    ).map { it.copy(x = it.x - shiftLeftPx) }
 }
 
 @Composable
@@ -129,6 +142,14 @@ internal fun CharacterReplacementContent(
     val currentPan by rememberUpdatedState(pan)
 
     val selected = selectedIds.mapNotNull { id -> characters.firstOrNull { it.id == id } }
+        .map { character ->
+            val shiftLeftPx = characterSelectionShiftLeftPx(character)
+            character.copy(
+                quadrilateral = character.quadrilateral.map { point ->
+                    Offset(point.x - shiftLeftPx, point.y)
+                },
+            )
+        }
     val replacementCharacters = splitReplacementGraphemes(replacementText)
     val countMatches = selected.isNotEmpty() &&
         replacementCharacters.size == selected.size
