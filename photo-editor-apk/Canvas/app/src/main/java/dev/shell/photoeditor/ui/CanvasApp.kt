@@ -43,12 +43,9 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
-import android.graphics.Bitmap
 import android.graphics.Rect
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
-import kotlin.math.ceil
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.HistorySheet
@@ -96,10 +93,9 @@ fun CanvasApp(
             }
         }
 
-        // The app bar can be composed before the image flow has produced its first bitmap.
-        // A not-yet-loaded image is not an OCR failure and must not start recognition.
+        ocrFailureMessage = null
         val currentBitmap = finalResultBitmap ?: return
-        val sourceBitmap = try {
+        val bitmap = try {
             currentBitmap.asAndroidBitmap()
         } catch (error: Exception) {
             captureOcrError(error)
@@ -108,174 +104,114 @@ fun CanvasApp(
             return
         }
 
-        // ML Kit's Bitmap input path requires ARGB_8888. Normalize only for OCR so
-        // opening/editing an image does not create an additional bitmap or waste memory.
-        val bitmap = try {
-            if (sourceBitmap.config == Bitmap.Config.ARGB_8888) {
-                sourceBitmap
-            } else {
-                sourceBitmap.copy(Bitmap.Config.ARGB_8888, false)
-            }
+        if (bitmap.isRecycled) return
+
+        val inputImage = try {
+            InputImage.fromBitmap(bitmap, 0)
         } catch (error: Exception) {
             captureOcrError(error)
-            null
-        }
-
-        if (bitmap == null) {
-            if (ocrFailureMessage == null) {
-                ocrFailureMessage = "Bitmap conversion returned null"
-            }
             ocrText = null
             ocrError = true
             return
         }
 
-        if (bitmap.isRecycled) {
-            ocrText = null
-            ocrError = false
-            return
-        }
-
-        val ownsBitmap = bitmap !== sourceBitmap
         ocrLoading = true
         ocrError = false
-        ocrFailureMessage = null
+        ocrText = null
 
-        val supplementalTiles = createOcrTiles(bitmap)
-        val chineseResults = mutableListOf<OcrTileResult>()
-        val latinResults = mutableListOf<OcrTileResult>()
+        var chineseResult: VisionText? = null
+        var latinResult: VisionText? = null
+        var completedRecognizers = 0
+        var expectedRecognizers = 0
+
+        var chineseRecognizer: TextRecognizer? = null
+        var latinRecognizer: TextRecognizer? = null
 
         fun finishRecognition() {
             try {
-                ocrText = formatOcrLines(chineseResults, latinResults)
-                ocrError = chineseResults.isEmpty() && latinResults.isEmpty()
+                val chinese = chineseResult?.let {
+                    listOf(OcrTileResult(it, offsetX = 0, offsetY = 0))
+                }.orEmpty()
+                val latin = latinResult?.let {
+                    listOf(OcrTileResult(it, offsetX = 0, offsetY = 0))
+                }.orEmpty()
+                ocrText = formatOcrLines(chinese, latin)
+                ocrError = chinese.isEmpty() && latin.isEmpty()
             } catch (error: Exception) {
                 captureOcrError(error)
                 ocrText = null
                 ocrError = true
             } finally {
-                if (ownsBitmap && !bitmap.isRecycled) bitmap.recycle()
+                try {
+                    chineseRecognizer?.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    latinRecognizer?.close()
+                } catch (_: Exception) {
+                }
                 ocrLoading = false
             }
         }
 
-        // Process one image region at a time. Temporary crop bitmaps are released
-        // after ML Kit finishes with them, avoiding a queue of full-resolution copies.
-        fun runRecognizer(
-            recognizer: TextRecognizer,
-            destination: MutableList<OcrTileResult>,
-            onComplete: () -> Unit,
-        ) {
-            val regions = buildList {
-                add(OcrTile(0, 0, bitmap.width, bitmap.height))
-                addAll(supplementalTiles)
-            }
-            var regionIndex = 0
-
-            fun processNextRegion() {
-                if (regionIndex >= regions.size) {
-                    try {
-                        recognizer.close()
-                    } catch (_: Exception) {
-                    }
-                    onComplete()
-                    return
-                }
-
-                val region = regions[regionIndex++]
-                val regionBitmap = try {
-                    if (region.left == 0 &&
-                        region.top == 0 &&
-                        region.width == bitmap.width &&
-                        region.height == bitmap.height
-                    ) {
-                        bitmap
-                    } else {
-                        Bitmap.createBitmap(
-                            bitmap,
-                            region.left,
-                            region.top,
-                            region.width,
-                            region.height,
-                        )
-                    }
-                } catch (error: Exception) {
-                    captureOcrError(error)
-                    processNextRegion()
-                    return
-                }
-                val isTemporary = regionBitmap !== bitmap
-
-                val inputImage = try {
-                    InputImage.fromBitmap(regionBitmap, 0)
-                } catch (error: Exception) {
-                    captureOcrError(error)
-                    if (isTemporary && !regionBitmap.isRecycled) {
-                        regionBitmap.recycle()
-                    }
-                    processNextRegion()
-                    return
-                }
-
-                try {
-                    recognizer.process(inputImage).addOnCompleteListener { task ->
-                        try {
-                            if (task.isSuccessful) {
-                                task.result?.let { result ->
-                                    destination += OcrTileResult(
-                                        result = result,
-                                        offsetX = region.left,
-                                        offsetY = region.top,
-                                    )
-                                }
-                            } else {
-                                captureOcrError(task.exception)
-                            }
-                        } catch (error: Exception) {
-                            captureOcrError(error)
-                            // Keep successful results from the other regions.
-                        } finally {
-                            if (isTemporary && !regionBitmap.isRecycled) {
-                                regionBitmap.recycle()
-                            }
-                            processNextRegion()
-                        }
-                    }
-                } catch (error: Exception) {
-                    captureOcrError(error)
-                    if (isTemporary && !regionBitmap.isRecycled) {
-                        regionBitmap.recycle()
-                    }
-                    processNextRegion()
-                }
-            }
-
-            processNextRegion()
-        }
-
-        fun runLatinRecognition() {
-            val recognizer = try {
-                TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            } catch (error: Exception) {
-                captureOcrError(error)
+        fun finishOneRecognizer() {
+            completedRecognizers++
+            if (completedRecognizers == expectedRecognizers) {
                 finishRecognition()
-                return
             }
-
-            runRecognizer(recognizer, latinResults, ::finishRecognition)
         }
 
-        val chineseRecognizer = try {
+        // Restore the known-working #40 sequence: create both recognizers first,
+        // then submit both tasks in parallel. Do not close the Chinese recognizer
+        // before constructing the Latin recognizer.
+        chineseRecognizer = try {
             TextRecognition.getClient(
                 ChineseTextRecognizerOptions.Builder().build()
             )
         } catch (error: Exception) {
             captureOcrError(error)
-            runLatinRecognition()
+            null
+        }
+
+        latinRecognizer = try {
+            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        } catch (error: Exception) {
+            captureOcrError(error)
+            null
+        }
+
+        expectedRecognizers =
+            (if (chineseRecognizer != null) 1 else 0) +
+            (if (latinRecognizer != null) 1 else 0)
+
+        if (expectedRecognizers == 0) {
+            finishRecognition()
             return
         }
 
-        runRecognizer(chineseRecognizer, chineseResults, ::runLatinRecognition)
+        chineseRecognizer?.let { recognizer ->
+            try {
+                recognizer.process(inputImage)
+                    .addOnSuccessListener { chineseResult = it }
+                    .addOnFailureListener { captureOcrError(it) }
+                    .addOnCompleteListener { finishOneRecognizer() }
+            } catch (error: Exception) {
+                captureOcrError(error)
+                finishOneRecognizer()
+            }
+        }
+
+        latinRecognizer?.let { recognizer ->
+            try {
+                recognizer.process(inputImage)
+                    .addOnSuccessListener { latinResult = it }
+                    .addOnFailureListener { captureOcrError(it) }
+                    .addOnCompleteListener { finishOneRecognizer() }
+            } catch (error: Exception) {
+                captureOcrError(error)
+                finishOneRecognizer()
+            }
+        }
     }
 
     var currentCategory by remember { mutableStateOf<EditMode.Category?>(null) }
@@ -380,55 +316,6 @@ fun CanvasApp(
 }
 
 
-
-private const val OCR_TILE_SIZE = 1600
-private const val OCR_TILE_OVERLAP = 320
-
-private data class OcrTile(
-    val left: Int,
-    val top: Int,
-    val width: Int,
-    val height: Int,
-)
-
-/**
- * Create overlapping regions with a maximum edge of OCR_TILE_SIZE.
- * The final region is aligned to the image edge so no trailing strip is missed.
- */
-private fun createOcrTiles(bitmap: Bitmap): List<OcrTile> {
-    fun positions(length: Int): List<Int> {
-        if (length <= OCR_TILE_SIZE) return listOf(0)
-
-        val lastStart = length - OCR_TILE_SIZE
-        val result = mutableListOf(0)
-        while (result.last() < lastStart) {
-            val next = (result.last() + OCR_TILE_SIZE - OCR_TILE_OVERLAP)
-                .coerceAtMost(lastStart)
-            if (next <= result.last()) break
-            result += next
-        }
-        return result
-    }
-
-    val horizontal = positions(bitmap.width)
-    val vertical = positions(bitmap.height)
-    if (horizontal.size == 1 && vertical.size == 1) return emptyList()
-
-    return buildList {
-        vertical.forEach { top ->
-            horizontal.forEach { left ->
-                add(
-                    OcrTile(
-                        left = left,
-                        top = top,
-                        width = min(OCR_TILE_SIZE, bitmap.width - left),
-                        height = min(OCR_TILE_SIZE, bitmap.height - top),
-                    )
-                )
-            }
-        }
-    }
-}
 
 private data class OcrTileResult(
     val result: VisionText,
