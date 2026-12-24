@@ -2723,6 +2723,26 @@ private fun imageGlyphTargetGeometry(
 ): ImageGlyphTargetGeometry {
     val preferredHeight = (snapshot.sourceReferenceContext?.inkHeightPx
         ?: snapshot.fontSize).coerceAtLeast(1f)
+
+    // 同一视觉行/列且字号相同的样本是原图真实像素，不应再被行高估值拉伸。
+    // 先算样本墨迹中心与目标中心在行列法线方向上的距离；只有跨行取样时才缩放。
+    val sampleCenterX = reference.cropOffset.x + reference.inkBounds.center.x
+    val sampleCenterY = reference.cropOffset.y + reference.inkBounds.center.y
+    val deltaX = sampleCenterX - snapshot.sourceCenter.x
+    val deltaY = sampleCenterY - snapshot.sourceCenter.y
+    val crossDistance = abs(
+        deltaX * snapshot.sourceCrossAxis.x +
+            deltaY * snapshot.sourceCrossAxis.y
+    )
+    val sameVisualLine = crossDistance <= max(4f, preferredHeight * 0.40f)
+    if (sameVisualLine) {
+        return ImageGlyphTargetGeometry(
+            widthPx = reference.inkWidthPx,
+            heightPx = reference.inkHeightPx,
+            scale = 1f,
+        )
+    }
+
     val targetCellWidth = if (snapshot.isVertical) {
         snapshot.sourceReferenceContext?.cellWidthPx ?: snapshot.sourceCellWidthPx
     } else {
@@ -3474,7 +3494,15 @@ internal fun renderTextReplacementPatch(
 
                 if (glyphMetrics?.renderMethod == "image-ocr-copy") {
                     val copiedReference = matchingImageGlyphReference(snapshot, replacement)
-                    reportChecks += "$label：整张图片 OCR 匹配候选 ${snapshot.sourceImageGlyphReferences.size} 个；选中「${glyphMetrics.copiedReferenceText}」样本，来源位置 ${copiedReference?.cropOffset}；原墨迹宽高 ${copiedReference?.inkWidthPx}×${copiedReference?.inkHeightPx}px；笔画 ${copiedReference?.strokeWidthPx}px；边缘扩散 ${copiedReference?.edgeBlurRadiusPx}px；抗锯齿柔和度 ${copiedReference?.edgeSoftness}；颜色 ${copiedReference?.color?.let { colorHex(it.toArgb()) }}；角度 ${copiedReference?.angleDegrees}°；下伸量 ${copiedReference?.bottomOffsetFromBaselinePx}px；实际选择评分 ${glyphMetrics.referenceSelectionScore}。已复制其真实笔画与边缘覆盖，只在目标位置缩放对齐。"
+                    val copiedInkBounds = copiedReference?.let { reference ->
+                        IntRect(
+                            reference.cropOffset.x + reference.inkBounds.left.toInt(),
+                            reference.cropOffset.y + reference.inkBounds.top.toInt(),
+                            reference.cropOffset.x + reference.inkBounds.right.roundToInt(),
+                            reference.cropOffset.y + reference.inkBounds.bottom.roundToInt(),
+                        )
+                    }
+                    reportChecks += "$label：全图匹配候选 ${snapshot.sourceImageGlyphReferences.size} 个；选中「${glyphMetrics.copiedReferenceText}」实际墨迹范围 ${copiedInkBounds}；墨迹宽高 ${copiedReference?.inkWidthPx}×${copiedReference?.inkHeightPx}px；笔画 ${copiedReference?.strokeWidthPx}px；边缘扩散 ${copiedReference?.edgeBlurRadiusPx}px；抗锯齿柔和度 ${copiedReference?.edgeSoftness}；颜色 ${copiedReference?.color?.let { colorHex(it.toArgb()) }}；角度 ${copiedReference?.angleDegrees}°；下伸量 ${copiedReference?.bottomOffsetFromBaselinePx}px；选择评分 ${glyphMetrics.referenceSelectionScore}；目标尺寸 ${glyphMetrics.targetInkWidthPx}×${glyphMetrics.targetInkHeightPx}px；缩放比例 ${if (copiedReference != null && copiedReference.inkHeightPx > 0f) glyphMetrics.targetInkHeightPx / copiedReference.inkHeightPx else 0f}。同一行/列按真实像素尺寸复制，跨行才缩放。"
                     reportChecks += "$label：位置锚定使用旧字原始墨迹；左缘相对目标中心 ${glyphMetrics.targetInkAnchorOffsetPx}px；目标底边原图投影 ${glyphMetrics.targetInkBottomProjectionPx}px；数字替数字时使用旧数字实测底边，其余字符使用同行基线。"
                 } else if (!isOriginalGlyph && !isEmptyGlyph) {
                     reportChecks += "$label：整张图片 OCR 中没有找到目标字符「$replacement」的可用样本（候选 ${snapshot.sourceImageGlyphReferences.size} 个）；使用本地矢量生成，并以整行样式作为目标。"
