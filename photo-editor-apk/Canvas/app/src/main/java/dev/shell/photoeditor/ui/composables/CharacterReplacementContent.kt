@@ -49,7 +49,7 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-// 选框和最终替换位置共用同一个左移量，避免框已左移但新字仍留在旧位置。
+// 选框、点击命中和最终替换位置共用同一个轻微左移量；本次减小偏移，让选框向右回调一点。
 private fun characterSelectionShiftLeftPx(character: OcrCharacterRegion): Float {
     val points = character.quadrilateral
     if (points.size != 4) return 0f
@@ -58,7 +58,7 @@ private fun characterSelectionShiftLeftPx(character: OcrCharacterRegion): Float 
     } else {
         Offset(points[3].x - points[0].x, points[3].y - points[0].y)
     }
-    return maxOf(2f, kotlin.math.hypot(crossVector.x, crossVector.y) * 0.04f)
+    return maxOf(1f, kotlin.math.hypot(crossVector.x, crossVector.y) * 0.02f)
 }
 
 // 为单字符选框四周留出少量边距，避免 OCR 四边形贴着笔画边缘。
