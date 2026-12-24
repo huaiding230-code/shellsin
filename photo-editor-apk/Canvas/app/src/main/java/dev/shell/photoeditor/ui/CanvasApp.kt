@@ -337,9 +337,9 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
                 if (previousBounds != null && currentBounds != null) {
                     val verticalGap = currentBounds.top - previousBounds.bottom
                     val lineHeight = max(previousBounds.height(), currentBounds.height())
-                    append(if (verticalGap > lineHeight * 0.75f) "\\n\\n" else "\\n")
+                    append(if (verticalGap > lineHeight * 0.75f) "\n\n" else "\n")
                 } else {
-                    append("\\n")
+                    append("\n")
                 }
             }
             append(line.text)
