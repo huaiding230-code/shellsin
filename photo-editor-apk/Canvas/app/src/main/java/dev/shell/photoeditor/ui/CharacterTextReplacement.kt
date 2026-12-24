@@ -2449,10 +2449,68 @@ private data class LocalGlyphRenderMetrics(
     val calibrationConverged: Boolean,
 )
 
+private data class ImageGlyphTargetGeometry(
+    val widthPx: Float,
+    val heightPx: Float,
+    val scale: Float,
+)
+
+private fun matchingImageGlyphReference(
+    snapshot: TextCharacterSnapshot,
+    replacement: String,
+): TextGlyphReference? {
+    val target = replacement.singleOrNull() ?: return null
+    val context = snapshot.sourceReferenceContext
+    val targetHeight = (context?.inkHeightPx ?: snapshot.fontSize).coerceAtLeast(1f)
+    val targetStroke = (context?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
+    val targetBlur = (context?.edgeBlurRadiusPx ?: snapshot.sourceEdgeBlurRadiusPx).coerceAtLeast(0f)
+    val targetSoftness = context?.edgeSoftness ?: snapshot.sourceEdgeSoftness
+    val targetColor = context?.foregroundColor ?: snapshot.textColor
+    val targetAngle = context?.angleDegrees ?: snapshot.rotationDegrees
+    fun channel(color: Color, shift: Int): Float = ((color.toArgb() ushr shift) and 0xFF).toFloat()
+    return snapshot.sourceImageGlyphReferences
+        .asSequence()
+        .filter { it.text.singleOrNull() == target && it.isVertical == snapshot.isVertical }
+        .minByOrNull { reference ->
+            val heightError = abs(reference.inkHeightPx - targetHeight) / targetHeight
+            val strokeError = abs(reference.strokeWidthPx - targetStroke) / targetStroke
+            val blurError = abs(reference.edgeBlurRadiusPx - targetBlur) / max(1f, targetBlur)
+            val softnessError = abs(reference.edgeSoftness - targetSoftness)
+            val red = channel(reference.color, 16) - channel(targetColor, 16)
+            val green = channel(reference.color, 8) - channel(targetColor, 8)
+            val blue = channel(reference.color, 0) - channel(targetColor, 0)
+            val colorError = sqrt(red * red + green * green + blue * blue) / 441.7f
+            val rawAngle = abs(reference.angleDegrees - targetAngle) % 180f
+            val angleError = min(rawAngle, 180f - rawAngle) / 90f
+            val boldPenalty = if (context != null && reference.isBold != context.isBold) 0.20f else 0f
+            heightError * 1.2f + strokeError * 2f + colorError * 1.5f +
+                blurError * 0.5f + softnessError * 0.6f + angleError * 0.35f +
+                boldPenalty + (1f - reference.confidence.coerceIn(0f, 1f)) * 0.05f
+        }
+}
+
+private fun imageGlyphTargetGeometry(
+    snapshot: TextCharacterSnapshot,
+    reference: TextGlyphReference,
+): ImageGlyphTargetGeometry {
+    val preferredHeight = (snapshot.sourceReferenceContext?.inkHeightPx
+        ?: snapshot.fontSize).coerceAtLeast(1f)
+    val maximumWidth = (snapshot.slotWidth * 0.96f).coerceAtLeast(1f)
+    val heightScale = preferredHeight / reference.inkHeightPx.coerceAtLeast(1f)
+    val widthScale = maximumWidth / reference.inkWidthPx.coerceAtLeast(1f)
+    val scale = min(heightScale, widthScale).coerceAtLeast(0.01f)
+    return ImageGlyphTargetGeometry(
+        widthPx = reference.inkWidthPx * scale,
+        heightPx = reference.inkHeightPx * scale,
+        scale = scale,
+    )
+}
 private fun expectedReplacementGlyphWidthFromArchive(
     snapshot: TextCharacterSnapshot,
     replacement: String,
 ): Float? {
+    val imageReference = matchingImageGlyphReference(snapshot, replacement)
+    if (imageReference != null) return imageGlyphTargetGeometry(snapshot, imageReference).widthPx
     val glyph = replacement.singleOrNull()?.let { LOCAL_VECTOR_GLYPHS[it] } ?: return null
     if (glyph.pathData.isEmpty()) return 0f
     val fontSize = snapshot.fontSize.coerceAtLeast(1f)
@@ -2474,6 +2532,8 @@ private fun expectedReplacementGlyphHeightFromArchive(
     snapshot: TextCharacterSnapshot,
     replacement: String,
 ): Float? {
+    val imageReference = matchingImageGlyphReference(snapshot, replacement)
+    if (imageReference != null) return imageGlyphTargetGeometry(snapshot, imageReference).heightPx
     val character = replacement.singleOrNull() ?: return null
     val glyph = LOCAL_VECTOR_GLYPHS[character] ?: return null
     if (glyph.pathData.isEmpty()) return 0f
