@@ -223,15 +223,49 @@ internal fun captureTextCharacterSnapshots(
             styleMetrics.map { it.inkBounds.width },
             target.inkBounds.width,
         ).coerceAtLeast(1f)
-        val referenceHorizontalScale =
+        val normalizedReferenceWidths = styleReferences.mapNotNull { reference ->
+            val sourceCharacter = reference.character.text.singleOrNull()
+                ?: return@mapNotNull null
+            val sourceGlyphWidthFactor = LOCAL_VECTOR_GLYPHS[sourceCharacter]
+                ?.widthEm
+                ?.div(0.66f)
+                ?: return@mapNotNull null
+            if (sourceGlyphWidthFactor <= 0f) return@mapNotNull null
+            (reference.inkBounds.width / reference.inkHeight.coerceAtLeast(1f)) /
+                sourceGlyphWidthFactor
+        }
+        val fallbackHorizontalScale = if (styleReferences.isEmpty()) {
+            1f
+        } else {
             referenceInkWidth / referenceInkHeight.coerceAtLeast(1f)
+        }
+        val referenceHorizontalScale = median(
+            normalizedReferenceWidths,
+            fallbackHorizontalScale,
+        ).coerceIn(0.45f, 1.6f)
 
         val groupAngle = median(
             styleReferences.map { it.angleDegrees },
             target.angleDegrees,
         )
         val radians = Math.toRadians(groupAngle.toDouble()).toFloat()
-        val baselineAxis = Offset(-sin(radians), cos(radians))
+        val advanceRadians = if (character.isVertical) {
+            val points = character.quadrilateral
+            atan2(
+                (points[3].y - points[0].y).toDouble(),
+                (points[3].x - points[0].x).toDouble(),
+            ).toFloat()
+        } else {
+            radians
+        }
+        val advanceAxis = Offset(cos(advanceRadians), sin(advanceRadians))
+        // 竖排文字的字形宽度在列方向（横向），字高沿文字推进方向（纵向）。
+        // 基线/横向轴必须与推进轴垂直，不能继续沿用横排默认的 y 轴。
+        val baselineAxis = if (character.isVertical) {
+            Offset(advanceAxis.y, -advanceAxis.x)
+        } else {
+            Offset(-sin(radians), cos(radians))
+        }
         val targetCenter = target.center
         val baselineProjection = median(
             styleReferences.map {
@@ -250,16 +284,6 @@ internal fun captureTextCharacterSnapshots(
 
         // 原字符“1”本身很窄，不能直接用它的笔画宽度限制替换字符。
         // 参考相邻字符的字形宽度，同时用目标字符格和相邻间距防止新字符互相覆盖。
-        val advanceRadians = if (character.isVertical) {
-            val points = character.quadrilateral
-            atan2(
-                (points[3].y - points[0].y).toDouble(),
-                (points[3].x - points[0].x).toDouble(),
-            ).toFloat()
-        } else {
-            radians
-        }
-        val advanceAxis = Offset(cos(advanceRadians), sin(advanceRadians))
         val targetPosition = targetCenter.x * advanceAxis.x + targetCenter.y * advanceAxis.y
         val groupStats = (neighbours + target).distinctBy { it.character.id }
         val orderedPositions = groupStats
@@ -605,23 +629,23 @@ private fun replacementEraseBoundsFromBaseline(
         ?: Float.NEGATIVE_INFINITY
     val rightLimit = nextPosition?.let { (it + targetPosition) / 2f - 0.75f }
         ?: Float.POSITIVE_INFINITY
-    // OCR 字符框有时会漏掉低对比度的抗锯齿像素和笔画外缘。
-    // 因此按字体高度增加少量保护边距，但仍受相邻字符中点限制。
-    val eraseMargin = max(3f, glyphHeight.coerceAtLeast(1f) * 0.10f)
+    // OCR 字符框有时会漏掉少量抗锯齿边缘，只加 2～4px 保护边距。
+    // 不再按整字高度扩张，避免清理区域穿透到上一行或下一行。
+    val eraseMargin = max(2f, min(4f, glyphHeight.coerceAtLeast(1f) * 0.10f))
     val eraseLeft = min(safeLeft, (inkAlong.minOrNull() ?: safeLeft) - eraseMargin)
         .coerceAtLeast(leftLimit)
     val eraseRight = max(safeRight, (inkAlong.maxOrNull() ?: safeRight) + eraseMargin)
         .coerceAtMost(rightLimit)
 
-    // 清理遮罩在原字形上方和下方各扩展一个参考字高，避免上下边缘残留。
-    val verticalExpansion = glyphHeight.coerceAtLeast(1f)
+    // 原始 OCR 框已经覆盖目标字高；这里只补偿边缘像素，不再额外扩展一整字高。
+    val crossPadding = max(2f, min(4f, glyphHeight.coerceAtLeast(1f) * 0.10f))
     val crossTop = min(
         topProjection,
-        (inkCross.minOrNull() ?: topProjection) - verticalExpansion,
+        (inkCross.minOrNull() ?: topProjection) - crossPadding,
     )
     val crossBottom = max(
         bottomProjection,
-        (inkCross.maxOrNull() ?: bottomProjection) + verticalExpansion,
+        (inkCross.maxOrNull() ?: bottomProjection) + crossPadding,
     )
 
     val finalLeft = if (eraseRight > eraseLeft) eraseLeft else safeLeft
@@ -679,17 +703,10 @@ private fun replacementEraseBounds(
         Offset(-advanceAxis.y, advanceAxis.x)
     }
 
-    val eraseMargin = max(3f, min(slotWidth, glyphHeight).coerceAtLeast(1f) * 0.10f)
-    val halfAdvance = if (character.isVertical) {
-        max(advanceLength / 2f, glyphHeight / 2f) + glyphHeight + eraseMargin
-    } else {
-        max(advanceLength / 2f, slotWidth / 2f) + eraseMargin
-    }
-    val halfCross = if (character.isVertical) {
-        max(crossLength / 2f, slotWidth / 2f) + eraseMargin
-    } else {
-        max(crossLength / 2f, glyphHeight / 2f) + glyphHeight + eraseMargin
-    }
+    val eraseMargin = max(2f, min(4f, glyphHeight.coerceAtLeast(1f) * 0.10f))
+    // 此函数只负责清理旧字形本身。替换字形可以更宽，但不能借清理扩大到相邻字符。
+    val halfAdvance = advanceLength / 2f + eraseMargin
+    val halfCross = crossLength / 2f + eraseMargin
 
     val corners = listOf(
         Offset(
@@ -2143,16 +2160,18 @@ private fun auditReplacementPixelLayer(
     if (colorMismatchPixels > 0) {
         issues += "输出 RGB 与封存绘制颜色不一致：$colorMismatchPixels 个像素。"
     }
-    val actualInkWidth = if (minAdvance.isFinite() && maxAdvance.isFinite()) {
+    val advanceExtent = if (minAdvance.isFinite() && maxAdvance.isFinite()) {
         (maxAdvance - minAdvance + 1f).coerceAtLeast(0f)
     } else {
         0f
     }
-    val actualInkHeight = if (minCross.isFinite() && maxCross.isFinite()) {
+    val crossExtent = if (minCross.isFinite() && maxCross.isFinite()) {
         (maxCross - minCross + 1f).coerceAtLeast(0f)
     } else {
         0f
     }
+    val actualInkWidth = if (snapshot.isVertical) crossExtent else advanceExtent
+    val actualInkHeight = if (snapshot.isVertical) advanceExtent else crossExtent
     val expectedGlyphBottomProjection = snapshot.sourceLineBaselineProjectionPx +
         (expectedGlyphBottomOffsetPx ?: 0f)
     val baselineDelta = if (!snapshot.isVertical && maxCross.isFinite()) {
@@ -2524,7 +2543,12 @@ private fun imageGlyphTargetGeometry(
 ): ImageGlyphTargetGeometry {
     val preferredHeight = (snapshot.sourceReferenceContext?.inkHeightPx
         ?: snapshot.fontSize).coerceAtLeast(1f)
-    val maximumWidth = (snapshot.slotWidth * 0.96f).coerceAtLeast(1f)
+    val targetCellWidth = if (snapshot.isVertical) {
+        snapshot.sourceReferenceContext?.cellWidthPx ?: snapshot.sourceCellWidthPx
+    } else {
+        snapshot.slotWidth
+    }
+    val maximumWidth = (targetCellWidth * 0.96f).coerceAtLeast(1f)
     val heightScale = preferredHeight / reference.inkHeightPx.coerceAtLeast(1f)
     val widthScale = maximumWidth / reference.inkWidthPx.coerceAtLeast(1f)
     val scale = min(heightScale, widthScale).coerceAtLeast(0.01f)
@@ -2550,7 +2574,12 @@ private fun expectedReplacementGlyphWidthFromArchive(
     // 只有几何上没有横向跨度的字符（如 i、!、|、.）才由描边本身决定字宽。
     if (normalizedBounds.width() < 0.05f) return strokeWidth + 1f
     val glyphWidthFactor = glyph.widthEm / 0.66f
-    val availableInkWidth = (snapshot.slotWidth * 0.88f).coerceAtLeast(strokeWidth * 2f)
+    val targetCellWidth = if (snapshot.isVertical) {
+        snapshot.sourceReferenceContext?.cellWidthPx ?: snapshot.sourceCellWidthPx
+    } else {
+        snapshot.slotWidth
+    }
+    val availableInkWidth = (targetCellWidth * 0.88f).coerceAtLeast(1f)
     return min(
         fontSize * snapshot.horizontalScale * glyphWidthFactor,
         availableInkWidth,
@@ -2628,9 +2657,11 @@ private fun measureLocalGlyphMask(
     if (!minAdvance.isFinite() || !maxAdvance.isFinite() ||
         !minCross.isFinite() || !maxCross.isFinite()
     ) return null
+    val advanceExtent = (maxAdvance - minAdvance + 1f).coerceAtLeast(0f)
+    val crossExtent = (maxCross - minCross + 1f).coerceAtLeast(0f)
     return LocalGlyphMaskMeasurement(
-        inkWidthPx = (maxAdvance - minAdvance + 1f).coerceAtLeast(0f),
-        inkHeightPx = (maxCross - minCross + 1f).coerceAtLeast(0f),
+        inkWidthPx = if (snapshot.isVertical) crossExtent else advanceExtent,
+        inkHeightPx = if (snapshot.isVertical) advanceExtent else crossExtent,
         maxCrossProjectionPx = maxCross,
     )
 }
@@ -2694,13 +2725,18 @@ private fun drawImageGlyphReferenceMask(
             reference.cropWidthPx, reference.cropHeightPx,
         )
         val scale = geometry.scale
-        val margin = 2f * scale
+        val scaleX = geometry.widthPx / reference.inkWidthPx.coerceAtLeast(1f)
+        val scaleY = geometry.heightPx / reference.inkHeightPx.coerceAtLeast(1f)
         val descender = reference.bottomOffsetFromBaselinePx * scale
+        // 以样本真实墨迹边界建立映射：无论 OCR 裁剪框是否包含外侧留白，
+        // 最终墨迹宽高都严格对应 geometry，不再把缺失的裁剪留白压进字形。
+        val destinationInkLeft = -geometry.widthPx / 2f
+        val destinationInkBottom = snapshot.baselineOffset + descender
         val destination = RectF(
-            -geometry.widthPx / 2f - margin,
-            snapshot.baselineOffset - geometry.heightPx - descender - margin,
-            geometry.widthPx / 2f + margin,
-            snapshot.baselineOffset + descender + margin,
+            destinationInkLeft + (sourceLeft - reference.inkBounds.left) * scaleX,
+            destinationInkBottom + (sourceTop - reference.inkBounds.bottom) * scaleY,
+            destinationInkLeft + (sourceRight - reference.inkBounds.left) * scaleX,
+            destinationInkBottom + (sourceBottom - reference.inkBounds.bottom) * scaleY,
         )
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
             color = android.graphics.Color.WHITE
@@ -2726,7 +2762,7 @@ private fun drawImageGlyphReferenceMask(
         val converged = measurement != null &&
             abs(actualWidth - geometry.widthPx) <= 1f &&
             abs(actualHeight - geometry.heightPx) <= 1f &&
-            abs(actualBottom - expectedBottom) <= 1f
+            (snapshot.isVertical || abs(actualBottom - expectedBottom) <= 1f)
         val selectionScore = imageGlyphReferenceScore(snapshot, reference)
         return LocalGlyphRenderMetrics(
             targetInkWidthPx = geometry.widthPx,
