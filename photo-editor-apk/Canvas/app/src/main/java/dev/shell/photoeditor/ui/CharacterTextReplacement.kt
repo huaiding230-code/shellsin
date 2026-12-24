@@ -196,9 +196,18 @@ internal fun captureTextCharacterSnapshots(
         val bottom = target.bounds.bottom.coerceIn(top + 1, source.height)
         val originalCrop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
 
+        val eraseBounds = replacementEraseBounds(
+            character = character,
+            originalBounds = IntRect(left, top, right, bottom),
+            slotWidth = slotWidth,
+            glyphHeight = referenceInkHeight,
+            imageWidth = source.width,
+            imageHeight = source.height,
+        )
+
         TextCharacterSnapshot(
             originalText = character.text,
-            bounds = IntRect(left, top, right, bottom),
+            bounds = eraseBounds,
             quadrilateral = character.quadrilateral,
             originalCrop = originalCrop.asImageBitmap(),
             inkBounds = target.inkBounds,
@@ -213,6 +222,80 @@ internal fun captureTextCharacterSnapshots(
             slotWidth = slotWidth,
         )
     }
+}
+
+/**
+ * Build a character-cell mask from the neighbouring glyph measurements. It can widen a narrow
+ * OCR box (for example the digit 1) enough to clear the replacement's footprint, while keeping
+ * the opposite edge inside the midpoint to the untouched neighbour.
+ */
+private fun replacementEraseBounds(
+    character: OcrCharacterRegion,
+    originalBounds: IntRect,
+    slotWidth: Float,
+    glyphHeight: Float,
+    imageWidth: Int,
+    imageHeight: Int,
+): IntRect {
+    val points = character.quadrilateral
+    val center = centerOf(points)
+    val advanceVector = if (character.isVertical) {
+        Offset(points[3].x - points[0].x, points[3].y - points[0].y)
+    } else {
+        Offset(points[1].x - points[0].x, points[1].y - points[0].y)
+    }
+    val advanceLength = hypot(advanceVector.x, advanceVector.y).coerceAtLeast(1f)
+    val advanceAxis = Offset(advanceVector.x / advanceLength, advanceVector.y / advanceLength)
+    val crossVector = if (character.isVertical) {
+        Offset(points[1].x - points[0].x, points[1].y - points[0].y)
+    } else {
+        Offset(points[3].x - points[0].x, points[3].y - points[0].y)
+    }
+    val crossLength = hypot(crossVector.x, crossVector.y).coerceAtLeast(1f)
+    val crossAxis = if (character.isVertical) {
+        Offset(advanceAxis.y, -advanceAxis.x)
+    } else {
+        Offset(-advanceAxis.y, advanceAxis.x)
+    }
+
+    val halfAdvance = if (character.isVertical) {
+        max(advanceLength / 2f, glyphHeight / 2f) + 1.5f
+    } else {
+        max(advanceLength / 2f, slotWidth / 2f) + 1.5f
+    }
+    val halfCross = if (character.isVertical) {
+        max(crossLength / 2f, slotWidth / 2f) + 1.5f
+    } else {
+        max(crossLength / 2f, glyphHeight / 2f) + 1.5f
+    }
+
+    val corners = listOf(
+        Offset(
+            center.x - advanceAxis.x * halfAdvance - crossAxis.x * halfCross,
+            center.y - advanceAxis.y * halfAdvance - crossAxis.y * halfCross,
+        ),
+        Offset(
+            center.x + advanceAxis.x * halfAdvance - crossAxis.x * halfCross,
+            center.y + advanceAxis.y * halfAdvance - crossAxis.y * halfCross,
+        ),
+        Offset(
+            center.x + advanceAxis.x * halfAdvance + crossAxis.x * halfCross,
+            center.y + advanceAxis.y * halfAdvance + crossAxis.y * halfCross,
+        ),
+        Offset(
+            center.x - advanceAxis.x * halfAdvance + crossAxis.x * halfCross,
+            center.y - advanceAxis.y * halfAdvance + crossAxis.y * halfCross,
+        ),
+    )
+    val left = kotlin.math.floor(minOf(corners.minOf { it.x }, originalBounds.left.toFloat()))
+        .toInt().coerceIn(0, imageWidth - 1)
+    val top = kotlin.math.floor(minOf(corners.minOf { it.y }, originalBounds.top.toFloat()))
+        .toInt().coerceIn(0, imageHeight - 1)
+    val right = kotlin.math.ceil(maxOf(corners.maxOf { it.x }, originalBounds.right.toFloat()))
+        .toInt().coerceIn(left + 1, imageWidth)
+    val bottom = kotlin.math.ceil(maxOf(corners.maxOf { it.y }, originalBounds.bottom.toFloat()))
+        .toInt().coerceIn(top + 1, imageHeight)
+    return IntRect(left, top, right, bottom)
 }
 
 /**
