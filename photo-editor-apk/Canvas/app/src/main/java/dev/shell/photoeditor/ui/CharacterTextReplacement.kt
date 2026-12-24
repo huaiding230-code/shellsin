@@ -106,11 +106,21 @@ internal fun captureTextCharacterSnapshots(
             allCharacters = allCharacters,
         )
     }
-    val requiredIds = characters.mapTo(mutableSetOf()) { it.id } +
+    val selectedCharacterIds = characters.mapTo(mutableSetOf()) { it.id }
+    val requiredIds = selectedCharacterIds +
         neighboursById.values.flatten().map { it.id }
     val statsById = allCharacters
         .filter { it.id in requiredIds }
-        .associate { character -> character.id to analyzeCharacter(source, character) }
+        .associate { character ->
+            // 选中字符的原始像素裁剪框额外向四周扩展，避免 OCR 框漏掉边缘笔画。
+            // 未选中的邻字仍按原始框分析，避免把邻字笔画混进样式参考。
+            val cropPadding = if (character.id in selectedCharacterIds) {
+                max(2, (character.bounds.height * 0.10f).roundToInt())
+            } else {
+                0
+            }
+            character.id to analyzeCharacter(source, character, cropPadding)
+        }
     val typefaceSilhouetteCache = mutableMapOf<Triple<String, Int, String>, BooleanArray>()
 
     return characters.map { character ->
@@ -626,13 +636,15 @@ private fun findNearbyReferenceCharacters(
 private fun analyzeCharacter(
     source: Bitmap,
     character: OcrCharacterRegion,
+    cropPaddingPx: Int = 0,
 ): CharacterInkStats {
     require(character.quadrilateral.size == 4) { "Invalid character quadrilateral" }
     val bounds = character.bounds
-    val left = bounds.left.coerceIn(0, source.width - 1)
-    val top = bounds.top.coerceIn(0, source.height - 1)
-    val right = bounds.right.coerceIn(left + 1, source.width)
-    val bottom = bounds.bottom.coerceIn(top + 1, source.height)
+    val padding = cropPaddingPx.coerceAtLeast(0)
+    val left = (bounds.left - padding).coerceIn(0, source.width - 1)
+    val top = (bounds.top - padding).coerceIn(0, source.height - 1)
+    val right = (bounds.right + padding).coerceIn(left + 1, source.width)
+    val bottom = (bounds.bottom + padding).coerceIn(top + 1, source.height)
     val width = right - left
     val height = bottom - top
     val crop = Bitmap.createBitmap(source, left, top, width, height)
@@ -1287,14 +1299,10 @@ internal fun renderTextReplacementPatch(
             alpha = snapshot.rendererAlpha
         }
 
-        // 只测量当前替换字形本身，以原字符保存的笔画厚度为目标。
-        val measuredStrokeWidth = estimateAverageStrokeWidth(paint, replacement)
-        val additionalStroke =
-            ((snapshot.sourceStrokeWidthPx - measuredStrokeWidth) / 2f).coerceAtLeast(0f)
-        if (additionalStroke > 0f) {
-            paint.style = Paint.Style.FILL_AND_STROKE
-            paint.strokeWidth = additionalStroke
-        }
+        // 只使用系统字体自身的填充轮廓，不再额外叠加描边把字体加粗。
+        // 原始笔画粗细继续完整保存在档案中，后续可独立对比采集值和生成值。
+        paint.style = Paint.Style.FILL
+        paint.strokeWidth = 0f
 
         // 从清理前保存的完整边缘覆盖数据恢复边缘过渡宽度。
         val archivedEdgePixelCount = snapshot.sourceEdgeCoverage.count {
@@ -1348,49 +1356,4 @@ internal fun renderTextReplacementPatch(
         bitmap = output.asImageBitmap(),
         snapshots = renderedSnapshots,
     )
-}
-
-
-/** 通过渲染参考数字“0”的像素面积和边缘周长，估算当前字体的平均笔画厚度。 */
-private fun estimateAverageStrokeWidth(sourcePaint: Paint, text: String): Float {
-    val paint = Paint(sourcePaint).apply {
-        color = android.graphics.Color.WHITE
-        style = Paint.Style.FILL
-        strokeWidth = 0f
-        alpha = 255
-    }
-    val bounds = android.graphics.Rect()
-    paint.getTextBounds(text, 0, text.length, bounds)
-    if (bounds.width() <= 0 || bounds.height() <= 0) return 1f
-
-    val padding = 8
-    val width = (bounds.width() + padding * 2).coerceAtLeast(16)
-    val height = (bounds.height() + padding * 2).coerceAtLeast(16)
-    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-    try {
-        AndroidCanvas(bitmap).drawText(
-            text,
-            padding.toFloat() - bounds.left,
-            padding.toFloat() - bounds.top,
-            paint,
-        )
-        val pixels = IntArray(width * height)
-        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        var area = 0
-        var perimeter = 0
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                val index = y * width + x
-                if (((pixels[index] ushr 24) and 0xFF) < 128) continue
-                area++
-                if (x == 0 || ((pixels[index - 1] ushr 24) and 0xFF) < 128) perimeter++
-                if (x == width - 1 || ((pixels[index + 1] ushr 24) and 0xFF) < 128) perimeter++
-                if (y == 0 || ((pixels[index - width] ushr 24) and 0xFF) < 128) perimeter++
-                if (y == height - 1 || ((pixels[index + width] ushr 24) and 0xFF) < 128) perimeter++
-            }
-        }
-        return if (perimeter > 0) (2f * area / perimeter).coerceAtLeast(0.5f) else 1f
-    } finally {
-        bitmap.recycle()
-    }
 }
