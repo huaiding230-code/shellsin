@@ -131,7 +131,7 @@ class LaMaInpaintingEngine private constructor(
             val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = android.graphics.Color.WHITE
                 style = Paint.Style.STROKE
-                strokeWidth = strokeWidth + 8f
+                this.strokeWidth = strokeWidth + 8f
                 strokeCap = Paint.Cap.ROUND
                 strokeJoin = Paint.Join.ROUND
             }

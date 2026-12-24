@@ -67,6 +67,7 @@ fun EraserScreen(
     onCancel: () -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
+    val previewColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
     val scope = rememberCoroutineScope()
 
     var imageInformation by remember { mutableStateOf<ImageInformation?>(null) }
@@ -218,14 +219,14 @@ fun EraserScreen(
                     }
                     if (previewPoints.size == 1) {
                         drawCircle(
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                            color = previewColor,
                             radius = previewStrokeWidth / 2f,
                             center = previewPoints.first(),
                         )
                     } else {
                         drawPath(
                             path = path,
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                            color = previewColor,
                             style = Stroke(
                                 width = previewStrokeWidth,
                                 cap = StrokeCap.Round,
