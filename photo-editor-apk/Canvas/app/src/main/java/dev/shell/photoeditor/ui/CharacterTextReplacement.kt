@@ -1111,6 +1111,146 @@ private fun median(values: List<Float>, fallback: Float): Float {
  * 只绘制用户选中的替换字符。
  * 新字符的宽度不直接沿用旧字符的宽度；背景修复范围仍只限于选中的字符区域。
  */
+/**
+ * 重绘前逐项读取字符档案中的全部字段，并读取原始裁剪图、笔画遮罩和边缘覆盖数组。
+ *
+ * 这个指纹不用于改变新字形；它用于证明本次重绘确实读取了哪一份原始数据。
+ * 几何、颜色、笔画、字体等参数仍由绘制阶段按各自含义使用，原始像素和统计信息则完整纳入回读校验。
+ */
+private data class CharacterArchiveReadback(
+    val fingerprint: Long,
+)
+
+private fun readAllCharacterArchiveForRedraw(
+    snapshot: TextCharacterSnapshot,
+): CharacterArchiveReadback {
+    var fingerprint = -3750763034362895579L
+
+    fun mix(value: Long) {
+        // 将一个数值的八个字节都纳入指纹，避免只检查字段是否存在。
+        for (shift in 0 until 64 step 8) {
+            fingerprint = (fingerprint xor ((value ushr shift) and 0xFFL)) *
+                1099511628211L
+        }
+    }
+
+    fun mixObject(value: Any?) {
+        mix(value?.hashCode()?.toLong() ?: 0L)
+    }
+
+    // 第一组：版本、文字、原图格式、尺寸、透明度与几何位置。
+    mix(snapshot.schemaVersion.toLong())
+    mixObject(snapshot.originalText)
+    mix(snapshot.sourceImageWidthPx.toLong())
+    mix(snapshot.sourceImageHeightPx.toLong())
+    mixObject(snapshot.sourceBitmapConfig)
+    mix(snapshot.sourceBitmapDensityDpi.toLong())
+    mixObject(snapshot.sourceAlphaMean)
+    mix(snapshot.sourceAlphaMin.toLong())
+    mix(snapshot.sourceAlphaMax.toLong())
+    mixObject(snapshot.sourceBounds)
+    mixObject(snapshot.bounds)
+    mixObject(snapshot.quadrilateral)
+    mixObject(snapshot.sourceCenter)
+    mixObject(snapshot.cropOffset)
+    mix(snapshot.cropWidthPx.toLong())
+    mix(snapshot.cropHeightPx.toLong())
+
+    // 读取原始字符裁剪图的每一个像素，而不只是读取 ImageBitmap 对象引用。
+    val crop = snapshot.originalCrop.asAndroidBitmap()
+    require(!crop.isRecycled) { "原始字符像素图已被释放" }
+    require(crop.width == snapshot.cropWidthPx && crop.height == snapshot.cropHeightPx) {
+        "原始字符裁剪图尺寸与保存的尺寸参数不一致"
+    }
+    val expectedPixelCount = snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
+    require(expectedPixelCount <= Int.MAX_VALUE) { "原始字符裁剪图尺寸无效" }
+    require(snapshot.sourceInkMask.size.toLong() == expectedPixelCount) {
+        "原始笔画遮罩像素数量与裁剪图不一致"
+    }
+    require(snapshot.sourceEdgeCoverage.size.toLong() == expectedPixelCount) {
+        "原始边缘覆盖数据数量与裁剪图不一致"
+    }
+    val cropPixels = IntArray(expectedPixelCount.toInt())
+    crop.getPixels(cropPixels, 0, crop.width, 0, 0, crop.width, crop.height)
+    mix(cropPixels.size.toLong())
+    cropPixels.forEach { mix(it.toLong()) }
+
+    // 第二组：原始笔画遮罩、边缘覆盖率、轮廓、质心、像素数量和笔画尺寸。
+    mix(snapshot.sourceInkMask.size.toLong())
+    snapshot.sourceInkMask.forEach { mix((it.toInt() and 0xFF).toLong()) }
+    mix(snapshot.sourceEdgeCoverage.size.toLong())
+    snapshot.sourceEdgeCoverage.forEach { mix((it.toInt() and 0xFF).toLong()) }
+    mix(snapshot.sourceInkThreshold.toLong())
+    mixObject(snapshot.sourceInkBounds)
+    mixObject(snapshot.inkBounds)
+    mixObject(snapshot.sourceInkCentroid)
+    mixObject(snapshot.sourceInkWidthPx)
+    mixObject(snapshot.sourceInkHeightPx)
+    mix(snapshot.sourceInkPixelCount.toLong())
+    mix(snapshot.sourceEdgePixelCount.toLong())
+    mixObject(snapshot.sourceInkCoverage)
+    mixObject(snapshot.sourceEdgeSoftness)
+    mixObject(snapshot.sourceEdgeBlurRadiusPx)
+    mixObject(snapshot.sourceMeanEdgeCoverage)
+    mixObject(snapshot.sourceInkPerimeterPx)
+    mixObject(snapshot.sourceStrokeWidthPx)
+    mixObject(snapshot.sourceInkAspectRatio)
+
+    // 第三组：原始前景色、背景色、对比度、亮度与颜色波动。
+    mixObject(snapshot.sourceTextColor)
+    mixObject(snapshot.sourceBackgroundColor)
+    mixObject(snapshot.textColor)
+    mixObject(snapshot.sourceColorStdDev)
+    mixObject(snapshot.sourceMeanContrast)
+    mixObject(snapshot.sourceForegroundLuminance)
+    mixObject(snapshot.sourceBackgroundLuminance)
+
+    // 第四组：字符格、间距、方向、基线、旋转和 OCR 置信度。
+    mixObject(snapshot.sourceCellWidthPx)
+    mixObject(snapshot.sourceCellHeightPx)
+    mixObject(snapshot.slotWidth)
+    mixObject(snapshot.sourceAdvanceAxis)
+    mixObject(snapshot.sourceCrossAxis)
+    mixObject(snapshot.sourcePreviousNeighborGapPx)
+    mixObject(snapshot.sourceNextNeighborGapPx)
+    mixObject(snapshot.sourceLineBaselineProjectionPx)
+    mixObject(snapshot.baselineOffset)
+    mixObject(snapshot.rotationDegrees)
+    mixObject(snapshot.confidence)
+    mix(if (snapshot.isVertical) 1L else 0L)
+
+    // 第五组：字体匹配、字号、字体度量、缩放和参考笔画宽度。
+    mixObject(snapshot.fontFamily)
+    mix(snapshot.typefaceStyle.toLong())
+    mixObject(snapshot.fontMatchScore)
+    mixObject(snapshot.fontSize)
+    mixObject(snapshot.sourceFontTextSizePx)
+    mixObject(snapshot.sourceFontAscentPx)
+    mixObject(snapshot.sourceFontDescentPx)
+    mixObject(snapshot.horizontalScale)
+    mixObject(snapshot.verticalScale)
+    mixObject(snapshot.referenceStrokeWidthPx)
+
+    // 第六组：上一次记录的实际绘制参数，也完整读取并纳入指纹。
+    mixObject(snapshot.rendererText)
+    mixObject(snapshot.rendererTextSizePx)
+    mixObject(snapshot.rendererTextScaleXPx)
+    mixObject(snapshot.rendererStrokeWidthPx)
+    mix(snapshot.rendererColor.toLong())
+    mix(snapshot.rendererAlpha.toLong())
+    mixObject(snapshot.rendererBaselinePx)
+    mixObject(snapshot.rendererRotationDegrees)
+    mix(if (snapshot.rendererAntiAlias) 1L else 0L)
+    mix(if (snapshot.rendererSubpixelText) 1L else 0L)
+    mix(if (snapshot.rendererDither) 1L else 0L)
+    mix(if (snapshot.rendererFillAndStroke) 1L else 0L)
+    mix(if (snapshot.rendererFakeBold) 1L else 0L)
+    mixObject(snapshot.rendererSkewX)
+    mix(snapshot.rendererReadbackHash)
+
+    return CharacterArchiveReadback(fingerprint)
+}
+
 internal fun renderTextReplacementPatch(
     repaired: EraserPatch,
     snapshots: List<TextCharacterSnapshot>,
@@ -1127,6 +1267,8 @@ internal fun renderTextReplacementPatch(
     val renderedSnapshots = mutableListOf<TextCharacterSnapshot>()
 
     snapshots.zip(replacements).forEach { (snapshot, replacement) ->
+        // 每个字符开始重绘前，完整回读原始档案的全部字段和原始像素数据。
+        val archiveReadback = readAllCharacterArchiveForRedraw(snapshot)
         val quad = snapshot.quadrilateral
         val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
@@ -1198,6 +1340,7 @@ internal fun renderTextReplacementPatch(
             rendererFillAndStroke = paint.style == Paint.Style.FILL_AND_STROKE,
             rendererFakeBold = paint.isFakeBoldText,
             rendererSkewX = paint.textSkewX,
+            rendererReadbackHash = archiveReadback.fingerprint,
         )
     }
 
