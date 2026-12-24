@@ -2479,11 +2479,10 @@ private data class ImageGlyphTargetGeometry(
     val scale: Float,
 )
 
-private fun matchingImageGlyphReference(
+private fun imageGlyphReferenceScore(
     snapshot: TextCharacterSnapshot,
-    replacement: String,
-): TextGlyphReference? {
-    if (replacement.isEmpty()) return null
+    reference: TextGlyphReference,
+): Float {
     val context = snapshot.sourceReferenceContext
     val targetHeight = (context?.inkHeightPx ?: snapshot.fontSize).coerceAtLeast(1f)
     val targetStroke = (context?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
@@ -2492,25 +2491,31 @@ private fun matchingImageGlyphReference(
     val targetColor = context?.foregroundColor ?: snapshot.textColor
     val targetAngle = context?.angleDegrees ?: snapshot.rotationDegrees
     fun channel(color: Color, shift: Int): Float = ((color.toArgb() ushr shift) and 0xFF).toFloat()
+    val heightError = abs(reference.inkHeightPx - targetHeight) / targetHeight
+    val strokeError = abs(reference.strokeWidthPx - targetStroke) / targetStroke
+    val blurError = abs(reference.edgeBlurRadiusPx - targetBlur) / max(1f, targetBlur)
+    val softnessError = abs(reference.edgeSoftness - targetSoftness)
+    val red = channel(reference.color, 16) - channel(targetColor, 16)
+    val green = channel(reference.color, 8) - channel(targetColor, 8)
+    val blue = channel(reference.color, 0) - channel(targetColor, 0)
+    val colorError = sqrt((red * red + green * green + blue * blue).toFloat()) / 441.7f
+    val rawAngle = abs(reference.angleDegrees - targetAngle) % 180f
+    val angleError = min(rawAngle, 180f - rawAngle) / 90f
+    val boldPenalty = if (context != null && reference.isBold != context.isBold) 0.20f else 0f
+    return heightError * 1.2f + strokeError * 2f + colorError * 1.5f +
+        blurError * 0.5f + softnessError * 0.6f + angleError * 0.35f +
+        boldPenalty + (1f - reference.confidence.coerceIn(0f, 1f)) * 0.05f
+}
+
+private fun matchingImageGlyphReference(
+    snapshot: TextCharacterSnapshot,
+    replacement: String,
+): TextGlyphReference? {
+    if (replacement.isEmpty()) return null
     return snapshot.sourceImageGlyphReferences
         .asSequence()
         .filter { it.text == replacement && it.isVertical == snapshot.isVertical }
-        .minByOrNull { reference ->
-            val heightError = abs(reference.inkHeightPx - targetHeight) / targetHeight
-            val strokeError = abs(reference.strokeWidthPx - targetStroke) / targetStroke
-            val blurError = abs(reference.edgeBlurRadiusPx - targetBlur) / max(1f, targetBlur)
-            val softnessError = abs(reference.edgeSoftness - targetSoftness)
-            val red = channel(reference.color, 16) - channel(targetColor, 16)
-            val green = channel(reference.color, 8) - channel(targetColor, 8)
-            val blue = channel(reference.color, 0) - channel(targetColor, 0)
-            val colorError = sqrt((red * red + green * green + blue * blue).toFloat()) / 441.7f
-            val rawAngle = abs(reference.angleDegrees - targetAngle) % 180f
-            val angleError = min(rawAngle, 180f - rawAngle) / 90f
-            val boldPenalty = if (context != null && reference.isBold != context.isBold) 0.20f else 0f
-            heightError * 1.2f + strokeError * 2f + colorError * 1.5f +
-                blurError * 0.5f + softnessError * 0.6f + angleError * 0.35f +
-                boldPenalty + (1f - reference.confidence.coerceIn(0f, 1f)) * 0.05f
-        }
+        .minByOrNull { imageGlyphReferenceScore(snapshot, it) }
 }
 
 private fun imageGlyphTargetGeometry(
@@ -2722,14 +2727,7 @@ private fun drawImageGlyphReferenceMask(
             abs(actualWidth - geometry.widthPx) <= 1f &&
             abs(actualHeight - geometry.heightPx) <= 1f &&
             abs(actualBottom - expectedBottom) <= 1f
-        val targetColor = snapshot.sourceReferenceContext?.foregroundColor ?: snapshot.textColor
-        val red = ((reference.color.toArgb() shr 16) and 0xFF) - ((targetColor.toArgb() shr 16) and 0xFF)
-        val green = ((reference.color.toArgb() shr 8) and 0xFF) - ((targetColor.toArgb() shr 8) and 0xFF)
-        val blue = (reference.color.toArgb() and 0xFF) - (targetColor.toArgb() and 0xFF)
-        val colorError = sqrt((red * red + green * green + blue * blue).toFloat()) / 441.7f
-        val selectionScore = abs(reference.inkHeightPx -
-            (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize)) /
-            (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize).coerceAtLeast(1f) + colorError
+        val selectionScore = imageGlyphReferenceScore(snapshot, reference)
         return LocalGlyphRenderMetrics(
             targetInkWidthPx = geometry.widthPx,
             targetInkHeightPx = geometry.heightPx,
