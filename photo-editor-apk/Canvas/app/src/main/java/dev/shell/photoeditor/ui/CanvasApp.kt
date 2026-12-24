@@ -268,11 +268,9 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
 
         val shorter = minOf(a.length, b.length)
         val longer = maxOf(a.length, b.length)
-        // Treat a contained phrase as a duplicate only when it represents most
-        // of the longer result. This avoids deleting separate short text fragments.
-        return shorter >= 3 &&
-            shorter.toFloat() / longer >= 0.7f &&
-            (a.contains(b) || b.contains(a))
+        // Only identical recognized text at the same location is a duplicate.
+        // A shorter overlapping result may be a separate text fragment, so keep it. 
+        return a == b
     }
 
     fun quality(line: RecognizedLine): Int =
