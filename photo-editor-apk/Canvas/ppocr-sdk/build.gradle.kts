@@ -12,7 +12,7 @@ plugins {
     alias(libs.plugins.android.library)
 }
 
-val modelAssetsDir = layout.buildDirectory.dir("generated/ppocr-model-assets")
+val modelAssetsDir = layout.projectDirectory.dir("src/main/assets")
 val downloadPpOcrModels = tasks.register("downloadPpOcrModels") {
     outputs.dir(modelAssetsDir)
 
@@ -113,7 +113,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    sourceSets.getByName("main").assets.srcDir(modelAssetsDir)
 }
 
 dependencies {
