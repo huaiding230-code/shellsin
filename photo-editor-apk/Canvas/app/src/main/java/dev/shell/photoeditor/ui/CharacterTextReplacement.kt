@@ -854,16 +854,17 @@ private fun analyzeCharacter(
         val sourceAlphaMin = sourceAlphaValues.minOrNull() ?: 255
         val sourceAlphaMax = sourceAlphaValues.maxOrNull() ?: 255
 
-        val border = ArrayList<Int>()
-        val borderX = max(1, width / 10)
-        val borderY = max(1, height / 10)
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                if (x < borderX || y < borderY ||
-                    x >= width - borderX || y >= height - borderY
-                ) {
-                    border += pixels[y * width + x]
-                }
+        // 背景采样只取字符框四角的 2×2 小块；整圈边框会把贴边笔画
+        // 混入背景统计，窄字符（尤其 5、1）会因此把实际墨迹当成背景噪声。
+        val cornerWidth = min(2, max(1, width / 6))
+        val cornerHeight = min(2, max(1, height / 6))
+        val border = ArrayList<Int>(cornerWidth * cornerHeight * 4)
+        for (y in 0 until cornerHeight) {
+            for (x in 0 until cornerWidth) {
+                border += pixels[y * width + x]
+                border += pixels[y * width + (width - 1 - x)]
+                border += pixels[(height - 1 - y) * width + x]
+                border += pixels[(height - 1 - y) * width + (width - 1 - x)]
             }
         }
 
