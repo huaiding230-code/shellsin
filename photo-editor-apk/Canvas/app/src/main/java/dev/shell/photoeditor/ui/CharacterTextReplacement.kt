@@ -1637,6 +1637,135 @@ private fun createReplacementPixelLayer(
     return layer
 }
 
+private fun estimateStrokeWidthFromCrossSections(
+    maskPixels: IntArray,
+    outputWidth: Int,
+    outputHeight: Int,
+    expectedStrokeWidthPx: Float,
+): Float {
+    var left = outputWidth
+    var top = outputHeight
+    var right = -1
+    var bottom = -1
+    for (index in maskPixels.indices) {
+        if (((maskPixels[index] ushr 24) and 0xFF) < 128) continue
+        val x = index % outputWidth
+        val y = index / outputWidth
+        left = min(left, x)
+        top = min(top, y)
+        right = max(right, x)
+        bottom = max(bottom, y)
+    }
+    if (right < left || bottom < top) return 0f
+
+    val width = right - left + 1
+    val height = bottom - top + 1
+    val solid = BooleanArray(width * height)
+    for (y in 0 until height) {
+        for (x in 0 until width) {
+            val sourceIndex = (top + y) * outputWidth + left + x
+            solid[y * width + x] =
+                ((maskPixels[sourceIndex] ushr 24) and 0xFF) >= 128
+        }
+    }
+
+    val searchRadius = (expectedStrokeWidthPx * 1.5f + 2f)
+        .roundToInt().coerceIn(2, 32)
+    val distanceToBackground = FloatArray(solid.size)
+    for (y in 0 until height) {
+        for (x in 0 until width) {
+            val index = y * width + x
+            if (!solid[index]) continue
+            var nearestSquared = Float.POSITIVE_INFINITY
+            for (dy in -searchRadius..searchRadius) {
+                val ny = y + dy
+                for (dx in -searchRadius..searchRadius) {
+                    val nx = x + dx
+                    if (nx in 0 until width && ny in 0 until height &&
+                        solid[ny * width + nx]
+                    ) continue
+                    val distanceSquared = (dx * dx + dy * dy).toFloat()
+                    if (distanceSquared < nearestSquared) nearestSquared = distanceSquared
+                }
+            }
+            distanceToBackground[index] = sqrt(nearestSquared)
+        }
+    }
+
+    val widths = mutableListOf<Float>()
+    for (y in 0 until height) {
+        for (x in 0 until width) {
+            val index = y * width + x
+            if (!solid[index]) continue
+            val radius = distanceToBackground[index]
+            if (radius < 1f || !radius.isFinite()) continue
+
+            // 只从距离场的局部脊线上采样，避免把边缘像素当成笔画中心。
+            var isRidge = true
+            for (dy in -1..1) {
+                for (dx in -1..1) {
+                    if (dx == 0 && dy == 0) continue
+                    val nx = x + dx
+                    val ny = y + dy
+                    if (nx !in 0 until width || ny !in 0 until height) continue
+                    val neighbourRadius = distanceToBackground[ny * width + nx]
+                    if (neighbourRadius > radius + 0.001f) isRidge = false
+                }
+            }
+            if (!isRidge) continue
+
+            // 在脊线两侧寻找近似相反的边界点，测量真正的横截面跨度。
+            val boundaryPoints = mutableListOf<Triple<Int, Int, Float>>()
+            for (dy in -searchRadius..searchRadius) {
+                val ny = y + dy
+                for (dx in -searchRadius..searchRadius) {
+                    val nx = x + dx
+                    if (nx in 0 until width && ny in 0 until height &&
+                        solid[ny * width + nx]
+                    ) continue
+                    val distanceSquared = (dx * dx + dy * dy).toFloat()
+                    val distance = sqrt(distanceSquared)
+                    if (distance <= radius + 1.25f) {
+                        boundaryPoints += Triple(nx, ny, distance)
+                    }
+                }
+            }
+
+            var bestWidth = Float.POSITIVE_INFINITY
+            var bestBalance = Float.POSITIVE_INFINITY
+            for (firstIndex in boundaryPoints.indices) {
+                val first = boundaryPoints[firstIndex]
+                val firstDx = first.first - x
+                val firstDy = first.second - y
+                for (secondIndex in firstIndex + 1 until boundaryPoints.size) {
+                    val second = boundaryPoints[secondIndex]
+                    val secondDx = second.first - x
+                    val secondDy = second.second - y
+                    val dot = firstDx * secondDx + firstDy * secondDy
+                    val lengthProduct = first.third * second.third
+                    if (lengthProduct <= 0f || dot > -0.25f * lengthProduct) continue
+                    val span = hypot(
+                        (first.first - second.first).toFloat(),
+                        (first.second - second.second).toFloat(),
+                    )
+                    val balance = abs(first.third - second.third)
+                    val widthEstimate = (span - 1f).coerceAtLeast(0.5f)
+                    if (balance < bestBalance ||
+                        (balance == bestBalance && widthEstimate < bestWidth)
+                    ) {
+                        bestBalance = balance
+                        bestWidth = widthEstimate
+                    }
+                }
+            }
+            if (bestWidth.isFinite()) widths += bestWidth
+        }
+    }
+    if (widths.isEmpty()) return 0f
+    val sorted = widths.sorted()
+    return sorted[sorted.size / 2]
+}
+
 private data class ReplacementPixelAudit(
     val summary: String,
     val issues: List<String>,
@@ -1817,11 +1946,12 @@ private fun auditReplacementPixelLayer(
     } else {
         0f
     }
-    val actualStrokeWidth = if (solidPerimeterPixels > 0) {
-        2f * solidAreaPixels / solidPerimeterPixels
-    } else {
-        0f
-    }
+    val actualStrokeWidth = estimateStrokeWidthFromCrossSections(
+        maskPixels = maskPixels,
+        outputWidth = outputWidth,
+        outputHeight = outputHeight,
+        expectedStrokeWidthPx = snapshot.referenceStrokeWidthPx,
+    )
     val actualBlurRadius = if (solidPerimeterPixels > 0) {
         ((edgePixelCount.toFloat() / solidPerimeterPixels - 1f) * 0.5f)
             .coerceAtLeast(0f)
@@ -2298,7 +2428,7 @@ private fun drawLocalVectorGlyphMask(
             baselineShift
         val path = createLocalVectorGlyphPath(
             glyph = glyph,
-            left = -pathWidth / 2f,
+            left = -((normalizedBounds.left + normalizedBounds.right) / 2f) * pathWidth,
             top = pathTop,
             width = pathWidth,
             height = pathHeight,
