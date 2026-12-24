@@ -41,7 +41,6 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
-import android.graphics.Bitmap
 import android.graphics.Rect
 import kotlin.math.max
 import kotlin.math.min
@@ -79,108 +78,48 @@ fun CanvasApp(
     val clipboardManager = LocalClipboardManager.current
 
     fun extractText() {
+        val bitmap = finalResultBitmap?.asAndroidBitmap() ?: return
         if (ocrLoading) return
-
-        val sourceBitmap = finalResultBitmap?.asAndroidBitmap()
-        if (sourceBitmap == null || sourceBitmap.isRecycled) {
-            ocrText = null
-            ocrError = true
-            return
-        }
 
         ocrLoading = true
         ocrError = false
-        ocrText = null
 
-        // Keep the first-version bitmap path. Only make a private ARGB copy as a
-        // fallback if ML Kit rejects the source bitmap itself.
-        var ownedInputBitmap: Bitmap? = null
-        val inputImage = try {
-            try {
-                InputImage.fromBitmap(sourceBitmap, 0)
-            } catch (sourceException: Exception) {
-                val copy = sourceBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                    ?: throw sourceException
-                ownedInputBitmap = copy
-                try {
-                    InputImage.fromBitmap(copy, 0)
-                } catch (copyException: Exception) {
-                    if (!copy.isRecycled) copy.recycle()
-                    ownedInputBitmap = null
-                    throw copyException
-                }
-            }
-        } catch (_: Exception) {
-            ocrLoading = false
-            ocrError = true
-            return
-        }
+        val inputImage = InputImage.fromBitmap(bitmap, 0)
+        val chineseRecognizer = TextRecognition.getClient(
+            ChineseTextRecognizerOptions.Builder().build()
+        )
+        val latinRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
         var chineseResult: VisionText? = null
         var latinResult: VisionText? = null
-        var finished = false
+        var completedCount = 0
 
-        fun finishRecognition() {
-            if (finished) return
-            finished = true
-            try {
-                ocrText = formatOcrLines(chineseResult, latinResult)
-                ocrError = chineseResult == null && latinResult == null
-            } catch (_: Exception) {
-                ocrText = null
-                ocrError = true
-            } finally {
-                ownedInputBitmap?.let { if (!it.isRecycled) it.recycle() }
-                ocrLoading = false
-            }
+        fun finishOneRecognizer() {
+            completedCount++
+            if (completedCount != 2) return
+
+            val chinese = chineseResult
+            val latin = latinResult
+            val merged = formatOcrLines(chinese, latin)
+
+            ocrText = merged
+            ocrError = chinese == null && latin == null
+            chineseRecognizer.close()
+            latinRecognizer.close()
+            ocrLoading = false
         }
 
-        fun runLatinRecognizer() {
-            val recognizer = try {
-                TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            } catch (_: Exception) {
-                finishRecognition()
-                return
-            }
+        chineseRecognizer.process(inputImage)
+            .addOnSuccessListener { chineseResult = it }
+            .addOnFailureListener { }
+            .addOnCompleteListener { finishOneRecognizer() }
 
-            try {
-                recognizer.process(inputImage)
-                    .addOnSuccessListener { latinResult = it }
-                    .addOnCompleteListener {
-                        runCatching { recognizer.close() }
-                        finishRecognition()
-                    }
-            } catch (_: Exception) {
-                runCatching { recognizer.close() }
-                finishRecognition()
-            }
-        }
-
-        val chineseRecognizer = try {
-            TextRecognition.getClient(
-                ChineseTextRecognizerOptions.Builder().build()
-            )
-        } catch (_: Exception) {
-            null
-        }
-
-        if (chineseRecognizer == null) {
-            runLatinRecognizer()
-            return
-        }
-
-        try {
-            chineseRecognizer.process(inputImage)
-                .addOnSuccessListener { chineseResult = it }
-                .addOnCompleteListener {
-                    runCatching { chineseRecognizer.close() }
-                    runLatinRecognizer()
-                }
-        } catch (_: Exception) {
-            runCatching { chineseRecognizer.close() }
-            runLatinRecognizer()
-        }
+        latinRecognizer.process(inputImage)
+            .addOnSuccessListener { latinResult = it }
+            .addOnFailureListener { }
+            .addOnCompleteListener { finishOneRecognizer() }
     }
+
     var currentCategory by remember { mutableStateOf<EditMode.Category?>(null) }
 
     val navigationBackStack = remember { mutableStateListOf<Screen>(Screen.Home) }
@@ -323,7 +262,9 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
 
     fun quality(line: RecognizedLine): Int {
         val usefulCharacters = line.text.count { it.isLetterOrDigit() }
-        return line.cjkCharacters * 100 + usefulCharacters * 2 + line.text.length
+        // Prefer the recognition that preserves more actual text. CJK is only a
+        // small tie-breaker, so Chinese output cannot hide Latin letters or digits.
+        return usefulCharacters * 10 + line.text.length + line.cjkCharacters * 2
     }
 
     // Both script models often find the same line. Keep the Chinese model's CJK output,

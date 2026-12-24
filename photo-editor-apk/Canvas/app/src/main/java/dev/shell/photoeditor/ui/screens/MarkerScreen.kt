@@ -170,7 +170,11 @@ private fun StrokeScreen(
     ) {
         if (showColorPalette) {
             value = null
-        } else if (isDrawing && imagePoints.isNotEmpty()) {
+        } else if (
+            isDrawing &&
+            imagePoints.isNotEmpty() &&
+            committedMosaic.strokeCount == strokes.size
+        ) {
             value = withContext(Dispatchers.Default) {
                 committedMosaic.bitmap.applyMosaic(
                     points = imagePoints,
