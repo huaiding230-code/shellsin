@@ -27,6 +27,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 private const val SHAPE_WIDTH = 64
 private const val SHAPE_HEIGHT = 48
@@ -40,17 +41,23 @@ private data class CharacterInkStats(
     val color: Color,
     val inkHeight: Float,
     val density: Float,
+    val inkPixelCount: Int,
+    val strokeWidthPx: Float,
+    val edgeSoftness: Float,
+    val meanContrast: Float,
     val isBold: Boolean,
     val center: Offset,
     val inkBottomCenter: Offset,
     val angleDegrees: Float,
     val boxWidth: Float,
+    val boxHeight: Float,
     val silhouette: BooleanArray,
 )
 
 private data class TypefaceMatch(
     val family: String,
     val style: Int,
+    val similarity: Float,
 )
 
 /**
@@ -77,7 +84,8 @@ internal fun captureTextCharacterSnapshots(
             allCharacters = allCharacters,
         )
     }
-    val requiredIds = selectedIds + neighboursById.values.flatten().map { it.id }
+    val requiredIds = characters.mapTo(mutableSetOf()) { it.id } +
+        neighboursById.values.flatten().map { it.id }
     val statsById = allCharacters
         .filter { it.id in requiredIds }
         .associate { character -> character.id to analyzeCharacter(source, character) }
@@ -89,9 +97,14 @@ internal fun captureTextCharacterSnapshots(
 
         val neighbours = neighboursById[character.id].orEmpty()
             .mapNotNull { statsById[it.id] }
-        val styleReferences = neighbours.ifEmpty { listOf(target) }
+        val lineReferences = (neighbours + target).distinctBy { it.character.id }
+        val glyphReferences = lineReferences.filter { reference ->
+            reference.character.text.any { it.isLetterOrDigit() }
+        }
+        val styleReferences = glyphReferences.ifEmpty { lineReferences }.ifEmpty { listOf(target) }
 
-        // Robust medians stop one unusual glyph from dominating the shared text style.
+        // Use actual neighbouring digits/letters as the shared text style. Punctuation such as
+        // ':' must not determine line height from its much shorter ink shape.
         val referenceInkHeight = median(styleReferences.map { it.inkHeight }, target.inkHeight)
         val red = median(
             styleReferences.map { (it.color.toArgb() shr 16) and 0xFF }.map { it.toFloat() },
@@ -123,6 +136,25 @@ internal fun captureTextCharacterSnapshots(
             styleReferences,
             fallbackStyle,
             typefaceSilhouetteCache,
+        )
+        val sizingPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = Typeface.create(typeface.family, typeface.style)
+            textSize = 100f
+        }
+        val zeroBounds = android.graphics.Rect()
+        sizingPaint.getTextBounds("0", 0, 1, zeroBounds)
+        val zeroHeight = zeroBounds.height().coerceAtLeast(1).toFloat()
+        sizingPaint.textSize = 100f * referenceInkHeight.coerceAtLeast(1f) / zeroHeight
+        val horizontalScale = median(
+            styleReferences.map { reference ->
+                reference.boxWidth /
+                    sizingPaint.measureText(reference.character.text).coerceAtLeast(1f)
+            },
+            1f,
+        ).coerceIn(0.65f, 1.6f)
+        val referenceStrokeWidth = median(
+            styleReferences.map { it.strokeWidthPx },
+            target.strokeWidthPx,
         )
 
         val groupAngle = median(
@@ -235,6 +267,7 @@ internal fun captureTextCharacterSnapshots(
             originalCrop = originalCrop.asImageBitmap(),
             inkBounds = target.inkBounds,
             textColor = textColor,
+            sourceTextColor = target.color,
             // Use the median line glyph height, not this glyph's own ink height.
             // This keeps a selected run (including punctuation) on one shared em size.
             fontSize = referenceInkHeight.coerceAtLeast(1f),
@@ -245,6 +278,18 @@ internal fun captureTextCharacterSnapshots(
             isVertical = character.isVertical,
             baselineOffset = baselineOffset,
             slotWidth = slotWidth,
+            sourceInkWidthPx = target.inkBounds.width,
+            sourceInkHeightPx = target.inkBounds.height,
+            sourceCellWidthPx = target.boxWidth,
+            sourceCellHeightPx = target.boxHeight,
+            sourceInkPixelCount = target.inkPixelCount,
+            sourceInkCoverage = target.density,
+            sourceStrokeWidthPx = target.strokeWidthPx,
+            sourceEdgeSoftness = target.edgeSoftness,
+            sourceMeanContrast = target.meanContrast,
+            referenceStrokeWidthPx = referenceStrokeWidth,
+            horizontalScale = horizontalScale,
+            fontMatchScore = typeface.similarity,
         )
     }
 }
@@ -620,7 +665,36 @@ private fun analyzeCharacter(
 
         val inkWidth = inkBounds.width.coerceAtLeast(1f)
         val inkHeight = inkBounds.height.coerceAtLeast(1f)
-        val density = inkPixels.size.toFloat() / (inkWidth * inkHeight).coerceAtLeast(1f)
+        val inkPixelCount = inkPixels.size
+        val density = inkPixelCount.toFloat() / (inkWidth * inkHeight).coerceAtLeast(1f)
+
+        // Estimate mean stroke thickness from the solid mask's area/perimeter ratio.
+        var perimeter = 0
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val index = y * width + x
+                if (contrasts[index] < threshold) continue
+                if (x == 0 || contrasts[index - 1] < threshold) perimeter++
+                if (x == width - 1 || contrasts[index + 1] < threshold) perimeter++
+                if (y == 0 || contrasts[index - width] < threshold) perimeter++
+                if (y == height - 1 || contrasts[index + width] < threshold) perimeter++
+            }
+        }
+        val strokeWidthPx = if (perimeter > 0) {
+            (2f * inkPixelCount / perimeter).coerceAtLeast(0.5f)
+        } else {
+            min(inkWidth, inkHeight).coerceAtLeast(0.5f)
+        }
+        val softEdgeThreshold = max(28 * 28, (threshold * 0.20f).toInt())
+        val softEdgePixelCount = contrasts.count { it >= softEdgeThreshold && it < threshold }
+        val edgeSoftness = softEdgePixelCount.toFloat() /
+            (softEdgePixelCount + inkPixelCount).coerceAtLeast(1)
+        val meanContrast = contrasts.asSequence()
+            .filter { it >= threshold }
+            .map { sqrt(it.toFloat()) }
+            .average()
+            .takeIf { it.isFinite() }?.toFloat() ?: 0f
+
         val silhouette = buildObservedSilhouette(
             contrasts = contrasts,
             threshold = threshold,
@@ -665,11 +739,16 @@ private fun analyzeCharacter(
             color = color,
             inkHeight = inkHeight,
             density = density,
+            inkPixelCount = inkPixelCount,
+            strokeWidthPx = strokeWidthPx,
+            edgeSoftness = edgeSoftness,
+            meanContrast = meanContrast,
             isBold = density >= 0.20f,
             center = center,
             inkBottomCenter = inkBottomCenter,
             angleDegrees = angle,
             boxWidth = boxWidth,
+            boxHeight = distance(points[0], points[3]).coerceAtLeast(1f),
             silhouette = silhouette,
         )
     } finally {
@@ -755,7 +834,7 @@ private fun matchTypeface(
     val usableReferences = references.filter {
         it.character.text.isNotBlank() && it.silhouette.any { pixel -> pixel }
     }
-    if (usableReferences.isEmpty()) return TypefaceMatch("sans-serif", fallbackStyle)
+    if (usableReferences.isEmpty()) return TypefaceMatch("sans-serif", fallbackStyle, 0f)
 
     val families = listOf(
         "sans-serif",
@@ -794,7 +873,7 @@ private fun matchTypeface(
                 score /= used
                 if (score > bestScore) {
                     bestScore = score
-                    best = TypefaceMatch(family, style)
+                    best = TypefaceMatch(family, style, score)
                 }
             }
         }
@@ -894,27 +973,42 @@ internal fun renderTextReplacementPatch(
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            color = snapshot.textColor.toArgb()
+            // Use the exact per-character source color captured before the background is erased.
+            color = snapshot.sourceTextColor.toArgb()
             typeface = Typeface.create(snapshot.fontFamily, snapshot.typefaceStyle)
             textAlign = Paint.Align.CENTER
             isDither = true
+            isAntiAlias = true
             textSize = 100f
         }
 
-        // Calibrate the em size against a stable digit instead of the replacement glyph itself.
-        // Otherwise short punctuation such as ':' gets an oversized textSize merely because
-        // its two dots occupy less vertical ink than a digit.
+        // All replacement glyphs use the same line-derived em height. Punctuation is not
+        // measured against its own short ink bounds, so ':' cannot inflate the font size.
         val referenceBounds = android.graphics.Rect()
         paint.getTextBounds("0", 0, 1, referenceBounds)
         val referenceHeight = referenceBounds.height().coerceAtLeast(1).toFloat()
         paint.textSize = 100f * snapshot.fontSize.coerceAtLeast(1f) / referenceHeight
+        paint.textScaleX = snapshot.horizontalScale.coerceIn(0.65f, 1.6f)
 
-        val measuredWidth = paint.measureText(replacement).coerceAtLeast(1f)
-        val maximumWidth = snapshot.slotWidth.coerceAtLeast(1f) * 0.96f
-        if (measuredWidth > maximumWidth) {
-            paint.textSize *= maximumWidth / measuredWidth
+        // Match the recorded source stroke profile by adding only the missing outline thickness.
+        // The original pixel coverage/edge metrics remain in the snapshot; antialiasing stays on
+        // so the replacement is rasterized cleanly at the source image's pixel resolution.
+        val measuredStrokeWidth = estimateAverageStrokeWidth(paint)
+        val additionalStroke =
+            ((snapshot.referenceStrokeWidthPx - measuredStrokeWidth) / 2f).coerceAtLeast(0f)
+        if (additionalStroke > 0.08f) {
+            paint.style = Paint.Style.FILL_AND_STROKE
+            paint.strokeWidth = additionalStroke
         }
-        paint.textScaleX = 1f
+
+        // Width fitting changes horizontal scale only. It never reduces textSize and therefore
+        // cannot make one replacement digit shorter than the others.
+        val maximumWidth = snapshot.slotWidth.coerceAtLeast(1f) * 0.96f
+        val measuredWidth = paint.measureText(replacement) + paint.strokeWidth * 2f
+        if (measuredWidth > maximumWidth) {
+            val availableWidth = (maximumWidth - paint.strokeWidth * 2f).coerceAtLeast(1f)
+            paint.textScaleX *= availableWidth / measuredWidth
+        }
 
         val baseline = if (snapshot.isVertical) {
             val metrics = paint.fontMetrics
@@ -931,4 +1025,49 @@ internal fun renderTextReplacementPatch(
     }
 
     return output.asImageBitmap()
+}
+
+
+/** Estimate average stroke thickness of a rendered reference zero using area/perimeter. */
+private fun estimateAverageStrokeWidth(sourcePaint: Paint): Float {
+    val paint = Paint(sourcePaint).apply {
+        color = android.graphics.Color.WHITE
+        style = Paint.Style.FILL
+        strokeWidth = 0f
+        alpha = 255
+    }
+    val bounds = android.graphics.Rect()
+    paint.getTextBounds("0", 0, 1, bounds)
+    if (bounds.width() <= 0 || bounds.height() <= 0) return 1f
+
+    val padding = 8
+    val width = (bounds.width() + padding * 2).coerceAtLeast(16)
+    val height = (bounds.height() + padding * 2).coerceAtLeast(16)
+    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    try {
+        AndroidCanvas(bitmap).drawText(
+            "0",
+            padding.toFloat() - bounds.left,
+            padding.toFloat() - bounds.top,
+            paint,
+        )
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        var area = 0
+        var perimeter = 0
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val index = y * width + x
+                if (((pixels[index] ushr 24) and 0xFF) < 128) continue
+                area++
+                if (x == 0 || ((pixels[index - 1] ushr 24) and 0xFF) < 128) perimeter++
+                if (x == width - 1 || ((pixels[index + 1] ushr 24) and 0xFF) < 128) perimeter++
+                if (y == 0 || ((pixels[index - width] ushr 24) and 0xFF) < 128) perimeter++
+                if (y == height - 1 || ((pixels[index + width] ushr 24) and 0xFF) < 128) perimeter++
+            }
+        }
+        return if (perimeter > 0) (2f * area / perimeter).coerceAtLeast(0.5f) else 1f
+    } finally {
+        bitmap.recycle()
+    }
 }
