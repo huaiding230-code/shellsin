@@ -132,8 +132,8 @@ private fun formatOcrResults(results: List<OCRResult>): String {
                 var previous: OcrTextRegion? = null
                 for (region in ordered) {
                     val prior = previous
-                    if (prior != null && needsLatinWordSpace(prior, region)) {
-                        append(' ')
+                    if (prior != null) {
+                        append(separatorBetweenRegions(prior, region))
                     }
                     append(region.text)
                     previous = region
@@ -143,13 +143,23 @@ private fun formatOcrResults(results: List<OCRResult>): String {
         .trim()
 }
 
-private fun needsLatinWordSpace(previous: OcrTextRegion, next: OcrTextRegion): Boolean {
-    val left = previous.text.lastOrNull() ?: return false
-    val right = next.text.firstOrNull() ?: return false
-    if (!left.isLetter() || !right.isLetter() || isCjk(left) || isCjk(right)) return false
-    val horizontalGap = next.left - previous.right
-    val typicalHeight = maxOf(previous.height, next.height)
-    return horizontalGap > typicalHeight * 0.25f
+private fun separatorBetweenRegions(
+    previous: OcrTextRegion,
+    next: OcrTextRegion,
+): String {
+    val left = previous.text.lastOrNull() ?: return ""
+    val right = next.text.firstOrNull() ?: return ""
+    val horizontalGap = (next.left - previous.right).coerceAtLeast(0f)
+    val typicalHeight = maxOf(previous.height, next.height, 1f)
+    val gapRatio = horizontalGap / typicalHeight
+
+    return when {
+        gapRatio >= 1.0f -> "    "
+        gapRatio >= 0.45f -> "  "
+        gapRatio >= 0.18f -> " "
+        left.isDigit() && right.isDigit() && gapRatio >= 0.07f -> " "
+        else -> ""
+    }
 }
 
 private fun isCjk(char: Char): Boolean =
