@@ -1156,11 +1156,43 @@ private fun readOriginalCharacterCrop(
 }
 
 /**
- * 对 77 项档案内容分别计算校验值。
+ * 对 78 项档案内容分别计算校验值（包含整行参照像素与样式参数）。
  *
  * rendererReadbackHash 和 rendererReadbackFieldHashes 是校验元数据，不参与自身哈希。
  * 每个字段单独 try/catch：某个字段读取失败只记录该字段，剩余字段继续读取。
  */
+private fun archiveReferenceContextValue(
+    context: TextStyleReferenceContext?,
+): CharacterArchiveFieldValue {
+    requireNotNull(context) { "缺少清理前保存的整行参照档案" }
+    require(context.isWholeLine) { "参照档案不是整行范围" }
+    val crop = context.crop.asAndroidBitmap()
+    require(!crop.isRecycled && crop.width == context.bounds.width && crop.height == context.bounds.height) {
+        "整行参照图尺寸或生命周期异常"
+    }
+    val pixels = IntArray(crop.width * crop.height)
+    crop.getPixels(pixels, 0, crop.width, 0, 0, crop.width, crop.height)
+    var hash = CHARACTER_ARCHIVE_HASH_SEED
+    fun mix(value: Any?) {
+        hash = mixCharacterArchiveHash(hash, hashCharacterArchiveValue(value))
+    }
+    mix(context.bounds); mix(context.isWholeLine); mix(context.referenceCharacterCount)
+    mix(context.inkHeightPx); mix(context.inkWidthPx); mix(context.strokeWidthPx)
+    mix(context.edgeBlurRadiusPx); mix(context.edgeSoftness); mix(context.meanEdgeCoverage)
+    mix(context.meanContrast); mix(context.foregroundColor); mix(context.backgroundColor)
+    mix(context.colorStdDev); mix(context.foregroundLuminance); mix(context.backgroundLuminance)
+    mix(context.isBold); mix(context.angleDegrees); mix(context.baselineProjectionPx)
+    mix(context.cellWidthPx); mix(context.cellHeightPx)
+    mix(crop.width); mix(crop.height); mix(crop.density)
+    pixels.forEach { hash = mixCharacterArchiveHash(hash, it.toLong()) }
+    return CharacterArchiveFieldValue(
+        fingerprint = hash,
+        summary = "整行参照 ${crop.width}×${crop.height}px；同行样本 ${context.referenceCharacterCount} 个；" +
+            "字高/参考宽 ${context.inkHeightPx}/${context.inkWidthPx}px；笔画 ${context.strokeWidthPx}px；" +
+            "边缘扩散 ${context.edgeBlurRadiusPx}px；颜色 ${colorHex(context.foregroundColor.toArgb())}；" +
+            "背景 ${colorHex(context.backgroundColor.toArgb())}；原始像素 ${pixels.size}；校验 ${formatCharacterArchiveHash(hash)}",
+    )
+}
 private fun readAllCharacterArchiveForRedraw(
     snapshot: TextCharacterSnapshot,
 ): CharacterArchiveReadback {
@@ -1196,6 +1228,7 @@ private fun readAllCharacterArchiveForRedraw(
     record("cropWidthPx") { archiveFieldValue(snapshot.cropWidthPx) }
     record("cropHeightPx") { archiveFieldValue(snapshot.cropHeightPx) }
     record("originalCrop") { readOriginalCharacterCrop(snapshot) }
+    record("sourceReferenceContext") { archiveReferenceContextValue(snapshot.sourceReferenceContext) }
     record("sourceInkMask") {
         val expected = snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
         require(expected in 1..Int.MAX_VALUE.toLong()) { "原始笔画遮罩对应的裁剪尺寸无效" }
@@ -1312,24 +1345,24 @@ private fun verifyOriginalCharacterArchive(
 
     if (expectedSummaries.isEmpty()) {
         failures += IllegalStateException("缺少清理前保存的逐字段原值摘要表")
-    } else if (expectedSummaries.size != 77) {
+    } else if (expectedSummaries.size != 78) {
         failures += IllegalStateException(
-            "清理前逐字段原值摘要数量异常：应为 77，实际为 ${expectedSummaries.size}"
+            "清理前逐字段原值摘要数量异常：应为 78，实际为 ${expectedSummaries.size}"
         )
     }
     if (expected.isEmpty()) {
         failures += IllegalStateException("缺少清理前保存的逐字段校验表")
-    } else if (expected.size != 77) {
+    } else if (expected.size != 78) {
         failures += IllegalStateException(
-            "清理前逐字段校验表数量异常：应为 77，实际为 ${expected.size}"
+            "清理前逐字段校验表数量异常：应为 78，实际为 ${expected.size}"
         )
     }
-    if (actual.size + readback.readErrors.size != 77) {
+    if (actual.size + readback.readErrors.size != 78) {
         failures += IllegalStateException(
             "本次完整回读数量异常：成功 ${actual.size} 项，失败 ${readback.readErrors.size} 项"
         )
     }
-    if (actualSummaries.size + readback.readErrors.size != 77) {
+    if (actualSummaries.size + readback.readErrors.size != 78) {
         failures += IllegalStateException(
             "本次原值摘要数量异常：成功 ${actualSummaries.size} 项，失败 ${readback.readErrors.size} 项"
         )
@@ -1388,14 +1421,14 @@ private fun sealOriginalCharacterArchive(
 ): TextCharacterSnapshot {
     val readback = readAllCharacterArchiveForRedraw(snapshot)
     val failures = createArchiveReadExceptions(readback).toMutableList()
-    if (readback.fieldFingerprints.size != 77) {
+    if (readback.fieldFingerprints.size != 78) {
         failures += IllegalStateException(
-            "保存档案时成功生成的字段校验值应为 77 项，实际为 ${readback.fieldFingerprints.size} 项。"
+            "保存档案时成功生成的字段校验值应为 78 项，实际为 ${readback.fieldFingerprints.size} 项。"
         )
     }
-    if (readback.fieldSummaries.size != 77) {
+    if (readback.fieldSummaries.size != 78) {
         failures += IllegalStateException(
-            "保存档案时成功生成的字段原值摘要应为 77 项，实际为 ${readback.fieldSummaries.size} 项。"
+            "保存档案时成功生成的字段原值摘要应为 78 项，实际为 ${readback.fieldSummaries.size} 项。"
         )
     }
     if (failures.isNotEmpty()) {
@@ -2621,7 +2654,7 @@ internal fun renderTextReplacementPatch(
                 snapshot.rendererReadbackFieldSummaries[field] == archiveReadback.fieldSummaries[field]
         }
         verifiedArchiveFields += matchingFields
-        reportChecks += "$label：原始档案完整性校验 $matchingFields/77 项（只表示档案未损坏，不代表重绘通过）。"
+        reportChecks += "$label：原始档案完整性校验 $matchingFields/78 项（只表示档案未损坏，不代表重绘通过）。"
         if (archiveFailure != null) {
             val detail = (archiveFailure as? CharacterArchiveMismatchException)
                 ?.mismatches
@@ -2800,7 +2833,7 @@ internal fun renderTextReplacementPatch(
         report = TextReplacementRenderReport(
             characterCount = snapshots.size,
             verifiedArchiveFields = verifiedArchiveFields,
-            expectedArchiveFields = snapshots.size * 77,
+            expectedArchiveFields = snapshots.size * 78,
             checks = reportChecks,
             issues = reportIssues,
         ),
