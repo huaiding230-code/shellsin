@@ -1963,8 +1963,11 @@ private fun estimateStrokeWidthFromCrossSections(
         }
     }
 
-    val searchRadius = (expectedStrokeWidthPx * 1.5f + 2f)
-        .roundToInt().coerceIn(2, 32)
+    // 搜索半径同时覆盖墨迹尺寸的一半，避免样本端与输出端因传入的粗略
+    // expectedStrokeWidth 不同而使用不同邻域；相同二值字形必须得到相同测量值。
+    val sizeBasedRadius = (min(width, height) / 2f).roundToInt()
+    val styleBasedRadius = (expectedStrokeWidthPx * 1.5f + 2f).roundToInt()
+    val searchRadius = max(sizeBasedRadius, styleBasedRadius).coerceIn(2, 32)
     val distanceToBackground = FloatArray(solid.size)
     for (y in 0 until height) {
         for (x in 0 until width) {
