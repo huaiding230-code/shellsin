@@ -80,18 +80,51 @@ fun CanvasApp(
     var ocrText by remember { mutableStateOf<String?>(null) }
     var ocrLoading by remember { mutableStateOf(false) }
     var ocrError by remember { mutableStateOf(false) }
+    var ocrFailureMessage by remember { mutableStateOf<String?>(null) }
     val clipboardManager = LocalClipboardManager.current
     val ocrResultMaxHeight = LocalConfiguration.current.screenHeightDp.dp * 0.72f
 
     fun extractText() {
         if (ocrLoading) return
 
+        fun captureOcrError(error: Throwable?) {
+            if (ocrFailureMessage != null || error == null) return
+            val detail = error.message?.trim()?.take(180)
+            ocrFailureMessage = buildString {
+                append(error.javaClass.simpleName)
+                if (!detail.isNullOrEmpty()) append(": ").append(detail)
+            }
+        }
+
         // The app bar can be composed before the image flow has produced its first bitmap.
         // A not-yet-loaded image is not an OCR failure and must not start recognition.
         val currentBitmap = finalResultBitmap ?: return
-        val bitmap = try {
+        val sourceBitmap = try {
             currentBitmap.asAndroidBitmap()
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            captureOcrError(error)
+            ocrText = null
+            ocrError = true
+            return
+        }
+
+        // ML Kit's Bitmap input path requires ARGB_8888. Normalize only for OCR so
+        // opening/editing an image does not create an additional bitmap or waste memory.
+        val bitmap = try {
+            if (sourceBitmap.config == Bitmap.Config.ARGB_8888) {
+                sourceBitmap
+            } else {
+                sourceBitmap.copy(Bitmap.Config.ARGB_8888, false)
+            }
+        } catch (error: Exception) {
+            captureOcrError(error)
+            null
+        }
+
+        if (bitmap == null) {
+            if (ocrFailureMessage == null) {
+                ocrFailureMessage = "Bitmap conversion returned null"
+            }
             ocrText = null
             ocrError = true
             return
@@ -103,8 +136,10 @@ fun CanvasApp(
             return
         }
 
+        val ownsBitmap = bitmap !== sourceBitmap
         ocrLoading = true
         ocrError = false
+        ocrFailureMessage = null
 
         val supplementalTiles = createOcrTiles(bitmap)
         val chineseResults = mutableListOf<OcrTileResult>()
@@ -114,10 +149,12 @@ fun CanvasApp(
             try {
                 ocrText = formatOcrLines(chineseResults, latinResults)
                 ocrError = chineseResults.isEmpty() && latinResults.isEmpty()
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                captureOcrError(error)
                 ocrText = null
                 ocrError = true
             } finally {
+                if (ownsBitmap && !bitmap.isRecycled) bitmap.recycle()
                 ocrLoading = false
             }
         }
@@ -162,7 +199,8 @@ fun CanvasApp(
                             region.height,
                         )
                     }
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    captureOcrError(error)
                     processNextRegion()
                     return
                 }
@@ -170,7 +208,8 @@ fun CanvasApp(
 
                 val inputImage = try {
                     InputImage.fromBitmap(regionBitmap, 0)
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    captureOcrError(error)
                     if (isTemporary && !regionBitmap.isRecycled) {
                         regionBitmap.recycle()
                     }
@@ -189,8 +228,11 @@ fun CanvasApp(
                                         offsetY = region.top,
                                     )
                                 }
+                            } else {
+                                captureOcrError(task.exception)
                             }
-                        } catch (_: Exception) {
+                        } catch (error: Exception) {
+                            captureOcrError(error)
                             // Keep successful results from the other regions.
                         } finally {
                             if (isTemporary && !regionBitmap.isRecycled) {
@@ -199,7 +241,8 @@ fun CanvasApp(
                             processNextRegion()
                         }
                     }
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    captureOcrError(error)
                     if (isTemporary && !regionBitmap.isRecycled) {
                         regionBitmap.recycle()
                     }
@@ -213,7 +256,8 @@ fun CanvasApp(
         fun runLatinRecognition() {
             val recognizer = try {
                 TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                captureOcrError(error)
                 finishRecognition()
                 return
             }
@@ -225,7 +269,8 @@ fun CanvasApp(
             TextRecognition.getClient(
                 ChineseTextRecognizerOptions.Builder().build()
             )
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            captureOcrError(error)
             runLatinRecognition()
             return
         }
@@ -292,7 +337,7 @@ fun CanvasApp(
                     else -> ocrText.orEmpty()
                 }
                 AlertDialog(
-                    onDismissRequest = { ocrText = null; ocrError = false },
+                    onDismissRequest = { ocrText = null; ocrError = false; ocrFailureMessage = null },
                     title = { Text(stringResource(R.string.ocr_result)) },
                     text = {
                         Column(
@@ -300,7 +345,11 @@ fun CanvasApp(
                                 .heightIn(max = ocrResultMaxHeight)
                                 .verticalScroll(rememberScrollState()),
                         ) {
-                            SelectionContainer { Text(resultText) }
+                            SelectionContainer {
+                                Text(
+                                    resultText + (ocrFailureMessage?.let { "\n\n$it" } ?: "")
+                                )
+                            }
                         }
                     },
                     confirmButton = {
@@ -308,10 +357,11 @@ fun CanvasApp(
                             clipboardManager.setText(AnnotatedString(resultText))
                             ocrText = null
                             ocrError = false
+                            ocrFailureMessage = null
                         }) { Text(stringResource(R.string.copy_text)) }
                     },
                     dismissButton = {
-                        TextButton(onClick = { ocrText = null; ocrError = false }) {
+                        TextButton(onClick = { ocrText = null; ocrError = false; ocrFailureMessage = null }) {
                             Text(stringResource(R.string.close))
                         }
                     },

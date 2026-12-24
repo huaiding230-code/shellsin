@@ -57,7 +57,7 @@ import dev.shell.photoeditor.ui.composables.StrokeColorPalette
 
 private const val MARKER_STROKE_WIDTH = 24f
 private const val HIGHLIGHTER_STROKE_WIDTH = 32f
-private const val MOSAIC_BLOCK_SIZE = 32
+private const val MOSAIC_BLOCK_SIZE = 16
 
 /**
  * Add marker strokes to the current image.
