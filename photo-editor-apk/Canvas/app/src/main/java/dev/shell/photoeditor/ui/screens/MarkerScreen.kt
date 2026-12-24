@@ -42,6 +42,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import dev.shell.photoeditor.ext.applyMosaic
 import dev.shell.photoeditor.ext.createMosaicPreview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
