@@ -1150,11 +1150,47 @@ private fun readOriginalCharacterCrop(
 }
 
 /**
- * 对 77 项档案内容分别计算校验值。
+ * 对 78 项档案内容分别计算校验值（包含同行未修改字符完整字形样本）。
  *
  * rendererReadbackHash 和 rendererReadbackFieldHashes 是校验元数据，不参与自身哈希。
  * 每个字段单独 try/catch：某个字段读取失败只记录该字段，剩余字段继续读取。
  */
+private fun archiveStyleReferencesValue(
+    references: List<TextGlyphStyleReference>,
+): CharacterArchiveFieldValue {
+    var hash = CHARACTER_ARCHIVE_HASH_SEED
+    fun mix(value: Any?) {
+        hash = mixCharacterArchiveHash(hash, hashCharacterArchiveValue(value))
+    }
+    references.forEach { reference ->
+        mix(reference.text); mix(reference.confidence); mix(reference.isVertical)
+        mix(reference.cropOffset); mix(reference.cropWidthPx); mix(reference.cropHeightPx)
+        mix(reference.sourceAlphaMean); mix(reference.sourceAlphaMin); mix(reference.sourceAlphaMax)
+        mix(reference.inkMask); mix(reference.edgeCoverage); mix(reference.inkThreshold)
+        mix(reference.inkBounds); mix(reference.inkWidthPx); mix(reference.inkHeightPx)
+        mix(reference.inkPixelCount); mix(reference.edgePixelCount); mix(reference.density)
+        mix(reference.inkPerimeterPx); mix(reference.strokeWidthPx); mix(reference.edgeSoftness)
+        mix(reference.edgeBlurRadiusPx); mix(reference.meanEdgeCoverage); mix(reference.meanContrast)
+        mix(reference.color); mix(reference.backgroundColor); mix(reference.colorStdDev)
+        mix(reference.foregroundLuminance); mix(reference.backgroundLuminance)
+        mix(reference.inkCentroid); mix(reference.isBold); mix(reference.center)
+        mix(reference.inkBottomCenter); mix(reference.advanceAxis); mix(reference.crossAxis)
+        mix(reference.angleDegrees); mix(reference.boxWidth); mix(reference.boxHeight)
+        val crop = reference.originalCrop.asAndroidBitmap()
+        require(!crop.isRecycled && crop.width == reference.cropWidthPx && crop.height == reference.cropHeightPx) {
+            "同行未修改字形样本裁剪图尺寸或生命周期异常"
+        }
+        val pixels = IntArray(crop.width * crop.height)
+        crop.getPixels(pixels, 0, crop.width, 0, 0, crop.width, crop.height)
+        mix(crop.width); mix(crop.height); mix(crop.density)
+        pixels.forEach { pixel -> hash = mixCharacterArchiveHash(hash, pixel.toLong()) }
+    }
+    return CharacterArchiveFieldValue(
+        fingerprint = hash,
+        summary = "同行完整字形样本 ${references.size} 个：" +
+            references.joinToString { "「${it.text}」${it.cropWidthPx}×${it.cropHeightPx}px" },
+    )
+}
 private fun readAllCharacterArchiveForRedraw(
     snapshot: TextCharacterSnapshot,
 ): CharacterArchiveReadback {
@@ -1190,6 +1226,7 @@ private fun readAllCharacterArchiveForRedraw(
     record("cropWidthPx") { archiveFieldValue(snapshot.cropWidthPx) }
     record("cropHeightPx") { archiveFieldValue(snapshot.cropHeightPx) }
     record("originalCrop") { readOriginalCharacterCrop(snapshot) }
+    record("sourceStyleReferences") { archiveStyleReferencesValue(snapshot.sourceStyleReferences) }
     record("sourceInkMask") {
         val expected = snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
         require(expected in 1..Int.MAX_VALUE.toLong()) { "原始笔画遮罩对应的裁剪尺寸无效" }
@@ -1306,24 +1343,24 @@ private fun verifyOriginalCharacterArchive(
 
     if (expectedSummaries.isEmpty()) {
         failures += IllegalStateException("缺少清理前保存的逐字段原值摘要表")
-    } else if (expectedSummaries.size != 77) {
+    } else if (expectedSummaries.size != 78) {
         failures += IllegalStateException(
-            "清理前逐字段原值摘要数量异常：应为 77，实际为 ${expectedSummaries.size}"
+            "清理前逐字段原值摘要数量异常：应为 78，实际为 ${expectedSummaries.size}"
         )
     }
     if (expected.isEmpty()) {
         failures += IllegalStateException("缺少清理前保存的逐字段校验表")
-    } else if (expected.size != 77) {
+    } else if (expected.size != 78) {
         failures += IllegalStateException(
-            "清理前逐字段校验表数量异常：应为 77，实际为 ${expected.size}"
+            "清理前逐字段校验表数量异常：应为 78，实际为 ${expected.size}"
         )
     }
-    if (actual.size + readback.readErrors.size != 77) {
+    if (actual.size + readback.readErrors.size != 78) {
         failures += IllegalStateException(
             "本次完整回读数量异常：成功 ${actual.size} 项，失败 ${readback.readErrors.size} 项"
         )
     }
-    if (actualSummaries.size + readback.readErrors.size != 77) {
+    if (actualSummaries.size + readback.readErrors.size != 78) {
         failures += IllegalStateException(
             "本次原值摘要数量异常：成功 ${actualSummaries.size} 项，失败 ${readback.readErrors.size} 项"
         )
@@ -2794,7 +2831,7 @@ internal fun renderTextReplacementPatch(
         report = TextReplacementRenderReport(
             characterCount = snapshots.size,
             verifiedArchiveFields = verifiedArchiveFields,
-            expectedArchiveFields = snapshots.size * 77,
+            expectedArchiveFields = snapshots.size * 78,
             checks = reportChecks,
             issues = reportIssues,
         ),
