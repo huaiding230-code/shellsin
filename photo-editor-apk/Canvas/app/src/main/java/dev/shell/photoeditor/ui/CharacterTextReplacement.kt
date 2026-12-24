@@ -38,6 +38,9 @@ private const val MAX_STYLE_REFERENCES = 6
 private data class CharacterInkStats(
     val character: OcrCharacterRegion,
     val bounds: IntRect,
+    val sourceAlphaMean: Float, // 原字符裁剪区域 alpha 平均值，范围 0～255。
+    val sourceAlphaMin: Int, // 原字符裁剪区域最小 alpha。
+    val sourceAlphaMax: Int, // 原字符裁剪区域最大 alpha。
     val inkBounds: Rect,
     val color: Color,
     val inkHeight: Float,
@@ -290,9 +293,9 @@ internal fun captureTextCharacterSnapshots(
             sourceImageHeightPx = source.height,
             sourceBitmapConfig = source.config?.name ?: "UNKNOWN",
             sourceBitmapDensityDpi = source.density,
-            sourceAlphaMean = sourceAlphaMean,
-            sourceAlphaMin = sourceAlphaMin,
-            sourceAlphaMax = sourceAlphaMax,
+            sourceAlphaMean = target.sourceAlphaMean,
+            sourceAlphaMin = target.sourceAlphaMin,
+            sourceAlphaMax = target.sourceAlphaMax,
             sourceBounds = IntRect(left, top, right, bottom),
             bounds = eraseBounds,
             quadrilateral = character.quadrilateral,
@@ -881,6 +884,9 @@ private fun analyzeCharacter(
         return CharacterInkStats(
             character = character,
             bounds = IntRect(left, top, right, bottom),
+            sourceAlphaMean = sourceAlphaMean,
+            sourceAlphaMin = sourceAlphaMin,
+            sourceAlphaMax = sourceAlphaMax,
             inkBounds = inkBounds,
             color = color,
             inkHeight = inkHeight,
