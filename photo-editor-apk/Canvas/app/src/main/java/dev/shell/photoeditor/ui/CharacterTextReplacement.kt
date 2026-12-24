@@ -113,12 +113,9 @@ internal fun captureTextCharacterSnapshots(
             styleReferences.map { if (it.isBold) 1f else 0f },
             if (target.isBold) 1f else 0f,
         ) >= 0.5f
-        val estimatedItalic = median(
-            styleReferences.map { if (it.isItalic) 1f else 0f },
-            if (target.isItalic) 1f else 0f,
-        ) >= 0.5f
-        val fallbackStyle = (if (estimatedBold) Typeface.BOLD else Typeface.NORMAL) or
-            (if (estimatedItalic) Typeface.ITALIC else 0)
+        // Italic is selected only when de-skewed neighbour silhouettes actually match it.
+        // Raw top/bottom pixel centroids confuse line rotation with italic slant.
+        val fallbackStyle = if (estimatedBold) Typeface.BOLD else Typeface.NORMAL
 
         // Match actual neighbouring glyph silhouettes against installed Android typefaces.
         // Their labels are known from OCR; this is more reliable than guessing a font from density.
@@ -196,14 +193,38 @@ internal fun captureTextCharacterSnapshots(
         val bottom = target.bounds.bottom.coerceIn(top + 1, source.height)
         val originalCrop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
 
-        val eraseBounds = replacementEraseBounds(
-            character = character,
-            originalBounds = IntRect(left, top, right, bottom),
-            slotWidth = slotWidth,
-            glyphHeight = referenceInkHeight,
-            imageWidth = source.width,
-            imageHeight = source.height,
-        )
+        val eraseBounds = if (character.isVertical) {
+            replacementEraseBounds(
+                character = character,
+                originalBounds = IntRect(left, top, right, bottom),
+                slotWidth = slotWidth,
+                glyphHeight = referenceInkHeight,
+                imageWidth = source.width,
+                imageHeight = source.height,
+            )
+        } else {
+            val neighbourPositions = neighbours.map {
+                it.center.x * advanceAxis.x + it.center.y * advanceAxis.y
+            }
+            val absoluteInkBounds = Rect(
+                left = target.bounds.left + target.inkBounds.left,
+                top = target.bounds.top + target.inkBounds.top,
+                right = target.bounds.left + target.inkBounds.right,
+                bottom = target.bounds.top + target.inkBounds.bottom,
+            )
+            replacementEraseBoundsFromBaseline(
+                targetCenter = targetCenter,
+                advanceAxis = advanceAxis,
+                baselineAxis = baselineAxis,
+                baselineProjection = baselineProjection,
+                neighbourPositions = neighbourPositions,
+                fallbackCellWidth = max(slotWidth, target.boxWidth),
+                glyphHeight = referenceInkHeight,
+                actualInkBounds = absoluteInkBounds,
+                imageWidth = source.width,
+                imageHeight = source.height,
+            )
+        }
 
         TextCharacterSnapshot(
             originalText = character.text,
@@ -222,6 +243,85 @@ internal fun captureTextCharacterSnapshots(
             slotWidth = slotWidth,
         )
     }
+}
+
+/**
+ * Horizontal text erase cell aligned to the neighbours' measured baseline.
+ * Left/right edges stop before the midpoint to untouched adjacent glyphs.
+ */
+private fun replacementEraseBoundsFromBaseline(
+    targetCenter: Offset,
+    advanceAxis: Offset,
+    baselineAxis: Offset,
+    baselineProjection: Float,
+    neighbourPositions: List<Float>,
+    fallbackCellWidth: Float,
+    glyphHeight: Float,
+    actualInkBounds: Rect,
+    imageWidth: Int,
+    imageHeight: Int,
+): IntRect {
+    val targetPosition =
+        targetCenter.x * advanceAxis.x + targetCenter.y * advanceAxis.y
+    val previousPosition = neighbourPositions
+        .filter { it < targetPosition - 1f }
+        .maxOrNull()
+    val nextPosition = neighbourPositions
+        .filter { it > targetPosition + 1f }
+        .minOrNull()
+
+    val fallbackHalf = (fallbackCellWidth / 2f).coerceAtLeast(2f)
+    val leftBoundary = previousPosition?.let {
+        (it + targetPosition) / 2f + 1.25f
+    } ?: (targetPosition - fallbackHalf)
+    val rightBoundary = nextPosition?.let {
+        (it + targetPosition) / 2f - 1.25f
+    } ?: (targetPosition + fallbackHalf)
+
+    val safeLeft: Float
+    val safeRight: Float
+    if (rightBoundary > leftBoundary) {
+        safeLeft = leftBoundary
+        safeRight = rightBoundary
+    } else {
+        safeLeft = targetPosition - fallbackHalf
+        safeRight = targetPosition + fallbackHalf
+    }
+
+    // Use the neighbour baseline for the bottom edge instead of centring the mask on an OCR box.
+    // A small one-sided margin clears antialiased descenders without expanding into the next row.
+    val topProjection = baselineProjection - glyphHeight.coerceAtLeast(1f) - 3f
+    val bottomProjection = baselineProjection + 4f
+
+    val inkCorners = listOf(
+        Offset(actualInkBounds.left, actualInkBounds.top),
+        Offset(actualInkBounds.right, actualInkBounds.top),
+        Offset(actualInkBounds.right, actualInkBounds.bottom),
+        Offset(actualInkBounds.left, actualInkBounds.bottom),
+    )
+    val inkCross = inkCorners.map {
+        it.x * baselineAxis.x + it.y * baselineAxis.y
+    }
+    val crossTop = min(topProjection, (inkCross.minOrNull() ?: topProjection) - 1.5f)
+    val crossBottom = max(bottomProjection, (inkCross.maxOrNull() ?: bottomProjection) + 1.5f)
+
+    val corners = listOf(
+        Offset(safeLeft, crossTop),
+        Offset(safeRight, crossTop),
+        Offset(safeRight, crossBottom),
+        Offset(safeLeft, crossBottom),
+    ).map { (along, across) ->
+        Offset(
+            advanceAxis.x * along + baselineAxis.x * across,
+            advanceAxis.y * along + baselineAxis.y * across,
+        )
+    }
+
+    val left = kotlin.math.floor(corners.minOf { it.x }).toInt().coerceIn(0, imageWidth - 1)
+    val top = kotlin.math.floor(corners.minOf { it.y }).toInt().coerceIn(0, imageHeight - 1)
+    val right = kotlin.math.ceil(corners.maxOf { it.x }).toInt().coerceIn(left + 1, imageWidth)
+    val bottom = kotlin.math.ceil(corners.maxOf { it.y }).toInt().coerceIn(top + 1, imageHeight)
+    return IntRect(left, top, right, bottom)
 }
 
 /**
@@ -447,8 +547,6 @@ private fun analyzeCharacter(
         var inkRight = -1
         var inkBottom = -1
         val inkPixels = ArrayList<Int>()
-        val inkTopXs = ArrayList<Int>()
-        val inkBottomXs = ArrayList<Int>()
 
         for (index in pixels.indices) {
             if (contrasts[index] >= threshold) {
@@ -465,25 +563,13 @@ private fun analyzeCharacter(
         val hasInk = inkRight >= inkLeft && inkBottom >= inkTop
         val inkBounds = if (hasInk) {
             Rect(
-                left = (inkLeft - 1).coerceAtLeast(0).toFloat(),
-                top = (inkTop - 1).coerceAtLeast(0).toFloat(),
-                right = (inkRight + 2).coerceAtMost(width).toFloat(),
-                bottom = (inkBottom + 2).coerceAtMost(height).toFloat(),
+                left = inkLeft.toFloat(),
+                top = inkTop.toFloat(),
+                right = (inkRight + 1).toFloat(),
+                bottom = (inkBottom + 1).toFloat(),
             )
         } else {
             Rect(0f, 0f, width.toFloat(), height.toFloat())
-        }
-
-        if (hasInk) {
-            val topLimit = inkTop + max(1, (inkBottom - inkTop + 1) / 4)
-            val bottomStart = inkBottom - max(1, (inkBottom - inkTop + 1) / 4)
-            for (index in pixels.indices) {
-                if (contrasts[index] < threshold) continue
-                val x = index % width
-                val y = index / width
-                if (y <= topLimit) inkTopXs += x
-                if (y >= bottomStart) inkBottomXs += x
-            }
         }
 
         val strongestCount = max(1, inkPixels.size / 3)
@@ -505,17 +591,15 @@ private fun analyzeCharacter(
         val inkWidth = inkBounds.width.coerceAtLeast(1f)
         val inkHeight = inkBounds.height.coerceAtLeast(1f)
         val density = inkPixels.size.toFloat() / (inkWidth * inkHeight).coerceAtLeast(1f)
-        val italic = inkTopXs.isNotEmpty() && inkBottomXs.isNotEmpty() &&
-            abs(inkTopXs.average() - inkBottomXs.average()) > inkWidth * 0.045f
+        val italic = false
 
         val silhouette = buildObservedSilhouette(
             contrasts = contrasts,
             threshold = threshold,
             width = width,
-            inkLeft = inkLeft,
-            inkTop = inkTop,
-            inkRight = inkRight,
-            inkBottom = inkBottom,
+            originX = left,
+            originY = top,
+            character = character,
         )
 
         val points = character.quadrilateral
@@ -558,39 +642,67 @@ private fun buildObservedSilhouette(
     contrasts: IntArray,
     threshold: Int,
     width: Int,
-    inkLeft: Int,
-    inkTop: Int,
-    inkRight: Int,
-    inkBottom: Int,
+    originX: Int,
+    originY: Int,
+    character: OcrCharacterRegion,
 ): BooleanArray {
     val output = BooleanArray(SHAPE_WIDTH * SHAPE_HEIGHT)
-    if (inkRight < inkLeft || inkBottom < inkTop) return output
+    val quad = character.quadrilateral
+    if (quad.size != 4) return output
 
-    val inkWidth = (inkRight - inkLeft + 1).coerceAtLeast(1)
-    val inkHeight = (inkBottom - inkTop + 1).coerceAtLeast(1)
+    // Rotate the observed pixels back to the glyph's local baseline before font comparison.
+    // This removes page/photo tilt while preserving true italic slant within each glyph.
+    val center = centerOf(quad)
+    val angle = atan2(
+        (quad[1].y - quad[0].y).toDouble(),
+        (quad[1].x - quad[0].x).toDouble(),
+    ).toFloat()
+    val cosine = cos(angle)
+    val sine = sin(angle)
+
+    val coordinates = ArrayList<Pair<Float, Float>>()
+    var minX = Float.POSITIVE_INFINITY
+    var minY = Float.POSITIVE_INFINITY
+    var maxX = Float.NEGATIVE_INFINITY
+    var maxY = Float.NEGATIVE_INFINITY
+
+    for (index in contrasts.indices) {
+        if (contrasts[index] < threshold) continue
+        val x = index % width
+        val y = index / width
+        val dx = originX + x + 0.5f - center.x
+        val dy = originY + y + 0.5f - center.y
+        val localX = dx * cosine + dy * sine
+        val localY = -dx * sine + dy * cosine
+        coordinates += localX to localY
+        minX = min(minX, localX)
+        minY = min(minY, localY)
+        maxX = max(maxX, localX)
+        maxY = max(maxY, localY)
+    }
+
+    if (coordinates.isEmpty()) return output
+
+    val inkWidth = (maxX - minX).coerceAtLeast(1f)
+    val inkHeight = (maxY - minY).coerceAtLeast(1f)
     val scale = min(
-        56f / inkWidth.toFloat(),
-        SHAPE_GLYPH_HEIGHT.toFloat() / inkHeight.toFloat(),
+        56f / inkWidth,
+        SHAPE_GLYPH_HEIGHT.toFloat() / inkHeight,
     )
-    val scaledWidth = (inkWidth * scale).toInt().coerceAtLeast(1)
-    val scaledHeight = (inkHeight * scale).toInt().coerceAtLeast(1)
+    val scaledWidth = (inkWidth * scale).roundToInt().coerceAtLeast(1)
+    val scaledHeight = (inkHeight * scale).roundToInt().coerceAtLeast(1)
     val offsetX = (SHAPE_WIDTH - scaledWidth) / 2
     val offsetY = (SHAPE_HEIGHT - scaledHeight) / 2
 
-    for (y in inkTop..inkBottom) {
-        for (x in inkLeft..inkRight) {
-            if (contrasts[y * width + x] >= threshold) {
-                val outX = (offsetX + (x - inkLeft + 0.5f) * scale)
-                    .toInt().coerceIn(0, SHAPE_WIDTH - 1)
-                val outY = (offsetY + (y - inkTop + 0.5f) * scale)
-                    .toInt().coerceIn(0, SHAPE_HEIGHT - 1)
-                output[outY * SHAPE_WIDTH + outX] = true
-            }
-        }
+    coordinates.forEach { (x, y) ->
+        val outX = (offsetX + (x - minX) * scale)
+            .toInt().coerceIn(0, SHAPE_WIDTH - 1)
+        val outY = (offsetY + (y - minY) * scale)
+            .toInt().coerceIn(0, SHAPE_HEIGHT - 1)
+        output[outY * SHAPE_WIDTH + outX] = true
     }
     return output
 }
-
 /**
  * Find the closest installed system typeface by comparing rendered known neighbours with their
  * actual pixel silhouettes. The new glyph then uses that same family and weight.
@@ -645,6 +757,9 @@ private fun matchTypeface(
             }
             if (used > 0) {
                 score /= used
+                if (style == Typeface.ITALIC || style == Typeface.BOLD_ITALIC) {
+                    score -= 0.025f
+                }
                 if (score > bestScore) {
                     bestScore = score
                     best = TypefaceMatch(family, style)
@@ -760,8 +875,11 @@ internal fun renderTextReplacementPatch(
         paint.textSize = 100f * snapshot.fontSize.coerceAtLeast(1f) / measuredHeight
 
         val measuredWidth = paint.measureText(replacement).coerceAtLeast(1f)
-        val maximumWidth = snapshot.slotWidth.coerceAtLeast(1f) * 0.98f
-        paint.textScaleX = (maximumWidth / measuredWidth).coerceAtMost(1f).coerceAtLeast(0.45f)
+        val maximumWidth = snapshot.slotWidth.coerceAtLeast(1f) * 0.96f
+        if (measuredWidth > maximumWidth) {
+            paint.textSize *= maximumWidth / measuredWidth
+        }
+        paint.textScaleX = 1f
 
         val baseline = if (snapshot.isVertical) {
             val metrics = paint.fontMetrics
