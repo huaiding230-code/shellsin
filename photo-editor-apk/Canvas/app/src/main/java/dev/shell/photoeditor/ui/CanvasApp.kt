@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import com.paddle.ocr.EngineConfig
 import com.paddle.ocr.PaddleOCR
 import com.paddle.ocr.PaddleOCRConfig
+import com.paddle.ocr.model.OCRResult
 import com.paddle.ocr.util.OpenCVUtils
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
@@ -51,6 +52,107 @@ import dev.shell.photoeditor.ui.navigation.Screen
 import dev.shell.photoeditor.viewmodels.EditViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+
+
+private data class OcrTextRegion(
+    val text: String,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+) {
+    val centerY: Float get() = (top + bottom) / 2f
+    val height: Float get() = (bottom - top).coerceAtLeast(1f)
+}
+
+private data class OcrTextLine(
+    val regions: MutableList<OcrTextRegion> = mutableListOf(),
+) {
+    val centerY: Float
+        get() = median(regions.map { it.centerY })
+
+    val medianHeight: Float
+        get() = median(regions.map { it.height })
+}
+
+private fun median(values: List<Float>): Float {
+    val sorted = values.sorted()
+    if (sorted.isEmpty()) return 0f
+    val middle = sorted.size / 2
+    return if (sorted.size % 2 == 0) {
+        (sorted[middle - 1] + sorted[middle]) / 2f
+    } else {
+        sorted[middle]
+    }
+}
+
+private fun formatOcrResults(results: List<OCRResult>): String {
+    val regions = results.mapNotNull { result ->
+        val text = result.text.trim()
+        if (text.isEmpty()) return@mapNotNull null
+        val points = result.box.points
+        OcrTextRegion(
+            text = text,
+            left = points.minOf { it.x },
+            top = points.minOf { it.y },
+            right = points.maxOf { it.x },
+            bottom = points.maxOf { it.y },
+        )
+    }.sortedWith(compareBy<OcrTextRegion> { it.centerY }.thenBy { it.left })
+
+    val lines = mutableListOf<OcrTextLine>()
+    for (region in regions) {
+        val match = lines.mapNotNull { line ->
+            val centerDistance = kotlin.math.abs(region.centerY - line.centerY)
+            val tolerance = maxOf(6f, minOf(region.height, line.medianHeight) * 0.45f)
+            val overlapRatio = line.regions.maxOfOrNull { other ->
+                val overlap = (minOf(region.bottom, other.bottom) - maxOf(region.top, other.top))
+                    .coerceAtLeast(0f)
+                overlap / minOf(region.height, other.height).coerceAtLeast(1f)
+            } ?: 0f
+            if (overlapRatio >= 0.35f || centerDistance <= tolerance) {
+                line to (centerDistance / tolerance)
+            } else {
+                null
+            }
+        }.minByOrNull { it.second }?.first
+
+        if (match != null) {
+            match.regions += region
+        } else {
+            lines += OcrTextLine(mutableListOf(region))
+        }
+    }
+
+    return lines
+        .sortedBy { it.centerY }
+        .joinToString("\n") { line ->
+            val ordered = line.regions.sortedBy { it.left }
+            buildString {
+                var previous = ""
+                for (region in ordered) {
+                    if (previous.isNotEmpty() && needsLatinWordSpace(previous, region.text)) {
+                        append(' ')
+                    }
+                    append(region.text)
+                    previous = region.text
+                }
+            }
+        }
+        .trim()
+}
+
+private fun needsLatinWordSpace(previous: String, next: String): Boolean {
+    val left = previous.lastOrNull() ?: return false
+    val right = next.firstOrNull() ?: return false
+    return left.isLetter() && right.isLetter() && !isCjk(left) && !isCjk(right)
+}
+
+private fun isCjk(char: Char): Boolean =
+    char in '\u3400'..'\u9fff' ||
+        char in '\uf900'..'\ufaff' ||
+        char in '\u3040'..'\u30ff' ||
+        char in '\uac00'..'\ud7af'
 
 @OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -93,15 +195,16 @@ fun CanvasApp(
                 check(OpenCVUtils.init(context)) { "OpenCV could not be initialized" }
                 recognizer = PaddleOCR.create(
                     context,
-                    PaddleOCRConfig(),
-                    EngineConfig(numThreads = 2),
+                    PaddleOCRConfig(
+                        detLimitSideLen = 1920,
+                        detLimitType = "max",
+                        detMaxSideLimit = 2048,
+                        recBatchSize = 8,
+                    ),
+                    EngineConfig(numThreads = 4),
                 )
                 val result = recognizer.recognize(bitmap)
-                ocrText = result.results
-                    .asSequence()
-                    .map { it.text.trim() }
-                    .filter { it.isNotEmpty() }
-                    .joinToString("\n")
+                ocrText = formatOcrResults(result.results)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
