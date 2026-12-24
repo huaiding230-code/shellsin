@@ -90,7 +90,7 @@ internal fun captureTextCharacterSnapshots(
         val typefaceStyle = (if (bold) Typeface.BOLD else Typeface.NORMAL) or
             (if (italic) Typeface.ITALIC else 0)
 
-        val groupAngle = target.angleDegrees
+        val groupAngle = median(styleReferences.map { it.angleDegrees }, target.angleDegrees)
         val radians = Math.toRadians(groupAngle.toDouble()).toFloat()
         val advanceAxis = Offset(cos(radians), sin(radians))
         val baselineAxis = Offset(-sin(radians), cos(radians))
@@ -123,12 +123,20 @@ internal fun captureTextCharacterSnapshots(
         val nearestGap = listOfNotNull(previousGap, nextGap)
             .filter { it > 1f }
             .minOrNull() ?: medianGap
-        val neighbourCellWidth = median(
-            styleReferences.map { it.boxWidth },
-            target.boxWidth,
+        val neighbourGlyphWidth = median(
+            styleReferences.map { it.inkBounds.width },
+            target.inkBounds.width,
         )
-        // A 1 may have a very narrow ink footprint; use its text-cell geometry instead.
-        val slotWidth = min(neighbourCellWidth, nearestGap * 0.92f)
+        val availableCellWidth = min(
+            median(
+                styleReferences.map { it.boxWidth },
+                target.boxWidth,
+            ),
+            nearestGap * 0.92f,
+        )
+        // The neighbours' real ink widths set the new glyph's natural size.
+        // The character-cell spacing is only a safety ceiling to protect untouched neighbours.
+        val slotWidth = min(neighbourGlyphWidth * 1.08f, availableCellWidth)
             .coerceAtLeast(1f)
 
         val left = target.bounds.left.coerceIn(0, source.width - 1)
@@ -219,7 +227,6 @@ private fun analyzeCharacter(
         var inkRight = -1
         var inkBottom = -1
         val inkPixels = ArrayList<Int>()
-        val inkXs = ArrayList<Int>()
         val inkTopXs = ArrayList<Int>()
         val inkBottomXs = ArrayList<Int>()
 
@@ -232,7 +239,6 @@ private fun analyzeCharacter(
                 inkRight = max(inkRight, x)
                 inkBottom = max(inkBottom, y)
                 inkPixels += pixels[index]
-                inkXs += x
             }
         }
 
@@ -368,7 +374,7 @@ internal fun renderTextReplacementPatch(
         paint.textSize = 100f * snapshot.fontSize.coerceAtLeast(1f) / measuredHeight
 
         val measuredWidth = paint.measureText(replacement).coerceAtLeast(1f)
-        val maximumWidth = snapshot.slotWidth.coerceAtLeast(1f) * 0.90f
+        val maximumWidth = snapshot.slotWidth.coerceAtLeast(1f) * 0.98f
         paint.textScaleX = (maximumWidth / measuredWidth).coerceAtMost(1f).coerceAtLeast(0.45f)
 
         val baseline = if (snapshot.isVertical) {
