@@ -229,9 +229,9 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
             block.lines.forEach { line ->
                 val text = line.text.replace(Regex("[\\t ]+"), " ").trim()
                 if (text.isNotEmpty()) {
-                    // Do not discard recognized text only because ML Kit omitted its bounds.
-                    val bounds = line.boundingBox ?: block.boundingBox ?: Rect()
-                    candidates += RecognizedLine(text, Rect(bounds))
+                    // Preserve text even when ML Kit has no line bounding box.
+                    val bounds = line.boundingBox?.let { Rect(it) } ?: Rect()
+                    candidates += RecognizedLine(text, bounds)
                 }
             }
         }
@@ -258,30 +258,40 @@ private fun formatOcrLines(chinese: VisionText?, latin: VisionText?): String {
     fun normalized(text: String): String =
         text.lowercase().filter { it.isLetterOrDigit() }
 
-    fun quality(line: RecognizedLine): Int {
-        // Prefer the line with more recognized content, not a particular script model.
-        return line.text.count { it.isLetterOrDigit() } * 10 + line.text.length
+    fun isSameText(first: String, second: String): Boolean {
+        val a = normalized(first)
+        val b = normalized(second)
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a == b) return true
+
+        val shorter = minOf(a.length, b.length)
+        val longer = maxOf(a.length, b.length)
+        // Treat a contained phrase as a duplicate only when it represents most
+        // of the longer result. This avoids deleting separate short text fragments.
+        return shorter >= 3 &&
+            shorter.toFloat() / longer >= 0.7f &&
+            (a.contains(b) || b.contains(a))
     }
 
-    // Bounding-box overlap alone is not enough to call two results duplicates:
-    // it can represent two different fragments that must both be kept.
+    fun quality(line: RecognizedLine): Int =
+        line.text.count { it.isLetterOrDigit() } * 10 + line.text.length
+
+    // Overlapping boxes can contain different text. Drop a result only when
+    // both its position and its recognized content identify it as a duplicate.
     val uniqueLines = mutableListOf<RecognizedLine>()
     candidates.sortedWith(compareBy({ it.bounds.top }, { it.bounds.left })).forEach { candidate ->
-        val candidateText = normalized(candidate.text)
         val duplicateIndex = uniqueLines.indexOfFirst { existing ->
-            val existingText = normalized(existing.text)
-            val sameContent = candidateText.isNotEmpty() &&
-                existingText.isNotEmpty() &&
-                (candidateText == existingText ||
-                    candidateText.contains(existingText) ||
-                    existingText.contains(candidateText))
-            sameContent && overlapRatio(existing.bounds, candidate.bounds) >= 0.35f
+            existing.bounds.width() > 0 &&
+                existing.bounds.height() > 0 &&
+                candidate.bounds.width() > 0 &&
+                candidate.bounds.height() > 0 &&
+                overlapRatio(existing.bounds, candidate.bounds) >= 0.35f &&
+                isSameText(existing.text, candidate.text)
         }
 
         if (duplicateIndex < 0) {
             uniqueLines += candidate
         } else if (quality(candidate) > quality(uniqueLines[duplicateIndex])) {
-            // Keep the more complete version when both models found the same line.
             uniqueLines[duplicateIndex] = candidate
         }
     }
