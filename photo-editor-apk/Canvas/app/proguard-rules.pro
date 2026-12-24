@@ -7,3 +7,5 @@
 -keep class com.google.mlkit.vision.text.TextRecognition { *; }
 -keep class com.google.mlkit.vision.text.internal.** { *; }
 -keep class com.google.mlkit.vision.text.bundled.common.** { *; }
+
+# Keep the component-discovered ML Kit text recognizer implementation stable in release builds.
