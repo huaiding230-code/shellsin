@@ -1,6 +1,7 @@
 import java.io.File
 import java.net.URL
 import java.security.MessageDigest
+import java.util.zip.ZipFile
 
 /*
  * SPDX-FileCopyrightText: The LineageOS Project
@@ -179,7 +180,7 @@ val downloadGenerativeInpaintingModel = tasks.register("downloadGenerativeInpain
             false
         } else {
             runCatching {
-                java.util.zip.ZipFile(modelFile).use { archive ->
+                ZipFile(modelFile).use { archive ->
                     val names = mutableSetOf<String>()
                     val entries = archive.entries()
                     while (entries.hasMoreElements()) {
@@ -220,7 +221,7 @@ val downloadGenerativeInpaintingModel = tasks.register("downloadGenerativeInpain
         require(temporary.isFile && temporary.length() >= 900_000_000L) {
             "SD1.5 NPU model download is incomplete: ${temporary.length()} bytes"
         }
-        val valid = java.util.zip.ZipFile(temporary).use { archive ->
+        val valid = ZipFile(temporary).use { archive ->
             val names = mutableSetOf<String>()
             val entries = archive.entries()
             while (entries.hasMoreElements()) {
