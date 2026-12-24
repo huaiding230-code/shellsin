@@ -22,11 +22,15 @@ import dev.shell.photoeditor.models.TextCharacterSnapshot
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+
+private const val SHAPE_WIDTH = 64
+private const val SHAPE_HEIGHT = 48
+private const val SHAPE_GLYPH_HEIGHT = 40
+private const val MAX_STYLE_REFERENCES = 6
 
 private data class CharacterInkStats(
     val character: OcrCharacterRegion,
@@ -41,13 +45,20 @@ private data class CharacterInkStats(
     val inkBottomCenter: Offset,
     val angleDegrees: Float,
     val boxWidth: Float,
+    val silhouette: BooleanArray,
+)
+
+private data class TypefaceMatch(
+    val family: String,
+    val style: Int,
 )
 
 /**
- * Analyze the target glyph and its unmodified neighbours.
+ * Analyse the target glyph and its nearest unmodified neighbours.
  *
- * Neighbour glyphs provide the shared line style (colour, size, weight, slant and baseline).
- * Their pixels are used only as references: only [characters] are erased and redrawn.
+ * Neighbours are found geometrically, not by OCR detection-box ID. This also works when a
+ * single text line is split into multiple OCR detection regions. Neighbour pixels are read-only:
+ * only [characters] are passed to the background-removal and drawing stages.
  */
 internal fun captureTextCharacterSnapshots(
     image: ImageBitmap,
@@ -67,37 +78,59 @@ internal fun captureTextCharacterSnapshots(
         val target = statsById[character.id]
             ?: error("Selected character statistics are missing")
 
-        val regionCharacters = allCharacters.filter { it.regionId == character.regionId }
-        val neighbours = regionCharacters
-            .filter { it.id !in selectedIds && it.id != character.id }
-            .mapNotNull { statsById[it.id] }
-        val styleReferences = neighbours.ifEmpty {
-            regionCharacters.filter { it.id != character.id }
-                .mapNotNull { statsById[it.id] }
-                .ifEmpty { listOf(target) }
-        }
+        val neighbours = findNearbyReferenceCharacters(
+            target = character,
+            allCharacters = allCharacters,
+            selectedIds = selectedIds,
+        ).mapNotNull { statsById[it.id] }
 
-        // Use medians so one unusual glyph or an OCR box outlier cannot dominate the style.
+        val styleReferences = neighbours.ifEmpty { listOf(target) }
+
+        // Robust medians stop one unusual glyph from dominating the shared text style.
         val referenceInkHeight = median(styleReferences.map { it.inkHeight }, target.inkHeight)
-        val red = median(styleReferences.map { (it.color.toArgb() shr 16) and 0xFF }.map(Int::toFloat), 0f)
-        val green = median(styleReferences.map { (it.color.toArgb() shr 8) and 0xFF }.map(Int::toFloat), 0f)
-        val blue = median(styleReferences.map { it.color.toArgb() and 0xFF }.map(Int::toFloat), 0f)
+        val red = median(
+            styleReferences.map { (it.color.toArgb() shr 16) and 0xFF }.map { it.toFloat() },
+            (target.color.toArgb() shr 16 and 0xFF).toFloat(),
+        )
+        val green = median(
+            styleReferences.map { (it.color.toArgb() shr 8) and 0xFF }.map { it.toFloat() },
+            (target.color.toArgb() shr 8 and 0xFF).toFloat(),
+        )
+        val blue = median(
+            styleReferences.map { it.color.toArgb() and 0xFF }.map { it.toFloat() },
+            (target.color.toArgb() and 0xFF).toFloat(),
+        )
         val textColor = Color(
             android.graphics.Color.rgb(red.toInt(), green.toInt(), blue.toInt())
         )
-        val bold = median(styleReferences.map { if (it.isBold) 1f else 0f }, 0f) >= 0.5f
-        val italic = median(styleReferences.map { if (it.isItalic) 1f else 0f }, 0f) >= 0.5f
-        val typefaceStyle = (if (bold) Typeface.BOLD else Typeface.NORMAL) or
-            (if (italic) Typeface.ITALIC else 0)
 
-        val groupAngle = median(styleReferences.map { it.angleDegrees }, target.angleDegrees)
+        val estimatedBold = median(
+            styleReferences.map { if (it.isBold) 1f else 0f },
+            if (target.isBold) 1f else 0f,
+        ) >= 0.5f
+        val estimatedItalic = median(
+            styleReferences.map { if (it.isItalic) 1f else 0f },
+            if (target.isItalic) 1f else 0f,
+        ) >= 0.5f
+        val fallbackStyle = (if (estimatedBold) Typeface.BOLD else Typeface.NORMAL) or
+            (if (estimatedItalic) Typeface.ITALIC else 0)
+
+        // Match actual neighbouring glyph silhouettes against installed Android typefaces.
+        // Their labels are known from OCR; this is more reliable than guessing a font from density.
+        val typeface = matchTypeface(styleReferences, fallbackStyle)
+
+        val groupAngle = median(
+            styleReferences.map { it.angleDegrees },
+            target.angleDegrees,
+        )
         val radians = Math.toRadians(groupAngle.toDouble()).toFloat()
-        val advanceAxis = Offset(cos(radians), sin(radians))
         val baselineAxis = Offset(-sin(radians), cos(radians))
         val targetCenter = target.center
         val baselineProjection = median(
-            styleReferences.map { it.inkBottomCenter.x * baselineAxis.x +
-                it.inkBottomCenter.y * baselineAxis.y },
+            styleReferences.map {
+                it.inkBottomCenter.x * baselineAxis.x +
+                    it.inkBottomCenter.y * baselineAxis.y
+            },
             target.inkBottomCenter.x * baselineAxis.x +
                 target.inkBottomCenter.y * baselineAxis.y,
         )
@@ -108,36 +141,45 @@ internal fun captureTextCharacterSnapshots(
                 (targetCenter.x * baselineAxis.x + targetCenter.y * baselineAxis.y)
         }
 
-        val groupStats = regionCharacters.mapNotNull { statsById[it.id] }
+        // A narrow "1" contributes no narrow width to the replacement. Use neighbour ink width,
+        // with the target's character-cell spacing as a hard collision limit.
+        val advanceRadians = if (character.isVertical) {
+            val points = character.quadrilateral
+            atan2(
+                (points[3].y - points[0].y).toDouble(),
+                (points[3].x - points[0].x).toDouble(),
+            ).toFloat()
+        } else {
+            radians
+        }
+        val advanceAxis = Offset(cos(advanceRadians), sin(advanceRadians))
         val targetPosition = targetCenter.x * advanceAxis.x + targetCenter.y * advanceAxis.y
+        val groupStats = (neighbours + target).distinctBy { it.character.id }
         val orderedPositions = groupStats
             .map { it.center.x * advanceAxis.x + it.center.y * advanceAxis.y }
             .sorted()
-        val gaps = orderedPositions.zipWithNext { first, second -> second - first }
-            .filter { it > 1f }
-        val medianGap = median(gaps, target.boxWidth)
-        val previousGap = orderedPositions.filter { it < targetPosition }
-            .maxOrNull()?.let { targetPosition - it }
-        val nextGap = orderedPositions.filter { it > targetPosition }
-            .minOrNull()?.let { it - targetPosition }
-        val nearestGap = listOfNotNull(previousGap, nextGap)
-            .filter { it > 1f }
-            .minOrNull() ?: medianGap
+        val nearestGap = orderedPositions
+            .filter { abs(it - targetPosition) > 1f }
+            .minOfOrNull { abs(it - targetPosition) }
+            ?: target.boxWidth
+
         val neighbourGlyphWidth = median(
             styleReferences.map { it.inkBounds.width },
             target.inkBounds.width,
         )
-        val availableCellWidth = min(
-            median(
-                styleReferences.map { it.boxWidth },
-                target.boxWidth,
-            ),
-            nearestGap * 0.92f,
+        val referenceCellWidth = median(
+            styleReferences.map { it.boxWidth },
+            target.boxWidth,
         )
-        // The neighbours' real ink widths set the new glyph's natural size.
-        // The character-cell spacing is only a safety ceiling to protect untouched neighbours.
-        val slotWidth = min(neighbourGlyphWidth * 1.08f, availableCellWidth)
-            .coerceAtLeast(1f)
+        val availableCellWidth = if (character.isVertical) {
+            referenceCellWidth
+        } else {
+            min(referenceCellWidth, nearestGap * 0.92f)
+        }
+        val slotWidth = min(
+            neighbourGlyphWidth * 1.08f,
+            availableCellWidth,
+        ).coerceAtLeast(1f)
 
         val left = target.bounds.left.coerceIn(0, source.width - 1)
         val top = target.bounds.top.coerceIn(0, source.height - 1)
@@ -152,9 +194,9 @@ internal fun captureTextCharacterSnapshots(
             originalCrop = originalCrop.asImageBitmap(),
             inkBounds = target.inkBounds,
             textColor = textColor,
-            // This is the measured glyph height, not a textSize tied to the old glyph's width.
             fontSize = referenceInkHeight.coerceAtLeast(1f),
-            typefaceStyle = typefaceStyle,
+            fontFamily = typeface.family,
+            typefaceStyle = typeface.style,
             rotationDegrees = groupAngle,
             confidence = character.confidence,
             isVertical = character.isVertical,
@@ -162,6 +204,92 @@ internal fun captureTextCharacterSnapshots(
             slotWidth = slotWidth,
         )
     }
+}
+
+/**
+ * Find close glyphs on the same visual line/column even if OCR split them into different regions.
+ * The nearest few are enough to estimate type style while avoiding unrelated distant text.
+ */
+private fun findNearbyReferenceCharacters(
+    target: OcrCharacterRegion,
+    allCharacters: List<OcrCharacterRegion>,
+    selectedIds: Set<Int>,
+): List<OcrCharacterRegion> {
+    val points = target.quadrilateral
+    if (points.size != 4) return emptyList()
+
+    val advanceVector = if (target.isVertical) {
+        Offset(points[3].x - points[0].x, points[3].y - points[0].y)
+    } else {
+        Offset(points[1].x - points[0].x, points[1].y - points[0].y)
+    }
+    val advanceLength = hypot(advanceVector.x, advanceVector.y).coerceAtLeast(1f)
+    val advanceAxis = Offset(advanceVector.x / advanceLength, advanceVector.y / advanceLength)
+    val baselineAxis = if (target.isVertical) {
+        Offset(advanceAxis.y, -advanceAxis.x)
+    } else {
+        Offset(-advanceAxis.y, advanceAxis.x)
+    }
+    val targetCenter = centerOf(points)
+    val targetCrossSize = if (target.isVertical) {
+        distance(points[0], points[1])
+    } else {
+        distance(points[0], points[3])
+    }.coerceAtLeast(1f)
+
+    return allCharacters.asSequence()
+        .filter { it.id != target.id && it.id !in selectedIds && it.isVertical == target.isVertical }
+        .mapNotNull { candidate ->
+            if (candidate.quadrilateral.size != 4) return@mapNotNull null
+            val candidatePoints = candidate.quadrilateral
+            val candidateAdvance = if (candidate.isVertical) {
+                Offset(
+                    candidatePoints[3].x - candidatePoints[0].x,
+                    candidatePoints[3].y - candidatePoints[0].y,
+                )
+            } else {
+                Offset(
+                    candidatePoints[1].x - candidatePoints[0].x,
+                    candidatePoints[1].y - candidatePoints[0].y,
+                )
+            }
+            val candidateLength = hypot(candidateAdvance.x, candidateAdvance.y)
+                .coerceAtLeast(1f)
+            val candidateAxis = Offset(
+                candidateAdvance.x / candidateLength,
+                candidateAdvance.y / candidateLength,
+            )
+            val directionAgreement = candidateAxis.x * advanceAxis.x +
+                candidateAxis.y * advanceAxis.y
+            if (directionAgreement < 0.75f) return@mapNotNull null
+
+            val candidateCenter = centerOf(candidatePoints)
+            val delta = Offset(
+                candidateCenter.x - targetCenter.x,
+                candidateCenter.y - targetCenter.y,
+            )
+            val along = abs(delta.x * advanceAxis.x + delta.y * advanceAxis.y)
+            val across = abs(delta.x * baselineAxis.x + delta.y * baselineAxis.y)
+            val candidateCrossSize = if (candidate.isVertical) {
+                distance(candidatePoints[0], candidatePoints[1])
+            } else {
+                distance(candidatePoints[0], candidatePoints[3])
+            }.coerceAtLeast(1f)
+            val lineTolerance = max(6f, (targetCrossSize + candidateCrossSize) * 0.42f)
+            val maxNeighbourDistance = max(advanceLength, candidateLength) * 5.5f
+
+            if (along <= 1f || along > maxNeighbourDistance || across > lineTolerance) {
+                null
+            } else {
+                val score = along / max(advanceLength, candidateLength) +
+                    across / lineTolerance
+                candidate to score
+            }
+        }
+        .sortedBy { it.second }
+        .take(MAX_STYLE_REFERENCES)
+        .map { it.first }
+        .toList()
 }
 
 private fun analyzeCharacter(
@@ -197,7 +325,7 @@ private fun analyzeCharacter(
 
         fun medianChannel(selector: (Int) -> Int): Int {
             val values = border.map(selector)
-            return median(values.map(Int::toFloat), 255f).toInt()
+            return median(values.map { it.toFloat() }, 255f).toInt()
         }
 
         val backgroundRed = medianChannel { (it ushr 16) and 0xFF }
@@ -288,6 +416,16 @@ private fun analyzeCharacter(
         val italic = inkTopXs.isNotEmpty() && inkBottomXs.isNotEmpty() &&
             abs(inkTopXs.average() - inkBottomXs.average()) > inkWidth * 0.045f
 
+        val silhouette = buildObservedSilhouette(
+            contrasts = contrasts,
+            threshold = threshold,
+            width = width,
+            inkLeft = inkLeft,
+            inkTop = inkTop,
+            inkRight = inkRight,
+            inkBottom = inkBottom,
+        )
+
         val points = character.quadrilateral
         val angle = Math.toDegrees(
             atan2(
@@ -295,17 +433,13 @@ private fun analyzeCharacter(
                 (points[1].x - points[0].x).toDouble(),
             )
         ).toFloat()
-        val center = Offset(
-            points.map { it.x }.average().toFloat(),
-            points.map { it.y }.average().toFloat(),
-        )
+        val center = centerOf(points)
         val bottomX = if (inkBottomXs.isEmpty()) width / 2f else inkBottomXs.average().toFloat()
         val inkBottomCenter = Offset(
             left + bottomX,
             top + if (hasInk) inkBottom + 0.5f else height.toFloat(),
         )
-        val boxWidth = hypot(points[1].x - points[0].x, points[1].y - points[0].y)
-            .coerceAtLeast(1f)
+        val boxWidth = distance(points[0], points[1]).coerceAtLeast(1f)
 
         return CharacterInkStats(
             character = character,
@@ -320,11 +454,167 @@ private fun analyzeCharacter(
             inkBottomCenter = inkBottomCenter,
             angleDegrees = angle,
             boxWidth = boxWidth,
+            silhouette = silhouette,
         )
     } finally {
         crop.recycle()
     }
 }
+
+/** Normalise observed glyph height, retaining its width-to-height ratio for font comparison. */
+private fun buildObservedSilhouette(
+    contrasts: IntArray,
+    threshold: Int,
+    width: Int,
+    inkLeft: Int,
+    inkTop: Int,
+    inkRight: Int,
+    inkBottom: Int,
+): BooleanArray {
+    val output = BooleanArray(SHAPE_WIDTH * SHAPE_HEIGHT)
+    if (inkRight < inkLeft || inkBottom < inkTop) return output
+
+    val inkWidth = (inkRight - inkLeft + 1).coerceAtLeast(1)
+    val inkHeight = (inkBottom - inkTop + 1).coerceAtLeast(1)
+    val scale = min(
+        56f / inkWidth.toFloat(),
+        SHAPE_GLYPH_HEIGHT.toFloat() / inkHeight.toFloat(),
+    )
+    val scaledWidth = (inkWidth * scale).toInt().coerceAtLeast(1)
+    val scaledHeight = (inkHeight * scale).toInt().coerceAtLeast(1)
+    val offsetX = (SHAPE_WIDTH - scaledWidth) / 2
+    val offsetY = (SHAPE_HEIGHT - scaledHeight) / 2
+
+    for (y in inkTop..inkBottom) {
+        for (x in inkLeft..inkRight) {
+            if (contrasts[y * width + x] >= threshold) {
+                val outX = (offsetX + (x - inkLeft + 0.5f) * scale)
+                    .toInt().coerceIn(0, SHAPE_WIDTH - 1)
+                val outY = (offsetY + (y - inkTop + 0.5f) * scale)
+                    .toInt().coerceIn(0, SHAPE_HEIGHT - 1)
+                output[outY * SHAPE_WIDTH + outX] = true
+            }
+        }
+    }
+    return output
+}
+
+/**
+ * Find the closest installed system typeface by comparing rendered known neighbours with their
+ * actual pixel silhouettes. The new glyph then uses that same family and weight.
+ */
+private fun matchTypeface(
+    references: List<CharacterInkStats>,
+    fallbackStyle: Int,
+): TypefaceMatch {
+    val usableReferences = references.filter {
+        it.character.text.isNotBlank() && it.silhouette.any { pixel -> pixel }
+    }
+    if (usableReferences.isEmpty()) return TypefaceMatch("sans-serif", fallbackStyle)
+
+    val families = listOf(
+        "sans-serif",
+        "sans-serif-condensed",
+        "sans-serif-light",
+        "sans-serif-medium",
+        "sans-serif-black",
+        "serif",
+        "monospace",
+        "casual",
+        "sans-serif-smallcaps",
+        "sans-serif-thin",
+    )
+    val styles = listOf(
+        Typeface.NORMAL,
+        Typeface.BOLD,
+        Typeface.ITALIC,
+        Typeface.BOLD_ITALIC,
+    )
+
+    var best = TypefaceMatch("sans-serif", fallbackStyle)
+    var bestScore = Float.NEGATIVE_INFINITY
+
+    for (family in families) {
+        for (style in styles) {
+            var score = 0f
+            var used = 0
+            for (reference in usableReferences) {
+                val candidate = renderTypefaceSilhouette(
+                    text = reference.character.text,
+                    family = family,
+                    style = style,
+                )
+                score += silhouetteSimilarity(reference.silhouette, candidate)
+                used++
+            }
+            if (used > 0) {
+                score /= used
+                if (score > bestScore) {
+                    bestScore = score
+                    best = TypefaceMatch(family, style)
+                }
+            }
+        }
+    }
+    return best
+}
+
+private fun renderTypefaceSilhouette(
+    text: String,
+    family: String,
+    style: Int,
+): BooleanArray {
+    val bitmap = Bitmap.createBitmap(SHAPE_WIDTH, SHAPE_HEIGHT, Bitmap.Config.ARGB_8888)
+    try {
+        val canvas = AndroidCanvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            typeface = Typeface.create(family, style)
+            textSize = 100f
+        }
+        val bounds = android.graphics.Rect()
+        paint.getTextBounds(text, 0, text.length, bounds)
+        if (bounds.height() <= 0) return BooleanArray(SHAPE_WIDTH * SHAPE_HEIGHT)
+
+        val scale = min(
+            SHAPE_GLYPH_HEIGHT.toFloat() / bounds.height().toFloat(),
+            56f / bounds.width().coerceAtLeast(1).toFloat(),
+        )
+        paint.textSize *= scale
+        paint.getTextBounds(text, 0, text.length, bounds)
+        val x = SHAPE_WIDTH / 2f - bounds.exactCenterX()
+        val baseline = SHAPE_HEIGHT / 2f - bounds.exactCenterY()
+        canvas.drawText(text, x, baseline, paint)
+
+        val pixels = IntArray(SHAPE_WIDTH * SHAPE_HEIGHT)
+        bitmap.getPixels(pixels, 0, SHAPE_WIDTH, 0, 0, SHAPE_WIDTH, SHAPE_HEIGHT)
+        return BooleanArray(pixels.size) { index ->
+            ((pixels[index] ushr 24) and 0xFF) > 48
+        }
+    } finally {
+        bitmap.recycle()
+    }
+}
+
+private fun silhouetteSimilarity(first: BooleanArray, second: BooleanArray): Float {
+    var intersection = 0
+    var union = 0
+    for (index in first.indices) {
+        if (first[index] || second[index]) {
+            union++
+            if (first[index] && second[index]) intersection++
+        }
+    }
+    return if (union == 0) 0f else intersection.toFloat() / union.toFloat()
+}
+
+private fun centerOf(points: List<Offset>): Offset = Offset(
+    points.map { it.x }.average().toFloat(),
+    points.map { it.y }.average().toFloat(),
+)
+
+private fun distance(first: Offset, second: Offset): Float =
+    hypot(second.x - first.x, second.y - first.y)
 
 private fun median(values: List<Float>, fallback: Float): Float {
     if (values.isEmpty()) return fallback
@@ -338,8 +628,8 @@ private fun median(values: List<Float>, fallback: Float): Float {
 }
 
 /**
- * Draw only the selected replacements. Their size and baseline come from neighbouring glyphs;
- * the old selected glyph's narrow ink width is never used to squash the new character.
+ * Draw only selected replacements. The old glyph's width is not used as the new glyph width.
+ * Background restoration remains restricted to the selected character rectangles.
  */
 internal fun renderTextReplacementPatch(
     repaired: EraserPatch,
@@ -362,7 +652,7 @@ internal fun renderTextReplacementPatch(
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = snapshot.textColor.toArgb()
-            typeface = Typeface.create(Typeface.DEFAULT, snapshot.typefaceStyle)
+            typeface = Typeface.create(snapshot.fontFamily, snapshot.typefaceStyle)
             textAlign = Paint.Align.CENTER
             isDither = true
             textSize = 100f

@@ -25,6 +25,7 @@ data class TextCharacterSnapshot(
     val inkBounds: Rect,
     val textColor: Color,
     val fontSize: Float,
+    val fontFamily: String,
     val typefaceStyle: Int,
     val rotationDegrees: Float,
     val confidence: Float,
