@@ -69,12 +69,12 @@ internal fun captureTextCharacterSnapshots(
 
     val source = image.asAndroidBitmap()
     val allCharacters = (referenceCharacters + characters).distinctBy { it.id }
-    val selectedIds = characters.mapTo(mutableSetOf()) { it.id }
+    // All source glyphs are still intact at this stage, including glyphs selected for replacement.
+    // They remain valid style references because snapshots are captured before any inpainting.
     val neighboursById = characters.associate { character ->
         character.id to findNearbyReferenceCharacters(
             target = character,
             allCharacters = allCharacters,
-            selectedIds = selectedIds,
         )
     }
     val requiredIds = selectedIds + neighboursById.values.flatten().map { it.id }
@@ -235,7 +235,9 @@ internal fun captureTextCharacterSnapshots(
             originalCrop = originalCrop.asImageBitmap(),
             inkBounds = target.inkBounds,
             textColor = textColor,
-            fontSize = target.inkHeight.coerceAtLeast(1f),
+            // Use the median line glyph height, not this glyph's own ink height.
+            // This keeps a selected run (including punctuation) on one shared em size.
+            fontSize = referenceInkHeight.coerceAtLeast(1f),
             fontFamily = typeface.family,
             typefaceStyle = typeface.style,
             rotationDegrees = groupAngle,
@@ -434,7 +436,6 @@ private fun replacementEraseBounds(
 private fun findNearbyReferenceCharacters(
     target: OcrCharacterRegion,
     allCharacters: List<OcrCharacterRegion>,
-    selectedIds: Set<Int>,
 ): List<OcrCharacterRegion> {
     val points = target.quadrilateral
     if (points.size != 4) return emptyList()
@@ -459,7 +460,7 @@ private fun findNearbyReferenceCharacters(
     }.coerceAtLeast(1f)
 
     return allCharacters.asSequence()
-        .filter { it.id != target.id && it.id !in selectedIds && it.isVertical == target.isVertical }
+        .filter { it.id != target.id && it.isVertical == target.isVertical }
         .mapNotNull { candidate ->
             if (candidate.quadrilateral.size != 4) return@mapNotNull null
             val candidatePoints = candidate.quadrilateral
@@ -900,10 +901,13 @@ internal fun renderTextReplacementPatch(
             textSize = 100f
         }
 
-        val measuredBounds = android.graphics.Rect()
-        paint.getTextBounds(replacement, 0, replacement.length, measuredBounds)
-        val measuredHeight = measuredBounds.height().coerceAtLeast(1).toFloat()
-        paint.textSize = 100f * snapshot.fontSize.coerceAtLeast(1f) / measuredHeight
+        // Calibrate the em size against a stable digit instead of the replacement glyph itself.
+        // Otherwise short punctuation such as ':' gets an oversized textSize merely because
+        // its two dots occupy less vertical ink than a digit.
+        val referenceBounds = android.graphics.Rect()
+        paint.getTextBounds("0", 0, 1, referenceBounds)
+        val referenceHeight = referenceBounds.height().coerceAtLeast(1).toFloat()
+        paint.textSize = 100f * snapshot.fontSize.coerceAtLeast(1f) / referenceHeight
 
         val measuredWidth = paint.measureText(replacement).coerceAtLeast(1f)
         val maximumWidth = snapshot.slotWidth.coerceAtLeast(1f) * 0.96f
