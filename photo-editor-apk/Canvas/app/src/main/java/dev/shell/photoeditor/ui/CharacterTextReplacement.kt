@@ -1678,6 +1678,13 @@ private fun auditReplacementPixelLayer(
     var maxAdvance = Float.NEGATIVE_INFINITY
     var minCross = Float.POSITIVE_INFINITY
     var maxCross = Float.NEGATIVE_INFINITY
+    var solidAreaPixels = 0
+    var solidPerimeterPixels = 0
+    var edgePixelCount = 0
+    var edgeAlphaTotal = 0L
+    val coreRed = mutableListOf<Int>()
+    val coreGreen = mutableListOf<Int>()
+    val coreBlue = mutableListOf<Int>()
 
     if (isOriginalGlyph) {
         require(sourcePixelCoverage != null &&
@@ -1694,6 +1701,10 @@ private fun auditReplacementPixelLayer(
         val outputAlpha = (outputPixel ushr 24) and 0xFF
         if (maskAlpha > 0) {
             maskPixelsCount++
+            if (maskAlpha in 1..249) {
+                edgePixelCount++
+                edgeAlphaTotal += maskAlpha.toLong()
+            }
             val expectedAlpha = (maskAlpha * alphaScale).roundToInt().coerceIn(0, 255)
             if (abs(outputAlpha - expectedAlpha) > 2) alphaMismatchPixels++
             if (outputAlpha > 0) {
@@ -1719,8 +1730,27 @@ private fun auditReplacementPixelLayer(
                 maxAdvance = max(maxAdvance, advance)
                 minCross = min(minCross, cross)
                 maxCross = max(maxCross, cross)
+
+                solidAreaPixels++
+                if (x == 0 || ((maskPixels[index - 1] ushr 24) and 0xFF) < 128) {
+                    solidPerimeterPixels++
+                }
+                if (x == outputWidth - 1 || ((maskPixels[index + 1] ushr 24) and 0xFF) < 128) {
+                    solidPerimeterPixels++
+                }
+                if (y == 0 || ((maskPixels[index - outputWidth] ushr 24) and 0xFF) < 128) {
+                    solidPerimeterPixels++
+                }
+                if (y == outputHeight - 1 || ((maskPixels[index + outputWidth] ushr 24) and 0xFF) < 128) {
+                    solidPerimeterPixels++
+                }
             }
             if (maskAlpha >= 250) {
+                if (outputAlpha >= 250) {
+                    coreRed += (outputPixel ushr 16) and 0xFF
+                    coreGreen += (outputPixel ushr 8) and 0xFF
+                    coreBlue += outputPixel and 0xFF
+                }
                 corePixels++
                 coreAlphaMin = min(coreAlphaMin, outputAlpha)
                 coreAlphaTotal += outputAlpha.toLong()
@@ -1784,6 +1814,46 @@ private fun auditReplacementPixelLayer(
     } else {
         0f
     }
+    val actualStrokeWidth = if (solidPerimeterPixels > 0) {
+        2f * solidAreaPixels / solidPerimeterPixels
+    } else {
+        0f
+    }
+    val actualBlurRadius = if (solidPerimeterPixels > 0) {
+        ((edgePixelCount.toFloat() / solidPerimeterPixels - 1f) * 0.5f)
+            .coerceAtLeast(0f)
+    } else {
+        0f
+    }
+    val actualMeanEdgeCoverage = if (edgePixelCount > 0) {
+        edgeAlphaTotal.toFloat() / edgePixelCount
+    } else {
+        0f
+    }
+    fun channelMedian(values: List<Int>): Int {
+        if (values.isEmpty()) return 0
+        val sorted = values.sorted()
+        return sorted[sorted.size / 2]
+    }
+    val actualCoreColor = if (coreRed.isNotEmpty()) {
+        android.graphics.Color.rgb(
+            channelMedian(coreRed),
+            channelMedian(coreGreen),
+            channelMedian(coreBlue),
+        )
+    } else {
+        0
+    }
+    val expectedCoreColor = snapshot.rendererColor
+    val colorDeltaRed = abs(
+        ((actualCoreColor ushr 16) and 0xFF) - ((expectedCoreColor ushr 16) and 0xFF)
+    )
+    val colorDeltaGreen = abs(
+        ((actualCoreColor ushr 8) and 0xFF) - ((expectedCoreColor ushr 8) and 0xFF)
+    )
+    val colorDeltaBlue = abs(
+        (actualCoreColor and 0xFF) - (expectedCoreColor and 0xFF)
+    )
     if (!isOriginalGlyph && expectedGlyphHeightPx != null &&
         abs(actualInkHeight - expectedGlyphHeightPx) > 1.5f
     ) {
@@ -1794,8 +1864,24 @@ private fun auditReplacementPixelLayer(
     ) {
         issues += "实际墨迹宽度没有达到保存的参考宽度：目标 ${expectedGlyphWidthPx}px，像素实测 ${actualInkWidth}px。"
     }
-    if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 1.25f) {
-        issues += "实际字形底部没有对齐保存的行基线：目标投影 ${snapshot.sourceLineBaselineProjectionPx}px，实测 ${maxCross}px，偏差 ${baselineDelta}px。"
+    if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 1f) {
+        issues += "实际字形底部没有对齐相邻字符保存的行基线：目标投影 ${snapshot.sourceLineBaselineProjectionPx}px，像素实测 ${maxCross}px，偏差 ${baselineDelta}px。"
+    }
+    if (!isOriginalGlyph && snapshot.referenceStrokeWidthPx > 0f &&
+        abs(actualStrokeWidth - snapshot.referenceStrokeWidthPx) >
+        max(0.75f, snapshot.referenceStrokeWidthPx * 0.20f)
+    ) {
+        issues += "最终像素笔画粗细与封存参考值不符：目标 ${snapshot.referenceStrokeWidthPx}px，像素实测 ${actualStrokeWidth}px。"
+    }
+    if (!isOriginalGlyph &&
+        abs(actualBlurRadius - snapshot.sourceEdgeBlurRadiusPx) > 0.30f
+    ) {
+        issues += "最终像素边缘扩散与封存值不符：目标 ${snapshot.sourceEdgeBlurRadiusPx}px，像素实测 ${actualBlurRadius}px。"
+    }
+    if (!isOriginalGlyph && coreRed.isNotEmpty() &&
+        max(colorDeltaRed, max(colorDeltaGreen, colorDeltaBlue)) > 2
+    ) {
+        issues += "实心像素颜色与封存参考颜色不符：目标 ${colorHex(expectedCoreColor)}，实测 ${colorHex(actualCoreColor)}，RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue。"
     }
     if (isOriginalGlyph && maskMismatchPixels > 0) {
         issues += "原字形遮罩位置/数量恢复不一致：$maskMismatchPixels 个像素。"
@@ -1817,7 +1903,7 @@ private fun auditReplacementPixelLayer(
             val value = (alpha ushr 24) and 0xFF
             value in 1..249
         }
-        "新字形像素：覆盖像素 $maskPixelsCount；输出可见像素 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；核心 alpha 最小/平均 $coreAlphaMin/$averageCoreAlpha；实际/目标墨迹宽度 ${actualInkWidth}/${expectedGlyphWidthPx ?: 0f}px；实际/目标墨迹高度 ${actualInkHeight}/${expectedGlyphHeightPx ?: 0f}px；基线偏差 ${baselineDelta}px；边缘扩散目标 ${snapshot.sourceEdgeBlurRadiusPx}px；透明度/RGB 差异 $alphaMismatchPixels/$colorMismatchPixels；输出边界 $bounds。"
+        "新字形像素实测：覆盖 $maskPixelsCount 像素；可见 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${snapshot.referenceStrokeWidthPx}/${actualStrokeWidth}px；目标/实测边缘扩散 ${snapshot.sourceEdgeBlurRadiusPx}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
     }
     return ReplacementPixelAudit(summary, issues)
 }
