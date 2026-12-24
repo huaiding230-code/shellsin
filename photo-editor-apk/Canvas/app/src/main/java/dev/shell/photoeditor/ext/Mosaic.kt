@@ -15,11 +15,14 @@ import androidx.compose.ui.unit.IntOffset
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.min
+import kotlin.math.pow
 
 /**
- * Applies an averaged-color mosaic inside the complete rounded brush stroke.
- * Each grid cell is averaged from all of its pixels, including blank background
- * pixels, so individual letter strokes are mixed with the surrounding area.
+ * Applies GEGL-style square pixelization inside the rounded brush stroke.
+ *
+ * Each fixed image-space cell is averaged from every pixel in that cell using
+ * linear-light, premultiplied RGBA, then the averaged color is applied through
+ * the brush mask. The same cell calculation is used by the live preview.
  */
 fun ImageBitmap.applyMosaic(
     points: List<IntOffset>,
@@ -31,7 +34,7 @@ fun ImageBitmap.applyMosaic(
     val source = asAndroidBitmap()
     if (source.isRecycled || source.width <= 0 || source.height <= 0) return this
 
-    val block = blockSize.coerceAtLeast(4)
+    val block = blockSize.coerceAtLeast(1)
     val radius = brushSize.coerceAtLeast(1f) / 2f
 
     val strokeLeft = floor(points.minOf { it.x } - radius - 1f)
@@ -43,8 +46,7 @@ fun ImageBitmap.applyMosaic(
     val strokeBottom = ceil(points.maxOf { it.y } + radius + 1f)
         .toInt().coerceIn(strokeTop + 1, source.height)
 
-    // Expand to complete grid cells so blank pixels in the same cell contribute
-    // to the average even when the brush only covers part of that cell.
+    // Keep the grid anchored to the image origin, not to each stroke's bounds.
     val left = (strokeLeft / block) * block
     val top = (strokeTop / block) * block
     val right = min(((strokeRight + block - 1) / block) * block, source.width)
@@ -84,8 +86,7 @@ fun ImageBitmap.applyMosaic(
         val maskPixels = IntArray(regionWidth * regionHeight)
         mask.getPixels(maskPixels, 0, regionWidth, 0, 0, regionWidth, regionHeight)
 
-        // Read the whole affected grid-cell region once. The source pixels are
-        // modified only after every cell average has been calculated.
+        // Read complete cells before changing any output pixels.
         val regionPixels = IntArray(regionWidth * regionHeight)
         source.getPixels(regionPixels, 0, regionWidth, left, top, regionWidth, regionHeight)
 
@@ -95,36 +96,23 @@ fun ImageBitmap.applyMosaic(
 
         for (cellY in 0 until cellsHigh) {
             val cellTop = cellY * block
-            val cellBottom = min(cellTop + block, regionHeight)
+            val cellHeight = min(block, regionHeight - cellTop)
+
             for (cellX in 0 until cellsWide) {
                 val cellLeft = cellX * block
-                val cellRight = min(cellLeft + block, regionWidth)
-
-                var alphaSum = 0L
-                var redSum = 0L
-                var greenSum = 0L
-                var blueSum = 0L
-                var count = 0L
-
-                for (y in cellTop until cellBottom) {
-                    for (x in cellLeft until cellRight) {
-                        val pixel = regionPixels[y * regionWidth + x]
-                        alphaSum += (pixel ushr 24) and 0xFF
-                        redSum += (pixel ushr 16) and 0xFF
-                        greenSum += (pixel ushr 8) and 0xFF
-                        blueSum += pixel and 0xFF
-                        count++
-                    }
-                }
-
-                cellAverages[cellY * cellsWide + cellX] =
-                    (((alphaSum + count / 2) / count).toInt() shl 24) or
-                    (((redSum + count / 2) / count).toInt() shl 16) or
-                    (((greenSum + count / 2) / count).toInt() shl 8) or
-                    ((blueSum + count / 2) / count).toInt()
+                val cellWidth = min(block, regionWidth - cellLeft)
+                cellAverages[cellY * cellsWide + cellX] = averageArgb(
+                    pixels = regionPixels,
+                    left = cellLeft,
+                    top = cellTop,
+                    width = cellWidth,
+                    height = cellHeight,
+                    stride = regionWidth,
+                )
             }
         }
 
+        // Apply the block color only where the brush mask covers the image.
         for (y in 0 until regionHeight) {
             val cellRow = (y / block) * cellsWide
             for (x in 0 until regionWidth) {
@@ -133,7 +121,11 @@ fun ImageBitmap.applyMosaic(
                 if (maskAlpha == 0) continue
 
                 val average = cellAverages[cellRow + x / block]
-                regionPixels[index] = blendArgb(regionPixels[index], average, maskAlpha)
+                regionPixels[index] = blendLinearArgb(
+                    original = regionPixels[index],
+                    mosaic = average,
+                    amount = maskAlpha,
+                )
             }
         }
 
@@ -154,29 +146,13 @@ fun ImageBitmap.applyMosaic(
     }
 }
 
-private fun blendArgb(original: Int, average: Int, amount: Int): Int {
-    if (amount >= 255) return average
-    val inverse = 255 - amount
-
-    fun channel(shift: Int): Int {
-        val first = (original ushr shift) and 0xFF
-        val second = (average ushr shift) and 0xFF
-        return (first * inverse + second * amount + 127) / 255
-    }
-
-    return (channel(24) shl 24) or
-        (channel(16) shl 16) or
-        (channel(8) shl 8) or
-        channel(0)
-}
-
 /**
- * Creates the averaged-color mosaic source used by the live stroke preview.
- * Every preview cell uses the average of all source pixels in the same grid cell.
+ * Creates the one-pixel-per-cell image used for the live brush preview.
+ * It deliberately shares the exact averaging function with applyMosaic().
  */
 fun ImageBitmap.createMosaicPreview(blockSize: Int): Bitmap {
     val source = asAndroidBitmap()
-    val block = blockSize.coerceAtLeast(4)
+    val block = blockSize.coerceAtLeast(1)
     val previewWidth = ((source.width + block - 1) / block).coerceAtLeast(1)
     val previewHeight = ((source.height + block - 1) / block).coerceAtLeast(1)
     val preview = Bitmap.createBitmap(
@@ -196,34 +172,107 @@ fun ImageBitmap.createMosaicPreview(blockSize: Int): Bitmap {
 
         for (cellX in 0 until previewWidth) {
             val left = cellX * block
-            val right = min(left + block, source.width)
-            var alphaSum = 0L
-            var redSum = 0L
-            var greenSum = 0L
-            var blueSum = 0L
-            var count = 0L
-
-            for (y in 0 until rows) {
-                val rowOffset = y * source.width
-                for (x in left until right) {
-                    val pixel = stripPixels[rowOffset + x]
-                    alphaSum += (pixel ushr 24) and 0xFF
-                    redSum += (pixel ushr 16) and 0xFF
-                    greenSum += (pixel ushr 8) and 0xFF
-                    blueSum += pixel and 0xFF
-                    count++
-                }
-            }
-
-            averagedRow[cellX] =
-                (((alphaSum + count / 2) / count).toInt() shl 24) or
-                (((redSum + count / 2) / count).toInt() shl 16) or
-                (((greenSum + count / 2) / count).toInt() shl 8) or
-                ((blueSum + count / 2) / count).toInt()
+            val width = min(block, source.width - left)
+            averagedRow[cellX] = averageArgb(
+                pixels = stripPixels,
+                left = left,
+                top = 0,
+                width = width,
+                height = rows,
+                stride = source.width,
+            )
         }
 
         preview.setPixels(averagedRow, 0, previewWidth, 0, cellY, previewWidth, 1)
     }
 
     return preview
+}
+
+/*
+ * Mirrors GEGL's gegl:pixelize mean_rectangle calculation:
+ * average premultiplied linear RGBA over every source pixel in the block.
+ */
+private fun averageArgb(
+    pixels: IntArray,
+    left: Int,
+    top: Int,
+    width: Int,
+    height: Int,
+    stride: Int,
+): Int {
+    var alphaSum = 0.0
+    var redPremultipliedSum = 0.0
+    var greenPremultipliedSum = 0.0
+    var bluePremultipliedSum = 0.0
+
+    for (y in top until top + height) {
+        val rowOffset = y * stride
+        for (x in left until left + width) {
+            val pixel = pixels[rowOffset + x]
+            val alpha = ((pixel ushr 24) and 0xFF) / 255.0
+            alphaSum += alpha
+            redPremultipliedSum += SRGB_TO_LINEAR[(pixel ushr 16) and 0xFF] * alpha
+            greenPremultipliedSum += SRGB_TO_LINEAR[(pixel ushr 8) and 0xFF] * alpha
+            bluePremultipliedSum += SRGB_TO_LINEAR[pixel and 0xFF] * alpha
+        }
+    }
+
+    val count = (width * height).toDouble()
+    val averageAlpha = alphaSum / count
+    val averageRed = if (alphaSum > 0.0) redPremultipliedSum / alphaSum else 0.0
+    val averageGreen = if (alphaSum > 0.0) greenPremultipliedSum / alphaSum else 0.0
+    val averageBlue = if (alphaSum > 0.0) bluePremultipliedSum / alphaSum else 0.0
+
+    return ((averageAlpha * 255.0 + 0.5).toInt().coerceIn(0, 255) shl 24) or
+        (linearToSrgbByte(averageRed) shl 16) or
+        (linearToSrgbByte(averageGreen) shl 8) or
+        linearToSrgbByte(averageBlue)
+}
+
+/** Blend the antialiased edge of the brush in the same linear-premultiplied space. */
+private fun blendLinearArgb(original: Int, mosaic: Int, amount: Int): Int {
+    if (amount <= 0) return original
+    if (amount >= 255) return mosaic
+
+    val mix = amount / 255.0
+    val inverse = 1.0 - mix
+    val originalAlpha = ((original ushr 24) and 0xFF) / 255.0
+    val mosaicAlpha = ((mosaic ushr 24) and 0xFF) / 255.0
+    val outputAlpha = originalAlpha * inverse + mosaicAlpha * mix
+
+    fun channel(shift: Int): Int {
+        val originalChannel = (original ushr shift) and 0xFF
+        val mosaicChannel = (mosaic ushr shift) and 0xFF
+        val premultiplied =
+            SRGB_TO_LINEAR[originalChannel] * originalAlpha * inverse +
+                SRGB_TO_LINEAR[mosaicChannel] * mosaicAlpha * mix
+        val linear = if (outputAlpha > 0.0) premultiplied / outputAlpha else 0.0
+        return linearToSrgbByte(linear)
+    }
+
+    val alpha = (outputAlpha * 255.0 + 0.5).toInt().coerceIn(0, 255)
+    return (alpha shl 24) or
+        (channel(16) shl 16) or
+        (channel(8) shl 8) or
+        channel(0)
+}
+
+private val SRGB_TO_LINEAR = FloatArray(256) { value ->
+    val encoded = value / 255.0
+    (if (encoded <= 0.04045) {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).pow(2.4)
+    }).toFloat()
+}
+
+private fun linearToSrgbByte(value: Double): Int {
+    val linear = value.coerceIn(0.0, 1.0)
+    val encoded = if (linear <= 0.0031308) {
+        linear * 12.92
+    } else {
+        1.055 * linear.pow(1.0 / 2.4) - 0.055
+    }
+    return (encoded * 255.0 + 0.5).toInt().coerceIn(0, 255)
 }
