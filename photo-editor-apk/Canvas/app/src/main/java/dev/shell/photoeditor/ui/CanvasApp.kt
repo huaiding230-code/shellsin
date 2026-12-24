@@ -352,8 +352,8 @@ fun CanvasApp(
                     Action.Drawing.TextReplacement(
                         text = replacements.joinToString(separator = ""),
                         patchBitmap = replacementPatch,
-                        patchOffset = repairedPatch.offset,
-                        originalCharacters = snapshots,
+                        patchOffset = cleanBackground.offset,
+                        originalCharacters = replacementPlan,
                     )
                 )
                 ocrResultImage = null
