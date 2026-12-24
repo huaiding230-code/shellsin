@@ -5,6 +5,10 @@
 
 package dev.shell.photoeditor.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Path as AndroidPath
+import android.graphics.RectF
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
@@ -32,11 +36,13 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import dev.shell.photoeditor.ext.applyMosaic
+import dev.shell.photoeditor.ext.createMosaicPreview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -137,38 +143,18 @@ private fun StrokeScreen(
     var strokes by remember { mutableStateOf(emptyList<PendingStroke>()) }
     var undoneStrokes by remember { mutableStateOf(emptyList<PendingStroke>()) }
 
-    // Render the actual mosaic pixels while the finger moves; never show a white marker preview.
-    val mosaicPreview by produceState<ImageBitmap?>(
+    // Build the pixelated source once. Live strokes only update the clipping path,
+    // so later strokes do not repeatedly process every committed bitmap.
+    val mosaicPreview by produceState<Bitmap?>(
         null,
         imageBitmap,
-        strokes,
-        imagePoints,
-        isDrawing,
         showColorPalette,
     ) {
-        if (showColorPalette) {
-            value = null
+        value = if (showColorPalette) {
+            null
         } else {
-            value = withContext(Dispatchers.Default) {
-                var preview = imageBitmap
-                var hasMosaic = false
-
-                strokes.forEach { stroke ->
-                    val action = stroke.action as? Action.Drawing.Mosaic ?: return@forEach
-                    preview = preview.applyMosaic(action.points, action.brushSize, action.blockSize)
-                    hasMosaic = true
-                }
-
-                if (isDrawing && imagePoints.isNotEmpty()) {
-                    preview = preview.applyMosaic(
-                        points = imagePoints,
-                        brushSize = strokeWidth,
-                        blockSize = MOSAIC_BLOCK_SIZE,
-                    )
-                    hasMosaic = true
-                }
-
-                if (hasMosaic) preview else null
+            withContext(Dispatchers.Default) {
+                imageBitmap.createMosaicPreview(MOSAIC_BLOCK_SIZE)
             }
         }
     }
@@ -281,18 +267,67 @@ private fun StrokeScreen(
                 } else {
                     val preview = mosaicPreview
                     val imageRect = imageInformation?.imageViewRect
-                    if (preview != null && imageRect != null) {
-                        drawImage(
-                            image = preview,
-                            dstOffset = IntOffset(
-                                imageRect.left.roundToInt(),
-                                imageRect.top.roundToInt(),
-                            ),
-                            dstSize = IntSize(
-                                imageRect.width.roundToInt(),
-                                imageRect.height.roundToInt(),
-                            ),
-                        )
+                    val hasStroke = strokes.isNotEmpty() || (isDrawing && previewPoints.isNotEmpty())
+                    if (preview != null && imageRect != null && hasStroke) {
+                        drawIntoCanvas { composeCanvas ->
+                            val nativeCanvas = composeCanvas.nativeCanvas
+                            val bounds = RectF(
+                                imageRect.left,
+                                imageRect.top,
+                                imageRect.right,
+                                imageRect.bottom,
+                            )
+                            val maskPath = AndroidPath()
+
+                            fun addMaskStroke(points: List<Offset>) {
+                                if (points.isEmpty()) return
+                                if (points.size == 1) {
+                                    maskPath.addCircle(
+                                        points.first().x,
+                                        points.first().y,
+                                        previewStrokeWidth / 2f,
+                                        AndroidPath.Direction.CW,
+                                    )
+                                    return
+                                }
+
+                                val centerline = AndroidPath().apply {
+                                    moveTo(points.first().x, points.first().y)
+                                    points.drop(1).forEach { point ->
+                                        lineTo(point.x, point.y)
+                                    }
+                                }
+                                val strokeMask = AndroidPath()
+                                val maskPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                                    style = AndroidPaint.Style.STROKE
+                                    strokeWidth = previewStrokeWidth
+                                    strokeCap = AndroidPaint.Cap.ROUND
+                                    strokeJoin = AndroidPaint.Join.ROUND
+                                }
+                                maskPaint.getFillPath(centerline, strokeMask)
+                                maskPath.addPath(strokeMask)
+                            }
+
+                            strokes.forEach { addMaskStroke(it.previewPoints) }
+                            if (isDrawing) addMaskStroke(previewPoints)
+
+                            val saveCount = nativeCanvas.save()
+                            try {
+                                nativeCanvas.clipRect(bounds)
+                                nativeCanvas.clipPath(maskPath)
+                                nativeCanvas.drawBitmap(
+                                    preview,
+                                    null,
+                                    bounds,
+                                    AndroidPaint().apply {
+                                        isFilterBitmap = false
+                                        isDither = false
+                                    },
+                                )
+                            } finally {
+                                nativeCanvas.restoreToCount(saveCount)
+                            }
+                        }
                     }
                 }
             }

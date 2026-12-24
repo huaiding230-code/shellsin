@@ -92,3 +92,31 @@ fun ImageBitmap.applyMosaic(
 
     return output.asImageBitmap()
 }
+
+
+/**
+ * Creates a low-resolution copy for live mosaic previews.
+ * The returned bitmap is owned by the Compose state and must not be recycled
+ * while the stroke canvas can still draw it.
+ */
+fun ImageBitmap.createMosaicPreview(blockSize: Int): Bitmap {
+    val source = asAndroidBitmap()
+    val block = blockSize.coerceAtLeast(4)
+    val previewWidth = ((source.width + block - 1) / block).coerceAtLeast(1)
+    val previewHeight = ((source.height + block - 1) / block).coerceAtLeast(1)
+    val preview = Bitmap.createBitmap(
+        previewWidth,
+        previewHeight,
+        Bitmap.Config.ARGB_8888,
+    )
+    android.graphics.Canvas(preview).drawBitmap(
+        source,
+        Rect(0, 0, source.width, source.height),
+        Rect(0, 0, previewWidth, previewHeight),
+        Paint().apply {
+            isFilterBitmap = false
+            isDither = false
+        },
+    )
+    return preview
+}
