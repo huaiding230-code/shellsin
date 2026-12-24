@@ -136,7 +136,6 @@ private val Action.editMode: EditMode?
         is Action.Drawing.Mosaic -> EditMode.MOSAIC
         is Action.Drawing.Text -> EditMode.TEXT
         is Action.Drawing.Eraser -> null
-    is Action.Drawing.TextReplacement -> text
         is Action.Drawing.TextReplacement -> null
     }
 
@@ -185,6 +184,7 @@ private fun Action.detail(): String? = when (this) {
     )
 
     is Action.Drawing.Text -> text
+    is Action.Drawing.TextReplacement -> text
     is Action.Drawing.Marker,
     is Action.Drawing.Highlighter,
     is Action.Drawing.Mosaic,
