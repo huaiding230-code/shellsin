@@ -53,6 +53,7 @@ data class TextStyleReferenceContext(
  */
 data class TextGlyphReference(
     val text: String,
+    val confidence: Float,
     val cropOffset: IntOffset,
     val cropWidthPx: Int,
     val cropHeightPx: Int,
@@ -61,8 +62,21 @@ data class TextGlyphReference(
     val inkBounds: Rect,
     val inkWidthPx: Float,
     val inkHeightPx: Float,
+    val inkDensity: Float,
     val strokeWidthPx: Float,
     val edgeBlurRadiusPx: Float,
+    val edgeSoftness: Float,
+    val meanEdgeCoverage: Float,
+    val meanContrast: Float,
+    val color: Color,
+    val backgroundColor: Color,
+    val colorStdDev: Float,
+    val foregroundLuminance: Float,
+    val backgroundLuminance: Float,
+    val isBold: Boolean,
+    val angleDegrees: Float,
+    val cellWidthPx: Float,
+    val cellHeightPx: Float,
     val isVertical: Boolean,
 )
 
@@ -160,7 +174,7 @@ data class TextCharacterSnapshot(
     val sourceReferenceContext: TextStyleReferenceContext? = null,
 
     // 同行未选中字符的真实样本；只有目标字符在本行存在时才复制对应样本。
-    val sourceLineGlyphReferences: List<TextGlyphReference> = emptyList(),
+    val sourceImageGlyphReferences: List<TextGlyphReference> = emptyList(),
 
     // 清理背景前封存的完整档案指纹；重绘前重新读取全部数据并逐项校验。
     val rendererReadbackHash: Long = 0L,
