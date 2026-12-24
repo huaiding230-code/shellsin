@@ -150,7 +150,7 @@ class GaRNetInpaintingEngine private constructor(
             }
             return try {
                 val content = connection.inputStream.bufferedReader().use { it.readText() }
-                val checksum = content.trim().substringBefore(Regex("\\s"))
+                val checksum = content.trim().substringBefore(" ")
                 require(checksum.matches(Regex("[0-9a-fA-F]{64}"))) {
                     "GaRNet checksum metadata is invalid"
                 }
