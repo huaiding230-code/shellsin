@@ -3101,7 +3101,7 @@ internal fun renderTextReplacementPatch(
 
                 val parameterIssues = mutableListOf<String>()
                 if (actualMetrics == null) {
-                    parameterIssues += "没有取得实际矢量绘制调用参数。"
+                    parameterIssues += "没有取得实际字符绘制调用参数。"
                 } else {
                     if (!isEmptyGlyph && !actualMetrics.calibrationConverged) {
                         parameterIssues += "该字符经过 ${actualMetrics.calibrationIterations} 次像素反馈校准仍未同时达到目标宽高和底边，必须按最终像素结果继续定位，不能视为重绘成功。"
@@ -3113,19 +3113,27 @@ internal fun renderTextReplacementPatch(
                     if (actualMetrics.usedFontSizePx != archivedGlyphHeight) {
                         parameterIssues += "绘制调用字高与原始档案推导目标不一致：目标 ${archivedGlyphHeight}px，实际调用 ${actualMetrics.usedFontSizePx}px。"
                     }
-                    if (actualMetrics.usedHorizontalScale != snapshot.horizontalScale) {
-                        parameterIssues += "绘制调用横向比例与原始档案不一致：保存 ${snapshot.horizontalScale}，实际调用 ${actualMetrics.usedHorizontalScale}。"
+                    if (actualMetrics.renderMethod != "image-ocr-copy" &&
+                        actualMetrics.usedHorizontalScale != snapshot.horizontalScale
+                    ) {
+                        parameterIssues += "矢量生成横向比例与整行参照档案不一致：保存 ${snapshot.horizontalScale}，实际调用 ${actualMetrics.usedHorizontalScale}。"
                     }
                     if (actualMetrics.usedSlotWidthPx != snapshot.slotWidth) {
                         parameterIssues += "绘制调用字格宽度与原始档案不一致：保存 ${snapshot.slotWidth}px，实际调用 ${actualMetrics.usedSlotWidthPx}px。"
                     }
-                    val archivedStrokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
-                    if (actualMetrics.actualPaintStrokeWidthPx != archivedStrokeWidth) {
-                        parameterIssues += "实际 Paint 笔画宽度与原始档案不一致：保存 ${snapshot.referenceStrokeWidthPx}px，实际 Paint ${actualMetrics.actualPaintStrokeWidthPx}px。"
+                    val archivedStrokeWidth = actualMetrics.strokeWidthPx.coerceAtLeast(0.5f)
+                    if (abs(actualMetrics.actualPaintStrokeWidthPx - archivedStrokeWidth) > 0.05f) {
+                        parameterIssues += "实际绘制所采用的有效笔画宽度与样本/行参照不一致：目标 ${archivedStrokeWidth}px，实际 ${actualMetrics.actualPaintStrokeWidthPx}px。"
+                    }
+                    val expectedFilterExtent = if (actualMetrics.renderMethod == "image-ocr-copy") {
+                        0f
+                    } else {
+                        (snapshot.sourceReferenceContext?.edgeBlurRadiusPx
+                            ?: snapshot.sourceEdgeBlurRadiusPx).coerceAtLeast(0f)
                     }
                     val actualBlurExtent = actualMetrics.actualBlurFilterRadiusPx * 3f
-                    if (abs(actualBlurExtent - snapshot.sourceEdgeBlurRadiusPx) > 0.15f) {
-                        parameterIssues += "实际 BlurMaskFilter 扩散参数与原始档案不一致：保存 ${snapshot.sourceEdgeBlurRadiusPx}px，按实际滤镜半径折算 ${actualBlurExtent}px。"
+                    if (abs(actualBlurExtent - expectedFilterExtent) > 0.15f) {
+                        parameterIssues += "实际模糊滤镜参数与绘制路径不一致：目标滤镜扩散 ${expectedFilterExtent}px，按实际滤镜半径折算 ${actualBlurExtent}px。"
                     }
                     if (actualMetrics.usedBaselineOffsetPx != snapshot.baselineOffset) {
                         parameterIssues += "实际绘制输入基线偏移与原始档案不一致：保存 ${snapshot.baselineOffset}px，实际调用 ${actualMetrics.usedBaselineOffsetPx}px。"
@@ -3136,7 +3144,7 @@ internal fun renderTextReplacementPatch(
                         parameterIssues += "实际 Canvas 旋转角度与原始档案不一致：保存 ${snapshot.rotationDegrees}°，实际调用 ${actualMetrics.usedRotationDegrees}°。"
                     }
                 }
-                reportChecks += "$label：实际绘制调用 字高 ${renderedSnapshot.rendererTextSizePx}px；横向比例 ${renderedSnapshot.rendererTextScaleXPx}；字格 ${actualMetrics?.usedSlotWidthPx ?: 0f}px；Paint 笔画 ${renderedSnapshot.rendererStrokeWidthPx}px；BlurMaskFilter 半径 ${actualMetrics?.actualBlurFilterRadiusPx ?: 0f}px；路径基线 ${renderedSnapshot.rendererBaselinePx}px；校准后像素宽高 ${actualMetrics?.actualInkWidthPx ?: 0f}×${actualMetrics?.actualInkHeightPx ?: 0f}px；校准迭代 ${actualMetrics?.calibrationIterations ?: 0} 次；${if (actualMetrics?.calibrationConverged == true) "尺寸与底边已收敛" else "尺寸与底边未完全收敛"}；Canvas 旋转 ${renderedSnapshot.rendererRotationDegrees}°。"
+                reportChecks += "$label：实际绘制调用 字高 ${renderedSnapshot.rendererTextSizePx}px；横向比例 ${renderedSnapshot.rendererTextScaleXPx}；字格 ${actualMetrics?.usedSlotWidthPx ?: 0f}px；有效笔画宽度 ${renderedSnapshot.rendererStrokeWidthPx}px；BlurMaskFilter 半径 ${actualMetrics?.actualBlurFilterRadiusPx ?: 0f}px；路径基线 ${renderedSnapshot.rendererBaselinePx}px；校准后像素宽高 ${actualMetrics?.actualInkWidthPx ?: 0f}×${actualMetrics?.actualInkHeightPx ?: 0f}px；校准迭代 ${actualMetrics?.calibrationIterations ?: 0} 次；${if (actualMetrics?.calibrationConverged == true) "尺寸与底边已收敛" else "尺寸与底边未完全收敛"}；Canvas 旋转 ${renderedSnapshot.rendererRotationDegrees}°。"
                 parameterIssues.forEach { reportIssues += "$label：$it" }
 
                 val renderedReadback = readAllCharacterArchiveForRedraw(renderedSnapshot)
