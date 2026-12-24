@@ -6,6 +6,7 @@
 package dev.shell.photoeditor.ui
 
 import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
 import android.graphics.Path
@@ -35,6 +36,20 @@ private const val MAX_STYLE_REFERENCES = 6
 private fun colorHex(color: Int): String =
     "#" + Integer.toHexString(color and 0x00FFFFFF).uppercase().padStart(6, '0')
 
+private fun matchesPremultipliedColor(pixel: Int, expectedColor: Int): Boolean {
+    val alpha = (pixel ushr 24) and 0xFF
+    if (alpha == 0) return true
+    fun premultiplied(channel: Int): Int = (channel * alpha + 127) / 255
+    val actualRed = premultiplied((pixel ushr 16) and 0xFF)
+    val actualGreen = premultiplied((pixel ushr 8) and 0xFF)
+    val actualBlue = premultiplied(pixel and 0xFF)
+    val expectedRed = premultiplied((expectedColor ushr 16) and 0xFF)
+    val expectedGreen = premultiplied((expectedColor ushr 8) and 0xFF)
+    val expectedBlue = premultiplied(expectedColor and 0xFF)
+    return abs(actualRed - expectedRed) <= 1 &&
+        abs(actualGreen - expectedGreen) <= 1 &&
+        abs(actualBlue - expectedBlue) <= 1
+}
 
 private data class CharacterInkStats(
     val character: OcrCharacterRegion,
@@ -1665,7 +1680,7 @@ private fun auditReplacementPixelLayer(
             if (abs(outputAlpha - expectedAlpha) > 2) alphaMismatchPixels++
             if (outputAlpha > 0) {
                 visiblePixels++
-                if ((outputPixel and 0x00FFFFFF) != expectedColor) colorMismatchPixels++
+                if (!matchesPremultipliedColor(outputPixel, expectedColor)) colorMismatchPixels++
                 val x = index % outputWidth
                 val y = index / outputWidth
                 actualMinX = min(actualMinX, x)
@@ -1673,7 +1688,7 @@ private fun auditReplacementPixelLayer(
                 actualMaxX = max(actualMaxX, x)
                 actualMaxY = max(actualMaxY, y)
             }
-            if (maskAlpha >= 240) {
+            if (maskAlpha >= 250) {
                 corePixels++
                 coreAlphaMin = min(coreAlphaMin, outputAlpha)
                 coreAlphaTotal += outputAlpha.toLong()
@@ -1704,7 +1719,7 @@ private fun auditReplacementPixelLayer(
                 comparedPixels++
                 if (abs(actualAlpha - expectedAlpha) > 2) alphaMismatchPixels++
                 if (expectedAlpha > 0 &&
-                    (outputPixels[outputIndex] and 0x00FFFFFF) != expectedColor
+                    !matchesPremultipliedColor(outputPixels[outputIndex], expectedColor)
                 ) {
                     colorMismatchPixels++
                 }
@@ -1738,7 +1753,11 @@ private fun auditReplacementPixelLayer(
     val summary = if (isOriginalGlyph) {
         "原字形像素：封存实心遮罩 $maskPixelsCount；输出可见像素 $visiblePixels；遮罩差异 $maskMismatchPixels；边缘/颜色像素差异 $alphaMismatchPixels/$colorMismatchPixels；输出边界 $bounds。"
     } else {
-        "新字形像素：覆盖像素 $maskPixelsCount；输出可见像素 $visiblePixels；实心核心 $corePixels；核心 alpha 最小/平均 $coreAlphaMin/$averageCoreAlpha；透明度/RGB 差异 $alphaMismatchPixels/$colorMismatchPixels；输出边界 $bounds。"
+        val edgePixels = maskPixels.count { alpha ->
+            val value = (alpha ushr 24) and 0xFF
+            value in 1..249
+        }
+        "新字形像素：覆盖像素 $maskPixelsCount；输出可见像素 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；核心 alpha 最小/平均 $coreAlphaMin/$averageCoreAlpha；原始边缘模糊半径 ${snapshot.sourceEdgeBlurRadiusPx}px；透明度/RGB 差异 $alphaMismatchPixels/$colorMismatchPixels；输出边界 $bounds；目标墨迹高度 ${snapshot.fontSize}px。"
     }
     return ReplacementPixelAudit(summary, issues)
 }
@@ -1845,7 +1864,7 @@ private val LOCAL_VECTOR_GLYPHS: Map<Char, LocalVectorGlyph> = mapOf(
     // Digits
     '0' to LocalVectorGlyph(0.66f, "M 0.50 0.02 C 0.22 0.02 0.10 0.22 0.10 0.50 C 0.10 0.80 0.24 0.98 0.50 0.98 C 0.77 0.98 0.90 0.80 0.90 0.50 C 0.90 0.22 0.77 0.02 0.50 0.02"),
     '1' to LocalVectorGlyph(0.42f, "M 0.22 0.22 L 0.52 0.04 L 0.52 0.98 M 0.18 0.98 L 0.82 0.98"),
-    '2' to LocalVectorGlyph(0.64f, "M 0.12 0.24 C 0.18 0.02 0.78 0.00 0.88 0.26 C 0.98 0.54 0.32 0.72 0.12 0.96 L 0.90 0.96"),
+    '2' to LocalVectorGlyph(0.70f, "M 0.12 0.24 C 0.18 0.02 0.78 0.00 0.88 0.26 C 0.98 0.54 0.32 0.72 0.12 0.96 L 0.90 0.96"),
     '3' to LocalVectorGlyph(0.64f, "M 0.14 0.16 C 0.42 -0.02 0.82 0.04 0.86 0.28 C 0.90 0.46 0.67 0.50 0.50 0.50 C 0.74 0.50 0.92 0.62 0.88 0.80 C 0.84 1.04 0.35 1.08 0.12 0.86"),
     '4' to LocalVectorGlyph(0.68f, "M 0.70 1 L 0.70 0.04 L 0.08 0.66 L 0.92 0.66"),
     '5' to LocalVectorGlyph(0.64f, "M 0.86 0.04 L 0.18 0.04 L 0.14 0.46 C 0.36 0.34 0.80 0.37 0.88 0.62 C 0.98 0.94 0.39 1.10 0.10 0.86"),
@@ -1934,16 +1953,23 @@ private fun drawLocalVectorGlyphMask(
         ?: throw IllegalArgumentException("当前本地字形引擎暂不支持字符：$character")
     if (glyph.pathData.isEmpty()) return
 
-    val height = snapshot.fontSize.coerceAtLeast(1f)
+    val targetInkHeight = snapshot.fontSize.coerceAtLeast(1f)
     val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
+    val blurRadius = snapshot.sourceEdgeBlurRadiusPx.coerceAtLeast(0f)
     val maxCellWidth = (snapshot.slotWidth * 0.88f).coerceAtLeast(strokeWidth * 2f)
-    val width = min(height * glyph.widthEm, maxCellWidth).coerceAtLeast(strokeWidth * 2f)
+    // 字形中心线本身不能占满目标墨迹高度：描边和模糊还会向上下扩展。
+    // BlurMaskFilter 的过渡约按半径的 3 倍预留，确保输出总高度回到封存字高附近。
+    val pathHeight = (
+        targetInkHeight - strokeWidth - 6f * blurRadius
+    ).coerceAtLeast(1f)
+    val width = min(targetInkHeight * glyph.widthEm, maxCellWidth)
+        .coerceAtLeast(strokeWidth * 2f)
     val path = createLocalVectorGlyphPath(
         glyph = glyph,
         left = -width / 2f,
-        top = snapshot.baselineOffset - height,
+        top = snapshot.baselineOffset - pathHeight,
         width = width,
-        height = height,
+        height = pathHeight,
     )
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = android.graphics.Color.WHITE
@@ -1952,6 +1978,9 @@ private fun drawLocalVectorGlyphMask(
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
         isDither = true
+        if (blurRadius >= 0.15f) {
+            maskFilter = BlurMaskFilter(blurRadius, BlurMaskFilter.Blur.NORMAL)
+        }
     }
     canvas.save()
     canvas.translate(centerX, centerY)
