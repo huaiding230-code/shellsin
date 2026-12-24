@@ -2130,6 +2130,18 @@ private fun auditReplacementPixelLayer(
     } else {
         0f
     }
+    val actualInkDensity = if (actualInkWidth > 0f && actualInkHeight > 0f) {
+        solidAreaPixels.toFloat() / (actualInkWidth * actualInkHeight)
+    } else 0f
+    val actualEdgeRatio = edgePixelCount.toFloat() / maskPixelsCount.coerceAtLeast(1)
+    val referenceInkDensity = archivedGlyphReference?.density
+    val referenceEdgeRatio = archivedGlyphReference?.let { reference ->
+        reference.edgePixelCount.toFloat() /
+            (reference.inkPixelCount + reference.edgePixelCount).coerceAtLeast(1)
+    }
+    val referenceMeanEdgeCoverage = archivedGlyphReference?.meanEdgeCoverage
+    val referenceStrokeWidth = archivedGlyphReference?.strokeWidthPx
+    val referenceBlurRadius = archivedGlyphReference?.edgeBlurRadiusPx
     fun channelMedian(values: List<Int>): Int {
         if (values.isEmpty()) return 0
         val sorted = values.sorted()
@@ -2172,6 +2184,32 @@ private fun auditReplacementPixelLayer(
         max(0.75f, snapshot.referenceStrokeWidthPx * 0.20f)
     ) {
         issues += "最终像素笔画粗细与封存参考值不符：目标 ${snapshot.referenceStrokeWidthPx}px，像素实测 ${actualStrokeWidth}px。"
+    }
+    if (!isOriginalGlyph && !expectEmptyGlyph && referenceStrokeWidth != null &&
+        abs(actualStrokeWidth - referenceStrokeWidth) > max(0.9f, referenceStrokeWidth * 0.25f)
+    ) {
+        issues += "重绘笔画与同字符原始样本不一致：原样本 ${referenceStrokeWidth}px，输出实测 ${actualStrokeWidth}px。"
+    }
+    if (!isOriginalGlyph && !expectEmptyGlyph && referenceInkDensity != null &&
+        abs(actualInkDensity - referenceInkDensity) > 0.12f
+    ) {
+        issues += "重绘墨迹密度与同字符原始样本不一致：原样本 ${referenceInkDensity}，输出实测 ${actualInkDensity}。"
+    }
+    if (!isOriginalGlyph && !expectEmptyGlyph && referenceEdgeRatio != null &&
+        abs(actualEdgeRatio - referenceEdgeRatio) > 0.18f
+    ) {
+        issues += "重绘边缘像素占比与同字符原始样本不一致：原样本 ${referenceEdgeRatio}，输出实测 ${actualEdgeRatio}。"
+    }
+    if (!isOriginalGlyph && !expectEmptyGlyph && referenceMeanEdgeCoverage != null &&
+        archivedGlyphReference.edgePixelCount > 0 &&
+        abs(actualMeanEdgeCoverage - referenceMeanEdgeCoverage) > 40f
+    ) {
+        issues += "重绘抗锯齿平均覆盖率与同字符原始样本不一致：原样本 ${referenceMeanEdgeCoverage}，输出实测 ${actualMeanEdgeCoverage}。"
+    }
+    if (!isOriginalGlyph && !expectEmptyGlyph && referenceBlurRadius != null &&
+        abs(actualBlurRadius - referenceBlurRadius) > 0.55f
+    ) {
+        issues += "重绘边缘扩散与同字符原始样本不一致：原样本 ${referenceBlurRadius}px，输出实测 ${actualBlurRadius}px。"
     }
     if (!isOriginalGlyph && !expectEmptyGlyph &&
         abs(actualBlurRadius - snapshot.sourceEdgeBlurRadiusPx) > 0.30f
