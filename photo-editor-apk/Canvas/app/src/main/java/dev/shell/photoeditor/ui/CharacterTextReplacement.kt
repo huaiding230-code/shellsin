@@ -32,6 +32,10 @@ import kotlin.math.sqrt
 
 private const val MAX_STYLE_REFERENCES = 6
 
+private fun colorHex(color: Int): String =
+    "#" + Integer.toHexString(color and 0x00FFFFFF).uppercase().padStart(6, '0')
+
+
 private data class CharacterInkStats(
     val character: OcrCharacterRegion,
     val bounds: IntRect,
