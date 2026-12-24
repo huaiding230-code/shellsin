@@ -5,7 +5,7 @@
 
 package dev.shell.photoeditor.models
 
-import androidx.compose.ui.geometry.FloatRect
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap

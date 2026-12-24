@@ -8,9 +8,8 @@ package dev.shell.photoeditor.ui
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
-import android.graphics.Rect
 import android.graphics.Typeface
-import androidx.compose.ui.geometry.FloatRect
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -107,7 +106,7 @@ internal fun captureTextCharacterSnapshots(
 
         val hasInk = inkRight >= inkLeft && inkBottom >= inkTop
         val inkBounds = if (hasInk) {
-            FloatRect(
+            Rect(
                 left = (inkLeft - 1).coerceAtLeast(0).toFloat(),
                 top = (inkTop - 1).coerceAtLeast(0).toFloat(),
                 right = (inkRight + 2).coerceAtMost(width).toFloat(),
