@@ -209,35 +209,42 @@ internal fun OcrResultDialog(
 
                         lines.forEach { line ->
                             val isSelected = line.id in selectedIds
-                            val verticalPadding = line.medianHeight * 0.25f
+                            val horizontalPadding = maxOf(2f, line.medianHeight * 0.08f)
+                            val verticalPadding = maxOf(1f, line.medianHeight * 0.08f)
+                            val rowLeft = (line.left - horizontalPadding).coerceAtLeast(0f)
                             val rowTop = (line.top - verticalPadding).coerceAtLeast(0f)
+                            val rowRight = (line.right + horizontalPadding)
+                                .coerceAtMost(bitmap.width.toFloat())
                             val rowBottom = (line.bottom + verticalPadding)
                                 .coerceAtMost(bitmap.height.toFloat())
-                            val rectTopLeft = Offset(drawLeft, drawTop + rowTop * drawScale)
+                            val rectTopLeft = Offset(
+                                drawLeft + rowLeft * drawScale,
+                                drawTop + rowTop * drawScale,
+                            )
                             val rectSize = Size(
-                                drawWidth.coerceAtLeast(1f),
+                                ((rowRight - rowLeft) * drawScale).coerceAtLeast(1f),
                                 ((rowBottom - rowTop) * drawScale).coerceAtLeast(1f),
                             )
 
-                            drawRect(
-                                color = if (isSelected) {
-                                    Color(0x5542A5F5)
-                                } else {
-                                    Color(0x22FFC107)
-                                },
-                                topLeft = rectTopLeft,
-                                size = rectSize,
-                                style = Fill,
-                            )
+                            if (isSelected) {
+                                drawRect(
+                                    color = Color(0x1F42A5F5),
+                                    topLeft = rectTopLeft,
+                                    size = rectSize,
+                                    style = Fill,
+                                )
+                            }
                             drawRect(
                                 color = if (isSelected) {
                                     Color(0xFF64B5F6)
                                 } else {
-                                    Color(0xFFFFD54F)
+                                    Color(0xB3FFD54F)
                                 },
                                 topLeft = rectTopLeft,
                                 size = rectSize,
-                                style = Stroke(width = 2.dp.toPx()),
+                                style = Stroke(
+                                    width = if (isSelected) 1.5.dp.toPx() else 1.dp.toPx()
+                                ),
                             )
                         }
                     }

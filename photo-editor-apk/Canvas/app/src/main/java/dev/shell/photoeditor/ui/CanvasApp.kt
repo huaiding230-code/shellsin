@@ -72,8 +72,14 @@ internal data class OcrTextLine(
     val medianHeight: Float
         get() = median(regions.map { it.height })
 
+    val left: Float
+        get() = regions.minOf { it.left }
+
     val top: Float
         get() = regions.minOf { it.top }
+
+    val right: Float
+        get() = regions.maxOf { it.right }
 
     val bottom: Float
         get() = regions.maxOf { it.bottom }
