@@ -40,7 +40,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.Fill
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -209,43 +208,36 @@ internal fun OcrResultDialog(
 
                         lines.forEach { line ->
                             val isSelected = line.id in selectedIds
-                            val horizontalPadding = maxOf(2f, line.medianHeight * 0.08f)
-                            val verticalPadding = maxOf(1f, line.medianHeight * 0.08f)
-                            val rowLeft = (line.left - horizontalPadding).coerceAtLeast(0f)
-                            val rowTop = (line.top - verticalPadding).coerceAtLeast(0f)
-                            val rowRight = (line.right + horizontalPadding)
-                                .coerceAtMost(bitmap.width.toFloat())
-                            val rowBottom = (line.bottom + verticalPadding)
-                                .coerceAtMost(bitmap.height.toFloat())
-                            val rectTopLeft = Offset(
-                                drawLeft + rowLeft * drawScale,
-                                drawTop + rowTop * drawScale,
-                            )
-                            val rectSize = Size(
-                                ((rowRight - rowLeft) * drawScale).coerceAtLeast(1f),
-                                ((rowBottom - rowTop) * drawScale).coerceAtLeast(1f),
-                            )
+                            line.regions.forEach { region ->
+                                // 每个文字区域独立着色，不把整行空白区域一起覆盖。
+                                val horizontalPadding = maxOf(1f, region.height * 0.06f)
+                                val verticalPadding = maxOf(1f, region.height * 0.05f)
+                                val regionLeft = (region.left - horizontalPadding).coerceAtLeast(0f)
+                                val regionTop = (region.top - verticalPadding).coerceAtLeast(0f)
+                                val regionRight = (region.right + horizontalPadding)
+                                    .coerceAtMost(bitmap.width.toFloat())
+                                val regionBottom = (region.bottom + verticalPadding)
+                                    .coerceAtMost(bitmap.height.toFloat())
+                                val rectTopLeft = Offset(
+                                    drawLeft + regionLeft * drawScale,
+                                    drawTop + regionTop * drawScale,
+                                )
+                                val rectSize = Size(
+                                    ((regionRight - regionLeft) * drawScale).coerceAtLeast(1f),
+                                    ((regionBottom - regionTop) * drawScale).coerceAtLeast(1f),
+                                )
 
-                            if (isSelected) {
                                 drawRect(
-                                    color = Color(0x1F42A5F5),
+                                    color = if (isSelected) {
+                                        Color(0x6642A5F5)
+                                    } else {
+                                        Color(0x44FFE082)
+                                    },
                                     topLeft = rectTopLeft,
                                     size = rectSize,
                                     style = Fill,
                                 )
                             }
-                            drawRect(
-                                color = if (isSelected) {
-                                    Color(0xFF64B5F6)
-                                } else {
-                                    Color(0xB3FFD54F)
-                                },
-                                topLeft = rectTopLeft,
-                                size = rectSize,
-                                style = Stroke(
-                                    width = if (isSelected) 1.5.dp.toPx() else 1.dp.toPx()
-                                ),
-                            )
                         }
                     }
                 }
