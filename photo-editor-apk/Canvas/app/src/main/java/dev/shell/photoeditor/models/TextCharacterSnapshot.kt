@@ -111,4 +111,7 @@ data class TextCharacterSnapshot(
 
     // 清理背景前封存的完整档案指纹；重绘前重新读取全部数据并逐项校验。
     val rendererReadbackHash: Long = 0L,
+
+    // 清理前逐字段封存的校验值；用于独立定位具体哪一项数据发生变化。
+    val rendererReadbackFieldHashes: Map<String, Long> = emptyMap(),
 )
