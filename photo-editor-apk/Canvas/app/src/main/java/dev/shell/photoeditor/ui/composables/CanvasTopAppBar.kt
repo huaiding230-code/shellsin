@@ -59,6 +59,7 @@ fun CanvasTopAppBar(
     onShare: () -> Unit,
     hasHistory: Boolean,
     onShowHistory: () -> Unit,
+    canExtractText: Boolean,
     onExtractText: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -91,7 +92,10 @@ fun CanvasTopAppBar(
                 is Screen.Home -> {
                     val extractDescription = stringResource(R.string.extract_text)
                     ToolbarTooltip(extractDescription, TooltipAnchorPosition.Below) {
-                        IconButton(onClick = onExtractText) {
+                        IconButton(
+                            onClick = onExtractText,
+                            enabled = canExtractText,
+                        ) {
                             Icon(Icons.Filled.TextFields, contentDescription = extractDescription)
                         }
                     }

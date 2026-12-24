@@ -86,15 +86,20 @@ fun CanvasApp(
     fun extractText() {
         if (ocrLoading) return
 
+        // The app bar can be composed before the image flow has produced its first bitmap.
+        // A not-yet-loaded image is not an OCR failure and must not start recognition.
+        val currentBitmap = finalResultBitmap ?: return
         val bitmap = try {
-            finalResultBitmap?.asAndroidBitmap()
+            currentBitmap.asAndroidBitmap()
         } catch (_: Exception) {
-            null
-        }
-
-        if (bitmap == null || bitmap.isRecycled) {
             ocrText = null
             ocrError = true
+            return
+        }
+
+        if (bitmap.isRecycled) {
+            ocrText = null
+            ocrError = false
             return
         }
 
@@ -247,6 +252,7 @@ fun CanvasApp(
                         onShare = onShare,
                         hasHistory = history.allElements.isNotEmpty(),
                         onShowHistory = { showHistory = true },
+                        canExtractText = finalResultBitmap != null,
                         onExtractText = ::extractText,
                     )
                 },
