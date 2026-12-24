@@ -333,6 +333,7 @@ fun CanvasApp(
                         image = sourceImage,
                         characters = selectedCharacters,
                         referenceCharacters = referenceCharacters,
+                        replacements = replacements,
                     )
                 }
 
