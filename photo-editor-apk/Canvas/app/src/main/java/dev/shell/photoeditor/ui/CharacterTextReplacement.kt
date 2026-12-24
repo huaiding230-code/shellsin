@@ -10,6 +10,7 @@ import android.graphics.BlurMaskFilter
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -202,8 +203,18 @@ internal fun captureTextCharacterSnapshots(
             android.graphics.Color.rgb(red.toInt(), green.toInt(), blue.toInt())
         )
 
-        // 不匹配系统字体。原字符使用封存的真实像素轮廓，新字符使用独立本地矢量字形。
-        val referenceStrokeWidth = target.strokeWidthPx
+        // 新字形采用整行参考字符的中位笔画厚度，而不是沿用窄数字“1”自身的估算值。
+        // target 仍保留在 styleReferences 中，避免邻字样本不足时丢失目标自身的字体风格。
+        val referenceStrokeWidth = median(
+            styleReferences.map { it.strokeWidthPx },
+            target.strokeWidthPx,
+        )
+        val referenceInkWidth = median(
+            styleReferences.map { it.inkBounds.width },
+            target.inkBounds.width,
+        ).coerceAtLeast(1f)
+        val referenceHorizontalScale =
+            referenceInkWidth / referenceInkHeight.coerceAtLeast(1f)
 
         val groupAngle = median(
             styleReferences.map { it.angleDegrees },
@@ -361,14 +372,15 @@ internal fun captureTextCharacterSnapshots(
             sourceFontTextSizePx = referenceInkHeight.coerceAtLeast(1f),
             sourceFontAscentPx = referenceInkHeight.coerceAtLeast(1f),
             sourceFontDescentPx = 0f,
-            horizontalScale = 1f,
+            horizontalScale = referenceHorizontalScale,
             verticalScale = 1f,
             referenceStrokeWidthPx = referenceStrokeWidth,
             rendererText = "",
             rendererTextSizePx = 0f,
             rendererTextScaleXPx = 1f,
             rendererStrokeWidthPx = 0f,
-            rendererColor = target.color.toArgb(),
+            // 新字符颜色必须采用同一行参考字形的中位颜色；原字符自身颜色仍保存在 sourceTextColor。
+            rendererColor = textColor.toArgb(),
             rendererAlpha = 255,
             rendererBaselinePx = 0f,
             rendererRotationDegrees = groupAngle,
@@ -1637,6 +1649,8 @@ private fun auditReplacementPixelLayer(
     isOriginalGlyph: Boolean,
     patchOffset: IntOffset,
     sourcePixelCoverage: FloatArray?,
+    expectedGlyphWidthPx: Float?,
+    expectedGlyphHeightPx: Float?,
 ): ReplacementPixelAudit {
     val outputWidth = pixelLayer.width
     val outputHeight = pixelLayer.height
@@ -1936,6 +1950,25 @@ private fun createLocalVectorGlyphPath(
     return path
 }
 
+private data class LocalGlyphRenderMetrics(
+    val targetInkWidthPx: Float,
+    val targetInkHeightPx: Float,
+    val strokeWidthPx: Float,
+    val blurRadiusPx: Float,
+)
+
+private fun normalizeMaskAlpha(maskPixels: IntArray) {
+    val maximumAlpha = maskPixels.maxOfOrNull { (it ushr 24) and 0xFF } ?: 0
+    if (maximumAlpha <= 0 || maximumAlpha >= 255) return
+    val scale = 255f / maximumAlpha
+    for (index in maskPixels.indices) {
+        val alpha = (maskPixels[index] ushr 24) and 0xFF
+        if (alpha == 0) continue
+        val normalized = (alpha * scale).roundToInt().coerceIn(1, 255)
+        maskPixels[index] = (normalized shl 24) or (maskPixels[index] and 0x00FFFFFF)
+    }
+}
+
 /**
  * 绘制单个本地矢量字符，不调用 Typeface、系统字体或 drawText。
  * 字高、字格宽度、笔画宽度、基线和旋转均读取清理前封存的字符档案。
@@ -1946,29 +1979,65 @@ private fun drawLocalVectorGlyphMask(
     replacement: String,
     centerX: Float,
     centerY: Float,
-) {
+): LocalGlyphRenderMetrics {
     val character = replacement.singleOrNull()
         ?: throw IllegalArgumentException("每个 OCR 字符框只能替换为一个字符")
     val glyph = LOCAL_VECTOR_GLYPHS[character]
         ?: throw IllegalArgumentException("当前本地字形引擎暂不支持字符：$character")
-    if (glyph.pathData.isEmpty()) return
+    if (glyph.pathData.isEmpty()) {
+        return LocalGlyphRenderMetrics(0f, snapshot.fontSize, snapshot.referenceStrokeWidthPx, 0f)
+    }
 
     val targetInkHeight = snapshot.fontSize.coerceAtLeast(1f)
     val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
-    val blurRadius = snapshot.sourceEdgeBlurRadiusPx.coerceAtLeast(0f)
-    val maxCellWidth = (snapshot.slotWidth * 0.88f).coerceAtLeast(strokeWidth * 2f)
-    // 字形中心线本身不能占满目标墨迹高度：描边和模糊还会向上下扩展。
-    // BlurMaskFilter 的过渡约按半径的 3 倍预留，确保输出总高度回到封存字高附近。
+    // sourceEdgeBlurRadiusPx 是从原始字符边缘测得的扩散宽度，不可直接当作 Android BlurMaskFilter 半径。
+    // Android 模糊核会向外扩散约 3 倍半径，因此按 1/3 换算，避免把整条笔画都洗淡。
+    val targetBlurExtent = snapshot.sourceEdgeBlurRadiusPx.coerceAtLeast(0f)
+    val blurFilterRadius = targetBlurExtent / 3f
+    val normalizedPath = createLocalVectorGlyphPath(
+        glyph = glyph,
+        left = 0f,
+        top = 0f,
+        width = 1f,
+        height = 1f,
+    )
+    val normalizedBounds = RectF()
+    normalizedPath.computeBounds(normalizedBounds, true)
+    val normalizedWidth = normalizedBounds.width().coerceAtLeast(0.01f)
+    val normalizedHeight = normalizedBounds.height().coerceAtLeast(0.01f)
+
+    // horizontalScale 是采集阶段保存的相邻参考字符墨迹宽高比。
+    // 结合当前字形自身的 em 宽度，得到目标实际墨迹宽，而不是凭固定像素猜宽度。
+    val glyphWidthFactor = glyph.widthEm / 0.66f
+    val availableInkWidth = (snapshot.slotWidth * 0.88f).coerceAtLeast(strokeWidth * 2f)
+    val targetInkWidth = min(
+        targetInkHeight * snapshot.horizontalScale * glyphWidthFactor,
+        availableInkWidth,
+    ).coerceAtLeast(strokeWidth + 1f)
+
+    val pathWidth = (
+        targetInkWidth - strokeWidth - 2f * targetBlurExtent
+    ).coerceAtLeast(1f) / normalizedWidth
     val pathHeight = (
-        targetInkHeight - strokeWidth - 6f * blurRadius
-    ).coerceAtLeast(1f)
-    val width = min(targetInkHeight * glyph.widthEm, maxCellWidth)
-        .coerceAtLeast(strokeWidth * 2f)
+        targetInkHeight - strokeWidth - 2f * targetBlurExtent
+    ).coerceAtLeast(1f) / normalizedHeight
+
+    // 数字按字形真实下缘对齐基线，不能把中心线 y=1 错当成每个字形的可见下缘。
+    // 小写 g/j/p/q/y 的下伸部分仍保留在基线以下，不会被强行抬高。
+    val baselineAnchorY = if (normalizedBounds.bottom > 1f) {
+        1f
+    } else {
+        normalizedBounds.bottom
+    }
+    val pathTop = snapshot.baselineOffset -
+        baselineAnchorY * pathHeight -
+        strokeWidth / 2f -
+        targetBlurExtent
     val path = createLocalVectorGlyphPath(
         glyph = glyph,
-        left = -width / 2f,
-        top = snapshot.baselineOffset - pathHeight,
-        width = width,
+        left = -pathWidth / 2f,
+        top = pathTop,
+        width = pathWidth,
         height = pathHeight,
     )
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1977,9 +2046,9 @@ private fun drawLocalVectorGlyphMask(
         this.strokeWidth = strokeWidth
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-        isDither = true
-        if (blurRadius >= 0.15f) {
-            maskFilter = BlurMaskFilter(blurRadius, BlurMaskFilter.Blur.NORMAL)
+        isDither = snapshot.rendererDither
+        if (blurFilterRadius >= 0.05f) {
+            maskFilter = BlurMaskFilter(blurFilterRadius, BlurMaskFilter.Blur.NORMAL)
         }
     }
     canvas.save()
@@ -1987,6 +2056,12 @@ private fun drawLocalVectorGlyphMask(
     canvas.rotate(snapshot.rendererRotationDegrees)
     canvas.drawPath(path, paint)
     canvas.restore()
+    return LocalGlyphRenderMetrics(
+        targetInkWidthPx = targetInkWidth,
+        targetInkHeightPx = targetInkHeight,
+        strokeWidthPx = strokeWidth,
+        blurRadiusPx = targetBlurExtent,
+    )
 }
 
 internal fun renderTextReplacementPatch(
@@ -2045,7 +2120,7 @@ internal fun renderTextReplacementPatch(
                 )
             } else {
                 val maskCanvas = AndroidCanvas(maskBitmap)
-                drawLocalVectorGlyphMask(
+                val glyphMetrics = drawLocalVectorGlyphMask(
                     canvas = maskCanvas,
                     snapshot = snapshot,
                     replacement = replacement,
@@ -2055,6 +2130,9 @@ internal fun renderTextReplacementPatch(
                 maskBitmap.getPixels(
                     maskPixels, 0, output.width, 0, 0, output.width, output.height
                 )
+                // BlurMaskFilter 的内部最大 alpha 往往略低于 255；先归一化，
+                // 只保留边缘过渡，不允许它把整个字符的实心颜色一起压暗。
+                normalizeMaskAlpha(maskPixels)
             }
 
             val edgeProfile = buildSourceEdgeCoverageProfile(snapshot)
@@ -2077,6 +2155,20 @@ internal fun renderTextReplacementPatch(
                 useMaskCoverageAsAlpha = !isOriginalGlyph,
             )
             try {
+                val glyphMetrics = if (!isOriginalGlyph) {
+                    LocalGlyphRenderMetrics(
+                        targetInkWidthPx = min(
+                            snapshot.fontSize * snapshot.horizontalScale *
+                                ((LOCAL_VECTOR_GLYPHS[replacement.single()]?.widthEm ?: 0.66f) / 0.66f),
+                            snapshot.slotWidth * 0.88f,
+                        ),
+                        targetInkHeightPx = snapshot.fontSize,
+                        strokeWidthPx = snapshot.referenceStrokeWidthPx,
+                        blurRadiusPx = snapshot.sourceEdgeBlurRadiusPx,
+                    )
+                } else {
+                    null
+                }
                 val audit = auditReplacementPixelLayer(
                     pixelLayer = pixelLayer,
                     maskPixels = maskPixels,
@@ -2084,6 +2176,8 @@ internal fun renderTextReplacementPatch(
                     isOriginalGlyph = isOriginalGlyph,
                     patchOffset = repaired.offset,
                     sourcePixelCoverage = edgeProfile.sourcePixelCoverage,
+                    expectedGlyphWidthPx = glyphMetrics?.targetInkWidthPx,
+                    expectedGlyphHeightPx = glyphMetrics?.targetInkHeightPx,
                 )
                 reportChecks += "$label：${audit.summary}"
                 audit.issues.forEach { reportIssues += "$label：$it" }
