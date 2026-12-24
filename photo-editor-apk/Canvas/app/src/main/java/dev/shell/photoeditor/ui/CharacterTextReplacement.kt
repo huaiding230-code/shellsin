@@ -96,7 +96,8 @@ internal fun captureTextCharacterSnapshots(
     require(characters.isNotEmpty()) { "No characters selected" }
 
     val source = image.asAndroidBitmap()
-    val allCharacters = (referenceCharacters + characters).distinctBy { it.id }
+    // 目标字符使用已经左移的选中坐标；其余字符仍使用原始 OCR 坐标作为参考。
+    val allCharacters = (characters + referenceCharacters).distinctBy { it.id }
     // 此时原图中的所有字符都还没有被清理，包括本次准备替换的字符。
     // 因为在背景修复之前就采集档案，所以选中的原字符仍然可以作为字形参考。
     val neighboursById = characters.associate { character ->
