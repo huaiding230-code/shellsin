@@ -129,23 +129,27 @@ private fun formatOcrResults(results: List<OCRResult>): String {
         .joinToString("\n") { line ->
             val ordered = line.regions.sortedBy { it.left }
             buildString {
-                var previous = ""
+                var previous: OcrTextRegion? = null
                 for (region in ordered) {
-                    if (previous.isNotEmpty() && needsLatinWordSpace(previous, region.text)) {
+                    val prior = previous
+                    if (prior != null && needsLatinWordSpace(prior, region)) {
                         append(' ')
                     }
                     append(region.text)
-                    previous = region.text
+                    previous = region
                 }
             }
         }
         .trim()
 }
 
-private fun needsLatinWordSpace(previous: String, next: String): Boolean {
-    val left = previous.lastOrNull() ?: return false
-    val right = next.firstOrNull() ?: return false
-    return left.isLetter() && right.isLetter() && !isCjk(left) && !isCjk(right)
+private fun needsLatinWordSpace(previous: OcrTextRegion, next: OcrTextRegion): Boolean {
+    val left = previous.text.lastOrNull() ?: return false
+    val right = next.text.firstOrNull() ?: return false
+    if (!left.isLetter() || !right.isLetter() || isCjk(left) || isCjk(right)) return false
+    val horizontalGap = next.left - previous.right
+    val typicalHeight = maxOf(previous.height, next.height)
+    return horizontalGap > typicalHeight * 0.25f
 }
 
 private fun isCjk(char: Char): Boolean =
