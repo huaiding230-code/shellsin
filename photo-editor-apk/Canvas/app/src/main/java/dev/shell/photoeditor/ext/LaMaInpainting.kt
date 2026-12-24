@@ -196,18 +196,6 @@ class LaMaInpaintingEngine private constructor(
                 }
             }
 
-            // The first mask pass covers the requested area. Expand it slightly before
-            // inference AND final compositing so antialiased/overhanging source pixels are
-            // not copied back unchanged at the edge of a stroke or OCR character box.
-            val dilationRadius = if (rectangles != null) {
-                val heights = rectangles.map { (it.bottom - it.top).coerceAtLeast(1) }.sorted()
-                val medianHeight = heights[heights.size / 2]
-                (medianHeight * 0.08f).roundToInt().coerceIn(3, 5)
-            } else {
-                (strokeWidth * 0.10f).roundToInt().coerceIn(3, 5)
-            }
-            dilateMaskAlpha(maskBitmap, dilationRadius)
-
             val croppedImage = Bitmap.createBitmap(source, left, top, patchWidth, patchHeight)
             if (croppedImage !== source) sourceCrop = croppedImage
             val inferenceImage = Bitmap.createScaledBitmap(
@@ -338,79 +326,6 @@ class LaMaInpaintingEngine private constructor(
             modelOutputToRecycle?.recycle()
             fullOutputToRecycle?.recycle()
         }
-    }
-
-    /**
-     * Separable max-filter dilation of the mask alpha. The same expanded mask is used for
-     * model input and source/output blending, which prevents old edge pixels leaking back.
-     */
-    private fun dilateMaskAlpha(mask: Bitmap, radius: Int) {
-        if (radius <= 0) return
-        val width = mask.width
-        val height = mask.height
-        val pixelCount = width * height
-        val colors = IntArray(pixelCount)
-        mask.getPixels(colors, 0, width, 0, 0, width, height)
-
-        val sourceAlpha = IntArray(pixelCount) { (colors[it] ushr 24) and 0xFF }
-        val horizontal = IntArray(pixelCount)
-        val horizontalQueue = IntArray(width)
-
-        for (y in 0 until height) {
-            val row = y * width
-            var head = 0
-            var tail = 0
-            var next = 0
-
-            for (x in 0 until width) {
-                val right = (x + radius).coerceAtMost(width - 1)
-                while (next <= right) {
-                    val value = sourceAlpha[row + next]
-                    while (tail > head &&
-                        sourceAlpha[row + horizontalQueue[tail - 1]] <= value
-                    ) {
-                        tail--
-                    }
-                    horizontalQueue[tail++] = next
-                    next++
-                }
-
-                val left = x - radius
-                while (head < tail && horizontalQueue[head] < left) head++
-                horizontal[row + x] = sourceAlpha[row + horizontalQueue[head]]
-            }
-        }
-
-        val expandedAlpha = IntArray(pixelCount)
-        val verticalQueue = IntArray(height)
-        for (x in 0 until width) {
-            var head = 0
-            var tail = 0
-            var next = 0
-
-            for (y in 0 until height) {
-                val bottom = (y + radius).coerceAtMost(height - 1)
-                while (next <= bottom) {
-                    val value = horizontal[next * width + x]
-                    while (tail > head &&
-                        horizontal[verticalQueue[tail - 1] * width + x] <= value
-                    ) {
-                        tail--
-                    }
-                    verticalQueue[tail++] = next
-                    next++
-                }
-
-                val top = y - radius
-                while (head < tail && verticalQueue[head] < top) head++
-                expandedAlpha[y * width + x] = horizontal[verticalQueue[head] * width + x]
-            }
-        }
-
-        val expandedPixels = IntArray(pixelCount) { index ->
-            android.graphics.Color.argb(expandedAlpha[index], 255, 255, 255)
-        }
-        mask.setPixels(expandedPixels, 0, width, 0, 0, width, height)
     }
 
     override fun close() {
