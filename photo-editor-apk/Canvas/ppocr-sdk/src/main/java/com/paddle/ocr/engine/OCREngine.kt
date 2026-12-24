@@ -141,12 +141,12 @@ class OCREngine(
                         val boxIdx = batchBoxIndices[j]
                         val (text, confidence) = batchResult.texts[j]
                         if (confidence >= config.recScoreThresh) {
+                            val characterResults = buildCharacterResults(
+                                box = sortedBoxes[boxIdx],
+                                spans = batchResult.characterSpans.getOrNull(j).orEmpty(),
+                                timeSteps = batchResult.characterTimeSteps,
+                            )
                             allResults.add(
-                                val characterResults = buildCharacterResults(
-                                    box = sortedBoxes[boxIdx],
-                                    spans = batchResult.characterSpans.getOrNull(j).orEmpty(),
-                                    timeSteps = batchResult.characterTimeSteps,
-                                )
                                 OCRResult(
                                     box = sortedBoxes[boxIdx],
                                     text = text,
