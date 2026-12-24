@@ -176,7 +176,16 @@ private fun formatOcrColumn(column: OcrTextLine): String =
 private fun formatOcrGroup(group: OcrTextLine, mode: OcrSelectionMode): String =
     when (mode) {
         OcrSelectionMode.ROW -> formatOcrTextLine(group)
-        OcrSelectionMode.COLUMN -> formatOcrColumn(group)
+        OcrSelectionMode.COLUMN -> {
+            val width = (group.right - group.left).coerceAtLeast(1f)
+            val height = (group.bottom - group.top).coerceAtLeast(1f)
+            // Horizontal text blocks kept separate in column mode still use left-to-right spacing.
+            if (width >= maxOf(height * 1.6f, height + 8f)) {
+                formatOcrTextLine(group)
+            } else {
+                formatOcrColumn(group)
+            }
+        }
     }
 
 @Composable
