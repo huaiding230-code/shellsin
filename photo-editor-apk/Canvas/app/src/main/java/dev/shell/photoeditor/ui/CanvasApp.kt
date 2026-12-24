@@ -38,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
@@ -76,6 +77,7 @@ fun CanvasApp(
     var ocrLoading by remember { mutableStateOf(false) }
     var ocrError by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
+    val ocrResultMaxHeight = LocalConfiguration.current.screenHeightDp.dp * 0.72f
 
     fun extractText() {
         val bitmap = finalResultBitmap?.asAndroidBitmap() ?: return
@@ -183,7 +185,7 @@ fun CanvasApp(
                     text = {
                         Column(
                             modifier = Modifier
-                                .heightIn(max = 420.dp)
+                                .heightIn(max = ocrResultMaxHeight)
                                 .verticalScroll(rememberScrollState()),
                         ) {
                             SelectionContainer { Text(resultText) }
