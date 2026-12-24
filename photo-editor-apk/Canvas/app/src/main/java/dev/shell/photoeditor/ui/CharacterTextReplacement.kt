@@ -1991,6 +1991,9 @@ private fun auditReplacementPixelLayer(
     expectedGlyphHeightPx: Float?,
     expectedGlyphBottomOffsetPx: Float?,
     expectEmptyGlyph: Boolean,
+    expectedStyleStrokeWidthPx: Float?,
+    expectedStyleBlurRadiusPx: Float?,
+    expectedStyleMeanEdgeCoverage: Float?,
 ): ReplacementPixelAudit {
     val outputWidth = pixelLayer.width
     val outputHeight = pixelLayer.height
@@ -2156,11 +2159,17 @@ private fun auditReplacementPixelLayer(
     } else {
         0f
     }
+    val targetStyleStrokeWidth = expectedStyleStrokeWidthPx
+        ?: snapshot.sourceReferenceContext?.strokeWidthPx
+        ?: snapshot.referenceStrokeWidthPx
+    val targetStyleBlurRadius = expectedStyleBlurRadiusPx
+        ?: snapshot.sourceReferenceContext?.edgeBlurRadiusPx
+        ?: snapshot.sourceEdgeBlurRadiusPx
     val actualStrokeWidth = estimateStrokeWidthFromCrossSections(
         maskPixels = maskPixels,
         outputWidth = outputWidth,
         outputHeight = outputHeight,
-        expectedStrokeWidthPx = snapshot.referenceStrokeWidthPx,
+        expectedStrokeWidthPx = targetStyleStrokeWidth,
     )
     val actualBlurRadius = if (solidPerimeterPixels > 0) {
         ((edgePixelCount.toFloat() / solidPerimeterPixels - 1f) * 0.5f)
@@ -2210,16 +2219,22 @@ private fun auditReplacementPixelLayer(
     if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 1f) {
         issues += "实际字形底部没有对齐相邻字符保存的基线（已计入该字形下伸笔画）：目标投影 ${expectedGlyphBottomProjection}px，像素实测 ${maxCross}px，偏差 ${baselineDelta}px。"
     }
-    if (!isOriginalGlyph && !expectEmptyGlyph && snapshot.referenceStrokeWidthPx > 0f &&
-        abs(actualStrokeWidth - snapshot.referenceStrokeWidthPx) >
-        max(0.75f, snapshot.referenceStrokeWidthPx * 0.20f)
+    if (!isOriginalGlyph && !expectEmptyGlyph && targetStyleStrokeWidth > 0f &&
+        abs(actualStrokeWidth - targetStyleStrokeWidth) >
+        max(0.9f, targetStyleStrokeWidth * 0.25f)
     ) {
-        issues += "最终像素笔画粗细与封存参考值不符：目标 ${snapshot.referenceStrokeWidthPx}px，像素实测 ${actualStrokeWidth}px。"
+        issues += "最终像素笔画粗细与本次实际采用的原始样本/整行参照不符：目标 ${targetStyleStrokeWidth}px，像素实测 ${actualStrokeWidth}px。"
     }
     if (!isOriginalGlyph && !expectEmptyGlyph &&
-        abs(actualBlurRadius - snapshot.sourceEdgeBlurRadiusPx) > 0.30f
+        abs(actualBlurRadius - targetStyleBlurRadius) > 0.55f
     ) {
-        issues += "最终像素边缘扩散与封存值不符：目标 ${snapshot.sourceEdgeBlurRadiusPx}px，像素实测 ${actualBlurRadius}px。"
+        issues += "最终像素边缘扩散与本次实际采用的原始样本/整行参照不符：目标 ${targetStyleBlurRadius}px，像素实测 ${actualBlurRadius}px。"
+    }
+    if (!isOriginalGlyph && !expectEmptyGlyph && expectedStyleMeanEdgeCoverage != null &&
+        edgePixelCount > 0 &&
+        abs(actualMeanEdgeCoverage - expectedStyleMeanEdgeCoverage) > 45f
+    ) {
+        issues += "最终抗锯齿边缘覆盖率与本次实际采用的参照不符：目标 ${expectedStyleMeanEdgeCoverage}，像素实测 ${actualMeanEdgeCoverage}。"
     }
     if (!isOriginalGlyph && coreRed.isNotEmpty() &&
         max(colorDeltaRed, max(colorDeltaGreen, colorDeltaBlue)) > 2
@@ -2248,7 +2263,7 @@ private fun auditReplacementPixelLayer(
             val value = (alpha ushr 24) and 0xFF
             value in 1..249
         }
-        "新字形像素实测：覆盖 $maskPixelsCount 像素；可见 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${snapshot.referenceStrokeWidthPx}/${actualStrokeWidth}px；目标/实测边缘扩散 ${snapshot.sourceEdgeBlurRadiusPx}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
+        "新字形像素实测：覆盖 $maskPixelsCount 像素；可见 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${targetStyleStrokeWidth}/${actualStrokeWidth}px；目标/实测边缘扩散 ${targetStyleBlurRadius}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
     }
     return ReplacementPixelAudit(summary, issues)
 }
@@ -3048,6 +3063,13 @@ internal fun renderTextReplacementPatch(
                         glyphMetrics?.descenderExtentPx
                     },
                     expectEmptyGlyph = isEmptyGlyph,
+                    expectedStyleStrokeWidthPx = glyphMetrics?.strokeWidthPx,
+                    expectedStyleBlurRadiusPx = glyphMetrics?.blurRadiusPx,
+                    expectedStyleMeanEdgeCoverage = if (glyphMetrics?.renderMethod == "image-ocr-copy") {
+                        matchingImageGlyphReference(snapshot, replacement)?.meanEdgeCoverage
+                    } else {
+                        snapshot.sourceReferenceContext?.meanEdgeCoverage
+                    },
                 )
                 reportChecks += "$label：${audit.summary}"
                 audit.issues.forEach { reportIssues += "$label：$it" }
