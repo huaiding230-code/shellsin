@@ -258,13 +258,13 @@ private fun blendLinearArgb(original: Int, mosaic: Int, amount: Int): Int {
         channel(0)
 }
 
-private val SRGB_TO_LINEAR = FloatArray(256) { value ->
+private val SRGB_TO_LINEAR = DoubleArray(256) { value ->
     val encoded = value / 255.0
     (if (encoded <= 0.04045) {
         encoded / 12.92
     } else {
         ((encoded + 0.055) / 1.055).pow(2.4)
-    }).toFloat()
+    })
 }
 
 private fun linearToSrgbByte(value: Double): Int {
