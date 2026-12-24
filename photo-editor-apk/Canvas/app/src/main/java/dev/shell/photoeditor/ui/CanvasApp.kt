@@ -62,7 +62,24 @@ internal data class OcrTextRegion(
     val height: Float get() = (bottom - top).coerceAtLeast(1f)
 }
 
-private data class OcrTextLine(
+internal data class OcrTextLine(
+    val id: Int,
+    val regions: List<OcrTextRegion>,
+) {
+    val centerY: Float
+        get() = median(regions.map { it.centerY })
+
+    val medianHeight: Float
+        get() = median(regions.map { it.height })
+
+    val top: Float
+        get() = regions.minOf { it.top }
+
+    val bottom: Float
+        get() = regions.maxOf { it.bottom }
+}
+
+private data class OcrLineCluster(
     val regions: MutableList<OcrTextRegion> = mutableListOf(),
 ) {
     val centerY: Float
@@ -98,14 +115,14 @@ internal fun buildOcrTextRegions(results: List<OCRResult>): List<OcrTextRegion> 
         )
     }
 
-internal fun formatOcrRegions(input: List<OcrTextRegion>): String {
-    if (input.isEmpty()) return ""
+internal fun groupOcrTextRegions(input: List<OcrTextRegion>): List<OcrTextLine> {
+    if (input.isEmpty()) return emptyList()
     val regions = input.sortedWith(
         compareBy<OcrTextRegion> { it.centerY }.thenBy { it.left }
     )
-    val lines = mutableListOf<OcrTextLine>()
+    val clusters = mutableListOf<OcrLineCluster>()
     for (region in regions) {
-        val match = lines.mapNotNull { line ->
+        val match = clusters.mapNotNull { line ->
             val centerDistance = kotlin.math.abs(region.centerY - line.centerY)
             val tolerance = maxOf(6f, minOf(region.height, line.medianHeight) * 0.45f)
             val overlapRatio = line.regions.maxOfOrNull { other ->
@@ -123,26 +140,34 @@ internal fun formatOcrRegions(input: List<OcrTextRegion>): String {
         if (match != null) {
             match.regions += region
         } else {
-            lines += OcrTextLine(mutableListOf(region))
+            clusters += OcrLineCluster(mutableListOf(region))
         }
     }
 
-    return lines
+    return clusters
         .sortedBy { it.centerY }
-        .joinToString("\n") { line ->
-            val ordered = line.regions.sortedBy { it.left }
-            buildString {
-                var previous: OcrTextRegion? = null
-                for (region in ordered) {
-                    val prior = previous
-                    if (prior != null) append(separatorBetweenRegions(prior, region))
-                    append(region.text)
-                    previous = region
-                }
-            }
+        .mapIndexed { index, cluster ->
+            OcrTextLine(
+                id = index,
+                regions = cluster.regions.sortedBy { it.left },
+            )
         }
-        .trim()
 }
+
+internal fun formatOcrTextLine(line: OcrTextLine): String = buildString {
+    var previous: OcrTextRegion? = null
+    for (region in line.regions.sortedBy { it.left }) {
+        val prior = previous
+        if (prior != null) append(separatorBetweenRegions(prior, region))
+        append(region.text)
+        previous = region
+    }
+}.trim()
+
+internal fun formatOcrRegions(input: List<OcrTextRegion>): String =
+    groupOcrTextRegions(input)
+        .joinToString("\n") { line -> formatOcrTextLine(line) }
+        .trim()
 
 private fun separatorBetweenRegions(
     previous: OcrTextRegion,

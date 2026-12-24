@@ -47,8 +47,11 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import dev.shell.photoeditor.ui.OcrTextLine
 import dev.shell.photoeditor.ui.OcrTextRegion
 import dev.shell.photoeditor.ui.formatOcrRegions
+import dev.shell.photoeditor.ui.formatOcrTextLine
+import dev.shell.photoeditor.ui.groupOcrTextRegions
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -59,7 +62,8 @@ internal fun OcrResultDialog(
     onDismiss: () -> Unit,
     onCopyText: (String) -> Unit,
 ) {
-    val selectedIds = remember(regions) { mutableStateListOf<Int>() }
+    val lines = remember(regions) { groupOcrTextRegions(regions) }
+    val selectedIds = remember(lines) { mutableStateListOf<Int>() }
     var zoom by remember(bitmap) { mutableFloatStateOf(1f) }
     var pan by remember(bitmap) { mutableStateOf(Offset.Zero) }
     val currentZoom by rememberUpdatedState(zoom)
@@ -72,8 +76,10 @@ internal fun OcrResultDialog(
         pan = if (nextZoom <= 1f) Offset.Zero else pan * zoomRatio + panChange
     }
 
-    val selectedRegions = regions.filter { it.id in selectedIds }
-    val selectedText = remember(selectedRegions) { formatOcrRegions(selectedRegions) }
+    val selectedLines = lines.filter { it.id in selectedIds }
+    val selectedText = remember(selectedLines) {
+        selectedLines.joinToString("\n") { line -> formatOcrTextLine(line) }
+    }
     val allText = remember(regions) { formatOcrRegions(regions) }
 
     Dialog(
@@ -94,7 +100,7 @@ internal fun OcrResultDialog(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("文字识别", color = Color.White)
                     Text(
-                        "点击文字框可多选 · 双指缩放 · 拖动查看",
+                        "点击整行选择 · 双指缩放 · 拖动查看",
                         color = Color(0xFFBDBDBD),
                     )
                 }
@@ -147,18 +153,21 @@ internal fun OcrResultDialog(
                                     )
                                     val sourceX = (imagePoint.x - baseLeft) / fitScale
                                     val sourceY = (imagePoint.y - baseTop) / fitScale
-                                    val hitSlop = 10f / (fitScale * currentZoom)
-                                    val hit = regions.asSequence()
-                                        .filter { region ->
-                                            sourceX >= region.left - hitSlop &&
-                                                sourceX <= region.right + hitSlop &&
-                                                sourceY >= region.top - hitSlop &&
-                                                sourceY <= region.bottom + hitSlop
-                                        }
-                                        .minByOrNull { region ->
-                                            (region.right - region.left) *
-                                                (region.bottom - region.top)
-                                        }
+                                    val hitSlopY = 10f / (fitScale * currentZoom)
+                                    val hit = if (
+                                        sourceX in 0f..bitmap.width.toFloat()
+                                    ) {
+                                        lines.asSequence()
+                                            .filter { line ->
+                                                sourceY >= line.top - hitSlopY &&
+                                                    sourceY <= line.bottom + hitSlopY
+                                            }
+                                            .minByOrNull { line ->
+                                                kotlin.math.abs(sourceY - line.centerY)
+                                            }
+                                    } else {
+                                        null
+                                    }
 
                                     if (hit != null) {
                                         if (hit.id in selectedIds) {
@@ -198,16 +207,16 @@ internal fun OcrResultDialog(
                             ),
                         )
 
-                        regions.forEach { region ->
-                            val isSelected = region.id in selectedIds
-                            val left = drawLeft + region.left * drawScale
-                            val top = drawTop + region.top * drawScale
-                            val right = drawLeft + region.right * drawScale
-                            val bottom = drawTop + region.bottom * drawScale
-                            val rectTopLeft = Offset(left, top)
+                        lines.forEach { line ->
+                            val isSelected = line.id in selectedIds
+                            val verticalPadding = line.medianHeight * 0.25f
+                            val rowTop = (line.top - verticalPadding).coerceAtLeast(0f)
+                            val rowBottom = (line.bottom + verticalPadding)
+                                .coerceAtMost(bitmap.height.toFloat())
+                            val rectTopLeft = Offset(drawLeft, drawTop + rowTop * drawScale)
                             val rectSize = Size(
-                                (right - left).coerceAtLeast(1f),
-                                (bottom - top).coerceAtLeast(1f),
+                                drawWidth.coerceAtLeast(1f),
+                                ((rowBottom - rowTop) * drawScale).coerceAtLeast(1f),
                             )
 
                             drawRect(
@@ -244,7 +253,7 @@ internal fun OcrResultDialog(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "已选中 ${selectedIds.size} 个文字框",
+                        "已选中 ${selectedIds.size} 行",
                         color = Color.White,
                         modifier = Modifier.weight(1f),
                     )
@@ -264,7 +273,7 @@ internal fun OcrResultDialog(
                         enabled = selectedText.isNotBlank(),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("复制选中")
+                        Text("复制选中行")
                     }
                     OutlinedButton(
                         onClick = { if (allText.isNotBlank()) onCopyText(allText) },
