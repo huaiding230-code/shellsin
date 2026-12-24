@@ -6,7 +6,6 @@
 package dev.shell.photoeditor.ui
 
 import android.graphics.Bitmap
-import android.graphics.BlurMaskFilter
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
 import android.graphics.Typeface
@@ -1285,9 +1284,12 @@ internal fun renderTextReplacementPatch(
         val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
 
-        // 直接恢复采集阶段保存的绘制参数；不在重绘时重新估算字号或宽度。
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            color = snapshot.sourceTextColor.toArgb()
+        // Paint 的每一项绘制设置都直接取自原始档案，不叠加额外描边或模糊滤镜。
+        val rendererFlags =
+            (if (snapshot.rendererAntiAlias) Paint.ANTI_ALIAS_FLAG else 0) or
+                (if (snapshot.rendererSubpixelText) Paint.SUBPIXEL_TEXT_FLAG else 0)
+        val paint = Paint(rendererFlags).apply {
+            color = snapshot.rendererColor
             typeface = Typeface.create(snapshot.fontFamily, snapshot.typefaceStyle)
             textAlign = Paint.Align.CENTER
             isDither = snapshot.rendererDither
@@ -1297,25 +1299,12 @@ internal fun renderTextReplacementPatch(
             isFakeBoldText = snapshot.rendererFakeBold
             textSkewX = snapshot.rendererSkewX
             alpha = snapshot.rendererAlpha
-        }
-
-        // 只使用系统字体自身的填充轮廓，不再额外叠加描边把字体加粗。
-        // 原始笔画粗细继续完整保存在档案中，后续可独立对比采集值和生成值。
-        paint.style = Paint.Style.FILL
-        paint.strokeWidth = 0f
-
-        // 从清理前保存的完整边缘覆盖数据恢复边缘过渡宽度。
-        val archivedEdgePixelCount = snapshot.sourceEdgeCoverage.count {
-            (it.toInt() and 0xFF) in 1..254
-        }
-        val archivedEdgeWidth = archivedEdgePixelCount.toFloat() /
-            snapshot.sourceInkPerimeterPx.coerceAtLeast(1f)
-        val sourceBlurRadius = max(
-            snapshot.sourceEdgeBlurRadiusPx,
-            ((archivedEdgeWidth - 1f) * 0.5f).coerceAtLeast(0f),
-        )
-        if (sourceBlurRadius > 0f) {
-            paint.maskFilter = BlurMaskFilter(sourceBlurRadius, BlurMaskFilter.Blur.NORMAL)
+            style = if (snapshot.rendererFillAndStroke) {
+                Paint.Style.FILL_AND_STROKE
+            } else {
+                Paint.Style.FILL
+            }
+            strokeWidth = snapshot.rendererStrokeWidthPx
         }
 
         // 基线、字体上下参数、横纵比例均直接读取字符清理前保存的值。
@@ -1327,7 +1316,7 @@ internal fun renderTextReplacementPatch(
 
         canvas.save()
         canvas.translate(centerX, centerY)
-        canvas.rotate(snapshot.rotationDegrees)
+        canvas.rotate(snapshot.rendererRotationDegrees)
         canvas.scale(1f, snapshot.verticalScale)
         // slotWidth 只用于背景清理范围，不再参与替换字形宽度压缩。
         canvas.drawText(replacement, 0f, baseline, paint)
