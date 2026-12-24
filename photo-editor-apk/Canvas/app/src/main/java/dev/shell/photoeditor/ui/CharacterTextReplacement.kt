@@ -1674,6 +1674,10 @@ private fun auditReplacementPixelLayer(
     var actualMinY = outputHeight
     var actualMaxX = -1
     var actualMaxY = -1
+    var minAdvance = Float.POSITIVE_INFINITY
+    var maxAdvance = Float.NEGATIVE_INFINITY
+    var minCross = Float.POSITIVE_INFINITY
+    var maxCross = Float.NEGATIVE_INFINITY
 
     if (isOriginalGlyph) {
         require(sourcePixelCoverage != null &&
@@ -1701,6 +1705,20 @@ private fun auditReplacementPixelLayer(
                 actualMinY = min(actualMinY, y)
                 actualMaxX = max(actualMaxX, x)
                 actualMaxY = max(actualMaxY, y)
+            }
+            if (maskAlpha >= 128) {
+                val x = index % outputWidth
+                val y = index / outputWidth
+                val globalX = x + patchOffset.x + 0.5f
+                val globalY = y + patchOffset.y + 0.5f
+                val advance = globalX * snapshot.sourceAdvanceAxis.x +
+                    globalY * snapshot.sourceAdvanceAxis.y
+                val cross = globalX * snapshot.sourceCrossAxis.x +
+                    globalY * snapshot.sourceCrossAxis.y
+                minAdvance = min(minAdvance, advance)
+                maxAdvance = max(maxAdvance, advance)
+                minCross = min(minCross, cross)
+                maxCross = max(maxCross, cross)
             }
             if (maskAlpha >= 250) {
                 corePixels++
@@ -1749,7 +1767,35 @@ private fun auditReplacementPixelLayer(
         issues += "像素透明度与应使用的覆盖率不一致：$alphaMismatchPixels 个像素。"
     }
     if (colorMismatchPixels > 0) {
-        issues += "输出 RGB 与封存原文字颜色不一致：$colorMismatchPixels 个像素。"
+        issues += "输出 RGB 与封存绘制颜色不一致：$colorMismatchPixels 个像素。"
+    }
+    val actualInkWidth = if (minAdvance.isFinite() && maxAdvance.isFinite()) {
+        (maxAdvance - minAdvance + 1f).coerceAtLeast(0f)
+    } else {
+        0f
+    }
+    val actualInkHeight = if (minCross.isFinite() && maxCross.isFinite()) {
+        (maxCross - minCross + 1f).coerceAtLeast(0f)
+    } else {
+        0f
+    }
+    val baselineDelta = if (!snapshot.isVertical && maxCross.isFinite()) {
+        maxCross - snapshot.sourceLineBaselineProjectionPx
+    } else {
+        0f
+    }
+    if (!isOriginalGlyph && expectedGlyphHeightPx != null &&
+        abs(actualInkHeight - expectedGlyphHeightPx) > 1.5f
+    ) {
+        issues += "实际墨迹高度没有达到保存的目标高度：目标 ${expectedGlyphHeightPx}px，像素实测 ${actualInkHeight}px。"
+    }
+    if (!isOriginalGlyph && expectedGlyphWidthPx != null &&
+        abs(actualInkWidth - expectedGlyphWidthPx) > 1.5f
+    ) {
+        issues += "实际墨迹宽度没有达到保存的参考宽度：目标 ${expectedGlyphWidthPx}px，像素实测 ${actualInkWidth}px。"
+    }
+    if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 1.25f) {
+        issues += "实际字形底部没有对齐保存的行基线：目标投影 ${snapshot.sourceLineBaselineProjectionPx}px，实测 ${maxCross}px，偏差 ${baselineDelta}px。"
     }
     if (isOriginalGlyph && maskMismatchPixels > 0) {
         issues += "原字形遮罩位置/数量恢复不一致：$maskMismatchPixels 个像素。"
@@ -1771,7 +1817,7 @@ private fun auditReplacementPixelLayer(
             val value = (alpha ushr 24) and 0xFF
             value in 1..249
         }
-        "新字形像素：覆盖像素 $maskPixelsCount；输出可见像素 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；核心 alpha 最小/平均 $coreAlphaMin/$averageCoreAlpha；原始边缘模糊半径 ${snapshot.sourceEdgeBlurRadiusPx}px；透明度/RGB 差异 $alphaMismatchPixels/$colorMismatchPixels；输出边界 $bounds；目标墨迹高度 ${snapshot.fontSize}px。"
+        "新字形像素：覆盖像素 $maskPixelsCount；输出可见像素 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；核心 alpha 最小/平均 $coreAlphaMin/$averageCoreAlpha；实际/目标墨迹宽度 ${actualInkWidth}/${expectedGlyphWidthPx ?: 0f}px；实际/目标墨迹高度 ${actualInkHeight}/${expectedGlyphHeightPx ?: 0f}px；基线偏差 ${baselineDelta}px；边缘扩散目标 ${snapshot.sourceEdgeBlurRadiusPx}px；透明度/RGB 差异 $alphaMismatchPixels/$colorMismatchPixels；输出边界 $bounds。"
     }
     return ReplacementPixelAudit(summary, issues)
 }
@@ -2108,6 +2154,7 @@ internal fun renderTextReplacementPatch(
         val isOriginalGlyph = replacement == snapshot.originalText
         val maskBitmap = Bitmap.createBitmap(output.width, output.height, Bitmap.Config.ARGB_8888)
         val maskPixels = IntArray(output.width * output.height)
+        var drawnGlyphMetrics: LocalGlyphRenderMetrics? = null
 
         try {
             if (isOriginalGlyph) {
@@ -2120,7 +2167,7 @@ internal fun renderTextReplacementPatch(
                 )
             } else {
                 val maskCanvas = AndroidCanvas(maskBitmap)
-                val glyphMetrics = drawLocalVectorGlyphMask(
+                drawnGlyphMetrics = drawLocalVectorGlyphMask(
                     canvas = maskCanvas,
                     snapshot = snapshot,
                     replacement = replacement,
@@ -2155,20 +2202,7 @@ internal fun renderTextReplacementPatch(
                 useMaskCoverageAsAlpha = !isOriginalGlyph,
             )
             try {
-                val glyphMetrics = if (!isOriginalGlyph) {
-                    LocalGlyphRenderMetrics(
-                        targetInkWidthPx = min(
-                            snapshot.fontSize * snapshot.horizontalScale *
-                                ((LOCAL_VECTOR_GLYPHS[replacement.single()]?.widthEm ?: 0.66f) / 0.66f),
-                            snapshot.slotWidth * 0.88f,
-                        ),
-                        targetInkHeightPx = snapshot.fontSize,
-                        strokeWidthPx = snapshot.referenceStrokeWidthPx,
-                        blurRadiusPx = snapshot.sourceEdgeBlurRadiusPx,
-                    )
-                } else {
-                    null
-                }
+                val glyphMetrics = drawnGlyphMetrics
                 val audit = auditReplacementPixelLayer(
                     pixelLayer = pixelLayer,
                     maskPixels = maskPixels,
@@ -2185,9 +2219,9 @@ internal fun renderTextReplacementPatch(
                 val renderedSnapshot = snapshot.copy(
                     rendererText = replacement,
                     rendererTextSizePx = snapshot.fontSize,
-                    rendererTextScaleXPx = 1f,
+                    rendererTextScaleXPx = snapshot.horizontalScale,
                     rendererStrokeWidthPx = snapshot.referenceStrokeWidthPx,
-                    rendererColor = snapshot.rendererColor,
+                    rendererColor = snapshot.textColor.toArgb(),
                     rendererAlpha = snapshot.rendererAlpha,
                     rendererBaselinePx = snapshot.baselineOffset,
                     rendererRotationDegrees = snapshot.rendererRotationDegrees,
@@ -2207,13 +2241,13 @@ internal fun renderTextReplacementPatch(
                 if (renderedSnapshot.rendererTextSizePx != snapshot.fontSize) {
                     parameterIssues += "字高没有使用封存字号。"
                 }
-                if (renderedSnapshot.rendererStrokeWidthPx != snapshot.sourceStrokeWidthPx) {
-                    parameterIssues += "笔画宽度与原始记录不一致：原始 ${snapshot.sourceStrokeWidthPx}px，绘制 ${renderedSnapshot.rendererStrokeWidthPx}px。"
+                if (renderedSnapshot.rendererStrokeWidthPx != snapshot.referenceStrokeWidthPx) {
+                    parameterIssues += "实际笔画宽度没有使用封存的参考笔画宽度：目标 ${snapshot.referenceStrokeWidthPx}px，绘制 ${renderedSnapshot.rendererStrokeWidthPx}px。"
                 }
                 if ((renderedSnapshot.rendererColor and 0x00FFFFFF) !=
-                    (snapshot.sourceTextColor.toArgb() and 0x00FFFFFF)
+                    (snapshot.textColor.toArgb() and 0x00FFFFFF)
                 ) {
-                    parameterIssues += "RGB 颜色没有使用封存原文字色。"
+                    parameterIssues += "RGB 颜色没有使用采集时保存的同行参考文字色。"
                 }
                 if (renderedSnapshot.rendererAlpha != 255) {
                     parameterIssues += "绘制 alpha 不是 255：${renderedSnapshot.rendererAlpha}。"
