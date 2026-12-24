@@ -168,7 +168,7 @@ private fun groupOcrTextColumns(input: List<OcrTextRegion>): List<OcrTextLine> {
         }
 }
 
-private fun formatOcrColumn(column: OcrTextLine): String =
+// Horizontal blocks and vertically continuous columns remain independent selection units.\nprivate fun formatOcrColumn(column: OcrTextLine): String =
     column.regions.sortedWith(
         compareBy<OcrTextRegion> { it.top }.thenBy { it.left }
     ).joinToString(separator = "") { it.text }.trim()
