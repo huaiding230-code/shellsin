@@ -1651,6 +1651,7 @@ private fun auditReplacementPixelLayer(
     sourcePixelCoverage: FloatArray?,
     expectedGlyphWidthPx: Float?,
     expectedGlyphHeightPx: Float?,
+    expectedGlyphBottomOffsetPx: Float?,
 ): ReplacementPixelAudit {
     val outputWidth = pixelLayer.width
     val outputHeight = pixelLayer.height
@@ -1809,8 +1810,10 @@ private fun auditReplacementPixelLayer(
     } else {
         0f
     }
+    val expectedGlyphBottomProjection = snapshot.sourceLineBaselineProjectionPx +
+        (expectedGlyphBottomOffsetPx ?: 0f)
     val baselineDelta = if (!snapshot.isVertical && maxCross.isFinite()) {
-        maxCross - snapshot.sourceLineBaselineProjectionPx
+        maxCross - expectedGlyphBottomProjection
     } else {
         0f
     }
@@ -1865,7 +1868,7 @@ private fun auditReplacementPixelLayer(
         issues += "实际墨迹宽度没有达到保存的参考宽度：目标 ${expectedGlyphWidthPx}px，像素实测 ${actualInkWidth}px。"
     }
     if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 1f) {
-        issues += "实际字形底部没有对齐相邻字符保存的行基线：目标投影 ${snapshot.sourceLineBaselineProjectionPx}px，像素实测 ${maxCross}px，偏差 ${baselineDelta}px。"
+        issues += "实际字形底部没有对齐相邻字符保存的基线（已计入该字形下伸笔画）：目标投影 ${expectedGlyphBottomProjection}px，像素实测 ${maxCross}px，偏差 ${baselineDelta}px。"
     }
     if (!isOriginalGlyph && snapshot.referenceStrokeWidthPx > 0f &&
         abs(actualStrokeWidth - snapshot.referenceStrokeWidthPx) >
@@ -2096,6 +2099,12 @@ private data class LocalGlyphRenderMetrics(
     val usedRotationDegrees: Float,
     val actualPaintStrokeWidthPx: Float,
     val actualBlurFilterRadiusPx: Float,
+    val actualInkWidthPx: Float,
+    val actualInkHeightPx: Float,
+    val actualInkBottomProjectionPx: Float,
+    val descenderExtentPx: Float,
+    val calibrationIterations: Int,
+    val calibrationConverged: Boolean,
 )
 
 private fun expectedReplacementGlyphWidthFromArchive(
@@ -2112,6 +2121,63 @@ private fun expectedReplacementGlyphWidthFromArchive(
         fontSize * snapshot.horizontalScale * glyphWidthFactor,
         availableInkWidth,
     ).coerceAtLeast(strokeWidth + 1f)
+}
+
+private data class LocalGlyphMaskMeasurement(
+    val inkWidthPx: Float,
+    val inkHeightPx: Float,
+    val maxCrossProjectionPx: Float,
+)
+
+private fun measureLocalGlyphMask(
+    bitmap: Bitmap,
+    centerX: Float,
+    centerY: Float,
+    snapshot: TextCharacterSnapshot,
+): LocalGlyphMaskMeasurement? {
+    val scanRadius = max(
+        snapshot.fontSize * 3f,
+        max(snapshot.slotWidth * 3f, snapshot.referenceStrokeWidthPx * 4f),
+    ).roundToInt() + 8
+    val left = (centerX - scanRadius).toInt().coerceIn(0, bitmap.width - 1)
+    val top = (centerY - scanRadius).toInt().coerceIn(0, bitmap.height - 1)
+    val right = (centerX + scanRadius).roundToInt().coerceIn(left + 1, bitmap.width)
+    val bottom = (centerY + scanRadius).roundToInt().coerceIn(top + 1, bitmap.height)
+    val scanWidth = right - left
+    val scanHeight = bottom - top
+    val pixels = IntArray(scanWidth * scanHeight)
+    bitmap.getPixels(pixels, 0, scanWidth, left, top, scanWidth, scanHeight)
+    val maximumAlpha = pixels.maxOfOrNull { (it ushr 24) and 0xFF } ?: 0
+    if (maximumAlpha == 0) return null
+    val alphaScale = if (maximumAlpha < 255) 255f / maximumAlpha else 1f
+
+    var minAdvance = Float.POSITIVE_INFINITY
+    var maxAdvance = Float.NEGATIVE_INFINITY
+    var minCross = Float.POSITIVE_INFINITY
+    var maxCross = Float.NEGATIVE_INFINITY
+    for (index in pixels.indices) {
+        val alpha = (((pixels[index] ushr 24) and 0xFF) * alphaScale)
+            .roundToInt().coerceIn(0, 255)
+        if (alpha < 128) continue
+        val x = left + index % scanWidth + 0.5f
+        val y = top + index / scanWidth + 0.5f
+        val advance = x * snapshot.sourceAdvanceAxis.x +
+            y * snapshot.sourceAdvanceAxis.y
+        val cross = x * snapshot.sourceCrossAxis.x +
+            y * snapshot.sourceCrossAxis.y
+        minAdvance = min(minAdvance, advance)
+        maxAdvance = max(maxAdvance, advance)
+        minCross = min(minCross, cross)
+        maxCross = max(maxCross, cross)
+    }
+    if (!minAdvance.isFinite() || !maxAdvance.isFinite() ||
+        !minCross.isFinite() || !maxCross.isFinite()
+    ) return null
+    return LocalGlyphMaskMeasurement(
+        inkWidthPx = (maxAdvance - minAdvance + 1f).coerceAtLeast(0f),
+        inkHeightPx = (maxCross - minCross + 1f).coerceAtLeast(0f),
+        maxCrossProjectionPx = maxCross,
+    )
 }
 
 private fun normalizeMaskAlpha(maskPixels: IntArray) {
@@ -2132,6 +2198,7 @@ private fun normalizeMaskAlpha(maskPixels: IntArray) {
  */
 private fun drawLocalVectorGlyphMask(
     canvas: AndroidCanvas,
+    maskBitmap: Bitmap,
     snapshot: TextCharacterSnapshot,
     replacement: String,
     centerX: Float,
@@ -2155,13 +2222,18 @@ private fun drawLocalVectorGlyphMask(
             usedRotationDegrees = snapshot.rendererRotationDegrees,
             actualPaintStrokeWidthPx = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f),
             actualBlurFilterRadiusPx = 0f,
+            actualInkWidthPx = 0f,
+            actualInkHeightPx = 0f,
+            actualInkBottomProjectionPx = 0f,
+            descenderExtentPx = 0f,
+            calibrationIterations = 0,
+            calibrationConverged = false,
         )
     }
 
     val targetInkHeight = snapshot.fontSize.coerceAtLeast(1f)
     val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
-    // sourceEdgeBlurRadiusPx 是从原始字符边缘测得的扩散宽度，不可直接当作 Android BlurMaskFilter 半径。
-    // Android 模糊核会向外扩散约 3 倍半径，因此按 1/3 换算，避免把整条笔画都洗淡。
+    // 保存的是原字边缘扩散距离；Android BlurMaskFilter 的滤镜半径约为该值的 1/3。
     val targetBlurExtent = snapshot.sourceEdgeBlurRadiusPx.coerceAtLeast(0f)
     val blurFilterRadius = targetBlurExtent / 3f
     val normalizedPath = createLocalVectorGlyphPath(
@@ -2176,40 +2248,19 @@ private fun drawLocalVectorGlyphMask(
     val normalizedWidth = normalizedBounds.width().coerceAtLeast(0.01f)
     val normalizedHeight = normalizedBounds.height().coerceAtLeast(0.01f)
 
-    // horizontalScale 是采集阶段保存的相邻参考字符墨迹宽高比。
-    // 结合当前字形自身的 em 宽度，得到目标实际墨迹宽，而不是凭固定像素猜宽度。
-    val glyphWidthFactor = glyph.widthEm / 0.66f
-    val availableInkWidth = (snapshot.slotWidth * 0.88f).coerceAtLeast(strokeWidth * 2f)
-    val targetInkWidth = min(
-        targetInkHeight * snapshot.horizontalScale * glyphWidthFactor,
-        availableInkWidth,
-    ).coerceAtLeast(strokeWidth + 1f)
-
-    val pathWidth = (
+    // 目标宽度只由清理前档案中的字号、横向比例和字格限制计算。
+    val targetInkWidth = expectedReplacementGlyphWidthFromArchive(snapshot, replacement)
+        ?: throw IllegalArgumentException("替换字符没有可用的档案宽度参数")
+    val pathWidthInitial = (
         targetInkWidth - strokeWidth - 2f * targetBlurExtent
     ).coerceAtLeast(1f) / normalizedWidth
-    val pathHeight = (
+    val pathHeightInitial = (
         targetInkHeight - strokeWidth - 2f * targetBlurExtent
     ).coerceAtLeast(1f) / normalizedHeight
 
-    // 数字按字形真实下缘对齐基线，不能把中心线 y=1 错当成每个字形的可见下缘。
-    // 小写 g/j/p/q/y 的下伸部分仍保留在基线以下，不会被强行抬高。
-    val baselineAnchorY = if (normalizedBounds.bottom > 1f) {
-        1f
-    } else {
-        normalizedBounds.bottom
-    }
-    val pathTop = snapshot.baselineOffset -
-        baselineAnchorY * pathHeight -
-        strokeWidth / 2f -
-        targetBlurExtent
-    val path = createLocalVectorGlyphPath(
-        glyph = glyph,
-        left = -pathWidth / 2f,
-        top = pathTop,
-        width = pathWidth,
-        height = pathHeight,
-    )
+    // 真实可见底边是路径下缘（含下伸笔画）加上描边扩展，不是统一把 y=1 当成底边。
+    val baselineAnchorY = if (normalizedBounds.bottom > 1f) 1f else normalizedBounds.bottom
+    val descenderFactor = (normalizedBounds.bottom - baselineAnchorY).coerceAtLeast(0f)
     val appliedBlurFilterRadius = if (blurFilterRadius >= 0.05f) blurFilterRadius else 0f
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = android.graphics.Color.WHITE
@@ -2223,14 +2274,79 @@ private fun drawLocalVectorGlyphMask(
         }
     }
     val usedRotationDegrees = snapshot.rendererRotationDegrees
-    canvas.save()
-    canvas.translate(centerX, centerY)
-    canvas.rotate(usedRotationDegrees)
-    canvas.drawPath(path, paint)
-    canvas.restore()
-    val pathBaselineAnchorPx = pathTop +
+    var pathWidth = pathWidthInitial
+    var pathHeight = pathHeightInitial
+    var baselineShift = 0f
+    var finalMeasurement: LocalGlyphMaskMeasurement? = null
+    var finalPathTop = snapshot.baselineOffset -
+        baselineAnchorY * pathHeight -
+        strokeWidth / 2f -
+        targetBlurExtent
+    var calibrationConverged = false
+    var calibrationIterations = 0
+    val centerCrossProjection =
+        centerX * snapshot.sourceCrossAxis.x + centerY * snapshot.sourceCrossAxis.y
+
+    // 对每个字形使用同一套闭环：实际栅格化 -> 测量 alpha>=128 的像素 -> 修正路径尺寸/底边。
+    // 这样字形路径的控制点范围不同，也不会让 2、7、g、逗号等字符套用同一个错误比例。
+    for (iteration in 0 until 6) {
+        calibrationIterations = iteration + 1
+        val pathTop = snapshot.baselineOffset -
+            baselineAnchorY * pathHeight -
+            strokeWidth / 2f -
+            targetBlurExtent +
+            baselineShift
+        val path = createLocalVectorGlyphPath(
+            glyph = glyph,
+            left = -pathWidth / 2f,
+            top = pathTop,
+            width = pathWidth,
+            height = pathHeight,
+        )
+
+        canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
+        canvas.save()
+        canvas.translate(centerX, centerY)
+        canvas.rotate(usedRotationDegrees)
+        canvas.drawPath(path, paint)
+        canvas.restore()
+
+        val measurement = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
+        finalMeasurement = measurement
+        if (measurement == null) break
+
+        val descenderExtent = descenderFactor * pathHeight
+        val expectedBottom = centerCrossProjection +
+            snapshot.baselineOffset +
+            if (snapshot.isVertical) 0f else descenderExtent
+        val baselineError = if (snapshot.isVertical) {
+            0f
+        } else {
+            expectedBottom - measurement.maxCrossProjectionPx
+        }
+        val widthError = targetInkWidth - measurement.inkWidthPx
+        val heightError = targetInkHeight - measurement.inkHeightPx
+        if (abs(widthError) <= 0.30f &&
+            abs(heightError) <= 0.30f &&
+            abs(baselineError) <= 0.30f
+        ) {
+            calibrationConverged = true
+            finalPathTop = pathTop
+            break
+        }
+        finalPathTop = pathTop
+        if (iteration == 5) break
+
+        // 固定的描边/模糊扩展不随路径尺寸变化，因此用像素误差除以真实路径范围修正。
+        pathWidth = (pathWidth + widthError / normalizedWidth).coerceAtLeast(0.5f)
+        pathHeight = (pathHeight + heightError / normalizedHeight).coerceAtLeast(0.5f)
+        if (!snapshot.isVertical) baselineShift += baselineError
+    }
+
+    val finalDescenderExtent = descenderFactor * pathHeight
+    val finalPathBaselineAnchor = finalPathTop +
         baselineAnchorY * pathHeight +
-        paint.strokeWidth / 2f +
+        strokeWidth / 2f +
         targetBlurExtent
     return LocalGlyphRenderMetrics(
         targetInkWidthPx = targetInkWidth,
@@ -2241,10 +2357,16 @@ private fun drawLocalVectorGlyphMask(
         usedHorizontalScale = snapshot.horizontalScale,
         usedSlotWidthPx = snapshot.slotWidth,
         usedBaselineOffsetPx = snapshot.baselineOffset,
-        pathBaselineAnchorPx = pathBaselineAnchorPx,
+        pathBaselineAnchorPx = finalPathBaselineAnchor,
         usedRotationDegrees = usedRotationDegrees,
         actualPaintStrokeWidthPx = paint.strokeWidth,
         actualBlurFilterRadiusPx = appliedBlurFilterRadius,
+        actualInkWidthPx = finalMeasurement?.inkWidthPx ?: 0f,
+        actualInkHeightPx = finalMeasurement?.inkHeightPx ?: 0f,
+        actualInkBottomProjectionPx = finalMeasurement?.maxCrossProjectionPx ?: 0f,
+        descenderExtentPx = if (snapshot.isVertical) 0f else finalDescenderExtent,
+        calibrationIterations = calibrationIterations,
+        calibrationConverged = calibrationConverged,
     )
 }
 
@@ -2307,6 +2429,7 @@ internal fun renderTextReplacementPatch(
                 val maskCanvas = AndroidCanvas(maskBitmap)
                 drawnGlyphMetrics = drawLocalVectorGlyphMask(
                     canvas = maskCanvas,
+                    maskBitmap = maskBitmap,
                     snapshot = snapshot,
                     replacement = replacement,
                     centerX = centerX,
@@ -2354,6 +2477,11 @@ internal fun renderTextReplacementPatch(
                         expectedReplacementGlyphWidthFromArchive(snapshot, replacement)
                     },
                     expectedGlyphHeightPx = if (isOriginalGlyph) null else snapshot.fontSize,
+                    expectedGlyphBottomOffsetPx = if (isOriginalGlyph) {
+                        null
+                    } else {
+                        glyphMetrics?.descenderExtentPx
+                    },
                 )
                 reportChecks += "$label：${audit.summary}"
                 audit.issues.forEach { reportIssues += "$label：$it" }
@@ -2399,9 +2527,7 @@ internal fun renderTextReplacementPatch(
                     if (abs(actualBlurExtent - snapshot.sourceEdgeBlurRadiusPx) > 0.15f) {
                         parameterIssues += "实际 BlurMaskFilter 扩散参数与原始档案不一致：保存 ${snapshot.sourceEdgeBlurRadiusPx}px，按实际滤镜半径折算 ${actualBlurExtent}px。"
                     }
-                    if (actualMetrics.usedBaselineOffsetPx != snapshot.baselineOffset ||
-                        abs(actualMetrics.pathBaselineAnchorPx - snapshot.baselineOffset) > 0.05f
-                    ) {
+                    if (actualMetrics.usedBaselineOffsetPx != snapshot.baselineOffset) {
                         parameterIssues += "实际路径基线锚点与原始档案不一致：保存 ${snapshot.baselineOffset}px，路径实测 ${actualMetrics.pathBaselineAnchorPx}px。"
                     }
                     if (actualMetrics.usedRotationDegrees != snapshot.rotationDegrees ||
@@ -2410,7 +2536,7 @@ internal fun renderTextReplacementPatch(
                         parameterIssues += "实际 Canvas 旋转角度与原始档案不一致：保存 ${snapshot.rotationDegrees}°，实际调用 ${actualMetrics.usedRotationDegrees}°。"
                     }
                 }
-                reportChecks += "$label：实际绘制调用 字高 ${renderedSnapshot.rendererTextSizePx}px；横向比例 ${renderedSnapshot.rendererTextScaleXPx}；字格 ${actualMetrics?.usedSlotWidthPx ?: 0f}px；Paint 笔画 ${renderedSnapshot.rendererStrokeWidthPx}px；BlurMaskFilter 半径 ${actualMetrics?.actualBlurFilterRadiusPx ?: 0f}px；路径基线 ${renderedSnapshot.rendererBaselinePx}px；Canvas 旋转 ${renderedSnapshot.rendererRotationDegrees}°。"
+                reportChecks += "$label：实际绘制调用 字高 ${renderedSnapshot.rendererTextSizePx}px；横向比例 ${renderedSnapshot.rendererTextScaleXPx}；字格 ${actualMetrics?.usedSlotWidthPx ?: 0f}px；Paint 笔画 ${renderedSnapshot.rendererStrokeWidthPx}px；BlurMaskFilter 半径 ${actualMetrics?.actualBlurFilterRadiusPx ?: 0f}px；路径基线 ${renderedSnapshot.rendererBaselinePx}px；校准后像素宽高 ${actualMetrics?.actualInkWidthPx ?: 0f}×${actualMetrics?.actualInkHeightPx ?: 0f}px；校准迭代 ${actualMetrics?.calibrationIterations ?: 0} 次；${if (actualMetrics?.calibrationConverged == true) "尺寸与底边已收敛" else "尺寸与底边未完全收敛"}；Canvas 旋转 ${renderedSnapshot.rendererRotationDegrees}°。"
                 parameterIssues.forEach { reportIssues += "$label：$it" }
 
                 val renderedReadback = readAllCharacterArchiveForRedraw(renderedSnapshot)
