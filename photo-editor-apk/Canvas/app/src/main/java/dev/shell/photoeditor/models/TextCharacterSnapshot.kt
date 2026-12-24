@@ -109,6 +109,6 @@ data class TextCharacterSnapshot(
     val rendererFakeBold: Boolean,
     val rendererSkewX: Float,
 
-    // 重绘前完整读取原始档案后生成的校验指纹，用于确认本次读取的是哪一份数据。
+    // 清理背景前封存的完整档案指纹；重绘前重新读取全部数据并逐项校验。
     val rendererReadbackHash: Long = 0L,
 )
