@@ -2788,17 +2788,25 @@ private fun drawImageGlyphReferenceMask(
         snapshot.sourceCenter.y * snapshot.sourceAdvanceAxis.y
     val sourceCenterCross = snapshot.sourceCenter.x * snapshot.sourceCrossAxis.x +
         snapshot.sourceCenter.y * snapshot.sourceCrossAxis.y
-    val targetInkLeftOffset = targetMinAdvance - sourceCenterAdvance
     val preserveOriginalDigitBaseline =
         !snapshot.isVertical &&
         snapshot.originalText.singleOrNull()?.isDigit() == true &&
         replacement.singleOrNull()?.isDigit() == true
-    val targetBaselineProjection = if (preserveOriginalDigitBaseline) {
-        targetMaxCross
+    val targetInkLeftOffset = if (snapshot.isVertical) {
+        -geometry.widthPx / 2f
     } else {
-        snapshot.sourceLineBaselineProjectionPx
+        targetMinAdvance - sourceCenterAdvance
     }
-    val targetInkBottomOffset = targetBaselineProjection - sourceCenterCross
+    val targetBaselineProjection = when {
+        snapshot.isVertical -> sourceCenterCross
+        preserveOriginalDigitBaseline -> targetMaxCross
+        else -> snapshot.sourceLineBaselineProjectionPx
+    }
+    val targetInkBottomOffset = if (snapshot.isVertical) {
+        0f
+    } else {
+        targetBaselineProjection - sourceCenterCross
+    }
     val patchCenterCross = centerX * snapshot.sourceCrossAxis.x +
         centerY * snapshot.sourceCrossAxis.y
     val targetBottomForPatch = patchCenterCross + targetInkBottomOffset
@@ -3347,6 +3355,7 @@ internal fun renderTextReplacementPatch(
                 if (glyphMetrics?.renderMethod == "image-ocr-copy") {
                     val copiedReference = matchingImageGlyphReference(snapshot, replacement)
                     reportChecks += "$label：整张图片 OCR 匹配候选 ${snapshot.sourceImageGlyphReferences.size} 个；选中「${glyphMetrics.copiedReferenceText}」样本，来源位置 ${copiedReference?.cropOffset}；原墨迹宽高 ${copiedReference?.inkWidthPx}×${copiedReference?.inkHeightPx}px；笔画 ${copiedReference?.strokeWidthPx}px；边缘扩散 ${copiedReference?.edgeBlurRadiusPx}px；抗锯齿柔和度 ${copiedReference?.edgeSoftness}；颜色 ${copiedReference?.color?.let { colorHex(it.toArgb()) }}；角度 ${copiedReference?.angleDegrees}°；下伸量 ${copiedReference?.bottomOffsetFromBaselinePx}px；实际选择评分 ${glyphMetrics.referenceSelectionScore}。已复制其真实笔画与边缘覆盖，只在目标位置缩放对齐。"
+                    reportChecks += "$label：位置锚定使用旧字原始墨迹；左缘相对目标中心 ${glyphMetrics.targetInkAnchorOffsetPx}px；目标底边原图投影 ${glyphMetrics.targetInkBottomProjectionPx}px；数字替数字时使用旧数字实测底边，其余字符使用同行基线。"
                 } else if (!isOriginalGlyph && !isEmptyGlyph) {
                     reportChecks += "$label：整张图片 OCR 中没有找到目标字符「$replacement」的可用样本（候选 ${snapshot.sourceImageGlyphReferences.size} 个）；使用本地矢量生成，并以整行样式作为目标。"
                 }
