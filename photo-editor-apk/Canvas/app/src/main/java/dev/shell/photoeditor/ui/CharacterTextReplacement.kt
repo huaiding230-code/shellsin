@@ -25,6 +25,7 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private const val SHAPE_WIDTH = 64
@@ -610,7 +611,20 @@ private fun analyzeCharacter(
             )
         ).toFloat()
         val center = centerOf(points)
-        val bottomX = if (inkBottomXs.isEmpty()) width / 2f else inkBottomXs.average().toFloat()
+        val bottomX = if (hasInk) {
+            var bottomSum = 0f
+            var bottomCount = 0
+            for (x in inkLeft..inkRight) {
+                if (contrasts[inkBottom * width + x] >= threshold) {
+                    bottomSum += x + 0.5f
+                    bottomCount++
+                }
+            }
+            if (bottomCount > 0) bottomSum / bottomCount
+            else (inkLeft + inkRight + 1) / 2f
+        } else {
+            width / 2f
+        }
         val inkBottomCenter = Offset(
             left + bottomX,
             top + if (hasInk) inkBottom + 0.5f else height.toFloat(),
