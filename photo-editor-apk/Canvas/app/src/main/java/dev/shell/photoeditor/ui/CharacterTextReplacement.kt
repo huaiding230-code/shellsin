@@ -285,7 +285,7 @@ internal fun captureTextCharacterSnapshots(
             )
         }
 
-        TextCharacterSnapshot(
+        val snapshot = TextCharacterSnapshot(
             schemaVersion = 3,
             originalText = character.text,
             sourceImageWidthPx = source.width,
@@ -364,6 +364,10 @@ internal fun captureTextCharacterSnapshots(
             rendererFillAndStroke = false,
             rendererFakeBold = false,
             rendererSkewX = 0f,
+        )
+        // 清理背景之前先保存完整档案指纹，后续重绘必须与这份原始记录一致。
+        snapshot.copy(
+            rendererReadbackHash = readAllCharacterArchiveForRedraw(snapshot).fingerprint,
         )
     }
 }
@@ -1259,7 +1263,6 @@ private fun readAllCharacterArchiveForRedraw(
     mix(if (snapshot.rendererFillAndStroke) 1L else 0L)
     mix(if (snapshot.rendererFakeBold) 1L else 0L)
     mixObject(snapshot.rendererSkewX)
-    mix(snapshot.rendererReadbackHash)
 
     return CharacterArchiveReadback(fingerprint)
 }
@@ -1545,6 +1548,9 @@ internal fun renderTextReplacementPatch(
     snapshots.zip(replacements).forEach { (snapshot, replacement) ->
         // 先完整回读档案；随后原始像素、笔画遮罩和边缘覆盖率会直接参与最终像素合成。
         val archiveReadback = readAllCharacterArchiveForRedraw(snapshot)
+        require(snapshot.rendererReadbackHash == archiveReadback.fingerprint) {
+            "原始字符档案校验失败：清理前保存的参数或像素数据发生变化"
+        }
         val quad = snapshot.quadrilateral
         val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
@@ -1614,7 +1620,7 @@ internal fun renderTextReplacementPatch(
             maskBitmap.recycle()
         }
 
-        renderedSnapshots += snapshot.copy(
+        val renderedSnapshot = snapshot.copy(
             rendererText = replacement,
             rendererTextSizePx = paint.textSize,
             rendererTextScaleXPx = paint.textScaleX,
@@ -1629,7 +1635,13 @@ internal fun renderTextReplacementPatch(
             rendererFillAndStroke = paint.style == Paint.Style.FILL_AND_STROKE,
             rendererFakeBold = paint.isFakeBoldText,
             rendererSkewX = paint.textSkewX,
-            rendererReadbackHash = archiveReadback.fingerprint,
+            rendererReadbackHash = 0L,
+        )
+        val renderedFingerprint = readAllCharacterArchiveForRedraw(
+            renderedSnapshot
+        ).fingerprint
+        renderedSnapshots += renderedSnapshot.copy(
+            rendererReadbackHash = renderedFingerprint,
         )
     }
 
