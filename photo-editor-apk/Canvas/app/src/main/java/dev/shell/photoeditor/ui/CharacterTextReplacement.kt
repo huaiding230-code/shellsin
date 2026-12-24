@@ -2655,6 +2655,7 @@ private data class ImageGlyphTargetGeometry(
     val widthPx: Float,
     val heightPx: Float,
     val scale: Float,
+    val sameVisualLine: Boolean,
 )
 
 private fun imageGlyphReferenceScore(
@@ -2740,6 +2741,7 @@ private fun imageGlyphTargetGeometry(
             widthPx = reference.inkWidthPx,
             heightPx = reference.inkHeightPx,
             scale = 1f,
+            sameVisualLine = true,
         )
     }
 
@@ -2756,6 +2758,7 @@ private fun imageGlyphTargetGeometry(
         widthPx = reference.inkWidthPx * scale,
         heightPx = reference.inkHeightPx * scale,
         scale = scale,
+        sameVisualLine = false,
     )
 }
 private fun expectedReplacementGlyphWidthFromArchive(
@@ -2937,8 +2940,15 @@ private fun drawImageGlyphReferenceMask(
     } else {
         targetMinAdvance - sourceCenterAdvance
     }
+    val sampleBottomPoint = Offset(
+        reference.cropOffset.x + reference.inkBounds.center.x,
+        reference.cropOffset.y + reference.inkBounds.bottom,
+    )
+    val sampleBottomProjection = sampleBottomPoint.x * snapshot.sourceCrossAxis.x +
+        sampleBottomPoint.y * snapshot.sourceCrossAxis.y
     val targetBaselineProjection = when {
         snapshot.isVertical -> sourceCenterCross
+        geometry.sameVisualLine -> sampleBottomProjection
         preserveOriginalDigitBaseline -> targetMaxCross
         else -> snapshot.sourceLineBaselineProjectionPx
     }
@@ -2980,7 +2990,10 @@ private fun drawImageGlyphReferenceMask(
         val scaleY = geometry.heightPx / reference.inkHeightPx.coerceAtLeast(1f)
         val descender = reference.bottomOffsetFromBaselinePx * geometry.scale
         val destinationInkLeft = targetInkLeftOffset
-        val destinationInkBottom = targetInkBottomOffset + descender
+        // 同行样本直接保留原图的真实底边坐标，不把目标 OCR 框或阈值误差带入新字。
+        // 跨行样本才按保存的同行基线偏移定位。
+        val destinationInkBottom = targetInkBottomOffset +
+            if (geometry.sameVisualLine) 0f else descender
         val sourceRect = android.graphics.Rect(sourceLeft, sourceTop, sourceRight, sourceBottom)
 
         // 同字号、同角度时直接作整数像素拷贝，不经过双线性插值，防止二次缩放加粗。
@@ -3029,8 +3042,10 @@ private fun drawImageGlyphReferenceMask(
         val actualWidth = measurement?.inkWidthPx ?: 0f
         val actualHeight = measurement?.inkHeightPx ?: 0f
         val actualBottom = measurement?.maxCrossProjectionPx ?: 0f
-        val targetBottomProjection = targetBottomForPatch + descender
-        val targetBottomProjectionInSourceImage = targetBaselineProjection + descender
+        val targetBottomProjection = targetBottomForPatch +
+            if (geometry.sameVisualLine) 0f else descender
+        val targetBottomProjectionInSourceImage = targetBaselineProjection +
+            if (geometry.sameVisualLine) 0f else descender
         val converged = measurement != null &&
             abs(actualWidth - geometry.widthPx) <= 1f &&
             abs(actualHeight - geometry.heightPx) <= 1f &&
@@ -3052,7 +3067,7 @@ private fun drawImageGlyphReferenceMask(
             actualInkWidthPx = actualWidth,
             actualInkHeightPx = actualHeight,
             actualInkBottomProjectionPx = actualBottom,
-            descenderExtentPx = descender,
+            descenderExtentPx = if (geometry.sameVisualLine) 0f else descender,
             calibrationIterations = 1,
             calibrationConverged = converged,
             renderMethod = "image-ocr-copy",
