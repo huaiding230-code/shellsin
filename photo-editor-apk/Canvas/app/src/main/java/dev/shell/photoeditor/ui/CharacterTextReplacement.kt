@@ -320,8 +320,16 @@ private fun replacementEraseBoundsFromBaseline(
     val eraseRight = max(safeRight, (inkAlong.maxOrNull() ?: safeRight) + eraseMargin)
         .coerceAtMost(rightLimit)
 
-    val crossTop = min(topProjection, (inkCross.minOrNull() ?: topProjection) - eraseMargin)
-    val crossBottom = max(bottomProjection, (inkCross.maxOrNull() ?: bottomProjection) + eraseMargin)
+    // Extend the mask by one complete glyph height above AND below the OCR glyph.
+    val verticalExpansion = glyphHeight.coerceAtLeast(1f)
+    val crossTop = min(
+        topProjection,
+        (inkCross.minOrNull() ?: topProjection) - verticalExpansion,
+    )
+    val crossBottom = max(
+        bottomProjection,
+        (inkCross.maxOrNull() ?: bottomProjection) + verticalExpansion,
+    )
 
     val finalLeft = if (eraseRight > eraseLeft) eraseLeft else safeLeft
     val finalRight = if (eraseRight > eraseLeft) eraseRight else safeRight
@@ -380,14 +388,14 @@ private fun replacementEraseBounds(
 
     val eraseMargin = max(3f, min(slotWidth, glyphHeight).coerceAtLeast(1f) * 0.10f)
     val halfAdvance = if (character.isVertical) {
-        max(advanceLength / 2f, glyphHeight / 2f) + eraseMargin
+        max(advanceLength / 2f, glyphHeight / 2f) + glyphHeight + eraseMargin
     } else {
         max(advanceLength / 2f, slotWidth / 2f) + eraseMargin
     }
     val halfCross = if (character.isVertical) {
         max(crossLength / 2f, slotWidth / 2f) + eraseMargin
     } else {
-        max(crossLength / 2f, glyphHeight / 2f) + eraseMargin
+        max(crossLength / 2f, glyphHeight / 2f) + glyphHeight + eraseMargin
     }
 
     val corners = listOf(
