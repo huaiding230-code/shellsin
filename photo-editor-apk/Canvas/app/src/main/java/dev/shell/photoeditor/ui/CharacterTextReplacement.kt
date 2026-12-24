@@ -473,6 +473,12 @@ internal fun captureTextCharacterSnapshots(
                 fallbackCellWidth = max(slotWidth, target.boxWidth),
                 glyphHeight = referenceInkHeight,
                 actualInkBounds = absoluteInkBounds,
+                horizontalBounds = Rect(
+                    left = target.bounds.left.toFloat(),
+                    top = target.bounds.top.toFloat(),
+                    right = target.bounds.right.toFloat(),
+                    bottom = target.bounds.bottom.toFloat(),
+                ),
                 imageWidth = source.width,
                 imageHeight = source.height,
             )
@@ -579,6 +585,7 @@ private fun replacementEraseBoundsFromBaseline(
     fallbackCellWidth: Float,
     glyphHeight: Float,
     actualInkBounds: Rect,
+    horizontalBounds: Rect,
     imageWidth: Int,
     imageHeight: Int,
 ): IntRect {
@@ -615,7 +622,15 @@ private fun replacementEraseBoundsFromBaseline(
         Offset(actualInkBounds.right, actualInkBounds.bottom),
         Offset(actualInkBounds.left, actualInkBounds.bottom),
     )
-    val inkAlong = inkCorners.map {
+    val eraseCellCorners = listOf(
+        Offset(horizontalBounds.left, horizontalBounds.top),
+        Offset(horizontalBounds.right, horizontalBounds.top),
+        Offset(horizontalBounds.right, horizontalBounds.bottom),
+        Offset(horizontalBounds.left, horizontalBounds.bottom),
+    )
+    // 横向沿 OCR 字框清除旧字符的完整横向占位，避免淡色尾缘留在右侧；
+    // 纵向始终只使用像素实测墨迹范围，避免 OCR 框跨行时擦到上一行。
+    val eraseAlong = eraseCellCorners.map {
         it.x * advanceAxis.x + it.y * advanceAxis.y
     }
     val inkCross = inkCorners.map {
@@ -629,9 +644,9 @@ private fun replacementEraseBoundsFromBaseline(
     // OCR 字符框有时会漏掉少量抗锯齿边缘，只加 2～4px 保护边距。
     // 不再按整字高度扩张，避免清理区域穿透到上一行或下一行。
     val eraseMargin = max(2f, min(4f, glyphHeight.coerceAtLeast(1f) * 0.10f))
-    val eraseLeft = min(safeLeft, (inkAlong.minOrNull() ?: safeLeft) - eraseMargin)
+    val eraseLeft = min(safeLeft, (eraseAlong.minOrNull() ?: safeLeft) - eraseMargin)
         .coerceAtLeast(leftLimit)
-    val eraseRight = max(safeRight, (inkAlong.maxOrNull() ?: safeRight) + eraseMargin)
+    val eraseRight = max(safeRight, (eraseAlong.maxOrNull() ?: safeRight) + eraseMargin)
         .coerceAtMost(rightLimit)
 
     // 只围绕旧字真实墨迹做修复，不能按整行字高扩展到上一行。
@@ -951,10 +966,26 @@ private fun analyzeCharacter(
         val vectorBlue = (foregroundBlue - backgroundBlue).toFloat()
         val colorVectorLengthSquared =
             vectorRed * vectorRed + vectorGreen * vectorGreen + vectorBlue * vectorBlue
-        // 按原图像素在背景色到实心文字色之间的位置，估计每个像素的前景覆盖率。
-        // 这样保存的是抗锯齿边缘的覆盖程度，而不是简单按对比度重复归一化。
+        // 只允许实心笔画周围 1px 抗锯齿带参与覆盖率估算，排除框内背景噪点。
+        // 核心像素由 inkMask 单独表示为 255；edgeCoverage 只记录核心外的边缘覆盖。
+        val inkSupport = BooleanArray(contrasts.size)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                if ((inkMask[y * width + x].toInt() and 0xFF) < 128) continue
+                for (dy in -1..1) {
+                    val ny = y + dy
+                    if (ny !in 0 until height) continue
+                    for (dx in -1..1) {
+                        val nx = x + dx
+                        if (nx in 0 until width) inkSupport[ny * width + nx] = true
+                    }
+                }
+            }
+        }
         val edgeCoverage = ByteArray(contrasts.size) { index ->
-            if (colorVectorLengthSquared <= 1f) {
+            if (!inkSupport[index] || (inkMask[index].toInt() and 0xFF) >= 128 ||
+                colorVectorLengthSquared <= 1f
+            ) {
                 0
             } else {
                 val pixel = pixels[index]
@@ -1003,11 +1034,22 @@ private fun analyzeCharacter(
             }
         }
         val inkPerimeterPx = perimeter.toFloat()
-        val strokeWidthPx = if (perimeter > 0) {
+        // 样本与最终输出必须使用完全相同的局部距离脊线测量，不能把 2A/P
+        // 的平均值直接拿去和输出的截面宽度比较。
+        val coarseStrokeEstimate = if (perimeter > 0) {
             (2f * inkPixelCount / perimeter).coerceAtLeast(0.5f)
         } else {
             min(inkWidth, inkHeight).coerceAtLeast(0.5f)
         }
+        val strokeMaskPixels = IntArray(inkMask.size) { index ->
+            if ((inkMask[index].toInt() and 0xFF) >= 128) -1 else 0
+        }
+        val strokeWidthPx = estimateStrokeWidthFromCrossSections(
+            maskPixels = strokeMaskPixels,
+            outputWidth = width,
+            outputHeight = height,
+            expectedStrokeWidthPx = coarseStrokeEstimate,
+        ).takeIf { it > 0f } ?: coarseStrokeEstimate
         // 用原图部分覆盖像素的总宽度与实心笔画周长估算边缘过渡宽度。
         // 锐利边缘接近一个像素；模糊边缘会形成更宽的过渡带。
         val edgeTransitionWidthPx = edgePixelCount.toFloat() / inkPerimeterPx.coerceAtLeast(1f)
@@ -2179,22 +2221,14 @@ private fun auditReplacementPixelLayer(
     val targetStyleBlurRadius = expectedStyleBlurRadiusPx
         ?: snapshot.sourceReferenceContext?.edgeBlurRadiusPx
         ?: snapshot.sourceEdgeBlurRadiusPx
-    // 同字符复制必须使用与 analyzeCharacter 完全相同的面积/周长定义，
-    // 否则用中轴截面估计值和 2A/P 参考值比较，会把同一笔画误报成更粗。
-    val actualStrokeWidth = if (isImageGlyphCopy) {
-        if (solidPerimeterPixels > 0) {
-            (2f * solidAreaPixels / solidPerimeterPixels).coerceAtLeast(0.5f)
-        } else {
-            0f
-        }
-    } else {
-        estimateStrokeWidthFromCrossSections(
-            maskPixels = maskPixels,
-            outputWidth = outputWidth,
-            outputHeight = outputHeight,
-            expectedStrokeWidthPx = targetStyleStrokeWidth,
-        )
-    }
+    // 样本提取与最终图层都使用 estimateStrokeWidthFromCrossSections；
+    // 只要二值墨迹相同，算法输出就必须可直接比较。
+    val actualStrokeWidth = estimateStrokeWidthFromCrossSections(
+        maskPixels = maskPixels,
+        outputWidth = outputWidth,
+        outputHeight = outputHeight,
+        expectedStrokeWidthPx = targetStyleStrokeWidth,
+    )
     val actualBlurRadius = if (solidPerimeterPixels > 0) {
         ((edgePixelCount.toFloat() / solidPerimeterPixels - 1f) * 0.5f)
             .coerceAtLeast(0f)
