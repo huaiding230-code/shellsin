@@ -136,56 +136,39 @@ private fun StrokeScreen(
     var strokes by remember { mutableStateOf(emptyList<PendingStroke>()) }
     var undoneStrokes by remember { mutableStateOf(emptyList<PendingStroke>()) }
 
-    // Rebuild committed strokes only when the stroke list changes. While drawing,
-    // render only the active stroke over the last committed bitmap.
-    val committedMosaic by produceState(
-        MosaicSnapshot(imageBitmap, 0),
-        imageBitmap,
-        strokes,
-        showColorPalette,
-    ) {
-        if (showColorPalette) {
-            value = MosaicSnapshot(imageBitmap, 0)
-        } else {
-            val committedStrokes = strokes
-            val committedBitmap = withContext(Dispatchers.Default) {
-                committedStrokes.fold(imageBitmap) { current, stroke ->
-                    val action = stroke.action as? Action.Drawing.Mosaic
-                        ?: return@fold current
-                    current.applyMosaic(action.points, action.brushSize, action.blockSize)
-                }
-            }
-            value = MosaicSnapshot(committedBitmap, committedStrokes.size)
-        }
-    }
-
+    // Render the actual mosaic pixels while the finger moves; never show a white marker preview.
     val mosaicPreview by produceState<ImageBitmap?>(
         null,
         imageBitmap,
-        committedMosaic,
+        strokes,
         imagePoints,
         isDrawing,
-        strokes.size,
         showColorPalette,
     ) {
         if (showColorPalette) {
             value = null
-        } else if (
-            isDrawing &&
-            imagePoints.isNotEmpty() &&
-            committedMosaic.strokeCount == strokes.size
-        ) {
+        } else {
             value = withContext(Dispatchers.Default) {
-                committedMosaic.bitmap.applyMosaic(
-                    points = imagePoints,
-                    brushSize = strokeWidth,
-                    blockSize = 24,
-                )
+                var preview = imageBitmap
+                var hasMosaic = false
+
+                strokes.forEach { stroke ->
+                    val action = stroke.action as? Action.Drawing.Mosaic ?: return@forEach
+                    preview = preview.applyMosaic(action.points, action.brushSize, action.blockSize)
+                    hasMosaic = true
+                }
+
+                if (isDrawing && imagePoints.isNotEmpty()) {
+                    preview = preview.applyMosaic(
+                        points = imagePoints,
+                        brushSize = strokeWidth,
+                        blockSize = 24,
+                    )
+                    hasMosaic = true
+                }
+
+                if (hasMosaic) preview else null
             }
-        } else if (committedMosaic.strokeCount == strokes.size) {
-            // Keep the previous live preview visible while a newly committed stroke
-            // is being rendered into committedMosaic.
-            value = committedMosaic.bitmap.takeIf { strokes.isNotEmpty() }
         }
     }
 
@@ -358,11 +341,6 @@ private fun StrokeScreen(
 /**
  * A stroke drawn in this screen that hasn't been committed yet.
  */
-private data class MosaicSnapshot(
-    val bitmap: ImageBitmap,
-    val strokeCount: Int,
-)
-
 private data class PendingStroke(
     val action: Action,
     val previewPoints: List<Offset>,
