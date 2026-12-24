@@ -335,6 +335,45 @@ private data class OcrTile(
     val height: Int,
 )
 
+/**
+ * Create overlapping regions with a maximum edge of OCR_TILE_SIZE.
+ * The final region is aligned to the image edge so no trailing strip is missed.
+ */
+private fun createOcrTiles(bitmap: Bitmap): List<OcrTile> {
+    fun positions(length: Int): List<Int> {
+        if (length <= OCR_TILE_SIZE) return listOf(0)
+
+        val lastStart = length - OCR_TILE_SIZE
+        val result = mutableListOf(0)
+        while (result.last() < lastStart) {
+            val next = (result.last() + OCR_TILE_SIZE - OCR_TILE_OVERLAP)
+                .coerceAtMost(lastStart)
+            if (next <= result.last()) break
+            result += next
+        }
+        return result
+    }
+
+    val horizontal = positions(bitmap.width)
+    val vertical = positions(bitmap.height)
+    if (horizontal.size == 1 && vertical.size == 1) return emptyList()
+
+    return buildList {
+        vertical.forEach { top ->
+            horizontal.forEach { left ->
+                add(
+                    OcrTile(
+                        left = left,
+                        top = top,
+                        width = min(OCR_TILE_SIZE, bitmap.width - left),
+                        height = min(OCR_TILE_SIZE, bitmap.height - top),
+                    )
+                )
+            }
+        }
+    }
+}
+
 private data class OcrTileResult(
     val result: VisionText,
     val offsetX: Int,
