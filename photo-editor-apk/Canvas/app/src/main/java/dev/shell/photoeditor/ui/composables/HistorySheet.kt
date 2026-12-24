@@ -136,6 +136,8 @@ private val Action.editMode: EditMode?
         is Action.Drawing.Mosaic -> EditMode.MOSAIC
         is Action.Drawing.Text -> EditMode.TEXT
         is Action.Drawing.Eraser -> null
+    is Action.Drawing.TextReplacement -> text
+        is Action.Drawing.TextReplacement -> null
     }
 
 private val Action.icon: ImageVector
@@ -148,6 +150,7 @@ private val Action.titleResId: Int
         is Action.Adjustment.Sepia -> R.string.filter_sepia
         is Action.Adjustment.Preset -> preset.titleResId
         is Action.Drawing.Eraser -> R.string.history_eraser
+        is Action.Drawing.TextReplacement -> R.string.history_text_replacement
         else -> editMode?.titleResId ?: error("No title for $this")
     }
 
