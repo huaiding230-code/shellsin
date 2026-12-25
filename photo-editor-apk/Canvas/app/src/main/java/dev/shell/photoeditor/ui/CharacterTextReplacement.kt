@@ -2795,7 +2795,9 @@ private fun auditReplacementPixelLayer(
     }
     val expectedGlyphTopProjection = snapshot.sourceLineBaselineProjectionPx +
         (expectedGlyphTopOffsetPx ?: 0f)
-    val topEdgeDelta = if (!snapshot.isVertical && minCross.isFinite()) {
+    val topEdgeDelta = if (!snapshot.isVertical && expectedGlyphTopOffsetPx != null &&
+        minCross.isFinite()
+    ) {
         minCross - expectedGlyphTopProjection
     } else {
         0f
@@ -3500,7 +3502,6 @@ private fun drawImageGlyphReferenceMask(
         val actualBottom = measurement?.maxCrossProjectionPx ?: 0f
         val targetBottomProjection = targetBottomForPatch + descender
         val targetBottomProjectionInSourceImage = targetBaselineProjection + descender
-        val targetTopProjectionInSourceImage = targetTopProjection
         val converged = measurement != null &&
             abs(actualWidth - geometry.widthPx) <= 1f &&
             abs(actualHeight - geometry.heightPx) <= 1f &&
