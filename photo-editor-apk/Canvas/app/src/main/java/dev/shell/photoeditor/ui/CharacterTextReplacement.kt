@@ -3444,28 +3444,28 @@ private fun matchingImageGlyphReference(
         .filter { it.text == replacement && it.isVertical == snapshot.isVertical }
     if (candidates.isEmpty()) return null
 
-    // 数字样本宽度必须符合目标字格；避免 OCR 把“199”等多个数字误框为单个“9”后整块复制。
-    val maximumDigitInkWidth = max(
+    // 所有字符共用同一条宽度合理性检查，避免 OCR 把多个相邻字符误框成一个字形样本。
+    // 宽度以目标字符格为基准；若所有样本都超出阈值，则保留全部候选继续评分，不因此退回矢量绘制。
+    val maximumGlyphInkWidth = max(
         snapshot.slotWidth * 1.30f,
         (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize) * 0.98f,
     )
-    val shapePlausibleCandidates = if (replacement.singleOrNull()?.isDigit() == true) {
-        candidates.filter { imageGlyphVisibleBounds(it).width <= maximumDigitInkWidth }
-    } else {
+    val widthPlausibleCandidates = candidates.filter {
+        imageGlyphVisibleBounds(it).width <= maximumGlyphInkWidth
+    }.ifEmpty {
         candidates
     }
-    if (shapePlausibleCandidates.isEmpty()) return null
 
     // 第一优先级：比较墨迹宽高和 OCR 字格宽高，先保留与目标尺寸相同或最接近的原图样本。
     // 只在尺寸接近的一组候选中做轮廓多数投票，避免小字形仅因轮廓常见而被选中放大。
-    val sizeScores = shapePlausibleCandidates.map { candidate ->
+    val sizeScores = widthPlausibleCandidates.map { candidate ->
         candidate to imageGlyphSizeSimilarityScore(snapshot, candidate)
     }
     val minimumSizeScore = sizeScores.minOfOrNull { it.second } ?: 0f
     val sizeMatchedCandidates = sizeScores
         .filter { it.second <= minimumSizeScore + 0.08f }
         .map { it.first }
-        .ifEmpty { shapePlausibleCandidates }
+        .ifEmpty { widthPlausibleCandidates }
 
     // 第二优先级：尺寸接近的候选中，优先选择轮廓最接近多数真实样本的字形。
     val shapeScores = glyphShapeConsensusScores(sizeMatchedCandidates)
