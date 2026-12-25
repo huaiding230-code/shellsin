@@ -182,6 +182,13 @@ internal fun captureTextCharacterSnapshots(
     val imageGlyphCandidateIds = imageGlyphCandidatesByTargetId.values
         .flatten()
         .mapTo(mutableSetOf()) { it.id }
+    // 每个全图 OCR 同字符样本都先按同行间隔计算自己的字符格。
+    val imageGlyphSampleCellsById = imageGlyphCandidateIds.associateWith { candidateId ->
+        val candidate = allCharacters.firstOrNull { it.id == candidateId }
+        candidate?.let {
+            resolveImageGlyphSampleCell(it, allCharacters, source.width, source.height)
+        }
+    }
     // OCR 同一文本区域中的字符属于同一连续排版组；即使个别检测框高度偏差较大，
     // 也必须纳入目标行布局、样式与背景保护统计。
     val sameRegionLayoutById = characters.associate { target ->
@@ -201,11 +208,10 @@ internal fun captureTextCharacterSnapshots(
         .associate { character ->
             // 选中字保留少量背景边距；作为同字符模板的候选要扩大搜索窗，
             // 用像素连通域找回被 OCR 框截掉的上下笔画，而不是照抄不完整框。
+            val isImageGlyphCandidate = character.id in imageGlyphCandidateIds
             val cropPadding = when {
-                // 候选样本多留少量外围像素，避免 OCR 框贴边时截掉字钩、断笔和下伸笔画。
-                // 真正归属仍在下方按原 OCR 字符框筛选，不直接把邻字框外的像素并入样本。
-                character.id in imageGlyphCandidateIds ->
-                    max(3, (character.bounds.height * 0.12f).roundToInt())
+                // OCR 候选直接使用同行字符间隔推导的字符格，不按原 OCR 单字框裁切。
+                isImageGlyphCandidate -> 0
                 character.id in selectedCharacterIds ->
                     max(2, (character.bounds.height * 0.10f).roundToInt())
                 else -> 0
@@ -214,7 +220,8 @@ internal fun captureTextCharacterSnapshots(
                 source = source,
                 character = character,
                 cropPaddingPx = cropPadding,
-                isolateSingleGlyph = character.id in imageGlyphCandidateIds,
+                isolateSingleGlyph = isImageGlyphCandidate,
+                glyphSampleCell = imageGlyphSampleCellsById[character.id],
             )
         }
 
@@ -1233,14 +1240,157 @@ private fun resolveCharacterSlotLayout(
 }
 
 
+/**
+ * 单个 OCR 样本实际占用的字符格。左右边界由同行相邻字符中心的中点确定，
+ * 不使用 OCR 单字框的左右边缘作为字形边界。
+ */
+private data class GlyphSampleCell(
+    val cropBounds: IntRect,
+    val advanceAxis: Offset,
+    val crossAxis: Offset,
+    val minAdvance: Float,
+    val maxAdvance: Float,
+    val minCross: Float,
+    val maxCross: Float,
+) {
+    fun contains(globalX: Float, globalY: Float): Boolean {
+        val along = globalX * advanceAxis.x + globalY * advanceAxis.y
+        val across = globalX * crossAxis.x + globalY * crossAxis.y
+        return along >= minAdvance && along < maxAdvance &&
+            across >= minCross && across < maxCross
+    }
+}
+
+private fun resolveImageGlyphSampleCell(
+    target: OcrCharacterRegion,
+    allCharacters: List<OcrCharacterRegion>,
+    imageWidth: Int,
+    imageHeight: Int,
+): GlyphSampleCell? {
+    val points = target.quadrilateral
+    if (points.size != 4) return null
+
+    val advanceVector = if (target.isVertical) {
+        Offset(points[3].x - points[0].x, points[3].y - points[0].y)
+    } else {
+        Offset(points[1].x - points[0].x, points[1].y - points[0].y)
+    }
+    val advanceLength = hypot(advanceVector.x, advanceVector.y).coerceAtLeast(1f)
+    val advanceAxis = Offset(
+        advanceVector.x / advanceLength,
+        advanceVector.y / advanceLength,
+    )
+    val crossAxis = if (target.isVertical) {
+        Offset(advanceAxis.y, -advanceAxis.x)
+    } else {
+        Offset(-advanceAxis.y, advanceAxis.x)
+    }
+    fun along(point: Offset): Float =
+        point.x * advanceAxis.x + point.y * advanceAxis.y
+    fun across(point: Offset): Float =
+        point.x * crossAxis.x + point.y * crossAxis.y
+
+    // 查找同一视觉行/列中的全部字符；选中字符仍参与间隔计算，因为它们的原位置有效。
+    val sameLinePeers = findNearbyReferenceCharacters(
+        target = target,
+        allCharacters = allCharacters,
+        excludedIds = setOf(target.id),
+    )
+    val rowCharacters = (sameLinePeers + target).distinctBy { it.id }
+    val targetCenter = centerOf(points)
+    val targetCenterAlong = along(targetCenter)
+
+    // OCR 框可能偏宽或偏窄，但相邻字符中心之间的中点才是字符格的自然分界。
+    val orderedCenters = rowCharacters.map { candidate ->
+        candidate to along(centerOf(candidate.quadrilateral))
+    }.sortedBy { it.second }
+    val previousCenter = orderedCenters
+        .lastOrNull { it.second < targetCenterAlong - 0.5f }
+        ?.second
+    val nextCenter = orderedCenters
+        .firstOrNull { it.second > targetCenterAlong + 0.5f }
+        ?.second
+
+    fun advanceSize(candidate: OcrCharacterRegion): Float {
+        val candidatePoints = candidate.quadrilateral
+        if (candidatePoints.size != 4) return 0f
+        val vector = if (candidate.isVertical) {
+            Offset(
+                candidatePoints[3].x - candidatePoints[0].x,
+                candidatePoints[3].y - candidatePoints[0].y,
+            )
+        } else {
+            Offset(
+                candidatePoints[1].x - candidatePoints[0].x,
+                candidatePoints[1].y - candidatePoints[0].y,
+            )
+        }
+        return hypot(vector.x, vector.y)
+    }
+
+    val typicalAdvance = median(
+        rowCharacters.mapNotNull { advanceSize(it).takeIf { size -> size > 0f } },
+        advanceLength,
+    ).coerceAtLeast(1f)
+    val minimumPitch = max(1f, typicalAdvance * 0.35f)
+    val maximumPitch = max(typicalAdvance * 2.2f, typicalAdvance + 2f)
+    val measuredPitches = orderedCenters.zipWithNext { first, second ->
+        second.second - first.second
+    }.filter { it in minimumPitch..maximumPitch }
+    val fallbackPitch = median(measuredPitches, typicalAdvance).coerceAtLeast(1f)
+
+    val minAdvance = previousCenter?.let { (it + targetCenterAlong) * 0.5f }
+        ?: (targetCenterAlong - fallbackPitch * 0.5f)
+    val maxAdvance = nextCenter?.let { (targetCenterAlong + it) * 0.5f }
+        ?: (targetCenterAlong + fallbackPitch * 0.5f)
+
+    // 垂直范围取整行/列实际文字区域的并集，再留出少量余量接住超出 OCR 框的字钩和断笔。
+    val rowCrossValues = rowCharacters.flatMap { candidate ->
+        candidate.quadrilateral.map(::across)
+    }
+    if (rowCrossValues.isEmpty()) return null
+    val rowCrossHeight = (rowCrossValues.maxOrNull()!! - rowCrossValues.minOrNull()!!)
+        .coerceAtLeast(1f)
+    val crossPadding = max(3f, rowCrossHeight * 0.12f)
+    val minCross = rowCrossValues.minOrNull()!! - crossPadding
+    val maxCross = rowCrossValues.maxOrNull()!! + crossPadding
+
+    fun pointAt(alongValue: Float, acrossValue: Float): Offset = Offset(
+        advanceAxis.x * alongValue + crossAxis.x * acrossValue,
+        advanceAxis.y * alongValue + crossAxis.y * acrossValue,
+    )
+    val corners = listOf(
+        pointAt(minAdvance, minCross),
+        pointAt(maxAdvance, minCross),
+        pointAt(maxAdvance, maxCross),
+        pointAt(minAdvance, maxCross),
+    )
+    val left = kotlin.math.floor(corners.minOf { it.x }).toInt().coerceIn(0, imageWidth - 1)
+    val top = kotlin.math.floor(corners.minOf { it.y }).toInt().coerceIn(0, imageHeight - 1)
+    val right = kotlin.math.ceil(corners.maxOf { it.x }).toInt().coerceIn(left + 1, imageWidth)
+    val bottom = kotlin.math.ceil(corners.maxOf { it.y }).toInt().coerceIn(top + 1, imageHeight)
+
+    return GlyphSampleCell(
+        cropBounds = IntRect(left, top, right, bottom),
+        advanceAxis = advanceAxis,
+        crossAxis = crossAxis,
+        minAdvance = minAdvance,
+        maxAdvance = maxAdvance,
+        minCross = minCross,
+        maxCross = maxCross,
+    )
+}
+
+
 private fun analyzeCharacter(
     source: Bitmap,
     character: OcrCharacterRegion,
     cropPaddingPx: Int = 0,
     isolateSingleGlyph: Boolean = false,
+    glyphSampleCell: GlyphSampleCell? = null,
 ): CharacterInkStats {
     require(character.quadrilateral.size == 4) { "Invalid character quadrilateral" }
-    val bounds = character.bounds
+    val bounds = glyphSampleCell?.cropBounds ?: character.bounds
     val padding = cropPaddingPx.coerceAtLeast(0)
     val left = (bounds.left - padding).coerceIn(0, source.width - 1)
     val top = (bounds.top - padding).coerceIn(0, source.height - 1)
@@ -1339,7 +1489,19 @@ private fun analyzeCharacter(
 
         val rawInkMask = BooleanArray(contrasts.size) { contrasts[it] >= threshold }
         val filteredInkMask = BooleanArray(contrasts.size)
-        if (isolateSingleGlyph || character.text.singleOrNull()?.isDigit() == true) {
+        if (isolateSingleGlyph && glyphSampleCell != null) {
+            // 每个前景像素按投影位置分配到同行字符格；不再用 OCR 单字框裁切或删掉远离主笔画的组件。
+            // 使用字符中心之间的中点分界，框外的小钩、断笔和分离笔画只要仍在本格内就完整保留。
+            for (index in rawInkMask.indices) {
+                if (!rawInkMask[index]) continue
+                val globalX = left + index % width + 0.5f
+                val globalY = top + index / width + 0.5f
+                if (glyphSampleCell.contains(globalX, globalY)) {
+                    filteredInkMask[index] = true
+                }
+            }
+        } else if (character.text.singleOrNull()?.isDigit() == true) {
+            // 目标原字及非候选数字仍保留原来的邻近断笔连接方式，避免改变既有档案提取。
             data class InkComponent(
                 val pixels: IntArray,
                 val left: Int,
@@ -1391,44 +1553,21 @@ private fun analyzeCharacter(
                     bottom = componentBottom + 1,
                 )
             }
-            if (isolateSingleGlyph) {
-                // 全图替换样本严格限制在原 OCR 字符框内，并只接受一个主连通字形。
-                // 框外扩出的像素不参与，邻接的第二个数字也不会拼入当前样本。
-                val coreLeft = padding.toFloat()
-                val coreTop = padding.toFloat()
-                val coreRight = (padding + bounds.width).toFloat()
-                val coreBottom = (padding + bounds.height).toFloat()
-                // 裁剪区可以扩大以读取 OCR 框边缘被截断的像素，但组件归属严格按原 OCR 字符框判断。
-                // 这样相邻字母即使距离很近，只要主体中心落在邻字框内，就不会并入当前字形。
-                fun belongsToCharacterBox(component: InkComponent): Boolean {
-                    val centerX = (component.left + component.right) * 0.5f
-                    val centerY = (component.top + component.bottom) * 0.5f
-                    return centerX >= coreLeft && centerX < coreRight &&
-                        centerY >= coreTop && centerY < coreBottom
-                }
-                // 不按组件与主笔画的距离删除断开部分：原字符框内的小字钩、斜线端点
-                // 和分离笔画全部保留；框外相邻字符不因距离近而被吸入。
-                components.filter(::belongsToCharacterBox).forEach { component ->
-                    component.pixels.forEach { filteredInkMask[it] = true }
-                }
-            } else {
-                // 目标原字仍保留既有的邻近断笔连接方式，避免改变原始档案提取。
-                val mainComponent = components.maxByOrNull { it.pixels.size }
-                if (mainComponent != null) {
-                    components.forEach { component ->
-                        val gapX = max(
-                            0,
-                            max(mainComponent.left - component.right, component.left - mainComponent.right),
-                        )
-                        val gapY = max(
-                            0,
-                            max(mainComponent.top - component.bottom, component.top - mainComponent.bottom),
-                        )
-                        if (component === mainComponent ||
-                            hypot(gapX.toFloat(), gapY.toFloat()) <= 2.1f
-                        ) {
-                            component.pixels.forEach { filteredInkMask[it] = true }
-                        }
+            val mainComponent = components.maxByOrNull { it.pixels.size }
+            if (mainComponent != null) {
+                components.forEach { component ->
+                    val gapX = max(
+                        0,
+                        max(mainComponent.left - component.right, component.left - mainComponent.right),
+                    )
+                    val gapY = max(
+                        0,
+                        max(mainComponent.top - component.bottom, component.top - mainComponent.bottom),
+                    )
+                    if (component === mainComponent ||
+                        hypot(gapX.toFloat(), gapY.toFloat()) <= 2.1f
+                    ) {
+                        component.pixels.forEach { filteredInkMask[it] = true }
                     }
                 }
             }
