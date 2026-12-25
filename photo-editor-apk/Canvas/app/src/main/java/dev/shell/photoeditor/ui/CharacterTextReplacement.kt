@@ -184,6 +184,7 @@ internal fun captureTextCharacterSnapshots(
         .mapTo(mutableSetOf()) { it.id }
     val requiredIds = selectedCharacterIds +
         neighboursById.values.flatten().map { it.id } +
+        layoutNeighboursById.values.flatten().map { it.id } +
         imageGlyphCandidateIds
     val statsById = allCharacters
         .filter { it.id in requiredIds }
@@ -204,20 +205,32 @@ internal fun captureTextCharacterSnapshots(
         val target = statsById[character.id]
             ?: error("Selected character statistics are missing")
 
+        // 清理范围仍只参考未选中的邻字；统一行样式则必须包含整行所有 OCR 字符，
+        // 包括本次准备替换的字符。旧字符不能作为新轮廓模板，但仍是原行样式的真实像素证据。
         val neighbours = neighboursById[character.id].orEmpty()
             .mapNotNull { statsById[it.id] }
-        val lineReferences = neighbours.distinctBy { it.character.id }
-        val glyphReferences = lineReferences.filter { reference ->
+        val layoutNeighbours = layoutNeighboursById[character.id].orEmpty()
+            .mapNotNull { statsById[it.id] }
+        val rowCharacters = (layoutNeighbours + target).distinctBy { it.character.id }
+        val glyphReferences = rowCharacters.filter { reference ->
             reference.character.text.any { it.isLetterOrDigit() }
         }
-        val styleReferences = glyphReferences.ifEmpty { lineReferences }
-        // 新字符的样式目标只来自同一行未选中的字符，不使用被替换字符自身的字形结构。
-        // 整行没有可用参照时才回退原档案数值，并在报告中标出样本数量为 0。
+        val styleReferences = glyphReferences.ifEmpty { rowCharacters }
         val styleMetrics = styleReferences.ifEmpty { listOf(target) }
 
         val referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
-        // 新字沿用被替换字符在原图中的前景 RGB；同行样本只提供字形像素，不覆盖目标位置的原始颜色。
-        val textColor = target.color
+        // 整行共用同一个前景颜色；通过同行字符的实心笔画像素颜色估计，避免单个字符抗锯齿造成偏差。
+        fun rowColorChannel(shift: Int): Int = median(
+            styleMetrics.map { ((it.color.toArgb() ushr shift) and 0xFF).toFloat() },
+            ((target.color.toArgb() ushr shift) and 0xFF).toFloat(),
+        ).roundToInt().coerceIn(0, 255)
+        val textColor = Color(
+            android.graphics.Color.rgb(
+                rowColorChannel(16),
+                rowColorChannel(8),
+                rowColorChannel(0),
+            )
+        )
         val referenceStrokeWidth = median(styleMetrics.map { it.strokeWidthPx }, target.strokeWidthPx)
         val referenceInkWidth = median(
             styleMetrics.map { it.inkBounds.width },
@@ -300,9 +313,14 @@ internal fun captureTextCharacterSnapshots(
         // 字符格推进距离由整行相邻 OCR 字符中心距的中位数确定，而非再乘经验缩放系数。
         // 同行排版固定时，这个 pitch 是替换字符应占据的字符格宽度（竖排时为格高）。
         val fallbackCellAdvance = if (character.isVertical) target.boxHeight else target.boxWidth
+        // 只把与一个字符格尺寸相符的相邻中心距用于 pitch；跨越多个字符格的长距离不是一个格距。
+        val maximumSingleCellGap = max(
+            fallbackCellAdvance * 1.6f,
+            referenceInkHeight * 1.5f,
+        )
         val adjacentCharacterAdvances = orderedPositions.zipWithNext { first, second ->
             second - first
-        }.filter { it > 1f }
+        }.filter { it >= fallbackCellAdvance * 0.45f && it <= maximumSingleCellGap }
         val slotWidth = median(
             adjacentCharacterAdvances,
             fallbackCellAdvance,
@@ -377,7 +395,6 @@ internal fun captureTextCharacterSnapshots(
             )
         }
 
-        val rowCharacters = (neighbours + target).distinctBy { it.character.id }
         val rowBounds = rowCharacters.map { it.character.bounds }
         val rowPadding = max(2, (referenceInkHeight * 0.16f).roundToInt())
         val referenceLeft = (rowBounds.minOf { it.left } - rowPadding).coerceIn(0, source.width - 1)
@@ -1778,6 +1795,50 @@ private fun findMaskContour(
  * 从原字符真实像素、实心笔画遮罩和边缘覆盖率建立有符号距离剖面。
  * 新字形只提供形状；边缘每一圈的覆盖程度来自原字符，不使用统一模糊半径代替。
  */
+
+/**
+ * 新字符使用整行统一边缘参数，而不是目标旧字或外部样本各自的边缘曲线。
+ * meanEdgeCoverage 表示同行边缘像素平均覆盖；edgeBlurRadiusPx 决定过渡带宽。
+ */
+private fun buildRowStyleEdgeCoverageProfile(
+    snapshot: TextCharacterSnapshot,
+): SourceEdgeCoverageProfile {
+    val rowStyle = requireNotNull(snapshot.sourceReferenceContext) {
+        "缺少整行样式档案，不能生成新字符"
+    }
+    require(rowStyle.referenceCharacterCount > 0) {
+        "整行没有可验证的字符样式参照，不能生成新字符"
+    }
+    val meanEdge = rowStyle.meanEdgeCoverage.coerceIn(1f, 254f)
+    val outsideExtent = max(1f, rowStyle.edgeBlurRadiusPx.coerceAtLeast(0f) + 1f)
+    val firstBin = -max(2, (outsideExtent * 2f).roundToInt())
+    val lastBin = 0
+    val coverage = FloatArray(lastBin - firstBin + 1) { index ->
+        val distance = (firstBin + index) * 0.5f
+        when {
+            distance <= -outsideExtent -> 0f
+            distance < -0.5f -> {
+                val fraction = (distance + outsideExtent) /
+                    (outsideExtent - 0.5f).coerceAtLeast(0.5f)
+                meanEdge * fraction.coerceIn(0f, 1f)
+            }
+            distance < 0f -> {
+                val fraction = (distance + 0.5f) / 0.5f
+                meanEdge + (255f - meanEdge) * fraction.coerceIn(0f, 1f)
+            }
+            else -> 255f
+        }
+    }
+    return SourceEdgeCoverageProfile(
+        firstHalfPixelBin = firstBin,
+        coverageByHalfPixelBin = coverage,
+        outsideExtentPx = outsideExtent,
+        distanceScale = 1f,
+        solidThresholdAlpha = 128,
+        sourcePixelCoverage = null,
+    )
+}
+
 private fun buildSourceEdgeCoverageProfile(
     snapshot: TextCharacterSnapshot,
 ): SourceEdgeCoverageProfile {
@@ -2925,37 +2986,16 @@ private fun drawImageGlyphReferenceMask(
             snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
     ) { "全图 OCR 同字符样本或目标原字形的遮罩尺寸不匹配" }
 
-    // 旧字实心像素只用于保留其原始底边；横向位置不再跟随旧字自身的左缘。
-    // 横向位置由字符格中心确定，避免把不同宽度数字都贴到旧字左缘。
-    var targetMaxCross = Float.NEGATIVE_INFINITY
-    for (y in 0 until snapshot.cropHeightPx) {
-        for (x in 0 until snapshot.cropWidthPx) {
-            val index = y * snapshot.cropWidthPx + x
-            if ((snapshot.sourceInkMask[index].toInt() and 0xFF) < 128) continue
-            val globalX = snapshot.cropOffset.x + x + 0.5f
-            val globalY = snapshot.cropOffset.y + y + 0.5f
-            val cross = globalX * snapshot.sourceCrossAxis.x +
-                globalY * snapshot.sourceCrossAxis.y
-            targetMaxCross = max(targetMaxCross, cross)
-        }
-    }
-    if (!targetMaxCross.isFinite()) {
-        throw IllegalStateException("目标原字符没有可用于定位的实心墨迹像素")
-    }
+    // 定位只依赖原始 OCR 字符格，不再扫描旧字形状来决定新字左缘或基线。
     val sourceCenterCross = snapshot.sourceCenter.x * snapshot.sourceCrossAxis.x +
         snapshot.sourceCenter.y * snapshot.sourceCrossAxis.y
-    val preserveOriginalDigitBaseline =
-        !snapshot.isVertical &&
-        snapshot.originalText.singleOrNull()?.isDigit() == true &&
-        replacement.singleOrNull()?.isDigit() == true
-    // 目标 OCR 四边形中心是该字符的初始字符格中心。
-    // 只有左右两侧都检测到紧邻字符（间距都接近一个 pitch）时，才用两邻字中点校正。
-    // 只有单侧邻字，或任一侧间距跨越多个字符格时，不允许用远距离间距外推。
+    // 目标 OCR 四边形中心是字符格锚点。只有两侧均为一个 pitch 内的紧邻字符才允许校正。
+    // 单侧远邻或跨格距离绝不参与位置外推。
     val pitch = snapshot.slotWidth.coerceAtLeast(1f)
     val hasImmediatePrevious =
-        snapshot.sourcePreviousNeighborGapPx in (pitch * 0.5f)..(pitch * 1.5f)
+        snapshot.sourcePreviousNeighborGapPx in (pitch * 0.75f)..(pitch * 1.25f)
     val hasImmediateNext =
-        snapshot.sourceNextNeighborGapPx in (pitch * 0.5f)..(pitch * 1.5f)
+        snapshot.sourceNextNeighborGapPx in (pitch * 0.75f)..(pitch * 1.25f)
     val targetSlotCenterOffset = if (
         !snapshot.isVertical && hasImmediatePrevious && hasImmediateNext
     ) {
@@ -2963,22 +3003,19 @@ private fun drawImageGlyphReferenceMask(
     } else {
         0f
     }
+    require(abs(targetSlotCenterOffset) <= pitch * 0.5f + 0.5f) {
+        "字符格定位偏移超过半个字符格，已中止绘制以防字形落到其它位置"
+    }
     val targetInkLeftOffset = if (snapshot.isVertical) {
         -geometry.widthPx / 2f
     } else {
         targetSlotCenterOffset - geometry.widthPx / 2f
     }
-    val sampleBottomPoint = Offset(
-        reference.cropOffset.x + reference.inkBounds.center.x,
-        reference.cropOffset.y + reference.inkBounds.bottom,
-    )
-    val sampleBottomProjection = sampleBottomPoint.x * snapshot.sourceCrossAxis.x +
-        sampleBottomPoint.y * snapshot.sourceCrossAxis.y
-    val targetBaselineProjection = when {
-        snapshot.isVertical -> sourceCenterCross
-        geometry.sameVisualLine -> sampleBottomProjection
-        preserveOriginalDigitBaseline -> targetMaxCross
-        else -> snapshot.sourceLineBaselineProjectionPx
+    // 所有新字符共用目标行基线；样本只提供相对其基线的下伸量，不带入样本原图坐标。
+    val targetBaselineProjection = if (snapshot.isVertical) {
+        sourceCenterCross
+    } else {
+        snapshot.sourceLineBaselineProjectionPx
     }
     val targetInkBottomOffset = if (snapshot.isVertical) {
         0f
@@ -3020,8 +3057,7 @@ private fun drawImageGlyphReferenceMask(
         val destinationInkLeft = targetInkLeftOffset
         // 同行样本直接保留原图的真实底边坐标，不把目标 OCR 框或阈值误差带入新字。
         // 跨行样本才按保存的同行基线偏移定位。
-        val destinationInkBottom = targetInkBottomOffset +
-            if (geometry.sameVisualLine) 0f else descender
+        val destinationInkBottom = targetInkBottomOffset + descender
         val sourceRect = android.graphics.Rect(sourceLeft, sourceTop, sourceRight, sourceBottom)
 
         // 同字号、同角度时直接作整数像素拷贝，不经过双线性插值，防止二次缩放加粗。
@@ -3094,10 +3130,8 @@ private fun drawImageGlyphReferenceMask(
         val actualWidth = measurement?.inkWidthPx ?: 0f
         val actualHeight = measurement?.inkHeightPx ?: 0f
         val actualBottom = measurement?.maxCrossProjectionPx ?: 0f
-        val targetBottomProjection = targetBottomForPatch +
-            if (geometry.sameVisualLine) 0f else descender
-        val targetBottomProjectionInSourceImage = targetBaselineProjection +
-            if (geometry.sameVisualLine) 0f else descender
+        val targetBottomProjection = targetBottomForPatch + descender
+        val targetBottomProjectionInSourceImage = targetBaselineProjection + descender
         val converged = measurement != null &&
             abs(actualWidth - geometry.widthPx) <= 1f &&
             abs(actualHeight - geometry.heightPx) <= 1f &&
@@ -3125,7 +3159,7 @@ private fun drawImageGlyphReferenceMask(
             renderMethod = "image-ocr-copy",
             copiedReferenceText = reference.text,
             referenceSelectionScore = selectionScore,
-            targetInkAnchorOffsetPx = targetInkLeftOffset,
+            targetInkAnchorOffsetPx = targetSlotCenterOffset,
             targetInkBottomProjectionPx = targetBottomProjectionInSourceImage,
             nativePixelCopyMismatchPixels = nativePixelCopyMismatchPixels,
         )
@@ -3494,7 +3528,11 @@ internal fun renderTextReplacementPatch(
                 normalizeMaskAlpha(maskPixels)
             }
 
-            val edgeProfile = buildSourceEdgeCoverageProfile(snapshot)
+            val edgeProfile = if (isOriginalGlyph) {
+                buildSourceEdgeCoverageProfile(snapshot)
+            } else {
+                buildRowStyleEdgeCoverageProfile(snapshot)
+            }
             // 新字只从样本取得轮廓形状；边缘覆盖率统一使用目标原字/整行的边缘配置。
             // 独立保留最终生成的覆盖率遮罩，供像素审计检查真正输出的边缘，而不是检查输入样本边缘。
             val auditCoverageMask = if (isOriginalGlyph) null else IntArray(output.width * output.height)
@@ -3568,7 +3606,7 @@ internal fun renderTextReplacementPatch(
                         )
                     }
                     reportChecks += "$label：全图匹配候选 ${snapshot.sourceImageGlyphReferences.size} 个；选中「${glyphMetrics.copiedReferenceText}」实际墨迹范围 ${copiedInkBounds}；墨迹宽高 ${copiedReference?.inkWidthPx}×${copiedReference?.inkHeightPx}px；笔画 ${copiedReference?.strokeWidthPx}px；边缘扩散 ${copiedReference?.edgeBlurRadiusPx}px；抗锯齿柔和度 ${copiedReference?.edgeSoftness}；颜色 ${copiedReference?.color?.let { colorHex(it.toArgb()) }}；角度 ${copiedReference?.angleDegrees}°；下伸量 ${copiedReference?.bottomOffsetFromBaselinePx}px；选择评分 ${glyphMetrics.referenceSelectionScore}；目标尺寸 ${glyphMetrics.targetInkWidthPx}×${glyphMetrics.targetInkHeightPx}px；缩放比例 ${if (copiedReference != null && copiedReference.inkHeightPx > 0f) glyphMetrics.targetInkHeightPx / copiedReference.inkHeightPx else 0f}。同一行/列按真实像素尺寸复制，跨行才缩放。"
-                    reportChecks += "$label：横向位置以目标 OCR 字符格中心为基准；仅在左右两侧均检测到紧邻字符时用两邻字中点校正，否则不进行单侧远距离外推；新字墨迹中心相对字符格 ${glyphMetrics.targetInkAnchorOffsetPx}px；目标底边原图投影 ${glyphMetrics.targetInkBottomProjectionPx}px。新字边缘覆盖使用目标行统一配置。"
+                    reportChecks += "$label：横向位置以目标 OCR 字符格中心为基准；仅在左右两侧均为紧邻字符时进行中点校正，单侧远邻不参与偏移；新字格心校正量 ${glyphMetrics.targetInkAnchorOffsetPx}px；统一行基线投影 ${glyphMetrics.targetInkBottomProjectionPx}px；新字边缘覆盖使用整行共同参数。"
                 } else if (!isOriginalGlyph && !isEmptyGlyph) {
                     reportChecks += "$label：整张图片 OCR 中没有找到目标字符「$replacement」的可用样本（候选 ${snapshot.sourceImageGlyphReferences.size} 个）；使用本地矢量生成，并以整行样式作为目标。"
                 }
