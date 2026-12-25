@@ -209,7 +209,12 @@ internal fun captureTextCharacterSnapshots(
                     max(2, (character.bounds.height * 0.10f).roundToInt())
                 else -> 0
             }
-            character.id to analyzeCharacter(source, character, cropPadding)
+            character.id to analyzeCharacter(
+                source = source,
+                character = character,
+                cropPaddingPx = cropPadding,
+                isolateSingleGlyph = character.id in imageGlyphCandidateIds,
+            )
         }
 
     return characters.mapIndexed { characterIndex, character ->
@@ -1228,6 +1233,7 @@ private fun analyzeCharacter(
     source: Bitmap,
     character: OcrCharacterRegion,
     cropPaddingPx: Int = 0,
+    isolateSingleGlyph: Boolean = false,
 ): CharacterInkStats {
     require(character.quadrilateral.size == 4) { "Invalid character quadrilateral" }
     val bounds = character.bounds
@@ -1381,23 +1387,41 @@ private fun analyzeCharacter(
                     bottom = componentBottom + 1,
                 )
             }
-            // 样本只允许使用原 OCR 字符框内的像素；扩展出的 1px 仅供保留边缘，
-            // 不参与把相邻数字的连通域拼进当前字符。
-            val coreLeft = padding.toFloat()
-            val coreTop = padding.toFloat()
-            val coreRight = (padding + bounds.width).toFloat()
-            val coreBottom = (padding + bounds.height).toFloat()
-            fun belongsToCharacterBox(component: InkComponent): Boolean {
-                val centerX = (component.left + component.right) * 0.5f
-                val centerY = (component.top + component.bottom) * 0.5f
-                return centerX >= coreLeft && centerX < coreRight &&
-                    centerY >= coreTop && centerY < coreBottom
-            }
-            val inCharacterBox = components.filter(::belongsToCharacterBox)
-            // 只把字符框内面积最大的连通域作为主数字，防止把相邻数字碎片拼成“97/199”。
-            val mainComponent = inCharacterBox.maxByOrNull { it.pixels.size }
-            if (mainComponent != null) {
-                mainComponent.pixels.forEach { filteredInkMask[it] = true }
+            if (isolateSingleGlyph) {
+                // 全图替换样本严格限制在原 OCR 字符框内，并只接受一个主连通字形。
+                // 框外扩出的像素不参与，邻接的第二个数字也不会拼入当前样本。
+                val coreLeft = padding.toFloat()
+                val coreTop = padding.toFloat()
+                val coreRight = (padding + bounds.width).toFloat()
+                val coreBottom = (padding + bounds.height).toFloat()
+                val inCharacterBox = components.filter { component ->
+                    val centerX = (component.left + component.right) * 0.5f
+                    val centerY = (component.top + component.bottom) * 0.5f
+                    centerX >= coreLeft && centerX < coreRight &&
+                        centerY >= coreTop && centerY < coreBottom
+                }
+                val mainComponent = inCharacterBox.maxByOrNull { it.pixels.size }
+                mainComponent?.pixels?.forEach { filteredInkMask[it] = true }
+            } else {
+                // 目标原字仍保留既有的邻近断笔连接方式，避免改变原始档案提取。
+                val mainComponent = components.maxByOrNull { it.pixels.size }
+                if (mainComponent != null) {
+                    components.forEach { component ->
+                        val gapX = max(
+                            0,
+                            max(mainComponent.left - component.right, component.left - mainComponent.right),
+                        )
+                        val gapY = max(
+                            0,
+                            max(mainComponent.top - component.bottom, component.top - mainComponent.bottom),
+                        )
+                        if (component === mainComponent ||
+                            hypot(gapX.toFloat(), gapY.toFloat()) <= 2.1f
+                        ) {
+                            component.pixels.forEach { filteredInkMask[it] = true }
+                        }
+                    }
+                }
             }
         } else {
             rawInkMask.copyInto(filteredInkMask)
