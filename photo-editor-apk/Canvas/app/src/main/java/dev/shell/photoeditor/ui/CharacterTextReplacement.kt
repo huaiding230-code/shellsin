@@ -1623,8 +1623,11 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             }
         }
         result.sortedWith(compareBy<ScannedImageGlyph> { it.lineId }.thenBy { it.inkStart })
-    } catch (_: Throwable) {
-        emptyList()
+    } catch (failure: Exception) {
+        throw IllegalStateException(
+            "整张原图像素扫描失败：${failure.message ?: failure.javaClass.simpleName}",
+            failure,
+        )
     } finally {
         rgba.release()
         backgroundFine.release()
