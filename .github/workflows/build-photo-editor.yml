@@ -203,16 +203,7 @@ jobs:
           printf '%s\n' "$NATIVE_LINE" | grep -Fq "armeabi-v7a"
           ! printf '%s\n' "$NATIVE_LINE" | grep -Eq 'x86_64|x86'
 
-          if unzip -l "$APK" | grep -Eq 'assets/models/.*\.(onnx|yml)
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v7
-        with:
-          name: photo-editor-apk-ppocrv6-signed-release
-          path: photo-editor-apk/Canvas/app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: error
-          retention-days: 14
-; then
+          if unzip -l "$APK" | grep -Eq 'assets/models/.*\.(onnx|yml)$'; then
             echo "Model weights must not be packaged inside the APK"
             exit 1
           fi
