@@ -6,6 +6,8 @@
 
 package dev.shell.photoeditor.ext
 
+import dev.shell.photoeditor.models.ModelStorage
+
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
@@ -78,12 +80,7 @@ class GaRNetInpaintingEngine private constructor(
         }
 
         private fun prepareModel(context: Context): File {
-            val externalFiles = context.getExternalFilesDir(null)
-                ?: error("External app storage is unavailable")
-            val modelDirectory = File(externalFiles, "models")
-            check(modelDirectory.exists() || modelDirectory.mkdirs()) {
-                "Unable to access the model folder: ${modelDirectory.absolutePath}"
-            }
+            val modelDirectory = ModelStorage.directory(context)
 
             val modelFile = File(modelDirectory, MODEL_FILE_NAME)
             require(modelFile.isFile && modelFile.length() >= MODEL_MIN_BYTES) {
