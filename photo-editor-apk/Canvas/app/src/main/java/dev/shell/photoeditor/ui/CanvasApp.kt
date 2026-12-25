@@ -265,6 +265,7 @@ fun CanvasApp(
     var ocrRegions by remember { mutableStateOf<List<OcrTextRegion>>(emptyList()) }
     var ocrLoading by remember { mutableStateOf(false) }
     var ocrError by remember { mutableStateOf(false) }
+    var ocrErrorMessage by remember { mutableStateOf("") }
     var textReplacementLoading by remember { mutableStateOf(false) }
     var textReplacementError by remember { mutableStateOf(false) }
     var textReplacementErrorMessage by remember { mutableStateOf("") }
@@ -278,12 +279,29 @@ fun CanvasApp(
         if (ocrLoading) return
         ocrLoading = true
         ocrError = false
+        ocrErrorMessage = ""
         ocrResultImage = null
 
         ocrScope.launch {
             var recognizer: PaddleOCR? = null
             try {
-                check(OpenCVUtils.init(context)) { "OpenCV could not be initialized" }
+                val externalFilesDir = context.getExternalFilesDir(null)
+                    ?: error("无法访问应用外部文件目录")
+                val modelDirectory = java.io.File(externalFilesDir, "models")
+                if (!modelDirectory.isDirectory) {
+                    check(modelDirectory.mkdirs()) {
+                        "无法创建 OCR 模型目录：${modelDirectory.absolutePath}"
+                    }
+                }
+                val requiredModels = listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml")
+                val missingModels = requiredModels.filter { name ->
+                    val file = java.io.File(modelDirectory, name)
+                    !file.isFile || file.length() <= 0L
+                }
+                check(missingModels.isEmpty()) {
+                    "OCR 模型文件缺失或为空：${missingModels.joinToString("、")}。请将 OCR 模型包内的三个文件直接放入：${modelDirectory.absolutePath}"
+                }
+                check(OpenCVUtils.init(context)) { "OpenCV 初始化失败，无法加载 opencv_java4" }
                 recognizer = PaddleOCR.create(
                     context,
                     PaddleOCRConfig(
@@ -299,7 +317,18 @@ fun CanvasApp(
                 ocrResultImage = sourceImage
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Throwable) {
+            } catch (failure: Throwable) {
+                val causes = generateSequence(failure as Throwable?) { it.cause }
+                    .mapNotNull { it.message?.takeIf(String::isNotBlank) }
+                    .distinct()
+                    .toList()
+                ocrErrorMessage = buildString {
+                    append(failure.javaClass.simpleName)
+                    if (causes.isNotEmpty()) {
+                        append(": ")
+                        append(causes.joinToString(" → "))
+                    }
+                }.take(600)
                 ocrError = true
             } finally {
                 runCatching { recognizer?.release() }
@@ -517,7 +546,17 @@ fun CanvasApp(
                 AlertDialog(
                     onDismissRequest = { ocrError = false },
                     title = { Text(stringResource(R.string.ocr_result)) },
-                    text = { Text(stringResource(R.string.ocr_failed)) },
+                    text = {
+                        Text(
+                            text = buildString {
+                                append(stringResource(R.string.ocr_failed))
+                                if (ocrErrorMessage.isNotBlank()) {
+                                    append("\\n\\n")
+                                    append(ocrErrorMessage)
+                                }
+                            },
+                        )
+                    },
                     confirmButton = {
                         TextButton(onClick = { ocrError = false }) {
                             Text(stringResource(R.string.close))
