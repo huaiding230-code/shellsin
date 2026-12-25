@@ -141,11 +141,8 @@ internal data class TextReplacementRenderResult(
 )
 
 /**
- * 分析目标字符及其附近未修改的参考字符。
- *
- * 邻近字符按图像中的实际几何位置查找，不依赖 OCR 检测框编号。
- * 即使同一行文字被 OCR 拆成多个检测区域，也能找到相邻字形。
- * 参考字符只读取像素；只有 [characters] 中选中的字符会进入背景清理和重绘流程。
+ * 先从整张原图像素发现文字行、字符格和真实字形，再把 OCR 标签关联到像素字符。
+ * OCR 仅提供用户选中的目标文字和字符类别，不决定行、边界、尺寸、方向或间距。
  */
 internal fun captureTextCharacterSnapshots(
     image: ImageBitmap,
@@ -187,7 +184,6 @@ internal fun captureTextCharacterSnapshots(
         sourceWidth = source.width,
         sourceHeight = source.height,
     )
-    val usedOcrIds = ocrLabelsByGlyphIndex.values.mapTo(mutableSetOf()) { it.id }
     val pixelRegionsByIndex = scannedGlyphs.mapIndexed { index, glyph ->
         val label = ocrLabelsByGlyphIndex[index]
         val id = label?.id ?: (Int.MIN_VALUE + index)
@@ -1092,7 +1088,8 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
 
         // 每个小区域按其中位亮度选择前景极性，兼容深底浅字和浅底深字。
         val tileSize = (shortSide / 8).coerceIn(64, 160)
-        val foregroundPixels = ByteArray(pixelCount)
+        // 复用 darkPixels 作为最终前景掩码，避免高分辨率图片再分配一份整图 ByteArray。
+        val foregroundPixels = darkPixels
         var tileTop = 0
         while (tileTop < height) {
             val tileBottom = min(height, tileTop + tileSize)
@@ -1118,7 +1115,23 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                         break
                     }
                 }
-                val chooseDarkInk = medianLuma >= 128
+                var darkCount = 0
+                var lightCount = 0
+                for (y in tileTop until tileBottom) {
+                    val row = y * width
+                    for (x in tileLeft until tileRight) {
+                        val index = row + x
+                        if ((darkPixels[index].toInt() and 0xFF) != 0) darkCount++
+                        if ((lightPixels[index].toInt() and 0xFF) != 0) lightCount++
+                    }
+                }
+                // 优先选择在局部背景下形成更完整墨迹轮廓的极性；
+                // 深灰底色不再被固定亮度 128 错误归类。
+                val chooseDarkInk = when {
+                    darkCount > lightCount -> true
+                    lightCount > darkCount -> false
+                    else -> medianLuma >= 128
+                }
                 for (y in tileTop until tileBottom) {
                     val row = y * width
                     for (x in tileLeft until tileRight) {
@@ -1145,11 +1158,8 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         val labelCount = stats.rows()
         if (labelCount <= 1) return emptyList()
 
-        val labelPixels = IntArray(pixelCount)
-        check(labels.get(0, 0, labelPixels) > 0)
-
-        val maxComponentDimension = max(12, (shortSide * 0.22f).roundToInt())
-        val maxComponentArea = max(64, (pixelCount * 0.003f).roundToInt())
+        val maxComponentDimension = max(20, (shortSide * 0.35f).roundToInt())
+        val maxComponentArea = max(128, (pixelCount * 0.02f).roundToInt())
         val components = ArrayList<PixelTextComponent>(labelCount - 1)
         val statValues = DoubleArray(5)
         for (label in 1 until labelCount) {
@@ -1302,11 +1312,17 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             line.components.forEach { component -> lineByLabel[component.label] = lineId }
         }
         val linePixels = Array(usableLines.size) { IntArrayBuffer() }
-        for (index in labelPixels.indices) {
-            val label = labelPixels[index]
-            if (label <= 0 || label >= lineByLabel.size) continue
-            val lineId = lineByLabel[label]
-            if (lineId >= 0) linePixels[lineId].add(index)
+        // 按行读取 OpenCV 标签矩阵，只保存真实文字像素索引，避免复制整幅 CV_32S 标签图。
+        val labelRow = IntArray(width)
+        for (y in 0 until height) {
+            check(labels.get(y, 0, labelRow) > 0)
+            val rowOffset = y * width
+            for (x in 0 until width) {
+                val label = labelRow[x]
+                if (label <= 0 || label >= lineByLabel.size) continue
+                val lineId = lineByLabel[label]
+                if (lineId >= 0) linePixels[lineId].add(rowOffset + x)
+            }
         }
 
         val projectionScale = 4f
@@ -1374,7 +1390,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             if (runs.isEmpty()) return@forEachIndexed
 
             val halfAdvanceExtent = pixelHalfExtentOnAxis(advanceAxis)
-            runs.forEachIndexed { runIndex, run ->
+            runs.forEach { run ->
                 val inkIndices = IntArrayBuffer()
                 var inkStartCenter = Float.POSITIVE_INFINITY
                 var inkEndCenter = Float.NEGATIVE_INFINITY
