@@ -174,9 +174,8 @@ internal fun captureTextCharacterSnapshots(
     // 只分析命中的同字符样本及同行样式参照，不对其他无关字符反复处理像素。
     val imageGlyphCandidatesByTargetId = characters.mapIndexed { index, target ->
         target.id to allCharacters.filter { candidate ->
-            // 所有样本都在背景清理前采集；本次选中的其它字符也可提供真实原图字形，
-            // 不能因为它们稍后会被替换，就提前从 OCR 字形库中排除。
-            candidate.text == replacements[index] &&
+            candidate.id !in selectedCharacterIds &&
+                candidate.text == replacements[index] &&
                 candidate.isVertical == target.isVertical
         }
     }.toMap()
@@ -280,7 +279,19 @@ internal fun captureTextCharacterSnapshots(
         } else {
             Offset(-sin(radians), cos(radians))
         }
-        val targetCenter = target.center
+        // 先保留原始 OCR 四边形，再用整行邻字和原 OCR regionId 判断目标是独立字符还是连续字符组。
+        // 连续组优先用两侧邻字中心确定字格；组首/组尾只在一个 pitch 内才允许从邻字恢复位置。
+        val layoutRegions = layoutNeighboursById[character.id].orEmpty()
+        val fallbackCellAdvance = if (character.isVertical) target.boxHeight else target.boxWidth
+        val slotLayout = resolveCharacterSlotLayout(
+            target = character,
+            allCharacters = allCharacters,
+            sameLineCharacters = layoutRegions,
+            advanceAxis = advanceAxis,
+            referenceInkHeightPx = referenceInkHeight,
+            fallbackAdvancePx = fallbackCellAdvance,
+        )
+        val targetCenter = slotLayout.center
         val baselineProjection = median(
             styleReferences.map {
                 it.inkBottomCenter.x * baselineAxis.x +
@@ -296,36 +307,11 @@ internal fun captureTextCharacterSnapshots(
                 (targetCenter.x * baselineAxis.x + targetCenter.y * baselineAxis.y)
         }
 
-        // 原字符“1”本身很窄，不能直接用它的笔画宽度限制替换字符。
-        // 参考相邻字符的字形宽度，同时用目标字符格和相邻间距防止新字符互相覆盖。
-        val targetPosition = targetCenter.x * advanceAxis.x + targetCenter.y * advanceAxis.y
-        val layoutRegions = layoutNeighboursById[character.id].orEmpty()
-        val orderedPositions = (layoutRegions + character)
-            .distinctBy { it.id }
-            .map { region ->
-                val center = centerOf(region.quadrilateral)
-                center.x * advanceAxis.x + center.y * advanceAxis.y
-            }
-            .sorted()
-        val previousPosition = orderedPositions.filter { it < targetPosition - 1f }.maxOrNull()
-        val nextPosition = orderedPositions.filter { it > targetPosition + 1f }.minOrNull()
-        val previousGap = previousPosition?.let { targetPosition - it } ?: 0f
-        val nextGap = nextPosition?.let { it - targetPosition } ?: 0f
-        // 字符格推进距离由整行相邻 OCR 字符中心距的中位数确定，而非再乘经验缩放系数。
-        // 同行排版固定时，这个 pitch 是替换字符应占据的字符格宽度（竖排时为格高）。
-        val fallbackCellAdvance = if (character.isVertical) target.boxHeight else target.boxWidth
-        // 只把与一个字符格尺寸相符的相邻中心距用于 pitch；跨越多个字符格的长距离不是一个格距。
-        val maximumSingleCellGap = max(
-            fallbackCellAdvance * 1.6f,
-            referenceInkHeight * 1.5f,
-        )
-        val adjacentCharacterAdvances = orderedPositions.zipWithNext { first, second ->
-            second - first
-        }.filter { it >= fallbackCellAdvance * 0.45f && it <= maximumSingleCellGap }
-        val slotWidth = median(
-            adjacentCharacterAdvances,
-            fallbackCellAdvance,
-        ).coerceAtLeast(1f)
+        // 字符格推进间距与目标 OCR 框宽度分开：优先使用整行相邻字符中心距的稳健中位数。
+        // 不再把偏左/偏右的目标 OCR 框中心当成最终替换位置。
+        val previousGap = slotLayout.previousGapPx
+        val nextGap = slotLayout.nextGapPx
+        val slotWidth = slotLayout.pitchPx
 
         val savedImageGlyphReferences = imageGlyphCandidatesByTargetId[character.id].orEmpty().mapNotNull { candidate ->
             val reference = statsById[candidate.id] ?: return@mapNotNull null
@@ -525,7 +511,8 @@ internal fun captureTextCharacterSnapshots(
             sourceBounds = IntRect(left, top, right, bottom),
             bounds = eraseBounds,
             quadrilateral = character.quadrilateral,
-            sourceCenter = target.center,
+            // 保存原始四边形不变；sourceCenter 单独保存按整行字符关系推导后的目标字格中心。
+            sourceCenter = targetCenter,
             cropOffset = IntOffset(left, top),
             cropWidthPx = right - left,
             cropHeightPx = bottom - top,
@@ -867,6 +854,120 @@ private fun findNearbyReferenceCharacters(
         .map { it.first }
         .toList()
 }
+
+private data class CharacterSlotLayout(
+    val center: Offset,
+    val pitchPx: Float,
+    val previousGapPx: Float,
+    val nextGapPx: Float,
+    val grouped: Boolean,
+)
+
+/**
+ * Resolve the OCR character box to its actual row/column slot.
+ *
+ * regionId tells whether OCR returned this character as part of a multi-character text region.
+ * For grouped text, adjacent row centers recover a shifted character box; for a standalone box,
+ * the original saved center remains the anchor unless it is bracketed by immediate neighbors.
+ */
+private fun resolveCharacterSlotLayout(
+    target: OcrCharacterRegion,
+    allCharacters: List<OcrCharacterRegion>,
+    sameLineCharacters: List<OcrCharacterRegion>,
+    advanceAxis: Offset,
+    referenceInkHeightPx: Float,
+    fallbackAdvancePx: Float,
+): CharacterSlotLayout {
+    val originalCenter = centerOf(target.quadrilateral)
+    fun project(point: Offset): Float =
+        point.x * advanceAxis.x + point.y * advanceAxis.y
+
+    val originalProjection = project(originalCenter)
+    val sameRegionCharacters = allCharacters.filter {
+        it.regionId == target.regionId && it.isVertical == target.isVertical
+    }
+    // 同行/同列 OCR 结果为主；同一个 OCR text region 的字符即使检测框纵向略有偏移，
+    // 也必须保留为目标字符所在连续文本组的布局证据。
+    val rowCharacters = (sameLineCharacters + sameRegionCharacters + target)
+        .distinctBy { it.id }
+    val ordered = rowCharacters.map { character ->
+        val center = centerOf(character.quadrilateral)
+        character to project(center)
+    }.sortedBy { it.second }
+
+    val previous = ordered.lastOrNull { it.second < originalProjection - 0.5f }
+    val next = ordered.firstOrNull { it.second > originalProjection + 0.5f }
+    val previousGap = previous?.let { originalProjection - it.second } ?: 0f
+    val nextGap = next?.let { it.second - originalProjection } ?: 0f
+
+    fun advanceSize(character: OcrCharacterRegion): Float {
+        val points = character.quadrilateral
+        if (points.size != 4) return 0f
+        val vector = if (character.isVertical) {
+            Offset(points[3].x - points[0].x, points[3].y - points[0].y)
+        } else {
+            Offset(points[1].x - points[0].x, points[1].y - points[0].y)
+        }
+        return hypot(vector.x, vector.y)
+    }
+
+    val typicalCellAdvance = median(
+        rowCharacters.mapNotNull { advanceSize(it).takeIf { size -> size > 0f } },
+        fallbackAdvancePx.coerceAtLeast(1f),
+    ).coerceAtLeast(1f)
+    val minimumPitchSample = max(
+        1f,
+        min(typicalCellAdvance * 0.35f, referenceInkHeightPx * 0.25f),
+    )
+    val maximumPitchSample = max(
+        typicalCellAdvance * 2.2f,
+        referenceInkHeightPx * 1.5f,
+    )
+    val measuredPitches = ordered.zipWithNext { first, second ->
+        second.second - first.second
+    }.filter { it in minimumPitchSample..maximumPitchSample }
+    val pitch = median(measuredPitches, typicalCellAdvance).coerceAtLeast(1f)
+
+    val minimumImmediateGap = max(1f, pitch * 0.35f)
+    val maximumImmediateGap = pitch * 1.75f
+    val hasImmediatePrevious =
+        previousGap >= minimumImmediateGap && previousGap <= maximumImmediateGap
+    val hasImmediateNext =
+        nextGap >= minimumImmediateGap && nextGap <= maximumImmediateGap
+    val groupedByOcrRegion = sameRegionCharacters.size > 1
+    val groupedByRowSpacing = hasImmediatePrevious && hasImmediateNext
+    val isGrouped = groupedByOcrRegion || groupedByRowSpacing
+
+    val resolvedProjection = when {
+        // 中间字符：用左右真实字符中心的中点确定其字格，不受目标框向左/右偏移影响。
+        hasImmediatePrevious && hasImmediateNext ->
+            (previous!!.second + next!!.second) * 0.5f
+
+        // 连续 OCR 文本的首尾字符：只有明确属于同一多字符 region，且邻字间距接近一格，
+        // 才允许按整行 pitch 推导缺失的一侧；绝不把跨词/跨空格的远邻当成一个格距。
+        groupedByOcrRegion && hasImmediatePrevious ->
+            previous!!.second + pitch
+
+        groupedByOcrRegion && hasImmediateNext ->
+            next!!.second - pitch
+
+        // OCR 单字符独立成框，且只有一侧邻字时，保留原始检测中心，禁止单侧远距离外推。
+        else -> originalProjection
+    }
+
+    val offset = resolvedProjection - originalProjection
+    return CharacterSlotLayout(
+        center = Offset(
+            originalCenter.x + advanceAxis.x * offset,
+            originalCenter.y + advanceAxis.y * offset,
+        ),
+        pitchPx = pitch,
+        previousGapPx = previousGap,
+        nextGapPx = nextGap,
+        grouped = isGrouped,
+    )
+}
+
 
 private fun analyzeCharacter(
     source: Bitmap,
@@ -2955,31 +3056,10 @@ private fun drawImageGlyphReferenceMask(
             snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
     ) { "全图 OCR 同字符样本或目标原字形的遮罩尺寸不匹配" }
 
-    // 定位只依赖原始 OCR 字符格，不再扫描旧字形状来决定新字左缘或基线。
+    // sourceCenter 已由整行排版分析确定；这里不再重复依据邻距修正或读取 OCR 框偏移。
     val sourceCenterCross = snapshot.sourceCenter.x * snapshot.sourceCrossAxis.x +
         snapshot.sourceCenter.y * snapshot.sourceCrossAxis.y
-    // 目标 OCR 四边形中心是字符格锚点。只有两侧均为一个 pitch 内的紧邻字符才允许校正。
-    // 单侧远邻或跨格距离绝不参与位置外推。
-    val pitch = snapshot.slotWidth.coerceAtLeast(1f)
-    val hasImmediatePrevious =
-        snapshot.sourcePreviousNeighborGapPx in (pitch * 0.75f)..(pitch * 1.25f)
-    val hasImmediateNext =
-        snapshot.sourceNextNeighborGapPx in (pitch * 0.75f)..(pitch * 1.25f)
-    val targetSlotCenterOffset = if (
-        !snapshot.isVertical && hasImmediatePrevious && hasImmediateNext
-    ) {
-        (snapshot.sourceNextNeighborGapPx - snapshot.sourcePreviousNeighborGapPx) / 2f
-    } else {
-        0f
-    }
-    require(abs(targetSlotCenterOffset) <= pitch * 0.5f + 0.5f) {
-        "字符格定位偏移超过半个字符格，已中止绘制以防字形落到其它位置"
-    }
-    val targetInkLeftOffset = if (snapshot.isVertical) {
-        -geometry.widthPx / 2f
-    } else {
-        targetSlotCenterOffset - geometry.widthPx / 2f
-    }
+    val targetInkLeftOffset = -geometry.widthPx / 2f
     // 所有新字符共用目标行基线；样本只提供相对其基线的下伸量，不带入样本原图坐标。
     val targetBaselineProjection = if (snapshot.isVertical) {
         sourceCenterCross
@@ -3127,7 +3207,7 @@ private fun drawImageGlyphReferenceMask(
             renderMethod = "image-ocr-copy",
             copiedReferenceText = reference.text,
             referenceSelectionScore = selectionScore,
-            targetInkAnchorOffsetPx = targetSlotCenterOffset,
+            targetInkAnchorOffsetPx = 0f,
             targetInkBottomProjectionPx = targetBottomProjectionInSourceImage,
             nativePixelCopyMismatchPixels = nativePixelCopyMismatchPixels,
         )
@@ -3471,8 +3551,9 @@ internal fun renderTextReplacementPatch(
         }
 
         val quad = snapshot.quadrilateral
-        val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
-        val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
+        // 使用清理前独立推导并封存的整行字格中心；四边形仍保留原始 OCR 检测坐标用于溯源。
+        val centerX = snapshot.sourceCenter.x - repaired.offset.x
+        val centerY = snapshot.sourceCenter.y - repaired.offset.y
         val isOriginalGlyph = replacement == snapshot.originalText
         val isEmptyGlyph = replacement.isBlank() || replacement.singleOrNull()?.let {
             LOCAL_VECTOR_GLYPHS[it]?.pathData?.isEmpty()
@@ -3630,7 +3711,12 @@ internal fun renderTextReplacementPatch(
                         )
                     }
                     reportChecks += "$label：全图匹配候选 ${snapshot.sourceImageGlyphReferences.size} 个；选中「${glyphMetrics.copiedReferenceText}」实际墨迹范围 ${copiedInkBounds}；墨迹宽高 ${copiedReference?.inkWidthPx}×${copiedReference?.inkHeightPx}px；笔画 ${copiedReference?.strokeWidthPx}px；边缘扩散 ${copiedReference?.edgeBlurRadiusPx}px；抗锯齿柔和度 ${copiedReference?.edgeSoftness}；颜色 ${copiedReference?.color?.let { colorHex(it.toArgb()) }}；角度 ${copiedReference?.angleDegrees}°；下伸量 ${copiedReference?.bottomOffsetFromBaselinePx}px；选择评分 ${glyphMetrics.referenceSelectionScore}；目标尺寸 ${glyphMetrics.targetInkWidthPx}×${glyphMetrics.targetInkHeightPx}px；缩放比例 ${if (copiedReference != null && copiedReference.inkHeightPx > 0f) glyphMetrics.targetInkHeightPx / copiedReference.inkHeightPx else 0f}。同一行/列按真实像素尺寸复制，跨行才缩放。"
-                    reportChecks += "$label：横向位置以目标 OCR 字符格中心为基准；仅在左右两侧均为紧邻字符时进行中点校正，单侧远邻不参与偏移；新字格心校正量 ${glyphMetrics.targetInkAnchorOffsetPx}px；统一行基线投影 ${glyphMetrics.targetInkBottomProjectionPx}px；新字边缘覆盖使用整行共同参数。"
+                    val originalOcrCenter = centerOf(snapshot.quadrilateral)
+                    val slotCorrection = hypot(
+                        snapshot.sourceCenter.x - originalOcrCenter.x,
+                        snapshot.sourceCenter.y - originalOcrCenter.y,
+                    )
+                    reportChecks += "$label：原始 OCR 框中心 ${originalOcrCenter.x},${originalOcrCenter.y}px；整行字格中心 ${snapshot.sourceCenter.x},${snapshot.sourceCenter.y}px；布局校正 ${slotCorrection}px；前后邻距 ${snapshot.sourcePreviousNeighborGapPx}/${snapshot.sourceNextNeighborGapPx}px；新字不再进行第二次位置外推；统一行基线投影 ${glyphMetrics.targetInkBottomProjectionPx}px；新字边缘覆盖使用整行共同参数。"
                 } else if (!isOriginalGlyph && !isEmptyGlyph) {
                     reportChecks += "$label：整张图片 OCR 中没有找到目标字符「$replacement」的可用样本（候选 ${snapshot.sourceImageGlyphReferences.size} 个）；使用本地矢量生成，并以整行样式作为目标。"
                 }
