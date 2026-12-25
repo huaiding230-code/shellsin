@@ -1051,13 +1051,11 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         .getOrElse { return emptyList() }
 
     val rgba = Mat()
-    val gray = Mat()
     val backgroundFine = Mat()
     val background = Mat()
-    val darkDeltaFine = Mat()
-    val lightDeltaFine = Mat()
-    val darkDelta = Mat()
-    val lightDelta = Mat()
+    val deltaFine = Mat()
+    val deltaBroad = Mat()
+    val binaryMask = Mat()
     val labels = Mat()
     val stats = Mat()
     val centroids = Mat()
@@ -1066,7 +1064,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         Utils.bitmapToMat(source, rgba)
         Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
 
-        // 双尺度局部背景：小尺度保留细笔画和细小符号，大尺度适应渐变底色与阴影。
+        // 双尺度 RGB 局部背景：细尺度捕获窄笔画，宽尺度适应渐变、阴影和不均匀纸面。
         val shortSide = min(width, height)
         var fineKernelSize = (shortSide * 0.0075f).roundToInt().coerceIn(5, 31)
         if (fineKernelSize % 2 == 0) fineKernelSize++
@@ -1075,45 +1073,61 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         if (broadKernelSize <= fineKernelSize) broadKernelSize = fineKernelSize + 2
 
         Imgproc.GaussianBlur(
-            gray,
+            rgba,
             backgroundFine,
             CvSize(fineKernelSize.toDouble(), fineKernelSize.toDouble()),
             0.0,
         )
         Imgproc.GaussianBlur(
-            gray,
+            rgba,
             background,
             CvSize(broadKernelSize.toDouble(), broadKernelSize.toDouble()),
             0.0,
         )
+        // 使用颜色向量距离而非单一灰度差，避免彩色文字因亮度接近背景而漏检。
+        Core.absdiff(backgroundFine, rgba, deltaFine)
+        Core.absdiff(background, rgba, deltaBroad)
 
-        // 同时保留两种极性：深色字与浅色字可出现在同一小区域，不再整块选一种极性。
-        Core.subtract(backgroundFine, gray, darkDeltaFine)
-        Core.subtract(background, gray, darkDelta)
-        Core.max(darkDelta, darkDeltaFine, darkDelta)
-        Core.subtract(gray, backgroundFine, lightDeltaFine)
-        Core.subtract(gray, background, lightDelta)
-        Core.max(lightDelta, lightDeltaFine, lightDelta)
-
-        val darkContrastPixels = ByteArray(pixelCount)
-        val lightContrastPixels = ByteArray(pixelCount)
-        check(darkDelta.get(0, 0, darkContrastPixels) > 0)
-        check(lightDelta.get(0, 0, lightContrastPixels) > 0)
-
-        // 对双尺度局部对比直方图做 Otsu 估计，并限制阈值范围，避免强纹理抬高阈值后漏掉文字。
-        val contrastHistogram = IntArray(256)
-        for (index in 0 until pixelCount) {
-            val dark = darkContrastPixels[index].toInt() and 0xFF
-            val light = lightContrastPixels[index].toInt() and 0xFF
-            contrastHistogram[max(dark, light)]++
+        val channels = rgba.channels()
+        check(channels >= 3) { "原图颜色通道不足，无法执行 RGB 像素分割" }
+        val rowBytes = width * channels
+        val fineRow = ByteArray(rowBytes)
+        val broadRow = ByteArray(rowBytes)
+        // 每个原图像素保留完整 16 位 RGB 对比距离；不因节省内存而降低扫描精度。
+        val contrastByPixel = ShortArray(pixelCount)
+        val contrastHistogram = IntArray(443)
+        for (y in 0 until height) {
+            check(deltaFine.get(y, 0, fineRow) > 0)
+            check(deltaBroad.get(y, 0, broadRow) > 0)
+            val rowOffset = y * width
+            for (x in 0 until width) {
+                val offset = x * channels
+                val fineRed = fineRow[offset].toInt() and 0xFF
+                val fineGreen = fineRow[offset + 1].toInt() and 0xFF
+                val fineBlue = fineRow[offset + 2].toInt() and 0xFF
+                val broadRed = broadRow[offset].toInt() and 0xFF
+                val broadGreen = broadRow[offset + 1].toInt() and 0xFF
+                val broadBlue = broadRow[offset + 2].toInt() and 0xFF
+                val fineDistance = sqrt(
+                    (fineRed * fineRed + fineGreen * fineGreen + fineBlue * fineBlue).toFloat()
+                ).roundToInt()
+                val broadDistance = sqrt(
+                    (broadRed * broadRed + broadGreen * broadGreen + broadBlue * broadBlue).toFloat()
+                ).roundToInt()
+                val contrast = max(fineDistance, broadDistance).coerceIn(0, 442)
+                contrastByPixel[rowOffset + x] = contrast.toShort()
+                contrastHistogram[contrast]++
+            }
         }
+
+        // 用全图颜色距离直方图估计阈值，并限制范围，兼顾低对比文字与照片纹理。
         val totalWeightedContrast = contrastHistogram.indices.sumOf {
             it.toLong() * contrastHistogram[it]
         }
         var backgroundWeight = 0L
         var backgroundWeightedContrast = 0L
         var maximumBetweenClassVariance = -1.0
-        var otsuContrastThreshold = 7
+        var otsuContrastThreshold = 12
         for (candidate in contrastHistogram.indices) {
             backgroundWeight += contrastHistogram[candidate]
             backgroundWeightedContrast += candidate.toLong() * contrastHistogram[candidate]
@@ -1129,27 +1143,20 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 otsuContrastThreshold = candidate
             }
         }
-        val contrastFloor = otsuContrastThreshold.coerceIn(6, 18)
-        val foregroundPixels = ByteArray(pixelCount)
-        for (index in foregroundPixels.indices) {
-            val dark = darkContrastPixels[index].toInt() and 0xFF
-            val light = lightContrastPixels[index].toInt() and 0xFF
-            // 逐像素选择局部对比更强的一侧；不把整行/整块背景误判成统一文字颜色。
-            foregroundPixels[index] =
-                if (max(dark, light) >= contrastFloor) 0xFF.toByte() else 0
+        val contrastFloor = otsuContrastThreshold.coerceIn(8, 28)
+        val foregroundPixels = ByteArray(pixelCount) { index ->
+            if ((contrastByPixel[index].toInt() and 0xFFFF) >= contrastFloor) 0xFF.toByte() else 0
         }
 
-        // 像素掩码生成完毕后释放背景图和对比矩阵；整图候选及原图像素继续保留。
-        darkDelta.put(0, 0, foregroundPixels)
-        rgba.release()
-        gray.release()
+        // 生成单通道二值掩码供连通组件分析；原图与颜色对比数据不被改写。
+        binaryMask.create(height, width, CvType.CV_8UC1)
+        binaryMask.put(0, 0, foregroundPixels)
+        deltaFine.release()
+        deltaBroad.release()
         backgroundFine.release()
         background.release()
-        darkDeltaFine.release()
-        lightDeltaFine.release()
-        lightDelta.release()
         Imgproc.connectedComponentsWithStats(
-            darkDelta,
+            binaryMask,
             labels,
             stats,
             centroids,
@@ -1459,13 +1466,11 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         emptyList()
     } finally {
         rgba.release()
-        gray.release()
-        background.release()
-        darkDelta.release()
-        lightDelta.release()
         backgroundFine.release()
-        darkDeltaFine.release()
-        lightDeltaFine.release()
+        background.release()
+        deltaFine.release()
+        deltaBroad.release()
+        binaryMask.release()
         labels.release()
         stats.release()
         centroids.release()
