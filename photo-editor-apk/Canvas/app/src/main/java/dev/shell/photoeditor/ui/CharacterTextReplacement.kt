@@ -531,7 +531,8 @@ internal fun captureTextCharacterSnapshots(
         // 字高、笔画和横向比例也只从目标类别的字符读取，避免数字与小写字母互相拉偏。
         fun renderCrossProjection(point: Offset): Float =
             point.x * baselineAxis.x + point.y * baselineAxis.y
-        val targetInkBottomOnRenderAxis = renderCrossProjection(target.inkBottomCenter)
+        val targetInkBottomOnRenderAxis = renderCrossProjection(target.inkBottomCenter) +
+            pixelHalfExtentOnAxis(baselineAxis)
         fun topProjection(stats: CharacterInkStats): Float =
             renderCrossProjection(inkTopCenter(stats))
         val targetInkTopOnRenderAxis = topProjection(target)
@@ -556,10 +557,14 @@ internal fun captureTextCharacterSnapshots(
 
         // 左右均有同类字符时，上边线和下边线分别取中值；只有一侧时直接跟随该侧。
         val baselineAnchorBottom = median(
-            baselineAnchors.map { renderCrossProjection(it.inkBottomCenter) },
+            baselineAnchors.map {
+                renderCrossProjection(it.inkBottomCenter) + pixelHalfExtentOnAxis(baselineAxis)
+            },
             median(
                 styleReferences.filter { it.character.id != target.character.id && isBaselineBearing(it) }
-                    .map { renderCrossProjection(it.inkBottomCenter) },
+                    .map {
+                        renderCrossProjection(it.inkBottomCenter) + pixelHalfExtentOnAxis(baselineAxis)
+                    },
                 targetInkBottomOnRenderAxis,
             ),
         )
@@ -574,14 +579,18 @@ internal fun captureTextCharacterSnapshots(
         val peerBaselineProjections = styleReferences.asSequence()
             .filter { it.character.id != target.character.id }
             .filter(::isBaselineBearing)
-            .map { renderCrossProjection(it.inkBottomCenter) }
+            .map {
+                renderCrossProjection(it.inkBottomCenter) + pixelHalfExtentOnAxis(baselineAxis)
+            }
             .toList()
         val peerCrossCenters = peerInkCenters.map(::renderCrossProjection)
         val baselineProjection = if (character.isVertical) {
             median(peerCrossCenters, renderCrossProjection(targetInkCenter))
         } else {
             median(
-                baselineAnchors.map { renderCrossProjection(it.inkBottomCenter) },
+                baselineAnchors.map {
+                renderCrossProjection(it.inkBottomCenter) + pixelHalfExtentOnAxis(baselineAxis)
+            },
                 median(peerBaselineProjections, targetInkBottomOnRenderAxis),
             )
         }
@@ -621,7 +630,8 @@ internal fun captureTextCharacterSnapshots(
             )
             val sampleInkBottomProjection =
                 reference.inkBottomCenter.x * sampleCrossAxis.x +
-                    reference.inkBottomCenter.y * sampleCrossAxis.y
+                    reference.inkBottomCenter.y * sampleCrossAxis.y +
+                    pixelHalfExtentOnAxis(sampleCrossAxis)
             val sameClassSampleNeighbours = sampleLineNeighbours.filter {
                 spacingClass(it.text) == spacingClass(candidate.text)
             }
@@ -630,7 +640,8 @@ internal fun captureTextCharacterSnapshots(
                 val neighbourStats = statsById[neighbour.id] ?: return@mapNotNull null
                 if (!isBaselineBearing(neighbourStats)) return@mapNotNull null
                 neighbourStats.inkBottomCenter.x * sampleCrossAxis.x +
-                    neighbourStats.inkBottomCenter.y * sampleCrossAxis.y
+                    neighbourStats.inkBottomCenter.y * sampleCrossAxis.y +
+                    pixelHalfExtentOnAxis(sampleCrossAxis)
             }
             val sampleBaseline = median(sampleBaselineValues, sampleInkBottomProjection)
             // 数字也必须保留实际测得的底边偏移；不再把所有数字强制当作 0px 下伸。
@@ -2085,6 +2096,10 @@ private fun analyzeCharacter(
     }
 }
 
+// 半个像素方格沿任意单位轴的投影半径，用于把像素中心换算成真实外边界。
+private fun pixelHalfExtentOnAxis(axis: Offset): Float =
+    (abs(axis.x) + abs(axis.y)) * 0.5f
+
 private fun centerOf(points: List<Offset>): Offset = Offset(
     points.map { it.x }.average().toFloat(),
     points.map { it.y }.average().toFloat(),
@@ -3203,22 +3218,28 @@ private fun auditReplacementPixelLayer(
     if (colorMismatchPixels > 0) {
         issues += "输出 RGB 与封存绘制颜色不一致：$colorMismatchPixels 个像素。"
     }
+    // 将实心像素中心投影换算成像素外沿，再与同行保存的上下边线比较。
+    // 这样目标和实测都代表真实边界，不会把半个像素的中心偏移误判成上移/下移。
+    val advanceHalfExtent = pixelHalfExtentOnAxis(snapshot.sourceAdvanceAxis)
+    val crossHalfExtent = pixelHalfExtentOnAxis(snapshot.sourceCrossAxis)
     val advanceExtent = if (minAdvance.isFinite() && maxAdvance.isFinite()) {
-        (maxAdvance - minAdvance + 1f).coerceAtLeast(0f)
+        (maxAdvance - minAdvance + 2f * advanceHalfExtent).coerceAtLeast(0f)
     } else {
         0f
     }
     val crossExtent = if (minCross.isFinite() && maxCross.isFinite()) {
-        (maxCross - minCross + 1f).coerceAtLeast(0f)
+        (maxCross - minCross + 2f * crossHalfExtent).coerceAtLeast(0f)
     } else {
         0f
     }
     val actualInkWidth = if (snapshot.isVertical) crossExtent else advanceExtent
     val actualInkHeight = if (snapshot.isVertical) advanceExtent else crossExtent
+    val actualTopEdgeProjection = minCross - crossHalfExtent
+    val actualBottomEdgeProjection = maxCross + crossHalfExtent
     val expectedGlyphBottomProjection = snapshot.sourceLineBaselineProjectionPx +
         (expectedGlyphBottomOffsetPx ?: 0f)
     val baselineDelta = if (!snapshot.isVertical && maxCross.isFinite()) {
-        maxCross - expectedGlyphBottomProjection
+        actualBottomEdgeProjection - expectedGlyphBottomProjection
     } else {
         0f
     }
@@ -3227,7 +3248,7 @@ private fun auditReplacementPixelLayer(
     val topEdgeDelta = if (!snapshot.isVertical && expectedGlyphTopOffsetPx != null &&
         minCross.isFinite()
     ) {
-        minCross - expectedGlyphTopProjection
+        actualTopEdgeProjection - expectedGlyphTopProjection
     } else {
         0f
     }
@@ -4012,13 +4033,16 @@ private fun measureLocalGlyphMask(
     if (!minAdvance.isFinite() || !maxAdvance.isFinite() ||
         !minCross.isFinite() || !maxCross.isFinite()
     ) return null
-    val advanceExtent = (maxAdvance - minAdvance + 1f).coerceAtLeast(0f)
-    val crossExtent = (maxCross - minCross + 1f).coerceAtLeast(0f)
+    // 投影边界必须从像素中心换算成像素外沿；不能拿像素中心去比较行边界。
+    val advanceHalfExtent = pixelHalfExtentOnAxis(snapshot.sourceAdvanceAxis)
+    val crossHalfExtent = pixelHalfExtentOnAxis(snapshot.sourceCrossAxis)
+    val advanceExtent = (maxAdvance - minAdvance + 2f * advanceHalfExtent).coerceAtLeast(0f)
+    val crossExtent = (maxCross - minCross + 2f * crossHalfExtent).coerceAtLeast(0f)
     return LocalGlyphMaskMeasurement(
         inkWidthPx = if (snapshot.isVertical) crossExtent else advanceExtent,
         inkHeightPx = if (snapshot.isVertical) advanceExtent else crossExtent,
-        minCrossProjectionPx = minCross,
-        maxCrossProjectionPx = maxCross,
+        minCrossProjectionPx = minCross - crossHalfExtent,
+        maxCrossProjectionPx = maxCross + crossHalfExtent,
     )
 }
 
@@ -4135,22 +4159,23 @@ private fun drawImageGlyphReferenceMask(
         val destinationInkBottom = targetInkBottomOffset + descender
         val sourceRect = android.graphics.Rect(sourceLeft, sourceTop, sourceRight, sourceBottom)
 
-        // 同字号、同角度时直接作整数像素拷贝，不经过双线性插值，防止二次缩放加粗。
+        // 只有缩放、角度和目标平移都与像素网格严格对齐时，才允许整数像素拷贝。
+        // 仅检查字号和角度而忽略半像素平移，会被 roundToInt 静默推移上下边线。
+        val destinationLeftExact =
+            centerX + destinationInkLeft + sourceLeft - visualBounds.left
+        val destinationTopExact =
+            centerY + destinationInkTop + sourceTop - visualBounds.top
         val exactPixelCopy =
             abs(scaleX - 1f) <= 0.001f &&
             abs(scaleY - 1f) <= 0.001f &&
-            abs(snapshot.rendererRotationDegrees - reference.angleDegrees) <= 0.05f
+            abs(snapshot.rendererRotationDegrees - reference.angleDegrees) <= 0.05f &&
+            abs(destinationLeftExact - destinationLeftExact.roundToInt()) <= 0.001f &&
+            abs(destinationTopExact - destinationTopExact.roundToInt()) <= 0.001f
         canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
         var nativePixelCopyMismatchPixels: Int? = null
         if (exactPixelCopy) {
-            val destinationLeft = (
-                centerX + destinationInkLeft +
-                    sourceLeft - visualBounds.left
-                ).roundToInt()
-            val destinationTop = (
-                centerY + destinationInkTop +
-                    sourceTop - visualBounds.top
-                ).roundToInt()
+            val destinationLeft = destinationLeftExact.roundToInt()
+            val destinationTop = destinationTopExact.roundToInt()
             val sourceWidth = sourceRight - sourceLeft
             val sourceHeight = sourceBottom - sourceTop
             val destinationRect = android.graphics.Rect(
