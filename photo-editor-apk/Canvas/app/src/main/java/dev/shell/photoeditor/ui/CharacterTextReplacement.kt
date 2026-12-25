@@ -1259,11 +1259,26 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         }
         if (components.isEmpty()) return emptyList()
 
-        // 用全图组件中心的邻接关系估计方向；允许稳定倾斜，不要求相邻点几乎同高/同列。
+        // 主尺度只由非极小组件估计；小数点和标点仍保留，避免被噪点数量拉低整图尺度。
         val componentScale = median(
-            components.map { max(it.width, it.height).toFloat() }.filter { it >= 2f },
+            components
+                .filter { max(it.width, it.height) >= 3 && it.area >= 3 }
+                .map { max(it.width, it.height).toFloat() },
             6f,
         ).coerceAtLeast(2f)
+
+        // 字号可能在同一张图中变化；方向邻接按每一对组件的局部尺寸计算，
+        // 不再让大字号标题或小字号正文受同一个全局距离阈值限制。
+        fun localPairScale(first: PixelTextComponent, second: PixelTextComponent): Float {
+            val firstScale = max(first.width, first.height).toFloat().coerceAtLeast(2f)
+            val secondScale = max(second.width, second.height).toFloat().coerceAtLeast(2f)
+            val sizeRatio = max(firstScale, secondScale) / min(firstScale, secondScale)
+            // 极小标点与主体字形的尺度差太大时，不用它们估计方向；
+            // 这些组件仍会在后续文字行归组时重新并入最近的方向。
+            if (sizeRatio > 3.5f) return 0f
+            return sqrt(firstScale * secondScale).coerceAtLeast(2f)
+        }
+
         val horizontalAngles = ArrayList<Float>()
         val verticalAngles = ArrayList<Float>()
         val horizontalSupportByLabel = IntArray(labelCount)
@@ -1271,13 +1286,16 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         val byX = components.sortedBy { it.centerX }
         for (i in byX.indices) {
             val first = byX[i]
-            for (j in i + 1 until min(byX.size, i + 13)) {
+            // 扩大邻接候选窗口，避免附近纹理碎点挤掉真正的相邻字符。
+            for (j in i + 1 until min(byX.size, i + 25)) {
                 val second = byX[j]
+                val pairScale = localPairScale(first, second)
+                if (pairScale <= 0f) continue
                 val dx = second.centerX - first.centerX
                 val dy = second.centerY - first.centerY
-                if (dx < componentScale * 0.45f) continue
-                if (dx > componentScale * 4.5f) break
-                if (abs(dy) > max(componentScale * 0.85f, dx * 0.55f)) continue
+                if (dx < pairScale * 0.45f) continue
+                if (dx > pairScale * 4.5f) continue
+                if (abs(dy) > max(pairScale * 0.85f, dx * 0.55f)) continue
                 val angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
                 if (abs(angle) <= 38f) {
                     horizontalAngles += angle
@@ -1289,13 +1307,15 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         val byY = components.sortedBy { it.centerY }
         for (i in byY.indices) {
             val first = byY[i]
-            for (j in i + 1 until min(byY.size, i + 13)) {
+            for (j in i + 1 until min(byY.size, i + 25)) {
                 val second = byY[j]
+                val pairScale = localPairScale(first, second)
+                if (pairScale <= 0f) continue
                 val dy = second.centerY - first.centerY
                 val dx = second.centerX - first.centerX
-                if (dy < componentScale * 0.45f) continue
-                if (dy > componentScale * 4.5f) break
-                if (abs(dx) > max(componentScale * 0.85f, dy * 0.55f)) continue
+                if (dy < pairScale * 0.45f) continue
+                if (dy > pairScale * 4.5f) continue
+                if (abs(dx) > max(pairScale * 0.85f, dy * 0.55f)) continue
                 val angle = Math.toDegrees(atan2(dx.toDouble(), dy.toDouble())).toFloat()
                 if (abs(angle) <= 38f) {
                     verticalAngles += angle
