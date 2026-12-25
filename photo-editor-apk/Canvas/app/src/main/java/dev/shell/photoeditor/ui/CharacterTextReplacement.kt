@@ -1052,7 +1052,10 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
 
     val rgba = Mat()
     val gray = Mat()
+    val backgroundFine = Mat()
     val background = Mat()
+    val darkDeltaFine = Mat()
+    val lightDeltaFine = Mat()
     val darkDelta = Mat()
     val lightDelta = Mat()
     val labels = Mat()
@@ -1063,96 +1066,87 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         Utils.bitmapToMat(source, rgba)
         Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
 
-        // 模糊窗口跟随整图尺度调整，使其大于常见笔画宽度，又不会跨越整行。
+        // 双尺度局部背景：小尺度保留细笔画和细小符号，大尺度适应渐变底色与阴影。
         val shortSide = min(width, height)
-        var kernelSize = (shortSide * 0.018f).roundToInt().coerceIn(9, 61)
-        if (kernelSize % 2 == 0) kernelSize++
+        var fineKernelSize = (shortSide * 0.0075f).roundToInt().coerceIn(5, 31)
+        if (fineKernelSize % 2 == 0) fineKernelSize++
+        var broadKernelSize = (shortSide * 0.022f).roundToInt().coerceIn(11, 81)
+        if (broadKernelSize % 2 == 0) broadKernelSize++
+        if (broadKernelSize <= fineKernelSize) broadKernelSize = fineKernelSize + 2
+
+        Imgproc.GaussianBlur(
+            gray,
+            backgroundFine,
+            CvSize(fineKernelSize.toDouble(), fineKernelSize.toDouble()),
+            0.0,
+        )
         Imgproc.GaussianBlur(
             gray,
             background,
-            CvSize(kernelSize.toDouble(), kernelSize.toDouble()),
+            CvSize(broadKernelSize.toDouble(), broadKernelSize.toDouble()),
             0.0,
         )
 
-        // 分别检测比局部背景更暗/更亮的墨迹，之后按每个区域的真实底色选择极性。
+        // 同时保留两种极性：深色字与浅色字可出现在同一小区域，不再整块选一种极性。
+        Core.subtract(backgroundFine, gray, darkDeltaFine)
         Core.subtract(background, gray, darkDelta)
+        Core.max(darkDelta, darkDeltaFine, darkDelta)
+        Core.subtract(gray, backgroundFine, lightDeltaFine)
         Core.subtract(gray, background, lightDelta)
-        val contrastFloor = 7.0
-        // 原地阈值化，复用差分矩阵作为前景掩码，减少整图 Mat 内存占用。
-        Imgproc.threshold(darkDelta, darkDelta, contrastFloor, 255.0, Imgproc.THRESH_BINARY)
-        Imgproc.threshold(lightDelta, lightDelta, contrastFloor, 255.0, Imgproc.THRESH_BINARY)
+        Core.max(lightDelta, lightDeltaFine, lightDelta)
 
-        val grayPixels = ByteArray(pixelCount)
-        val darkPixels = ByteArray(pixelCount)
-        val lightPixels = ByteArray(pixelCount)
-        check(gray.get(0, 0, grayPixels) > 0)
-        check(darkDelta.get(0, 0, darkPixels) > 0)
-        check(lightDelta.get(0, 0, lightPixels) > 0)
+        val darkContrastPixels = ByteArray(pixelCount)
+        val lightContrastPixels = ByteArray(pixelCount)
+        check(darkDelta.get(0, 0, darkContrastPixels) > 0)
+        check(lightDelta.get(0, 0, lightContrastPixels) > 0)
 
-        // 每个小区域按其中位亮度选择前景极性，兼容深底浅字和浅底深字。
-        val tileSize = (shortSide / 8).coerceIn(64, 160)
-        // 复用 darkPixels 作为最终前景掩码，避免高分辨率图片再分配一份整图 ByteArray。
-        val foregroundPixels = darkPixels
-        var tileTop = 0
-        while (tileTop < height) {
-            val tileBottom = min(height, tileTop + tileSize)
-            var tileLeft = 0
-            while (tileLeft < width) {
-                val tileRight = min(width, tileLeft + tileSize)
-                val histogram = IntArray(256)
-                var count = 0
-                for (y in tileTop until tileBottom) {
-                    val row = y * width
-                    for (x in tileLeft until tileRight) {
-                        histogram[grayPixels[row + x].toInt() and 0xFF]++
-                        count++
-                    }
-                }
-                val middle = count / 2
-                var cumulative = 0
-                var medianLuma = 128
-                for (value in histogram.indices) {
-                    cumulative += histogram[value]
-                    if (cumulative > middle) {
-                        medianLuma = value
-                        break
-                    }
-                }
-                var darkCount = 0
-                var lightCount = 0
-                for (y in tileTop until tileBottom) {
-                    val row = y * width
-                    for (x in tileLeft until tileRight) {
-                        val index = row + x
-                        if ((darkPixels[index].toInt() and 0xFF) != 0) darkCount++
-                        if ((lightPixels[index].toInt() and 0xFF) != 0) lightCount++
-                    }
-                }
-                // 优先选择在局部背景下形成更完整墨迹轮廓的极性；
-                // 深灰底色不再被固定亮度 128 错误归类。
-                val chooseDarkInk = when {
-                    darkCount > lightCount -> true
-                    lightCount > darkCount -> false
-                    else -> medianLuma >= 128
-                }
-                for (y in tileTop until tileBottom) {
-                    val row = y * width
-                    for (x in tileLeft until tileRight) {
-                        val index = row + x
-                        foregroundPixels[index] =
-                            if (chooseDarkInk) darkPixels[index] else lightPixels[index]
-                    }
-                }
-                tileLeft = tileRight
+        // 对双尺度局部对比直方图做 Otsu 估计，并限制阈值范围，避免强纹理抬高阈值后漏掉文字。
+        val contrastHistogram = IntArray(256)
+        for (index in 0 until pixelCount) {
+            val dark = darkContrastPixels[index].toInt() and 0xFF
+            val light = lightContrastPixels[index].toInt() and 0xFF
+            contrastHistogram[max(dark, light)]++
+        }
+        val totalWeightedContrast = contrastHistogram.indices.sumOf {
+            it.toLong() * contrastHistogram[it]
+        }
+        var backgroundWeight = 0L
+        var backgroundWeightedContrast = 0L
+        var maximumBetweenClassVariance = -1.0
+        var otsuContrastThreshold = 7
+        for (candidate in contrastHistogram.indices) {
+            backgroundWeight += contrastHistogram[candidate]
+            backgroundWeightedContrast += candidate.toLong() * contrastHistogram[candidate]
+            val foregroundWeight = pixelCount.toLong() - backgroundWeight
+            if (backgroundWeight == 0L || foregroundWeight == 0L) continue
+            val backgroundMean = backgroundWeightedContrast.toDouble() / backgroundWeight
+            val foregroundMean =
+                (totalWeightedContrast - backgroundWeightedContrast).toDouble() / foregroundWeight
+            val difference = backgroundMean - foregroundMean
+            val variance = backgroundWeight.toDouble() * foregroundWeight * difference * difference
+            if (variance > maximumBetweenClassVariance) {
+                maximumBetweenClassVariance = variance
+                otsuContrastThreshold = candidate
             }
-            tileTop = tileBottom
+        }
+        val contrastFloor = otsuContrastThreshold.coerceIn(6, 18)
+        val foregroundPixels = ByteArray(pixelCount)
+        for (index in foregroundPixels.indices) {
+            val dark = darkContrastPixels[index].toInt() and 0xFF
+            val light = lightContrastPixels[index].toInt() and 0xFF
+            // 逐像素选择局部对比更强的一侧；不把整行/整块背景误判成统一文字颜色。
+            foregroundPixels[index] =
+                if (max(dark, light) >= contrastFloor) 0xFF.toByte() else 0
         }
 
-        // 复用 darkDelta 作为最终二值掩码；其它整图临时矩阵此后不再需要。
+        // 像素掩码生成完毕后释放背景图和对比矩阵；整图候选及原图像素继续保留。
         darkDelta.put(0, 0, foregroundPixels)
         rgba.release()
         gray.release()
+        backgroundFine.release()
         background.release()
+        darkDeltaFine.release()
+        lightDeltaFine.release()
         lightDelta.release()
         Imgproc.connectedComponentsWithStats(
             darkDelta,
@@ -1199,7 +1193,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         }
         if (components.isEmpty()) return emptyList()
 
-        // 用相邻墨迹组件的相对位置估计文字方向，不读取 OCR 的旋转角或文字框。
+        // 用全图组件中心的邻接关系估计方向；允许稳定倾斜，不要求相邻点几乎同高/同列。
         val componentScale = median(
             components.map { max(it.width, it.height).toFloat() }.filter { it >= 2f },
             6f,
@@ -1209,39 +1203,51 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         val byX = components.sortedBy { it.centerX }
         for (i in byX.indices) {
             val first = byX[i]
-            for (j in i + 1 until min(byX.size, i + 9)) {
+            for (j in i + 1 until min(byX.size, i + 13)) {
                 val second = byX[j]
                 val dx = second.centerX - first.centerX
                 val dy = second.centerY - first.centerY
-                if (dx < componentScale * 0.35f) continue
-                if (dx > componentScale * 5.5f) break
-                if (abs(dy) <= componentScale * 0.95f) {
-                    val angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                    if (abs(angle) <= 38f) horizontalAngles += angle
-                }
+                if (dx < componentScale * 0.45f) continue
+                if (dx > componentScale * 4.5f) break
+                if (abs(dy) > max(componentScale * 0.85f, dx * 0.55f)) continue
+                val angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                if (abs(angle) <= 38f) horizontalAngles += angle
             }
         }
         val byY = components.sortedBy { it.centerY }
         for (i in byY.indices) {
             val first = byY[i]
-            for (j in i + 1 until min(byY.size, i + 9)) {
+            for (j in i + 1 until min(byY.size, i + 13)) {
                 val second = byY[j]
                 val dy = second.centerY - first.centerY
                 val dx = second.centerX - first.centerX
-                if (dy < componentScale * 0.35f) continue
-                if (dy > componentScale * 5.5f) break
-                if (abs(dx) <= componentScale * 0.95f) {
-                    val angle = Math.toDegrees(atan2(dx.toDouble(), dy.toDouble())).toFloat()
-                    if (abs(angle) <= 38f) verticalAngles += angle
-                }
+                if (dy < componentScale * 0.45f) continue
+                if (dy > componentScale * 4.5f) break
+                if (abs(dx) > max(componentScale * 0.85f, dy * 0.55f)) continue
+                val angle = Math.toDegrees(atan2(dx.toDouble(), dy.toDouble())).toFloat()
+                if (abs(angle) <= 38f) verticalAngles += angle
             }
         }
 
-        val vertical = verticalAngles.size > horizontalAngles.size
+        // 方向角使用 2° 模态投票，再对主峰附近样本取中位数，降低照片纹理离群组件的影响。
+        fun dominantAngle(samples: List<Float>): Float {
+            if (samples.isEmpty()) return 0f
+            val bins = samples.groupingBy { (it / 2f).roundToInt() }.eachCount()
+            val peak = bins.entries.maxWithOrNull(
+                compareBy<Map.Entry<Int, Int>> { it.value }
+                    .thenBy { -abs(it.key) },
+            )?.key ?: return 0f
+            val inliers = samples.filter { abs(it - peak * 2f) <= 3.5f }
+            return median(inliers, peak * 2f)
+        }
+
+        val horizontalDirectionSupport = horizontalAngles.size
+        val verticalDirectionSupport = verticalAngles.size
+        val vertical = verticalDirectionSupport > horizontalDirectionSupport * 1.15f
         val directionAngle = if (vertical) {
-            Math.toRadians(median(verticalAngles, 0f).toDouble())
+            Math.toRadians(dominantAngle(verticalAngles).toDouble())
         } else {
-            Math.toRadians(median(horizontalAngles, 0f).toDouble())
+            Math.toRadians(dominantAngle(horizontalAngles).toDouble())
         }
         val advanceAxis = if (vertical) {
             Offset(kotlin.math.sin(directionAngle).toFloat(), kotlin.math.cos(directionAngle).toFloat())
@@ -1272,7 +1278,8 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             projectedComponents.map { (it.maxCross - it.minCross).coerceAtLeast(1f) },
             componentScale,
         ).coerceAtLeast(2f)
-        val lineJoinGap = max(1f, typicalCrossSpan * 0.24f)
+        // 允许同一字形中相互分离的点画与主体进入同一行带；更远的行仍由独立空白分开。
+        val lineJoinGap = max(2f, typicalCrossSpan * 0.36f)
         data class PixelLineDraft(
             val components: MutableList<PixelTextComponent>,
             var minCross: Float,
@@ -1456,6 +1463,9 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         background.release()
         darkDelta.release()
         lightDelta.release()
+        backgroundFine.release()
+        darkDeltaFine.release()
+        lightDeltaFine.release()
         labels.release()
         stats.release()
         centroids.release()
