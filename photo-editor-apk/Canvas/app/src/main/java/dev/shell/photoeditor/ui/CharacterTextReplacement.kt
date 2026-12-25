@@ -235,8 +235,10 @@ internal fun captureTextCharacterSnapshots(
             // 用像素连通域找回被 OCR 框截掉的上下笔画，而不是照抄不完整框。
             val isImageGlyphCandidate = character.id in imageGlyphCandidateIds
             val cropPadding = when {
-                // OCR 候选直接使用同行字符间隔推导的字符格，不按原 OCR 单字框裁切。
-                isImageGlyphCandidate -> 0
+                // 候选墨迹仍按真实字符格过滤，但分析裁切框额外留背景边距。
+                // 避免左/右笔画贴在裁切框角落，被四角背景采样误认成纸面颜色。
+                isImageGlyphCandidate ->
+                    max(3, (character.bounds.height * 0.12f).roundToInt())
                 character.id in selectedCharacterIds ->
                     max(2, (character.bounds.height * 0.10f).roundToInt())
                 else -> 0
