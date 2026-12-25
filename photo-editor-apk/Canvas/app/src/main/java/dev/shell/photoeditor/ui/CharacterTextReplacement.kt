@@ -298,26 +298,19 @@ internal fun captureTextCharacterSnapshots(
         val styleMetrics = styleReferences.ifEmpty { listOf(target) }
 
         val referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
-        // 颜色只从已经按真实像素基线筛出的同行字符采样；每个字符一票。
-        val colorReferences = styleReferences.filter { it.character.id != target.character.id }
-        fun rowColorChannel(shift: Int): Int = median(
-            colorReferences.map { ((it.color.toArgb() ushr shift) and 0xFF).toFloat() },
-            ((target.color.toArgb() ushr shift) and 0xFF).toFloat(),
-        ).roundToInt().coerceIn(0, 255)
-        val rowMedianColor = android.graphics.Color.rgb(
-            rowColorChannel(16),
-            rowColorChannel(8),
-            rowColorChannel(0),
+        // 同行所有字符都参与颜色投票（数字、大小写字母、符号均包括），每个字符一票。
+        // 每个字符的颜色已从其自身实心像素的中间明暗区提取，不取最深/最浅两端。
+        val rowColorCandidates = rowCharacters.map { it.color.toArgb() and 0x00FFFFFF }
+        fun colorLuminance(rgb: Int): Float =
+            (0.2126f * ((rgb ushr 16) and 0xFF) +
+                0.7152f * ((rgb ushr 8) and 0xFF) +
+                0.0722f * (rgb and 0xFF)) / 255f
+        val rowMedianLuminance = median(
+            rowColorCandidates.map(::colorLuminance),
+            colorLuminance(target.color.toArgb()),
         )
-        val rowColorCandidates = colorReferences.map { it.color.toArgb() and 0x00FFFFFF }
-        fun colorDistanceSquared(first: Int, second: Int): Int {
-            val red = ((first ushr 16) and 0xFF) - ((second ushr 16) and 0xFF)
-            val green = ((first ushr 8) and 0xFF) - ((second ushr 8) and 0xFF)
-            val blue = (first and 0xFF) - (second and 0xFF)
-            return red * red + green * green + blue * blue
-        }
-        // 选出同行最常见的真实颜色；每通道允许 4 级采样误差，以容纳压缩/取样噪声。
-        // 平票时选最接近同行中位颜色的样本颜色，保证最终值来自同行实际样本，而非拼接 RGB。
+        // 近似颜色允许每通道 4 级误差，以吸收压缩噪声；最终仍选择同行真实存在的完整 RGB。
+        // 平票时取明度最接近同行中位明度的真实样本色，不拼接 RGB 通道。
         val majorityRowColor = rowColorCandidates.maxWithOrNull(
             compareBy<Int> { candidate ->
                 rowColorCandidates.count { peer ->
@@ -325,8 +318,8 @@ internal fun captureTextCharacterSnapshots(
                         abs(((candidate ushr 8) and 0xFF) - ((peer ushr 8) and 0xFF)) <= 4 &&
                         abs((candidate and 0xFF) - (peer and 0xFF)) <= 4
                 }
-            }.thenByDescending { -colorDistanceSquared(it, rowMedianColor) }
-        ) ?: rowMedianColor
+            }.thenBy { -abs(colorLuminance(it) - rowMedianLuminance) }
+        ) ?: (target.color.toArgb() and 0x00FFFFFF)
         val textColor = Color(
             android.graphics.Color.rgb(
                 (majorityRowColor ushr 16) and 0xFF,
@@ -1326,15 +1319,37 @@ private fun analyzeCharacter(
             Rect(0f, 0f, width.toFloat(), height.toFloat())
         }
 
-        // 不再挑选对比度最高（最深）的前三分之一像素求平均。
-        // 直接统计实心笔画像素中真实出现的 RGB，取出现次数最多的原始颜色值。
-        // 该颜色必定来自原图像素，不会通过平均通道生成一个不存在的颜色。
-        val dominantInkRgb = inkPixels
-            .asSequence()
-            .map { it and 0x00FFFFFF }
-            .groupingBy { it }
+        // 每个字符单独按与背景的对比度排序，去掉最浅和最深的两端各 20%，
+        // 只在中间 60% 的实心笔画像素中选出现最多的真实 RGB。
+        val sortedInkIndices = filteredInkMask.indices
+            .filter { filteredInkMask[it] }
+            .sortedBy { contrasts[it] }
+        val trimInkCount = (sortedInkIndices.size * 0.20f).roundToInt()
+            .coerceAtMost((sortedInkIndices.size - 1).coerceAtLeast(0) / 2)
+        val middleInkIndices = sortedInkIndices.subList(
+            trimInkCount,
+            (sortedInkIndices.size - trimInkCount).coerceAtLeast(trimInkCount),
+        )
+        val middleContrast = median(
+            middleInkIndices.map { contrasts[it].toFloat() },
+            0f,
+        )
+        val dominantInkRgb = middleInkIndices
+            .groupingBy { pixels[it] and 0x00FFFFFF }
             .eachCount()
-            .maxByOrNull { it.value }
+            .entries
+            .minWithOrNull(
+                compareByDescending<Map.Entry<Int, Int>> { it.value }
+                    .thenBy { entry ->
+                        val representativeContrast = middleInkIndices
+                            .asSequence()
+                            .filter { (pixels[it] and 0x00FFFFFF) == entry.key }
+                            .map { contrasts[it].toFloat() }
+                            .average()
+                            .toFloat()
+                        abs(representativeContrast - middleContrast)
+                    }
+            )
             ?.key
         val color = dominantInkRgb?.let { Color(android.graphics.Color.rgb(
             (it ushr 16) and 0xFF,
