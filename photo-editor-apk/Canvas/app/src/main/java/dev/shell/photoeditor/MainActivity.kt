@@ -134,6 +134,9 @@ class MainActivity : ComponentActivity() {
                             resultOpsViewModel.shareImage(it)
                         }
                     },
+                    onOpenModelManager = {
+                        startActivity(Intent(this@MainActivity, ModelManagerActivity::class.java))
+                    },
                 )
             }
         }
