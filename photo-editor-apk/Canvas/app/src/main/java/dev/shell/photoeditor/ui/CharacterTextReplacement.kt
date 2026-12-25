@@ -186,7 +186,7 @@ internal fun captureTextCharacterSnapshots(
     val imageGlyphSampleCellsById = imageGlyphCandidateIds.associateWith { candidateId ->
         val candidate = allCharacters.firstOrNull { it.id == candidateId }
         candidate?.let {
-            resolveImageGlyphSampleCell(it, allCharacters, source.width, source.height)
+            resolveImageGlyphSampleCell(it, allCharacters, source)
         }
     }
     // OCR 同一文本区域中的字符属于同一连续排版组；即使个别检测框高度偏差较大，
@@ -1264,8 +1264,7 @@ private data class GlyphSampleCell(
 private fun resolveImageGlyphSampleCell(
     target: OcrCharacterRegion,
     allCharacters: List<OcrCharacterRegion>,
-    imageWidth: Int,
-    imageHeight: Int,
+    source: Bitmap,
 ): GlyphSampleCell? {
     val points = target.quadrilateral
     if (points.size != 4) return null
@@ -1290,17 +1289,14 @@ private fun resolveImageGlyphSampleCell(
     fun across(point: Offset): Float =
         point.x * crossAxis.x + point.y * crossAxis.y
 
-    // 查找同一视觉行/列中的全部字符；选中字符仍参与间隔计算，因为它们的原位置有效。
+    // 同行所有字符用于估计字距；相邻字符中心只限定搜索区间，不直接作为字形边界。
     val sameLinePeers = findNearbyReferenceCharacters(
         target = target,
         allCharacters = allCharacters,
         excludedIds = setOf(target.id),
     )
     val rowCharacters = (sameLinePeers + target).distinctBy { it.id }
-    val targetCenter = centerOf(points)
-    val targetCenterAlong = along(targetCenter)
-
-    // OCR 框可能偏宽或偏窄，但相邻字符中心之间的中点才是字符格的自然分界。
+    val targetCenterAlong = along(centerOf(points))
     val orderedCenters = rowCharacters.map { candidate ->
         candidate to along(centerOf(candidate.quadrilateral))
     }.sortedBy { it.second }
@@ -1332,43 +1328,221 @@ private fun resolveImageGlyphSampleCell(
         rowCharacters.mapNotNull { advanceSize(it).takeIf { size -> size > 0f } },
         advanceLength,
     ).coerceAtLeast(1f)
-    val minimumPitch = max(1f, typicalAdvance * 0.35f)
-    val maximumPitch = max(typicalAdvance * 2.2f, typicalAdvance + 2f)
-    val measuredPitches = orderedCenters.zipWithNext { first, second ->
-        second.second - first.second
-    }.filter { it in minimumPitch..maximumPitch }
-    val fallbackPitch = median(measuredPitches, typicalAdvance).coerceAtLeast(1f)
-
-    val minAdvance = previousCenter?.let { (it + targetCenterAlong) * 0.5f }
-        ?: (targetCenterAlong - fallbackPitch * 0.5f)
-    val maxAdvance = nextCenter?.let { (targetCenterAlong + it) * 0.5f }
-        ?: (targetCenterAlong + fallbackPitch * 0.5f)
-
-    // 垂直范围取整行/列实际文字区域的并集，再留出少量余量接住超出 OCR 框的字钩和断笔。
+    val rowAlongValues = rowCharacters.flatMap { candidate ->
+        candidate.quadrilateral.map(::along)
+    }
     val rowCrossValues = rowCharacters.flatMap { candidate ->
         candidate.quadrilateral.map(::across)
     }
-    if (rowCrossValues.isEmpty()) return null
-    val rowCrossHeight = (rowCrossValues.maxOrNull()!! - rowCrossValues.minOrNull()!!)
-        .coerceAtLeast(1f)
-    val crossPadding = max(3f, rowCrossHeight * 0.12f)
-    val minCross = rowCrossValues.minOrNull()!! - crossPadding
-    val maxCross = rowCrossValues.maxOrNull()!! + crossPadding
+    if (rowAlongValues.isEmpty() || rowCrossValues.isEmpty()) return null
+
+    // 扫描完整同行带，纵向多留余量以包含 OCR 框外的小钩、断笔和上下伸出的部分。
+    val rowCrossHeight = (
+        rowCrossValues.maxOrNull()!! - rowCrossValues.minOrNull()!!
+    ).coerceAtLeast(1f)
+    val crossPadding = max(4f, rowCrossHeight * 0.20f)
+    val crossStart = kotlin.math.floor(rowCrossValues.minOrNull()!! - crossPadding).toInt()
+    val crossEnd = kotlin.math.ceil(rowCrossValues.maxOrNull()!! + crossPadding).toInt()
+    val crossCount = (crossEnd - crossStart).coerceAtLeast(1)
+    val alongPadding = typicalAdvance * 0.75f
+    val alongStart = kotlin.math.floor(rowAlongValues.minOrNull()!! - alongPadding).toInt()
+    val alongEnd = kotlin.math.ceil(rowAlongValues.maxOrNull()!! + alongPadding).toInt()
+    val alongCount = (alongEnd - alongStart).coerceAtLeast(1)
+    if (alongCount.toLong() * crossCount.toLong() > 4_000_000L) return null
+
+    fun samplePixel(alongIndex: Int, crossIndex: Int): Int? {
+        val alongPosition = alongStart + alongIndex + 0.5f
+        val crossPosition = crossStart + crossIndex + 0.5f
+        val x = kotlin.math.floor(
+            advanceAxis.x * alongPosition + crossAxis.x * crossPosition
+        ).toInt()
+        val y = kotlin.math.floor(
+            advanceAxis.y * alongPosition + crossAxis.y * crossPosition
+        ).toInt()
+        return if (x in 0 until source.width && y in 0 until source.height) {
+            source.getPixel(x, y)
+        } else {
+            null
+        }
+    }
+
+    // 取同行带最上/最下方的背景像素，避免相邻文字的墨迹参与背景估计。
+    val borderBand = max(2, (crossCount * 0.18f).roundToInt())
+    val backgroundSamples = ArrayList<Int>()
+    for (alongIndex in 0 until alongCount) {
+        for (crossIndex in 0 until min(borderBand, crossCount)) {
+            samplePixel(alongIndex, crossIndex)?.let(backgroundSamples::add)
+        }
+        for (crossIndex in max(0, crossCount - borderBand) until crossCount) {
+            samplePixel(alongIndex, crossIndex)?.let(backgroundSamples::add)
+        }
+    }
+    if (backgroundSamples.isEmpty()) return null
+    fun medianChannel(shift: Int): Int {
+        val values = backgroundSamples.map { (it ushr shift) and 0xFF }.sorted()
+        return values[values.size / 2]
+    }
+    val backgroundRed = medianChannel(16)
+    val backgroundGreen = medianChannel(8)
+    val backgroundBlue = medianChannel(0)
+
+    val distances = IntArray(alongCount * crossCount)
+    val histogram = IntArray(443)
+    var index = 0
+    for (alongIndex in 0 until alongCount) {
+        for (crossIndex in 0 until crossCount) {
+            val pixel = samplePixel(alongIndex, crossIndex) ?: 0xFFFFFFFF.toInt()
+            val red = ((pixel ushr 16) and 0xFF) - backgroundRed
+            val green = ((pixel ushr 8) and 0xFF) - backgroundGreen
+            val blue = (pixel and 0xFF) - backgroundBlue
+            val distance = kotlin.math.sqrt(
+                (red * red + green * green + blue * blue).toFloat()
+            ).roundToInt().coerceIn(0, 442)
+            distances[index++] = distance
+            histogram[distance]++
+        }
+    }
+
+    // Otsu 分离文字与背景，再用边缘背景 MAD 作为噪声下限。
+    val totalWeight = distances.size.toLong()
+    val totalWeightedSum = histogram.indices.sumOf { it.toLong() * histogram[it] }
+    var backgroundWeight = 0L
+    var backgroundWeightedSum = 0L
+    var maximumVariance = -1.0
+    var otsuThreshold = 18
+    for (candidate in histogram.indices) {
+        backgroundWeight += histogram[candidate]
+        backgroundWeightedSum += candidate.toLong() * histogram[candidate]
+        val foregroundWeight = totalWeight - backgroundWeight
+        if (backgroundWeight == 0L || foregroundWeight == 0L) continue
+        val backgroundMean = backgroundWeightedSum.toDouble() / backgroundWeight
+        val foregroundMean =
+            (totalWeightedSum - backgroundWeightedSum).toDouble() / foregroundWeight
+        val difference = backgroundMean - foregroundMean
+        val variance = backgroundWeight.toDouble() * foregroundWeight * difference * difference
+        if (variance > maximumVariance) {
+            maximumVariance = variance
+            otsuThreshold = candidate
+        }
+    }
+    val borderDistances = backgroundSamples.map { pixel ->
+        val red = ((pixel ushr 16) and 0xFF) - backgroundRed
+        val green = ((pixel ushr 8) and 0xFF) - backgroundGreen
+        val blue = (pixel and 0xFF) - backgroundBlue
+        kotlin.math.sqrt((red * red + green * green + blue * blue).toFloat())
+    }.sorted()
+    val borderMedian = borderDistances.getOrNull(borderDistances.size / 2) ?: 0f
+    val borderMad = borderDistances
+        .map { abs(it - borderMedian) }
+        .sorted()
+        .getOrNull(borderDistances.size / 2) ?: 0f
+    val thresholdDistance = max(
+        18f,
+        max(otsuThreshold.toFloat(), borderMedian + max(6f, borderMad * 5.93f)),
+    )
+    val thresholdSquared = thresholdDistance * thresholdDistance
+
+    // 每个沿文字方向的像素列只要同行带内有前景，就视为占墨；连续空白列即是真实字间隙。
+    val occupied = BooleanArray(alongCount)
+    index = 0
+    for (alongIndex in 0 until alongCount) {
+        for (crossIndex in 0 until crossCount) {
+            if (distances[index++].toFloat() >= thresholdSquared) {
+                occupied[alongIndex] = true
+            }
+        }
+    }
+
+    data class BlankGap(val start: Float, val end: Float) {
+        val width: Float get() = end - start
+    }
+    fun blankGapsBetween(firstCenter: Float, secondCenter: Float): List<BlankGap> {
+        val low = kotlin.math.floor(min(firstCenter, secondCenter) - alongStart)
+            .toInt().coerceIn(0, alongCount)
+        val high = kotlin.math.ceil(max(firstCenter, secondCenter) - alongStart)
+            .toInt().coerceIn(low, alongCount)
+        val gaps = ArrayList<BlankGap>()
+        var cursor = low
+        while (cursor < high) {
+            if (occupied[cursor]) {
+                cursor++
+                continue
+            }
+            val gapStart = cursor
+            while (cursor < high && !occupied[cursor]) cursor++
+            if (cursor > gapStart) {
+                gaps += BlankGap(
+                    start = alongStart + gapStart.toFloat(),
+                    end = alongStart + cursor.toFloat(),
+                )
+            }
+        }
+        return gaps
+    }
+
+    val adjacentPairs = orderedCenters.zipWithNext()
+    val measuredGapWidths = adjacentPairs.mapNotNull { (first, second) ->
+        blankGapsBetween(first.second, second.second)
+            .maxByOrNull { it.width }
+            ?.width
+            ?.takeIf { it >= 1f }
+    }
+    val typicalBlankGap = median(
+        measuredGapWidths,
+        max(1f, typicalAdvance * 0.12f),
+    )
+    fun selectActualBlankGap(firstCenter: Float, secondCenter: Float): BlankGap? {
+        val gaps = blankGapsBetween(firstCenter, secondCenter)
+            .filter { it.width >= 1f }
+        if (gaps.isEmpty()) return null
+        return gaps.minByOrNull { abs(it.width - typicalBlankGap) }
+    }
+
+    // 边界不取两个字符中心的中点，而是直接落在真实空白带靠当前字符一侧的边缘。
+    val leftGap = previousCenter?.let { selectActualBlankGap(it, targetCenterAlong) }
+    val rightGap = nextCenter?.let { selectActualBlankGap(targetCenterAlong, it) }
+
+    val targetProjectedBounds = points.map(::along)
+    val fallbackHalfAdvance = typicalAdvance * 0.5f
+    val firstOccupiedBeforeCenter = (0 until alongCount)
+        .firstOrNull { i ->
+            alongStart + i + 0.5f < targetCenterAlong && occupied[i]
+        }
+        ?.let { alongStart + it.toFloat() }
+    val lastOccupiedAfterCenter = (alongCount - 1 downTo 0)
+        .firstOrNull { i ->
+            alongStart + i + 0.5f > targetCenterAlong && occupied[i]
+        }
+        ?.let { alongStart + it + 1f }
+
+    val minAdvance = leftGap?.end
+        ?: if (previousCenter == null) {
+            firstOccupiedBeforeCenter ?: (targetCenterAlong - fallbackHalfAdvance)
+        } else {
+            targetProjectedBounds.minOrNull() ?: (targetCenterAlong - fallbackHalfAdvance)
+        }
+    val maxAdvance = rightGap?.start
+        ?: if (nextCenter == null) {
+            lastOccupiedAfterCenter ?: (targetCenterAlong + fallbackHalfAdvance)
+        } else {
+            targetProjectedBounds.maxOrNull() ?: (targetCenterAlong + fallbackHalfAdvance)
+        }
+    if (maxAdvance <= minAdvance) return null
 
     fun pointAt(alongValue: Float, acrossValue: Float): Offset = Offset(
         advanceAxis.x * alongValue + crossAxis.x * acrossValue,
         advanceAxis.y * alongValue + crossAxis.y * acrossValue,
     )
     val corners = listOf(
-        pointAt(minAdvance, minCross),
-        pointAt(maxAdvance, minCross),
-        pointAt(maxAdvance, maxCross),
-        pointAt(minAdvance, maxCross),
+        pointAt(minAdvance, crossStart.toFloat()),
+        pointAt(maxAdvance, crossStart.toFloat()),
+        pointAt(maxAdvance, crossEnd.toFloat()),
+        pointAt(minAdvance, crossEnd.toFloat()),
     )
-    val left = kotlin.math.floor(corners.minOf { it.x }).toInt().coerceIn(0, imageWidth - 1)
-    val top = kotlin.math.floor(corners.minOf { it.y }).toInt().coerceIn(0, imageHeight - 1)
-    val right = kotlin.math.ceil(corners.maxOf { it.x }).toInt().coerceIn(left + 1, imageWidth)
-    val bottom = kotlin.math.ceil(corners.maxOf { it.y }).toInt().coerceIn(top + 1, imageHeight)
+    val left = kotlin.math.floor(corners.minOf { it.x }).toInt().coerceIn(0, source.width - 1)
+    val top = kotlin.math.floor(corners.minOf { it.y }).toInt().coerceIn(0, source.height - 1)
+    val right = kotlin.math.ceil(corners.maxOf { it.x }).toInt().coerceIn(left + 1, source.width)
+    val bottom = kotlin.math.ceil(corners.maxOf { it.y }).toInt().coerceIn(top + 1, source.height)
 
     return GlyphSampleCell(
         cropBounds = IntRect(left, top, right, bottom),
@@ -1376,11 +1550,10 @@ private fun resolveImageGlyphSampleCell(
         crossAxis = crossAxis,
         minAdvance = minAdvance,
         maxAdvance = maxAdvance,
-        minCross = minCross,
-        maxCross = maxCross,
+        minCross = crossStart.toFloat(),
+        maxCross = crossEnd.toFloat(),
     )
 }
-
 
 private fun analyzeCharacter(
     source: Bitmap,
@@ -1837,8 +2010,10 @@ private fun analyzeCharacter(
             center = center,
             inkBottomCenter = inkBottomCenter,
             angleDegrees = angle,
-            boxWidth = boxWidth,
-            boxHeight = distance(points[0], points[3]).coerceAtLeast(1f),
+            boxWidth = glyphSampleCell?.let { (it.maxAdvance - it.minAdvance).coerceAtLeast(1f) }
+                ?: boxWidth,
+            boxHeight = glyphSampleCell?.let { (it.maxCross - it.minCross).coerceAtLeast(1f) }
+                ?: distance(points[0], points[3]).coerceAtLeast(1f),
         )
     } finally {
         crop.recycle()
