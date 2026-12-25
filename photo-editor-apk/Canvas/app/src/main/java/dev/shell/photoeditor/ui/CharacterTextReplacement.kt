@@ -612,7 +612,7 @@ internal fun captureTextCharacterSnapshots(
             rendererTextScaleXPx = 1f,
             rendererStrokeWidthPx = 0f,
             // 直接使用被替换原字采集的真实前景 RGB。
-            rendererColor = target.color.toArgb(),
+            rendererColor = textColor.toArgb(),
             rendererAlpha = 255,
             rendererBaselinePx = 0f,
             rendererRotationDegrees = groupAngle,
