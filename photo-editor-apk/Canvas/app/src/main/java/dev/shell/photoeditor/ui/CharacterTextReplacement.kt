@@ -2746,11 +2746,7 @@ private fun imageGlyphReferenceScore(
     val context = snapshot.sourceReferenceContext
     val targetHeight = (context?.inkHeightPx ?: snapshot.fontSize).coerceAtLeast(1f)
     val targetStroke = (context?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
-    val targetBlur = (context?.edgeBlurRadiusPx ?: snapshot.sourceEdgeBlurRadiusPx).coerceAtLeast(0f)
-    val targetSoftness = context?.edgeSoftness ?: snapshot.sourceEdgeSoftness
-    val targetColor = context?.foregroundColor ?: snapshot.textColor
     val targetAngle = context?.angleDegrees ?: snapshot.rotationDegrees
-    fun channel(color: Color, shift: Int): Float = ((color.toArgb() ushr shift) and 0xFF).toFloat()
     val heightError = abs(reference.inkHeightPx - targetHeight) / targetHeight
     // 同行/跨行样本的轮廓宽高可不同；比较笔画时先按目标行字高折算。
     // 颜色、抗锯齿和模糊不参与字形样本评分，因为最终统一由目标行样式重绘。
