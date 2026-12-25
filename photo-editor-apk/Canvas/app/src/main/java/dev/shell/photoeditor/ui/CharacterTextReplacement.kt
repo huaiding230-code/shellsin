@@ -3246,7 +3246,7 @@ private fun imageGlyphReferenceScore(
     val sameVisualLineForWidth = crossDistanceForWidth <= max(3f, targetHeight * 0.18f)
     val naturalWidthScale = if (sameVisualLineForWidth) 1f else scaleToRow
     val maximumTargetWidth = maximumImageGlyphInkWidth(snapshot)
-    val naturalTargetWidth = reference.inkWidthPx * naturalWidthScale
+    val naturalTargetWidth = imageGlyphVisibleBounds(reference).width * naturalWidthScale
     val widthOverflowPenalty = if (maximumTargetWidth.isFinite()) {
         (max(0f, naturalTargetWidth - maximumTargetWidth) /
             maximumTargetWidth.coerceAtLeast(1f)) * 1.5f
@@ -3300,6 +3300,36 @@ private fun maximumImageGlyphInkWidth(snapshot: TextCharacterSnapshot): Float {
     }
     // 给两侧抗锯齿边缘预留空间，核心墨迹至少比最近字距窄 2px。
     return (availableAdvance - 2f).coerceAtLeast(1f)
+}
+
+private fun imageGlyphVisibleBounds(reference: TextGlyphReference): Rect {
+    val pixelCount = reference.cropWidthPx.toLong() * reference.cropHeightPx
+    if (pixelCount <= 0L ||
+        pixelCount > Int.MAX_VALUE ||
+        reference.inkMask.size.toLong() != pixelCount ||
+        reference.edgeCoverage.size.toLong() != pixelCount
+    ) return reference.inkBounds
+
+    var minX = reference.cropWidthPx
+    var minY = reference.cropHeightPx
+    var maxX = -1
+    var maxY = -1
+    for (index in 0 until pixelCount.toInt()) {
+        val solid = (reference.inkMask[index].toInt() and 0xFF) >= 128
+        val visibleEdge = (reference.edgeCoverage[index].toInt() and 0xFF) >= 128
+        if (!solid && !visibleEdge) continue
+        val x = index % reference.cropWidthPx
+        val y = index / reference.cropWidthPx
+        minX = min(minX, x)
+        minY = min(minY, y)
+        maxX = max(maxX, x)
+        maxY = max(maxY, y)
+    }
+    return if (maxX >= minX && maxY >= minY) {
+        Rect(minX.toFloat(), minY.toFloat(), (maxX + 1).toFloat(), (maxY + 1).toFloat())
+    } else {
+        reference.inkBounds
+    }
 }
 
 private fun normalizedGlyphShapeSignature(
@@ -3385,7 +3415,7 @@ private fun matchingImageGlyphReference(
         (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize) * 0.98f,
     )
     val shapePlausibleCandidates = if (replacement.singleOrNull()?.isDigit() == true) {
-        candidates.filter { it.inkWidthPx <= maximumDigitInkWidth }
+        candidates.filter { imageGlyphVisibleBounds(it).width <= maximumDigitInkWidth }
     } else {
         candidates
     }
@@ -3430,12 +3460,14 @@ private fun imageGlyphTargetGeometry(
             snapshot.sourceLineBaselineProjectionPx
     )
     val sameVisualLine = crossDistance <= max(3f, preferredHeight * 0.18f)
-    val heightScale = (preferredHeight / reference.inkHeightPx.coerceAtLeast(1f))
-        .coerceAtLeast(0.01f)
-    // 跨行先按原比例缩放；若宽度超过本行最近同类字符的占位，则只收窄横向掩码，
-    // 保留真实笔画像素与抗锯齿 alpha，但不允许覆盖相邻字符。
+    val visualBounds = imageGlyphVisibleBounds(reference)
+    val visualWidth = visualBounds.width.coerceAtLeast(1f)
+    val visualHeight = visualBounds.height.coerceAtLeast(1f)
+    val heightScale = (preferredHeight / visualHeight).coerceAtLeast(0.01f)
+    // 尺寸统一按实心笔画和可见抗锯齿边缘的外轮廓计算，保证绘制与像素审计使用同一边界。
+    // 跨行按原比例缩放；宽度超过本行字格时，只收窄横向尺寸，不侵入相邻字符。
     val naturalWidthScale = if (sameVisualLine) 1f else heightScale
-    val naturalWidth = reference.inkWidthPx * naturalWidthScale
+    val naturalWidth = visualWidth * naturalWidthScale
     val maximumWidth = maximumImageGlyphInkWidth(snapshot)
     val fittedWidth = if (maximumWidth.isFinite()) {
         min(naturalWidth, maximumWidth)
@@ -3444,7 +3476,7 @@ private fun imageGlyphTargetGeometry(
     }
     return ImageGlyphTargetGeometry(
         widthPx = fittedWidth.coerceAtLeast(1f),
-        heightPx = reference.inkHeightPx * heightScale,
+        heightPx = visualHeight * heightScale,
         scale = heightScale,
         sameVisualLine = sameVisualLine,
     )
@@ -3571,6 +3603,7 @@ private fun drawImageGlyphReferenceMask(
 ): LocalGlyphRenderMetrics? {
     val reference = matchingImageGlyphReference(snapshot, replacement) ?: return null
     val geometry = imageGlyphTargetGeometry(snapshot, reference)
+    val visualBounds = imageGlyphVisibleBounds(reference)
     val pixelCount = reference.cropWidthPx.toLong() * reference.cropHeightPx
     require(pixelCount in 1..Int.MAX_VALUE.toLong() &&
         reference.inkMask.size.toLong() == pixelCount &&
@@ -3604,10 +3637,10 @@ private fun drawImageGlyphReferenceMask(
     val targetBottomForPatch = patchCenterCross + targetInkBottomOffset
     val targetTopForPatch = patchCenterCross + targetInkTopOffset
 
-    val sourceLeft = (reference.inkBounds.left.toInt() - 2).coerceIn(0, reference.cropWidthPx - 1)
-    val sourceTop = (reference.inkBounds.top.toInt() - 2).coerceIn(0, reference.cropHeightPx - 1)
-    val sourceRight = (reference.inkBounds.right.roundToInt() + 2).coerceIn(sourceLeft + 1, reference.cropWidthPx)
-    val sourceBottom = (reference.inkBounds.bottom.roundToInt() + 2).coerceIn(sourceTop + 1, reference.cropHeightPx)
+    val sourceLeft = (visualBounds.left.toInt() - 2).coerceIn(0, reference.cropWidthPx - 1)
+    val sourceTop = (visualBounds.top.toInt() - 2).coerceIn(0, reference.cropHeightPx - 1)
+    val sourceRight = (visualBounds.right.roundToInt() + 2).coerceIn(sourceLeft + 1, reference.cropWidthPx)
+    val sourceBottom = (visualBounds.bottom.roundToInt() + 2).coerceIn(sourceTop + 1, reference.cropHeightPx)
     val sourcePixels = IntArray(pixelCount.toInt())
     for (y in sourceTop until sourceBottom) {
         for (x in sourceLeft until sourceRight) {
@@ -3629,9 +3662,20 @@ private fun drawImageGlyphReferenceMask(
             reference.cropWidthPx, reference.cropHeightPx,
         )
 
-        val scaleX = geometry.widthPx / reference.inkWidthPx.coerceAtLeast(1f)
-        val scaleY = geometry.heightPx / reference.inkHeightPx.coerceAtLeast(1f)
-        val descender = reference.bottomOffsetFromBaselinePx * geometry.scale
+        val scaleX = geometry.widthPx / visualBounds.width.coerceAtLeast(1f)
+        val scaleY = geometry.heightPx / visualBounds.height.coerceAtLeast(1f)
+        val sampleVisualBottom = if (snapshot.isVertical) {
+            0f
+        } else {
+            val bottomCenter = Offset(
+                reference.cropOffset.x + visualBounds.center.x,
+                reference.cropOffset.y + visualBounds.bottom,
+            )
+            bottomCenter.x * snapshot.sourceCrossAxis.x +
+                bottomCenter.y * snapshot.sourceCrossAxis.y -
+                imageGlyphBaselineProjection(snapshot, reference)
+        }
+        val descender = if (snapshot.isVertical) 0f else sampleVisualBottom * geometry.scale
         val destinationInkLeft = targetInkLeftOffset
         val destinationInkTop = targetInkTopOffset
         val destinationInkBottom = targetInkBottomOffset + descender
@@ -3648,11 +3692,11 @@ private fun drawImageGlyphReferenceMask(
         if (exactPixelCopy) {
             val destinationLeft = (
                 centerX + destinationInkLeft +
-                    sourceLeft - reference.inkBounds.left
+                    sourceLeft - visualBounds.left
                 ).roundToInt()
             val destinationTop = (
                 centerY + destinationInkTop +
-                    sourceTop - reference.inkBounds.top
+                    sourceTop - visualBounds.top
                 ).roundToInt()
             val sourceWidth = sourceRight - sourceLeft
             val sourceHeight = sourceBottom - sourceTop
@@ -3688,10 +3732,10 @@ private fun drawImageGlyphReferenceMask(
             nativePixelCopyMismatchPixels = mismatches
         } else {
             val destination = RectF(
-                destinationInkLeft + (sourceLeft - reference.inkBounds.left) * scaleX,
-                destinationInkTop + (sourceTop - reference.inkBounds.top) * scaleY,
-                destinationInkLeft + (sourceRight - reference.inkBounds.left) * scaleX,
-                destinationInkBottom + (sourceBottom - reference.inkBounds.bottom) * scaleY,
+                destinationInkLeft + (sourceLeft - visualBounds.left) * scaleX,
+                destinationInkTop + (sourceTop - visualBounds.top) * scaleY,
+                destinationInkLeft + (sourceRight - visualBounds.left) * scaleX,
+                destinationInkBottom + (sourceBottom - visualBounds.bottom) * scaleY,
             )
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                 color = android.graphics.Color.WHITE
