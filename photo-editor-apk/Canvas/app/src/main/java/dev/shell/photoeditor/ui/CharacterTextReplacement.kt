@@ -189,6 +189,31 @@ internal fun captureTextCharacterSnapshots(
             resolveImageGlyphSampleCell(it, allCharacters, source)
         }
     }
+    // 选中字的清理范围也必须使用真实同行空白边界，不能被 OCR 单字框截断。
+    // 额外扫描目标字格内的完整像素，只用于清理边界；不改变原有排版、颜色和重绘档案。
+    val selectedGlyphSampleCellsById = characters.associate { target ->
+        target.id to resolveImageGlyphSampleCell(target, allCharacters, source)
+    }
+    val selectedCleanupInkBoundsById = characters.associate { target ->
+        val cleanupBounds = selectedGlyphSampleCellsById[target.id]?.let { cell ->
+            runCatching {
+                val cleanupStats = analyzeCharacter(
+                    source = source,
+                    character = target,
+                    cropPaddingPx = 0,
+                    isolateSingleGlyph = false,
+                    glyphSampleCell = cell,
+                )
+                Rect(
+                    left = cleanupStats.bounds.left + cleanupStats.inkBounds.left,
+                    top = cleanupStats.bounds.top + cleanupStats.inkBounds.top,
+                    right = cleanupStats.bounds.left + cleanupStats.inkBounds.right,
+                    bottom = cleanupStats.bounds.top + cleanupStats.inkBounds.bottom,
+                )
+            }.getOrNull()
+        }
+        target.id to cleanupBounds
+    }
     // OCR 同一文本区域中的字符属于同一连续排版组；即使个别检测框高度偏差较大，
     // 也必须纳入目标行布局、样式与背景保护统计。
     val sameRegionLayoutById = characters.associate { target ->
@@ -752,15 +777,17 @@ internal fun captureTextCharacterSnapshots(
                 neighbourPositions = neighbourPositions,
                 fallbackCellWidth = max(slotWidth, target.boxWidth),
                 glyphHeight = referenceInkHeight,
-                actualInkBounds = absoluteInkBounds,
+                actualInkBounds = selectedCleanupInkBoundsById[character.id] ?: absoluteInkBounds,
                 horizontalBounds = Rect(
-                    left = target.bounds.left.toFloat(),
-                    top = target.bounds.top.toFloat(),
-                    right = target.bounds.right.toFloat(),
-                    bottom = target.bounds.bottom.toFloat(),
+                    left = character.bounds.left.toFloat(),
+                    top = character.bounds.top.toFloat(),
+                    right = character.bounds.right.toFloat(),
+                    bottom = character.bounds.bottom.toFloat(),
                 ),
                 imageWidth = source.width,
                 imageHeight = source.height,
+                cellMinAdvance = selectedGlyphSampleCellsById[character.id]?.minAdvance,
+                cellMaxAdvance = selectedGlyphSampleCellsById[character.id]?.maxAdvance,
             )
         }
 
@@ -882,6 +909,8 @@ private fun replacementEraseBoundsFromBaseline(
     horizontalBounds: Rect,
     imageWidth: Int,
     imageHeight: Int,
+    cellMinAdvance: Float?,
+    cellMaxAdvance: Float?,
 ): IntRect {
     val targetPosition =
         targetCenter.x * advanceAxis.x + targetCenter.y * advanceAxis.y
@@ -900,14 +929,18 @@ private fun replacementEraseBoundsFromBaseline(
         (it + targetPosition) / 2f - 1.25f
     } ?: (targetPosition + fallbackHalf)
 
-    val safeLeft: Float
-    val safeRight: Float
-    if (rightBoundary > leftBoundary) {
-        safeLeft = leftBoundary
-        safeRight = rightBoundary
-    } else {
-        safeLeft = targetPosition - fallbackHalf
-        safeRight = targetPosition + fallbackHalf
+    val hasMeasuredCellBounds = cellMinAdvance?.isFinite() == true &&
+        cellMaxAdvance?.isFinite() == true &&
+        cellMaxAdvance > cellMinAdvance
+    val safeLeft = when {
+        hasMeasuredCellBounds -> cellMinAdvance!!
+        rightBoundary > leftBoundary -> leftBoundary
+        else -> targetPosition - fallbackHalf
+    }
+    val safeRight = when {
+        hasMeasuredCellBounds -> cellMaxAdvance!!
+        rightBoundary > leftBoundary -> rightBoundary
+        else -> targetPosition + fallbackHalf
     }
 
     val inkCorners = listOf(
@@ -931,10 +964,19 @@ private fun replacementEraseBoundsFromBaseline(
         it.x * baselineAxis.x + it.y * baselineAxis.y
     }
 
-    val leftLimit = previousPosition?.let { (it + targetPosition) / 2f + 0.75f }
-        ?: Float.NEGATIVE_INFINITY
-    val rightLimit = nextPosition?.let { (it + targetPosition) / 2f - 0.75f }
-        ?: Float.POSITIVE_INFINITY
+    // 字格边界可用时直接使用真实空白带边缘；只有空白检测失败才回退到邻字中心保护线。
+    val leftLimit = if (hasMeasuredCellBounds) {
+        cellMinAdvance!!
+    } else {
+        previousPosition?.let { (it + targetPosition) / 2f + 0.75f }
+            ?: Float.NEGATIVE_INFINITY
+    }
+    val rightLimit = if (hasMeasuredCellBounds) {
+        cellMaxAdvance!!
+    } else {
+        nextPosition?.let { (it + targetPosition) / 2f - 0.75f }
+            ?: Float.POSITIVE_INFINITY
+    }
     // OCR 字符框有时会漏掉少量抗锯齿边缘，只加 2～4px 保护边距。
     // 不再按整字高度扩张，避免清理区域穿透到上一行或下一行。
     val eraseMargin = max(2f, min(4f, glyphHeight.coerceAtLeast(1f) * 0.10f))
@@ -3800,9 +3842,18 @@ private fun matchingImageGlyphReference(
         candidates
     }
 
-    // 第一优先级：比较墨迹宽高和 OCR 字格宽高，先保留与目标尺寸相同或最接近的原图样本。
+    // 第一优先级：只要存在同行/同列样本，就先排除跨行样本；同行真实像素不应被远处小字替代后放大。
+    // 只有当前视觉行确实没有目标字符时，才允许从其它行寻找样本并按目标尺寸缩放。
+    val sameVisualLineCandidates = widthPlausibleCandidates.filter {
+        imageGlyphTargetGeometry(snapshot, it).sameVisualLine
+    }
+    val preferredCandidates = sameVisualLineCandidates.ifEmpty {
+        widthPlausibleCandidates
+    }
+
+    // 第二优先级：在优先候选中比较墨迹宽高和 OCR 字格宽高。
     // 只在尺寸接近的一组候选中做轮廓多数投票，避免小字形仅因轮廓常见而被选中放大。
-    val sizeScores = widthPlausibleCandidates.map { candidate ->
+    val sizeScores = preferredCandidates.map { candidate ->
         candidate to imageGlyphSizeSimilarityScore(snapshot, candidate)
     }
     val minimumSizeScore = sizeScores.minOfOrNull { it.second } ?: 0f
@@ -3976,10 +4027,13 @@ private fun measureLocalGlyphMask(
         !minCross.isFinite() || !maxCross.isFinite()
     ) return null
     val advanceExtent = (maxAdvance - minAdvance + 1f).coerceAtLeast(0f)
-    val crossExtent = (maxCross - minCross + 1f).coerceAtLeast(0f)
+    val crossPixelExtent = (maxCross - minCross + 1f).coerceAtLeast(0f)
+    // 横排字高的目标来自独立保存的上/下边线投影，是两条边线之间的连续距离，
+    // 不能再把首尾像素中心跨度额外加 1px；字宽仍按实际像素列数统计。
+    val crossLineExtent = (maxCross - minCross).coerceAtLeast(0f)
     return LocalGlyphMaskMeasurement(
-        inkWidthPx = if (snapshot.isVertical) crossExtent else advanceExtent,
-        inkHeightPx = if (snapshot.isVertical) advanceExtent else crossExtent,
+        inkWidthPx = if (snapshot.isVertical) crossPixelExtent else advanceExtent,
+        inkHeightPx = if (snapshot.isVertical) advanceExtent else crossLineExtent,
         minCrossProjectionPx = minCross,
         maxCrossProjectionPx = maxCross,
     )
