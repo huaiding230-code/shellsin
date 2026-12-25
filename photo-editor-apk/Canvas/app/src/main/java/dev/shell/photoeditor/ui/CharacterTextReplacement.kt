@@ -439,26 +439,29 @@ internal fun captureTextCharacterSnapshots(
         val previousGap = previousClassEntry?.let { targetAlongProjection - it.second } ?: 0f
         val nextGap = nextClassEntry?.let { it.second - targetAlongProjection } ?: 0f
 
-        // 只统计同行同类别字符之间的中心距，不让字母的紧凑间距拉低数字间距。
+        // 间距只来自同行同类别字符的真实相邻中心距；目标原字符若属于该类，也参与投票。
         val typicalClassCellAdvance = median(
             styleMetrics.map { if (character.isVertical) it.boxHeight else it.boxWidth },
             if (character.isVertical) target.boxHeight else target.boxWidth,
         ).coerceAtLeast(1f)
-        // 只统计不跨过当前目标格的同类相邻对，避免把左右两个数字之间的双倍距离当成单字间距。
-        val classPitchSamples = rowSameClassEntries.zipWithNext().mapNotNull { (first, second) ->
-            if (first.first.character.id == target.character.id ||
-                second.first.character.id == target.character.id
-            ) {
-                null
-            } else {
-                second.second - first.second
-            }
+        val classPitchSamples = rowSameClassEntries.zipWithNext().map { pair ->
+            pair.second.second - pair.first.second
         }.filter { pitch ->
             pitch >= max(1f, referenceInkHeight * 0.42f) &&
                 pitch <= max(referenceInkHeight * 1.8f, typicalClassCellAdvance * 2.2f)
         }
-        val sameClassPitch = classPitchSamples.takeIf { it.isNotEmpty() }
-            ?.let { median(it, typicalClassCellAdvance) }
+        // 按 0.75px 或字格宽度 2.5% 的容差投票；最终取票数最多的原始间距样本。
+        // 平票时选该组中最有代表性的现有样本，不对多个间距求平均或中位数。
+        val pitchVoteTolerance = max(0.75f, typicalClassCellAdvance * 0.025f)
+        val sameClassPitch = classPitchSamples.minWithOrNull(
+            compareByDescending<Float> { candidate ->
+                classPitchSamples.count { abs(it - candidate) <= pitchVoteTolerance }
+            }.thenBy { candidate ->
+                classPitchSamples.asSequence()
+                    .filter { abs(it - candidate) <= pitchVoteTolerance }
+                    .sumOf { abs(it - candidate).toDouble() }
+            }.thenBy { it }
+        )
         val slotWidth = (sameClassPitch ?: typicalClassCellAdvance).coerceAtLeast(1f)
 
         // 目标原字占位在两个同类字符之间时，按两侧预测位置取中值；
@@ -686,6 +689,7 @@ internal fun captureTextCharacterSnapshots(
             isBold = styleMetrics.count { it.isBold } * 2 >= styleMetrics.size,
             angleDegrees = groupAngle,
             baselineProjectionPx = baselineProjection,
+            topEdgeProjectionPx = if (character.isVertical) Float.NaN else baselineAnchorTop,
             cellWidthPx = median(styleMetrics.map { it.boxWidth }, target.boxWidth),
             cellHeightPx = median(styleMetrics.map { it.boxHeight }, target.boxHeight),
         )
@@ -1826,6 +1830,7 @@ private fun archiveReferenceContextValue(
     mix(context.meanContrast); mix(context.foregroundColor); mix(context.backgroundColor)
     mix(context.colorStdDev); mix(context.foregroundLuminance); mix(context.backgroundLuminance)
     mix(context.isBold); mix(context.angleDegrees); mix(context.baselineProjectionPx)
+    mix(context.topEdgeProjectionPx)
     mix(context.cellWidthPx); mix(context.cellHeightPx)
     mix(crop.width); mix(crop.height); mix(crop.density)
     pixels.forEach { hash = mixCharacterArchiveHash(hash, it.toLong()) }
@@ -1834,7 +1839,7 @@ private fun archiveReferenceContextValue(
         summary = "整行参照 ${crop.width}×${crop.height}px；同行样本 ${context.referenceCharacterCount} 个；" +
             "字高/参考宽 ${context.inkHeightPx}/${context.inkWidthPx}px；笔画 ${context.strokeWidthPx}px；" +
             "边缘扩散 ${context.edgeBlurRadiusPx}px；颜色 ${colorHex(context.foregroundColor.toArgb())}；" +
-            "背景 ${colorHex(context.backgroundColor.toArgb())}；原始像素 ${pixels.size}；校验 ${formatCharacterArchiveHash(hash)}",
+            "上边线 ${context.topEdgeProjectionPx}px；背景 ${colorHex(context.backgroundColor.toArgb())}；原始像素 ${pixels.size}；校验 ${formatCharacterArchiveHash(hash)}",
     )
 }
 private fun archiveImageGlyphReferencesValue(
@@ -2613,6 +2618,7 @@ private fun auditReplacementPixelLayer(
     sourcePixelCoverage: FloatArray?,
     expectedGlyphWidthPx: Float?,
     expectedGlyphHeightPx: Float?,
+    expectedGlyphTopOffsetPx: Float?,
     expectedGlyphBottomOffsetPx: Float?,
     expectEmptyGlyph: Boolean,
     expectedStyleStrokeWidthPx: Float?,
@@ -2787,6 +2793,13 @@ private fun auditReplacementPixelLayer(
     } else {
         0f
     }
+    val expectedGlyphTopProjection = snapshot.sourceLineBaselineProjectionPx +
+        (expectedGlyphTopOffsetPx ?: 0f)
+    val topEdgeDelta = if (!snapshot.isVertical && minCross.isFinite()) {
+        minCross - expectedGlyphTopProjection
+    } else {
+        0f
+    }
     val targetStyleStrokeWidth = expectedStyleStrokeWidthPx
         ?: snapshot.sourceReferenceContext?.strokeWidthPx
         ?: snapshot.referenceStrokeWidthPx
@@ -2846,8 +2859,13 @@ private fun auditReplacementPixelLayer(
     ) {
         issues += "实际墨迹宽度没有达到保存的参考宽度：目标 ${expectedGlyphWidthPx}px，像素实测 ${actualInkWidth}px。"
     }
+    if (!isOriginalGlyph && !snapshot.isVertical && expectedGlyphTopOffsetPx != null &&
+        abs(topEdgeDelta) > 1f
+    ) {
+        issues += "实际字形顶部没有对齐同行同类别字符的上边线：目标投影 ${expectedGlyphTopProjection}px，像素实测 ${minCross}px，偏差 ${topEdgeDelta}px。"
+    }
     if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 1f) {
-        issues += "实际字形底部没有对齐相邻字符保存的基线（已计入该字形下伸笔画）：目标投影 ${expectedGlyphBottomProjection}px，像素实测 ${maxCross}px，偏差 ${baselineDelta}px。"
+        issues += "实际字形底部没有对齐同行同类别字符的下边线（已计入该字形下伸笔画）：目标投影 ${expectedGlyphBottomProjection}px，像素实测 ${maxCross}px，偏差 ${baselineDelta}px。"
     }
     if (nativePixelCopyMismatchPixels != null && nativePixelCopyMismatchPixels > 0) {
         issues += "同行原始字形逐像素复制不一致：${nativePixelCopyMismatchPixels} 个 alpha 像素与源样本不同。"
@@ -2900,11 +2918,11 @@ private fun auditReplacementPixelLayer(
             value in 1..249
         }
         if (nativePixelCopyMismatchPixels != null) {
-            "同行原样像素复制：源/输出 alpha 不一致 ${nativePixelCopyMismatchPixels} 个；覆盖 $maskPixelsCount 像素；可见 $visiblePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
+            "同行原样像素复制：源/输出 alpha 不一致 ${nativePixelCopyMismatchPixels} 个；覆盖 $maskPixelsCount 像素；可见 $visiblePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；上边线偏差 ${topEdgeDelta}px；下边线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
         } else if (useMaskCoverageAsAlpha) {
-            "OCR 样本边缘覆盖直接合成：已复用保存的真实抗锯齿 alpha；覆盖 $maskPixelsCount 像素；可见 $visiblePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
+            "OCR 样本边缘覆盖直接合成：已复用保存的真实抗锯齿 alpha；覆盖 $maskPixelsCount 像素；可见 $visiblePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；上边线偏差 ${topEdgeDelta}px；下边线偏差 ${baselineDelta}px；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
         } else {
-            "新字形像素实测：覆盖 $maskPixelsCount 像素；可见 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${targetStyleStrokeWidth}/${actualStrokeWidth}px；目标/实测边缘扩散 ${targetStyleBlurRadius}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
+            "新字形像素实测：覆盖 $maskPixelsCount 像素；可见 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${targetStyleStrokeWidth}/${actualStrokeWidth}px；目标/实测边缘扩散 ${targetStyleBlurRadius}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；上边线偏差 ${topEdgeDelta}px；下边线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
         }
     }
     return ReplacementPixelAudit(summary, issues)
@@ -3207,11 +3225,16 @@ private fun imageGlyphTargetGeometry(
     snapshot: TextCharacterSnapshot,
     reference: TextGlyphReference,
 ): ImageGlyphTargetGeometry {
-    val preferredHeight = (snapshot.sourceReferenceContext?.inkHeightPx
-        ?: snapshot.fontSize).coerceAtLeast(1f)
+    val context = snapshot.sourceReferenceContext
+    val savedTop = context?.topEdgeProjectionPx?.takeIf { it.isFinite() }
+    val preferredHeight = if (!snapshot.isVertical && savedTop != null) {
+        abs(snapshot.sourceLineBaselineProjectionPx - savedTop)
+    } else {
+        (context?.inkHeightPx ?: snapshot.fontSize)
+    }.coerceAtLeast(1f)
 
-    // 同一视觉行/列且字号相同的样本是原图真实像素，不应再被行高估值拉伸。
-    // 先算样本墨迹中心与目标中心在行列法线方向上的距离；只有跨行取样时才缩放。
+    // 同行样本仍优先；最终高度由独立保存的上/下边线决定。
+    // 若同行样本的上下边界本来一致，比例自然为 1，不会发生二次缩放。
     val sampleCenterX = reference.cropOffset.x + reference.inkBounds.center.x
     val sampleCenterY = reference.cropOffset.y + reference.inkBounds.center.y
     val deltaX = sampleCenterX - snapshot.sourceCenter.x
@@ -3220,18 +3243,15 @@ private fun imageGlyphTargetGeometry(
         imageGlyphBaselineProjection(snapshot, reference) -
             snapshot.sourceLineBaselineProjectionPx
     )
-    // 同行/同列必须严格保持真实像素尺寸；只有跨行样本才允许按目标行字高缩放。
     val sameVisualLine = crossDistance <= max(3f, preferredHeight * 0.18f)
-    val scale = if (sameVisualLine) {
-        1f
-    } else {
-        (preferredHeight / reference.inkHeightPx.coerceAtLeast(1f))
-            .coerceAtLeast(0.01f)
-    }
+    val heightScale = (preferredHeight / reference.inkHeightPx.coerceAtLeast(1f))
+        .coerceAtLeast(0.01f)
+    // 跨行维持原有等比缩放；同行只按上下边线修正高度，不擅自改变字宽。
+    val widthScale = if (sameVisualLine) 1f else heightScale
     return ImageGlyphTargetGeometry(
-        widthPx = reference.inkWidthPx * scale,
-        heightPx = reference.inkHeightPx * scale,
-        scale = scale,
+        widthPx = reference.inkWidthPx * widthScale,
+        heightPx = reference.inkHeightPx * heightScale,
+        scale = heightScale,
         sameVisualLine = sameVisualLine,
     )
 }
@@ -3256,6 +3276,7 @@ private fun expectedReplacementGlyphHeightFromArchive(
 private data class LocalGlyphMaskMeasurement(
     val inkWidthPx: Float,
     val inkHeightPx: Float,
+    val minCrossProjectionPx: Float,
     val maxCrossProjectionPx: Float,
 )
 
@@ -3308,6 +3329,7 @@ private fun measureLocalGlyphMask(
     return LocalGlyphMaskMeasurement(
         inkWidthPx = if (snapshot.isVertical) crossExtent else advanceExtent,
         inkHeightPx = if (snapshot.isVertical) advanceExtent else crossExtent,
+        minCrossProjectionPx = minCross,
         maxCrossProjectionPx = maxCross,
     )
 }
@@ -3351,7 +3373,7 @@ private fun drawImageGlyphReferenceMask(
     val sourceCenterCross = snapshot.sourceCenter.x * snapshot.sourceCrossAxis.x +
         snapshot.sourceCenter.y * snapshot.sourceCrossAxis.y
     val targetInkLeftOffset = -geometry.widthPx / 2f
-    // 所有新字符共用目标行基线；样本只提供相对其基线的下伸量，不带入样本原图坐标。
+    // 上边线、下边线分别采用同行同类别字符得出的坐标，不能只定位底边再推算顶部。
     val targetBaselineProjection = if (snapshot.isVertical) {
         sourceCenterCross
     } else {
@@ -3362,9 +3384,15 @@ private fun drawImageGlyphReferenceMask(
     } else {
         targetBaselineProjection - sourceCenterCross
     }
+    val targetTopProjection = snapshot.sourceReferenceContext
+        ?.topEdgeProjectionPx
+        ?.takeIf { !snapshot.isVertical && it.isFinite() }
+        ?: (targetBaselineProjection - geometry.heightPx)
+    val targetInkTopOffset = targetTopProjection - sourceCenterCross
     val patchCenterCross = centerX * snapshot.sourceCrossAxis.x +
         centerY * snapshot.sourceCrossAxis.y
     val targetBottomForPatch = patchCenterCross + targetInkBottomOffset
+    val targetTopForPatch = patchCenterCross + targetInkTopOffset
 
     val sourceLeft = (reference.inkBounds.left.toInt() - 2).coerceIn(0, reference.cropWidthPx - 1)
     val sourceTop = (reference.inkBounds.top.toInt() - 2).coerceIn(0, reference.cropHeightPx - 1)
@@ -3395,7 +3423,7 @@ private fun drawImageGlyphReferenceMask(
         val scaleY = geometry.heightPx / reference.inkHeightPx.coerceAtLeast(1f)
         val descender = reference.bottomOffsetFromBaselinePx * geometry.scale
         val destinationInkLeft = targetInkLeftOffset
-        // 行基线由目标行统一确定；同一行、跨行样本都只保留字形相对基线的下伸量。
+        val destinationInkTop = targetInkTopOffset
         val destinationInkBottom = targetInkBottomOffset + descender
         val sourceRect = android.graphics.Rect(sourceLeft, sourceTop, sourceRight, sourceBottom)
 
@@ -3413,8 +3441,8 @@ private fun drawImageGlyphReferenceMask(
                     sourceLeft - reference.inkBounds.left
                 ).roundToInt()
             val destinationTop = (
-                centerY + destinationInkBottom +
-                    sourceTop - reference.inkBounds.bottom
+                centerY + destinationInkTop +
+                    sourceTop - reference.inkBounds.top
                 ).roundToInt()
             val sourceWidth = sourceRight - sourceLeft
             val sourceHeight = sourceBottom - sourceTop
@@ -3451,7 +3479,7 @@ private fun drawImageGlyphReferenceMask(
         } else {
             val destination = RectF(
                 destinationInkLeft + (sourceLeft - reference.inkBounds.left) * scaleX,
-                destinationInkBottom + (sourceTop - reference.inkBounds.bottom) * scaleY,
+                destinationInkTop + (sourceTop - reference.inkBounds.top) * scaleY,
                 destinationInkLeft + (sourceRight - reference.inkBounds.left) * scaleX,
                 destinationInkBottom + (sourceBottom - reference.inkBounds.bottom) * scaleY,
             )
@@ -3468,13 +3496,17 @@ private fun drawImageGlyphReferenceMask(
         val measurement = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
         val actualWidth = measurement?.inkWidthPx ?: 0f
         val actualHeight = measurement?.inkHeightPx ?: 0f
+        val actualTop = measurement?.minCrossProjectionPx ?: 0f
         val actualBottom = measurement?.maxCrossProjectionPx ?: 0f
         val targetBottomProjection = targetBottomForPatch + descender
         val targetBottomProjectionInSourceImage = targetBaselineProjection + descender
+        val targetTopProjectionInSourceImage = targetTopProjection
         val converged = measurement != null &&
             abs(actualWidth - geometry.widthPx) <= 1f &&
             abs(actualHeight - geometry.heightPx) <= 1f &&
-            (snapshot.isVertical || abs(actualBottom - targetBottomProjection) <= 1f)
+            (snapshot.isVertical ||
+                (abs(actualTop - targetTopForPatch) <= 1f &&
+                    abs(actualBottom - targetBottomProjection) <= 1f))
         val selectionScore = imageGlyphReferenceScore(snapshot, reference)
         return LocalGlyphRenderMetrics(
             targetInkWidthPx = geometry.widthPx,
@@ -3966,6 +3998,14 @@ internal fun renderTextReplacementPatch(
                         null
                     } else {
                         expectedReplacementGlyphHeightFromArchive(snapshot, replacement)
+                    },
+                    expectedGlyphTopOffsetPx = if (isOriginalGlyph || isEmptyGlyph) {
+                        null
+                    } else {
+                        snapshot.sourceReferenceContext?.topEdgeProjectionPx
+                            ?.takeIf { it.isFinite() }
+                            ?.minus(snapshot.sourceLineBaselineProjectionPx)
+                            ?: expectedReplacementGlyphHeightFromArchive(snapshot, replacement)?.let { -it }
                     },
                     expectedGlyphBottomOffsetPx = if (isOriginalGlyph || isEmptyGlyph) {
                         null
