@@ -1477,7 +1477,7 @@ private fun analyzeCharacter(
             Rect(0f, 0f, width.toFloat(), height.toFloat())
         }
 
-        // 每个字符单独按与背景的对比度排序，只取第 70 百分位附近的窄区间，
+        // 每个字符单独按与背景的对比度排序，只取第 80 百分位附近的窄区间，
         // 避免大范围采样造成取色波动；最终颜色仍必须是样本中真实存在的 RGB。
         val sortedInkIndices = filteredInkMask.indices
             .filter { filteredInkMask[it] }
