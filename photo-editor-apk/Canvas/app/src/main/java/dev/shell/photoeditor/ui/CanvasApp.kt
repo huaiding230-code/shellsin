@@ -246,6 +246,7 @@ fun CanvasApp(
     onSave: () -> Unit,
     onSaveAs: () -> Unit,
     onShare: () -> Unit,
+    onOpenModelManager: () -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
     val ocrScope = rememberCoroutineScope()
@@ -452,6 +453,7 @@ fun CanvasApp(
                         hasHistory = history.allElements.isNotEmpty(),
                         onShowHistory = { showHistory = true },
                         onExtractText = ::extractText,
+                        onModelManager = onOpenModelManager,
                     )
                 },
             ) { innerPadding ->
