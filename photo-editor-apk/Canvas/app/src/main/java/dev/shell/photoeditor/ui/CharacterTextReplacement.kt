@@ -3192,6 +3192,20 @@ private fun imageGlyphReferenceScore(
     // 同行/跨行样本的轮廓宽高可不同；比较笔画时先按目标行字高折算。
     // 颜色、抗锯齿和模糊不参与字形样本评分，因为最终统一由目标行样式重绘。
     val scaleToRow = targetHeight / reference.inkHeightPx.coerceAtLeast(1f)
+    val crossDistanceForWidth = abs(
+        imageGlyphBaselineProjection(snapshot, reference) -
+            snapshot.sourceLineBaselineProjectionPx
+    )
+    val sameVisualLineForWidth = crossDistanceForWidth <= max(3f, targetHeight * 0.18f)
+    val naturalWidthScale = if (sameVisualLineForWidth) 1f else scaleToRow
+    val maximumTargetWidth = maximumImageGlyphInkWidth(snapshot)
+    val naturalTargetWidth = reference.inkWidthPx * naturalWidthScale
+    val widthOverflowPenalty = if (maximumTargetWidth.isFinite()) {
+        (max(0f, naturalTargetWidth - maximumTargetWidth) /
+            maximumTargetWidth.coerceAtLeast(1f)) * 1.5f
+    } else {
+        0f
+    }
     val strokeError = abs(reference.strokeWidthPx * scaleToRow - targetStroke) / targetStroke
     val rawAngle = abs(reference.angleDegrees - targetAngle) % 180f
     val angleError = min(rawAngle, 180f - rawAngle) / 90f
@@ -3218,8 +3232,27 @@ private fun imageGlyphReferenceScore(
         (advanceDistance / targetHeight).coerceIn(0f, 8f) * 0.035f
 
     return heightError * 0.8f + strokeError * 2f + angleError * 0.35f +
-        boldPenalty + lineDistancePenalty + nearbyGlyphPenalty +
+        widthOverflowPenalty + boldPenalty + lineDistancePenalty + nearbyGlyphPenalty +
         (1f - reference.confidence.coerceIn(0f, 1f)) * 0.05f
+}
+
+private fun maximumImageGlyphInkWidth(snapshot: TextCharacterSnapshot): Float {
+    if (snapshot.isVertical) return Float.POSITIVE_INFINITY
+    val observedGaps = listOf(
+        snapshot.sourcePreviousNeighborGapPx,
+        snapshot.sourceNextNeighborGapPx,
+    ).filter { it.isFinite() && it > 1f }
+    val nearestObservedGap = observedGaps.minOrNull()
+    val slotAdvance = snapshot.slotWidth.takeIf { it.isFinite() && it > 1f }
+    val availableAdvance = when {
+        nearestObservedGap != null && slotAdvance != null ->
+            min(nearestObservedGap, slotAdvance)
+        nearestObservedGap != null -> nearestObservedGap
+        slotAdvance != null -> slotAdvance
+        else -> return Float.POSITIVE_INFINITY
+    }
+    // 给相邻字符保留至少 1px 空隙，避免真实字形像素侵入左右数字。
+    return (availableAdvance - 1f).coerceAtLeast(1f)
 }
 
 private fun matchingImageGlyphReference(
@@ -3276,10 +3309,18 @@ private fun imageGlyphTargetGeometry(
     val sameVisualLine = crossDistance <= max(3f, preferredHeight * 0.18f)
     val heightScale = (preferredHeight / reference.inkHeightPx.coerceAtLeast(1f))
         .coerceAtLeast(0.01f)
-    // 跨行维持原有等比缩放；同行只按上下边线修正高度，不擅自改变字宽。
-    val widthScale = if (sameVisualLine) 1f else heightScale
+    // 跨行先按原比例缩放；若宽度超过本行最近同类字符的占位，则只收窄横向掩码，
+    // 保留真实笔画像素与抗锯齿 alpha，但不允许覆盖相邻字符。
+    val naturalWidthScale = if (sameVisualLine) 1f else heightScale
+    val naturalWidth = reference.inkWidthPx * naturalWidthScale
+    val maximumWidth = maximumImageGlyphInkWidth(snapshot)
+    val fittedWidth = if (maximumWidth.isFinite()) {
+        min(naturalWidth, maximumWidth)
+    } else {
+        naturalWidth
+    }
     return ImageGlyphTargetGeometry(
-        widthPx = reference.inkWidthPx * widthScale,
+        widthPx = fittedWidth.coerceAtLeast(1f),
         heightPx = reference.inkHeightPx * heightScale,
         scale = heightScale,
         sameVisualLine = sameVisualLine,
