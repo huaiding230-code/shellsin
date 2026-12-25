@@ -1507,6 +1507,10 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             val advanceAxis = line.advanceAxis
             val crossAxis = line.crossAxis
             val vertical = line.isVertical
+            fun along(x: Float, y: Float): Float =
+                x * advanceAxis.x + y * advanceAxis.y
+            fun across(x: Float, y: Float): Float =
+                x * crossAxis.x + y * crossAxis.y
             val indices = linePixels[lineId].toIntArray()
             if (indices.isEmpty()) return@forEachIndexed
 
