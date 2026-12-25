@@ -305,7 +305,7 @@ internal fun captureTextCharacterSnapshots(
             .filter { it.character.id != target.character.id }
             .filter { reference ->
                 val value = reference.character.text.singleOrNull()?.lowercaseChar()
-                value !in setOf('g', 'j', 'p', 'q', 'y')
+                value == null || value !in setOf('g', 'j', 'p', 'q', 'y')
             }
             .map { reference ->
                 reference.inkBottomCenter.x * baselineAxis.x +
@@ -316,8 +316,9 @@ internal fun captureTextCharacterSnapshots(
             peerBaselineProjections,
             targetInkBottomProjection,
         )
-        val targetIsDescender = character.text.singleOrNull()?.lowercaseChar()
-            in setOf('g', 'j', 'p', 'q', 'y')
+        val targetIsDescender = character.text.singleOrNull()
+            ?.lowercaseChar()
+            ?.let { it in setOf('g', 'j', 'p', 'q', 'y') } == true
         val baselineTolerance = max(2f, referenceInkHeight * 0.12f)
         // 目标原字自身是最直接的位置依据：与同行基线接近时保留它的原始墨迹底边，
         // 只有明显偏离同行或目标字本身带下伸笔画时，才使用同行非下伸字符的基线。
@@ -368,7 +369,9 @@ internal fun captureTextCharacterSnapshots(
                     reference.inkBottomCenter.y * sampleCrossAxis.y
             val sampleBaselineValues = sampleLineNeighbours.mapNotNull { neighbour ->
                 val value = neighbour.text.singleOrNull()?.lowercaseChar()
-                if (value in setOf('g', 'j', 'p', 'q', 'y')) return@mapNotNull null
+                if (value != null && value in setOf('g', 'j', 'p', 'q', 'y')) {
+                    return@mapNotNull null
+                }
                 val neighbourStats = statsById[neighbour.id] ?: return@mapNotNull null
                 neighbourStats.inkBottomCenter.x * sampleCrossAxis.x +
                     neighbourStats.inkBottomCenter.y * sampleCrossAxis.y
