@@ -1502,12 +1502,27 @@ private fun resolveImageGlyphSampleCell(
         blankGapsBetween(first.second, second.second)
             .maxByOrNull { it.width }
             ?.width
-            ?.takeIf { it >= 1f }
+            // 读取错误产生的 0/负数、NaN/Infinity，以及超过一个典型字格的空白均不参与投票。
+            ?.takeIf { it.isFinite() && it >= 1f && it <= typicalAdvance }
     }
 
-    // 只取当前类别同行连续字符中最小的真实空白间隔；较大的空格/词间距不参与放宽。
-    val minimumBlankGap = measuredGapWidths.minOrNull()
-        ?: max(1f, advanceSize(target) * 0.12f)
+    // 用真实像素间隔投票，不取单个最小值，也不计算平均值或合成新间隔。
+    // 相同整数像素宽度算一票；最高票必须至少出现两次且不能并列。
+    val gapVoteCounts = measuredGapWidths
+        .map { it.roundToInt() }
+        .filter { it > 0 }
+        .groupingBy { it }
+        .eachCount()
+    val topGapVote = gapVoteCounts.entries.maxByOrNull { it.value }
+    val hasTiedTopGapVote = topGapVote?.let { top ->
+        gapVoteCounts.values.count { it == top.value } > 1
+    } ?: false
+    // 没有足够且唯一的多数票时不猜测，边界只使用实际空白边缘，不额外向空白区扩张。
+    val minimumBlankGap = topGapVote
+        ?.takeIf { it.value >= 2 && !hasTiedTopGapVote }
+        ?.key
+        ?.toFloat()
+        ?: 0f
 
     fun selectActualBlankGap(firstCenter: Float, secondCenter: Float): BlankGap? {
         val gaps = blankGapsBetween(firstCenter, secondCenter)
