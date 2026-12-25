@@ -182,9 +182,19 @@ internal fun captureTextCharacterSnapshots(
     val imageGlyphCandidateIds = imageGlyphCandidatesByTargetId.values
         .flatten()
         .mapTo(mutableSetOf()) { it.id }
+    // OCR 同一文本区域中的字符属于同一连续排版组；即使个别检测框高度偏差较大，
+    // 也必须纳入目标行布局、样式与背景保护统计。
+    val sameRegionLayoutById = characters.associate { target ->
+        target.id to allCharacters.filter { candidate ->
+            candidate.id != target.id &&
+                candidate.regionId == target.regionId &&
+                candidate.isVertical == target.isVertical
+        }
+    }
     val requiredIds = selectedCharacterIds +
         neighboursById.values.flatten().map { it.id } +
         layoutNeighboursById.values.flatten().map { it.id } +
+        sameRegionLayoutById.values.flatten().map { it.id } +
         imageGlyphCandidateIds
     val statsById = allCharacters
         .filter { it.id in requiredIds }
@@ -207,10 +217,15 @@ internal fun captureTextCharacterSnapshots(
 
         // 清理范围仍只参考未选中的邻字；统一行样式则必须包含整行所有 OCR 字符，
         // 包括本次准备替换的字符。旧字符不能作为新轮廓模板，但仍是原行样式的真实像素证据。
-        val neighbours = neighboursById[character.id].orEmpty()
-            .mapNotNull { statsById[it.id] }
-        val layoutNeighbours = layoutNeighboursById[character.id].orEmpty()
-            .mapNotNull { statsById[it.id] }
+        val rowLayoutRegions = (
+            layoutNeighboursById[character.id].orEmpty() +
+                sameRegionLayoutById[character.id].orEmpty()
+            ).distinctBy { it.id }
+        val neighbours = (
+            neighboursById[character.id].orEmpty() +
+                sameRegionLayoutById[character.id].orEmpty()
+            ).distinctBy { it.id }.mapNotNull { statsById[it.id] }
+        val layoutNeighbours = rowLayoutRegions.mapNotNull { statsById[it.id] }
         val rowCharacters = (layoutNeighbours + target).distinctBy { it.character.id }
         val glyphReferences = rowCharacters.filter { reference ->
             reference.character.text.any { it.isLetterOrDigit() }
@@ -281,7 +296,7 @@ internal fun captureTextCharacterSnapshots(
         }
         // 先保留原始 OCR 四边形，再用整行邻字和原 OCR regionId 判断目标是独立字符还是连续字符组。
         // 连续组优先用两侧邻字中心确定字格；组首/组尾只在一个 pitch 内才允许从邻字恢复位置。
-        val layoutRegions = layoutNeighboursById[character.id].orEmpty()
+        val layoutRegions = rowLayoutRegions
         val fallbackCellAdvance = if (character.isVertical) target.boxHeight else target.boxWidth
         val slotLayout = resolveCharacterSlotLayout(
             target = character,
@@ -3550,7 +3565,6 @@ internal fun renderTextReplacementPatch(
             reportIssues += "$label：档案回读异常：$detail"
         }
 
-        val quad = snapshot.quadrilateral
         // 使用清理前独立推导并封存的整行字格中心；四边形仍保留原始 OCR 检测坐标用于溯源。
         val centerX = snapshot.sourceCenter.x - repaired.offset.x
         val centerY = snapshot.sourceCenter.y - repaired.offset.y
