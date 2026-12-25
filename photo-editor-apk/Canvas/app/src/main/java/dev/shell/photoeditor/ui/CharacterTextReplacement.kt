@@ -1398,19 +1398,16 @@ private fun analyzeCharacter(
                 val coreTop = padding.toFloat()
                 val coreRight = (padding + bounds.width).toFloat()
                 val coreBottom = (padding + bounds.height).toFloat()
-                // OCR 框偶尔会在笔画边缘留出少量误差；允许组件中心在框外最多 2px，
-                // 但只读取当前样本自身扩大的小裁剪区，避免把相邻字符主体带入。
-                val componentMargin = max(2f, bounds.height * 0.10f)
+                // 裁剪区可以扩大以读取 OCR 框边缘被截断的像素，但组件归属严格按原 OCR 字符框判断。
+                // 这样相邻字母即使距离很近，只要主体中心落在邻字框内，就不会并入当前字形。
                 fun belongsToCharacterBox(component: InkComponent): Boolean {
                     val centerX = (component.left + component.right) * 0.5f
                     val centerY = (component.top + component.bottom) * 0.5f
-                    return centerX >= coreLeft - componentMargin &&
-                        centerX < coreRight + componentMargin &&
-                        centerY >= coreTop - componentMargin &&
-                        centerY < coreBottom + componentMargin
+                    return centerX >= coreLeft && centerX < coreRight &&
+                        centerY >= coreTop && centerY < coreBottom
                 }
-                // 不再按“距离主笔画 2.1px”删除断开组件：小字钩、断开的斜线端点
-                // 和数字 4 的分离笔画都是字形本身，必须完整留在真实像素遮罩中。
+                // 不按组件与主笔画的距离删除断开部分：原字符框内的小字钩、斜线端点
+                // 和分离笔画全部保留；框外相邻字符不因距离近而被吸入。
                 components.filter(::belongsToCharacterBox).forEach { component ->
                     component.pixels.forEach { filteredInkMask[it] = true }
                 }
