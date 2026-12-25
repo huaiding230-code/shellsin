@@ -1120,32 +1120,91 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             }
         }
 
-        // 用全图颜色距离直方图估计阈值，并限制范围，兼顾低对比文字与照片纹理。
-        val totalWeightedContrast = contrastHistogram.indices.sumOf {
-            it.toLong() * contrastHistogram[it]
+        // 全图 Otsu 提供统一基准；随后按局部图块分别估计阈值，适应不同区域的对比度。
+        fun otsuThreshold(histogram: IntArray, sampleCount: Int): Int {
+            if (sampleCount <= 0) return 12
+            val totalWeighted = histogram.indices.sumOf { it.toLong() * histogram[it] }
+            var backgroundSamples = 0L
+            var backgroundWeighted = 0L
+            var maximumVariance = -1.0
+            var threshold = 12
+            for (candidate in histogram.indices) {
+                backgroundSamples += histogram[candidate]
+                backgroundWeighted += candidate.toLong() * histogram[candidate]
+                val foregroundSamples = sampleCount.toLong() - backgroundSamples
+                if (backgroundSamples == 0L || foregroundSamples == 0L) continue
+                val backgroundMean = backgroundWeighted.toDouble() / backgroundSamples
+                val foregroundMean =
+                    (totalWeighted - backgroundWeighted).toDouble() / foregroundSamples
+                val difference = backgroundMean - foregroundMean
+                val variance = backgroundSamples.toDouble() * foregroundSamples *
+                    difference * difference
+                if (variance > maximumVariance) {
+                    maximumVariance = variance
+                    threshold = candidate
+                }
+            }
+            return threshold
         }
-        var backgroundWeight = 0L
-        var backgroundWeightedContrast = 0L
-        var maximumBetweenClassVariance = -1.0
-        var otsuContrastThreshold = 12
-        for (candidate in contrastHistogram.indices) {
-            backgroundWeight += contrastHistogram[candidate]
-            backgroundWeightedContrast += candidate.toLong() * contrastHistogram[candidate]
-            val foregroundWeight = pixelCount.toLong() - backgroundWeight
-            if (backgroundWeight == 0L || foregroundWeight == 0L) continue
-            val backgroundMean = backgroundWeightedContrast.toDouble() / backgroundWeight
-            val foregroundMean =
-                (totalWeightedContrast - backgroundWeightedContrast).toDouble() / foregroundWeight
-            val difference = backgroundMean - foregroundMean
-            val variance = backgroundWeight.toDouble() * foregroundWeight * difference * difference
-            if (variance > maximumBetweenClassVariance) {
-                maximumBetweenClassVariance = variance
-                otsuContrastThreshold = candidate
+
+        val globalContrastFloor = otsuThreshold(contrastHistogram, pixelCount).coerceIn(8, 28)
+        val thresholdTileSize = (shortSide / 10).coerceIn(64, 256)
+        val thresholdColumns = (width + thresholdTileSize - 1) / thresholdTileSize
+        val thresholdRows = (height + thresholdTileSize - 1) / thresholdTileSize
+        val thresholdGrid = Array(thresholdRows) { IntArray(thresholdColumns) }
+
+        for (tileY in 0 until thresholdRows) {
+            val top = tileY * thresholdTileSize
+            val bottom = min(height, top + thresholdTileSize)
+            for (tileX in 0 until thresholdColumns) {
+                val left = tileX * thresholdTileSize
+                val right = min(width, left + thresholdTileSize)
+                val localHistogram = IntArray(443)
+                var localCount = 0
+                for (y in top until bottom) {
+                    val rowOffset = y * width
+                    for (x in left until right) {
+                        localHistogram[contrastByPixel[rowOffset + x].toInt() and 0xFFFF]++
+                        localCount++
+                    }
+                }
+                val localThreshold = otsuThreshold(localHistogram, localCount).coerceIn(6, 30)
+                // 局部数据占多数，全图基准保留稳定性；避免极端纹理让单块阈值跳变。
+                thresholdGrid[tileY][tileX] =
+                    (globalContrastFloor * 0.35f + localThreshold * 0.65f)
+                        .roundToInt()
+                        .coerceIn(6, 30)
             }
         }
-        val contrastFloor = otsuContrastThreshold.coerceIn(8, 28)
+
+        // 在阈值图块中心之间双线性插值，消除硬切块边缘造成的字符断裂。
+        val localThresholdMap = ByteArray(pixelCount)
+        for (y in 0 until height) {
+            val gridY = ((y + 0.5f) / thresholdTileSize - 0.5f)
+                .coerceIn(0f, (thresholdRows - 1).toFloat())
+            val y0 = kotlin.math.floor(gridY).toInt()
+            val y1 = min(thresholdRows - 1, y0 + 1)
+            val fy = gridY - y0
+            val rowOffset = y * width
+            for (x in 0 until width) {
+                val gridX = ((x + 0.5f) / thresholdTileSize - 0.5f)
+                    .coerceIn(0f, (thresholdColumns - 1).toFloat())
+                val x0 = kotlin.math.floor(gridX).toInt()
+                val x1 = min(thresholdColumns - 1, x0 + 1)
+                val fx = gridX - x0
+                val topThreshold = thresholdGrid[y0][x0] * (1f - fx) +
+                    thresholdGrid[y0][x1] * fx
+                val bottomThreshold = thresholdGrid[y1][x0] * (1f - fx) +
+                    thresholdGrid[y1][x1] * fx
+                val interpolated = topThreshold * (1f - fy) + bottomThreshold * fy
+                localThresholdMap[rowOffset + x] = interpolated.roundToInt().toByte()
+            }
+        }
+
         val foregroundPixels = ByteArray(pixelCount) { index ->
-            if ((contrastByPixel[index].toInt() and 0xFFFF) >= contrastFloor) 0xFF.toByte() else 0
+            val contrast = contrastByPixel[index].toInt() and 0xFFFF
+            val threshold = localThresholdMap[index].toInt() and 0xFF
+            if (contrast >= threshold) 0xFF.toByte() else 0
         }
 
         // 生成单通道二值掩码供连通组件分析；原图与颜色对比数据不被改写。
