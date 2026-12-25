@@ -90,7 +90,7 @@ private fun ModelManagerScreen(
     }
 
     fun setLauncherVisible(visible: Boolean) {
-        val alias = ComponentName(context, "${context.packageName}.ModelManagerLauncher")
+        val alias = ComponentName(context.packageName, "${context.packageName}.ModelManagerLauncher")
         context.packageManager.setComponentEnabledSetting(
             alias,
             if (visible) {
@@ -110,7 +110,7 @@ private fun ModelManagerScreen(
 
     LaunchedEffect(Unit) {
         refreshStatuses()
-        val alias = ComponentName(context, "${context.packageName}.ModelManagerLauncher")
+        val alias = ComponentName(context.packageName, "${context.packageName}.ModelManagerLauncher")
         launcherVisible = context.packageManager.getComponentEnabledSetting(alias) !=
             PackageManager.COMPONENT_ENABLED_STATE_DISABLED
     }
