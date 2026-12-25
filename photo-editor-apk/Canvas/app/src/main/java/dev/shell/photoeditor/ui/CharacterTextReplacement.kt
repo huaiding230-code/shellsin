@@ -229,7 +229,11 @@ internal fun captureTextCharacterSnapshots(
         sameRegionLayoutById.values.flatten().map { it.id } +
         imageGlyphCandidateIds
     val statsById = allCharacters
-        .filter { it.id in requiredIds }
+        .filter {
+            it.id in requiredIds &&
+                (it.id !in imageGlyphCandidateIds ||
+                    imageGlyphSampleCellsById[it.id] != null)
+        }
         .associate { character ->
             // 选中字保留少量背景边距；作为同字符模板的候选要扩大搜索窗，
             // 用像素连通域找回被 OCR 框截掉的上下笔画，而不是照抄不完整框。
@@ -1619,63 +1623,50 @@ private fun resolveImageGlyphSampleCell(
         ?.toFloat()
         ?: 0f
 
-    val targetProjectedBounds = points.map(::along)
-    val targetLeftBoxEdge = targetProjectedBounds.minOrNull() ?: targetCenterAlong
-    val targetRightBoxEdge = targetProjectedBounds.maxOrNull() ?: targetCenterAlong
-
-    fun selectActualBlankGap(
-        firstCenter: Float,
-        secondCenter: Float,
-        targetBoxEdge: Float,
-        useGapEnd: Boolean,
-    ): BlankGap? {
-        val gaps = blankGapsBetween(firstCenter, secondCenter)
-            .filter { it.width >= 1f }
-        if (gaps.isEmpty()) return null
-        // 在所有真实空白段中，选择最靠近目标 OCR 字框这一侧的空白段。
-        // 不按空白段宽窄决定字符边界，避免把「6」内部开口误认为左/右字间隙。
-        return gaps.minWithOrNull(
-            compareBy<BlankGap> {
-                abs((if (useGapEnd) it.end else it.start) - targetBoxEdge)
-            }.thenByDescending { it.width }
-        )
+    // 用整行真实墨迹投影分割字符；OCR 中心只负责指向候选字符，不参与左右边界计算。
+    // 每个连续占墨列形成一个实体，实体之间的连续空白段才是字符分隔符。
+    data class InkRun(val startIndex: Int, val endIndexExclusive: Int) {
+        val center: Float
+            get() = alongStart + (startIndex + endIndexExclusive) * 0.5f
+    }
+    val inkRuns = ArrayList<InkRun>()
+    var runCursor = 0
+    while (runCursor < alongCount) {
+        if (!occupied[runCursor]) {
+            runCursor++
+            continue
+        }
+        val runStart = runCursor
+        while (runCursor < alongCount && occupied[runCursor]) {
+            runCursor++
+        }
+        inkRuns += InkRun(runStart, runCursor)
     }
 
-    // 边界来自真实空白段，并以目标 OCR 框对应一侧为锚点；不使用字符中心中点切字。
-    val leftGap = previousCenter?.let {
-        selectActualBlankGap(it, targetCenterAlong, targetLeftBoxEdge, useGapEnd = true)
-    }
-    val rightGap = nextCenter?.let {
-        selectActualBlankGap(targetCenterAlong, it, targetRightBoxEdge, useGapEnd = false)
-    }
+    // 只用候选的大致中心找到对应的真实墨迹实体；字符宽度完全由左右空白分隔符决定。
+    val targetRunIndex = inkRuns.indices.minByOrNull { index ->
+        abs(inkRuns[index].center - targetCenterAlong)
+    } ?: return null
+    val targetRun = inkRuns[targetRunIndex]
+    val previousRun = inkRuns.getOrNull(targetRunIndex - 1) ?: return null
+    val nextRun = inkRuns.getOrNull(targetRunIndex + 1) ?: return null
+
+    val leftGap = BlankGap(
+        start = alongStart + previousRun.endIndexExclusive,
+        end = alongStart + targetRun.startIndex,
+    ).takeIf { it.width >= 1f } ?: return null
+    val rightGap = BlankGap(
+        start = alongStart + targetRun.endIndexExclusive,
+        end = alongStart + nextRun.startIndex,
+    ).takeIf { it.width >= 1f } ?: return null
+
+    // 两边分隔符之间就是原字符格；只按同行同类别的多数间隔票留出半个正常字距。
+    // 没有可靠投票时不猜测，直接使用真实空白段边缘。
     val fallbackHalfAdvance = typicalAdvance * 0.5f
-    val firstOccupiedBeforeCenter = (0 until alongCount)
-        .firstOrNull { i ->
-            alongStart + i + 0.5f < targetCenterAlong && occupied[i]
-        }
-        ?.let { alongStart + it.toFloat() }
-    val lastOccupiedAfterCenter = (alongCount - 1 downTo 0)
-        .firstOrNull { i ->
-            alongStart + i + 0.5f > targetCenterAlong && occupied[i]
-        }
-        ?.let { alongStart + it + 1f }
-
-    // 边界只向空白区内移动“最小正常字间隙”的一半。
-    // 若相邻字符隔着多个空格，当前字符范围仍只扩到最小字间隙，不吞掉整段空白。
-    val leftGapInset = leftGap?.let { min(it.width * 0.5f, minimumBlankGap * 0.5f) } ?: 0f
-    val rightGapInset = rightGap?.let { min(it.width * 0.5f, minimumBlankGap * 0.5f) } ?: 0f
-    val minAdvance = leftGap?.end?.minus(leftGapInset)
-        ?: if (previousCenter == null) {
-            firstOccupiedBeforeCenter ?: (targetCenterAlong - fallbackHalfAdvance)
-        } else {
-            targetProjectedBounds.minOrNull() ?: (targetCenterAlong - fallbackHalfAdvance)
-        }
-    val maxAdvance = rightGap?.start?.plus(rightGapInset)
-        ?: if (nextCenter == null) {
-            lastOccupiedAfterCenter ?: (targetCenterAlong + fallbackHalfAdvance)
-        } else {
-            targetProjectedBounds.maxOrNull() ?: (targetCenterAlong + fallbackHalfAdvance)
-        }
+    val leftGapInset = min(leftGap.width * 0.5f, minimumBlankGap * 0.5f)
+    val rightGapInset = min(rightGap.width * 0.5f, minimumBlankGap * 0.5f)
+    val minAdvance = leftGap.end - leftGapInset
+    val maxAdvance = rightGap.start + rightGapInset
     if (maxAdvance <= minAdvance) return null
 
     fun pointAt(alongValue: Float, acrossValue: Float): Offset = Offset(
