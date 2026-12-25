@@ -208,21 +208,8 @@ internal fun captureTextCharacterSnapshots(
         val styleMetrics = styleReferences.ifEmpty { listOf(target) }
 
         val referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
-        val red = median(
-            styleMetrics.map { (it.color.toArgb() shr 16) and 0xFF }.map { it.toFloat() },
-            (target.color.toArgb() shr 16 and 0xFF).toFloat(),
-        )
-        val green = median(
-            styleMetrics.map { (it.color.toArgb() shr 8) and 0xFF }.map { it.toFloat() },
-            (target.color.toArgb() shr 8 and 0xFF).toFloat(),
-        )
-        val blue = median(
-            styleMetrics.map { it.color.toArgb() and 0xFF }.map { it.toFloat() },
-            (target.color.toArgb() and 0xFF).toFloat(),
-        )
-        val textColor = Color(
-            android.graphics.Color.rgb(red.toInt(), green.toInt(), blue.toInt())
-        )
+        // 新字沿用被替换字符在原图中的前景 RGB；同行样本只提供字形像素，不覆盖目标位置的原始颜色。
+        val textColor = target.color
         val referenceStrokeWidth = median(styleMetrics.map { it.strokeWidthPx }, target.strokeWidthPx)
         val referenceInkWidth = median(
             styleMetrics.map { it.inkBounds.width },
@@ -298,15 +285,16 @@ internal fun captureTextCharacterSnapshots(
         val nextPosition = orderedPositions.filter { it > targetPosition + 1f }.minOrNull()
         val previousGap = previousPosition?.let { targetPosition - it } ?: 0f
         val nextGap = nextPosition?.let { it - targetPosition } ?: 0f
-        val nearestGap = listOf(previousGap, nextGap)
-            .filter { it > 0f }
-            .minOrNull() ?: target.boxWidth
-
-        // 新字符的可用宽度按相邻字符中心间距计算，不再按原字符笔画宽度限制。
-        // 这样原字符即使是很窄的“1”或“5”，也不会把替换数字一起压窄。
+        // 字符格推进距离由整行相邻 OCR 字符中心距的中位数确定，而非再乘经验缩放系数。
+        // 同行排版固定时，这个 pitch 是替换字符应占据的字符格宽度（竖排时为格高）。
         val fallbackCellAdvance = if (character.isVertical) target.boxHeight else target.boxWidth
-        val slotWidth = (if (nearestGap > 0f) nearestGap * 0.92f else fallbackCellAdvance)
-            .coerceAtLeast(1f)
+        val adjacentCharacterAdvances = orderedPositions.zipWithNext { first, second ->
+            second - first
+        }.filter { it > 1f }
+        val slotWidth = median(
+            adjacentCharacterAdvances,
+            fallbackCellAdvance,
+        ).coerceAtLeast(1f)
 
         val savedImageGlyphReferences = imageGlyphCandidatesByTargetId[character.id].orEmpty().mapNotNull { candidate ->
             val reference = statsById[candidate.id] ?: return@mapNotNull null
@@ -563,7 +551,7 @@ internal fun captureTextCharacterSnapshots(
             rendererTextSizePx = 0f,
             rendererTextScaleXPx = 1f,
             rendererStrokeWidthPx = 0f,
-            // 新字符颜色必须采用同一行参考字形的中位颜色；原字符自身颜色仍保存在 sourceTextColor。
+            // 使用原目标字符采集的前景 RGB；禁止用同行样本颜色中位数覆盖。
             rendererColor = textColor.toArgb(),
             rendererAlpha = 255,
             rendererBaselinePx = 0f,
@@ -2724,9 +2712,15 @@ private fun matchingImageGlyphReference(
     replacement: String,
 ): TextGlyphReference? {
     if (replacement.isEmpty()) return null
-    return snapshot.sourceImageGlyphReferences
-        .asSequence()
+    val candidates = snapshot.sourceImageGlyphReferences
         .filter { it.text == replacement && it.isVertical == snapshot.isVertical }
+    if (candidates.isEmpty()) return null
+
+    // 有同行/同列的真实样本时必须优先使用；不能因为跨行样本的某个统计值更接近就换样本。
+    val sameVisualLineCandidates = candidates.filter {
+        imageGlyphTargetGeometry(snapshot, it).sameVisualLine
+    }
+    return (sameVisualLineCandidates.ifEmpty { candidates })
         .minByOrNull { imageGlyphReferenceScore(snapshot, it) }
 }
 
@@ -2757,15 +2751,9 @@ private fun imageGlyphTargetGeometry(
         )
     }
 
-    val targetCellWidth = if (snapshot.isVertical) {
-        snapshot.sourceReferenceContext?.cellWidthPx ?: snapshot.sourceCellWidthPx
-    } else {
-        snapshot.slotWidth
-    }
-    val maximumWidth = (targetCellWidth * 0.96f).coerceAtLeast(1f)
-    val heightScale = preferredHeight / reference.inkHeightPx.coerceAtLeast(1f)
-    val widthScale = maximumWidth / reference.inkWidthPx.coerceAtLeast(1f)
-    val scale = min(heightScale, widthScale).coerceAtLeast(0.01f)
+    // 跨行取样只按字高做等比例缩放，保持原字形宽高比；不再用经验比例强行压窄。
+    val scale = (preferredHeight / reference.inkHeightPx.coerceAtLeast(1f))
+        .coerceAtLeast(0.01f)
     return ImageGlyphTargetGeometry(
         widthPx = reference.inkWidthPx * scale,
         heightPx = reference.inkHeightPx * scale,
@@ -2916,9 +2904,8 @@ private fun drawImageGlyphReferenceMask(
             snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
     ) { "全图 OCR 同字符样本或目标原字形的遮罩尺寸不匹配" }
 
-    // 用被替换旧字的真实墨迹像素定位，而不是把字形强行放到 OCR 框中心。
-    // 左边缘用于横向定位；数字替数字时，旧字自己的实际底边用于基线定位。
-    var targetMinAdvance = Float.POSITIVE_INFINITY
+    // 旧字实心像素只用于保留其原始底边；横向位置不再跟随旧字自身的左缘。
+    // 横向位置由字符格中心确定，避免把不同宽度数字都贴到旧字左缘。
     var targetMaxCross = Float.NEGATIVE_INFINITY
     for (y in 0 until snapshot.cropHeightPx) {
         for (x in 0 until snapshot.cropWidthPx) {
@@ -2926,32 +2913,37 @@ private fun drawImageGlyphReferenceMask(
             if ((snapshot.sourceInkMask[index].toInt() and 0xFF) < 128) continue
             val globalX = snapshot.cropOffset.x + x + 0.5f
             val globalY = snapshot.cropOffset.y + y + 0.5f
-            val advance = globalX * snapshot.sourceAdvanceAxis.x +
-                globalY * snapshot.sourceAdvanceAxis.y
             val cross = globalX * snapshot.sourceCrossAxis.x +
                 globalY * snapshot.sourceCrossAxis.y
-            targetMinAdvance = min(targetMinAdvance, advance)
             targetMaxCross = max(targetMaxCross, cross)
         }
     }
-    if (!targetMinAdvance.isFinite() || !targetMaxCross.isFinite()) {
+    if (!targetMaxCross.isFinite()) {
         throw IllegalStateException("目标原字符没有可用于定位的实心墨迹像素")
     }
-    // sourceCenter 与 targetMinAdvance/targetMaxCross 都是原图坐标；
-    // centerX/centerY 则是清理补丁坐标，不能跨坐标系直接相减。
-    val sourceCenterAdvance = snapshot.sourceCenter.x * snapshot.sourceAdvanceAxis.x +
-        snapshot.sourceCenter.y * snapshot.sourceAdvanceAxis.y
     val sourceCenterCross = snapshot.sourceCenter.x * snapshot.sourceCrossAxis.x +
         snapshot.sourceCenter.y * snapshot.sourceCrossAxis.y
     val preserveOriginalDigitBaseline =
         !snapshot.isVertical &&
         snapshot.originalText.singleOrNull()?.isDigit() == true &&
         replacement.singleOrNull()?.isDigit() == true
+    // 目标字符格中心由两侧邻字中心的中点确定；只有一侧邻字时用整行 pitch 外推。
+    // 字形自身按墨迹中心放入字符格，不因原字符是窄“1”或宽“8”而发生横向偏移。
+    val targetSlotCenterOffset = when {
+        snapshot.isVertical -> 0f
+        snapshot.sourcePreviousNeighborGapPx > 0f &&
+            snapshot.sourceNextNeighborGapPx > 0f ->
+            (snapshot.sourceNextNeighborGapPx - snapshot.sourcePreviousNeighborGapPx) / 2f
+        snapshot.sourcePreviousNeighborGapPx > 0f ->
+            snapshot.slotWidth - snapshot.sourcePreviousNeighborGapPx
+        snapshot.sourceNextNeighborGapPx > 0f ->
+            snapshot.sourceNextNeighborGapPx - snapshot.slotWidth
+        else -> 0f
+    }
     val targetInkLeftOffset = if (snapshot.isVertical) {
         -geometry.widthPx / 2f
     } else {
-        targetMinAdvance - sourceCenterAdvance -
-            if (geometry.sameVisualLine) 1f else 0f
+        targetSlotCenterOffset - geometry.widthPx / 2f
     }
     val sampleBottomPoint = Offset(
         reference.cropOffset.x + reference.inkBounds.center.x,
@@ -3485,11 +3477,8 @@ internal fun renderTextReplacementPatch(
                 outputHeight = output.height,
                 maskPixels = maskPixels,
                 paintColor = snapshot.rendererColor,
-                // 用户实测同行复制字色略深：轻微降低不透明度，保留原始 RGB 色相与色值。
-                rendererAlpha = if (glyphMetrics?.renderMethod == "image-ocr-copy" &&
-                    snapshot.sourceImageGlyphReferences.any { it.text == replacement }
-                ) (snapshot.rendererAlpha * 0.96f).roundToInt().coerceIn(0, 255)
-                else snapshot.rendererAlpha,
+                // 透明度保持原图目标字符的原始值，不再人为降低。
+                rendererAlpha = snapshot.rendererAlpha,
                 profile = edgeProfile,
                 sourcePixelCoverage = if (isOriginalGlyph) {
                     edgeProfile.sourcePixelCoverage
@@ -3507,11 +3496,7 @@ internal fun renderTextReplacementPatch(
                 val audit = auditReplacementPixelLayer(
                     pixelLayer = pixelLayer,
                     maskPixels = maskPixels,
-                    snapshot = if (glyphMetrics?.renderMethod == "image-ocr-copy" &&
-                        snapshot.sourceImageGlyphReferences.any { it.text == replacement }
-                    ) snapshot.copy(
-                        rendererAlpha = (snapshot.rendererAlpha * 0.96f).roundToInt().coerceIn(0, 255),
-                    ) else snapshot,
+                    snapshot = snapshot,
                     isOriginalGlyph = isOriginalGlyph,
                     patchOffset = repaired.offset,
                     sourcePixelCoverage = edgeProfile.sourcePixelCoverage,
@@ -3565,7 +3550,7 @@ internal fun renderTextReplacementPatch(
                         )
                     }
                     reportChecks += "$label：全图匹配候选 ${snapshot.sourceImageGlyphReferences.size} 个；选中「${glyphMetrics.copiedReferenceText}」实际墨迹范围 ${copiedInkBounds}；墨迹宽高 ${copiedReference?.inkWidthPx}×${copiedReference?.inkHeightPx}px；笔画 ${copiedReference?.strokeWidthPx}px；边缘扩散 ${copiedReference?.edgeBlurRadiusPx}px；抗锯齿柔和度 ${copiedReference?.edgeSoftness}；颜色 ${copiedReference?.color?.let { colorHex(it.toArgb()) }}；角度 ${copiedReference?.angleDegrees}°；下伸量 ${copiedReference?.bottomOffsetFromBaselinePx}px；选择评分 ${glyphMetrics.referenceSelectionScore}；目标尺寸 ${glyphMetrics.targetInkWidthPx}×${glyphMetrics.targetInkHeightPx}px；缩放比例 ${if (copiedReference != null && copiedReference.inkHeightPx > 0f) glyphMetrics.targetInkHeightPx / copiedReference.inkHeightPx else 0f}。同一行/列按真实像素尺寸复制，跨行才缩放。"
-                    reportChecks += "$label：位置锚定使用旧字原始墨迹；左缘相对目标中心 ${glyphMetrics.targetInkAnchorOffsetPx}px；目标底边原图投影 ${glyphMetrics.targetInkBottomProjectionPx}px；数字替数字时使用旧数字实测底边，其余字符使用同行基线。"
+                    reportChecks += "$label：横向位置按字符格中心计算（两侧邻字中心取中点，单侧按同行中心距 pitch 外推）；新字墨迹中心相对目标字符格 ${glyphMetrics.targetInkAnchorOffsetPx}px；目标底边原图投影 ${glyphMetrics.targetInkBottomProjectionPx}px。"
                 } else if (!isOriginalGlyph && !isEmptyGlyph) {
                     reportChecks += "$label：整张图片 OCR 中没有找到目标字符「$replacement」的可用样本（候选 ${snapshot.sourceImageGlyphReferences.size} 个）；使用本地矢量生成，并以整行样式作为目标。"
                 }
@@ -3578,12 +3563,9 @@ internal fun renderTextReplacementPatch(
                     rendererTextSizePx = actualMetrics?.usedFontSizePx ?: 0f,
                     rendererTextScaleXPx = actualMetrics?.usedHorizontalScale ?: 0f,
                     rendererStrokeWidthPx = actualMetrics?.actualPaintStrokeWidthPx ?: 0f,
-                    // 颜色和 alpha 的实际效果由最终像素 audit 核验，不用复制值冒充像素结果。
+                    // 使用目标原字的 RGB 和 alpha，不做人为颜色或透明度补偿。
                     rendererColor = snapshot.rendererColor,
-                    rendererAlpha = if (actualMetrics?.renderMethod == "image-ocr-copy" &&
-                        snapshot.sourceImageGlyphReferences.any { it.text == replacement }
-                    ) (snapshot.rendererAlpha * 0.96f).roundToInt().coerceIn(0, 255)
-                    else snapshot.rendererAlpha,
+                    rendererAlpha = snapshot.rendererAlpha,
                     rendererBaselinePx = actualMetrics?.pathBaselineAnchorPx ?: Float.NaN,
                     rendererRotationDegrees = actualMetrics?.usedRotationDegrees ?: Float.NaN,
                     rendererAntiAlias = true,
