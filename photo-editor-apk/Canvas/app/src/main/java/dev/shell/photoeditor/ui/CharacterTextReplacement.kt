@@ -3664,30 +3664,29 @@ private fun imageGlyphBaselineProjection(
             reference.cropOffset.y + reference.inkBounds.center.y,
         )
     } else {
-        // 与采集阶段使用的「最末实心像素行中心 + 半像素外沿」采用同一坐标定义。
-        val expectedPixels = reference.cropWidthPx.toLong() * reference.cropHeightPx
-        var bottomCenterX = reference.inkBounds.center.x
-        if (expectedPixels in 1..Int.MAX_VALUE.toLong() &&
-            reference.inkMask.size.toLong() == expectedPixels
-        ) {
-            val bottomRow = (reference.inkBounds.bottom - 0.5f)
-                .roundToInt().coerceIn(0, reference.cropHeightPx - 1)
-            val left = reference.inkBounds.left.toInt().coerceIn(0, reference.cropWidthPx - 1)
-            val right = reference.inkBounds.right.roundToInt()
-                .coerceIn(left + 1, reference.cropWidthPx)
-            var sumX = 0f
-            var count = 0
-            for (x in left until right) {
-                if ((reference.inkMask[bottomRow * reference.cropWidthPx + x].toInt() and 0xFF) >= 128) {
-                    sumX += x + 0.5f
-                    count++
-                }
+        // 与最终复制遮罩使用同一边界：实心像素或可见抗锯齿覆盖率达到 128。
+        val visibleBounds = imageGlyphVisibleBounds(reference)
+        val bottomRow = (visibleBounds.bottom - 0.5f)
+            .roundToInt().coerceIn(0, reference.cropHeightPx - 1)
+        var bottomCenterX = visibleBounds.center.x
+        val left = visibleBounds.left.toInt().coerceIn(0, reference.cropWidthPx - 1)
+        val right = visibleBounds.right.roundToInt()
+            .coerceIn(left + 1, reference.cropWidthPx)
+        var sumX = 0f
+        var count = 0
+        for (x in left until right) {
+            val index = bottomRow * reference.cropWidthPx + x
+            val solid = (reference.inkMask[index].toInt() and 0xFF) >= 128
+            val edge = (reference.edgeCoverage[index].toInt() and 0xFF) >= 128
+            if (solid || edge) {
+                sumX += x + 0.5f
+                count++
             }
-            if (count > 0) bottomCenterX = sumX / count
         }
+        if (count > 0) bottomCenterX = sumX / count
         Offset(
             reference.cropOffset.x + bottomCenterX,
-            reference.cropOffset.y + reference.inkBounds.bottom - 0.5f,
+            reference.cropOffset.y + bottomRow + 0.5f,
         )
     }
     val edgeProjection = anchor.x * snapshot.sourceCrossAxis.x +
