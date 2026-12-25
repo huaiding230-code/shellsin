@@ -3703,7 +3703,6 @@ private fun imageGlyphReferenceScore(
     val context = snapshot.sourceReferenceContext
     val targetHeight = (context?.inkHeightPx ?: snapshot.fontSize).coerceAtLeast(1f)
     val targetStroke = (context?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
-    val targetAngle = context?.angleDegrees ?: snapshot.rotationDegrees
     val heightError = abs(reference.inkHeightPx - targetHeight) / targetHeight
     // 同行/跨行样本的轮廓宽高可不同；比较笔画时先按目标行字高折算。
     // 颜色、抗锯齿和模糊不参与字形样本评分，因为最终统一由目标行样式重绘。
@@ -3732,8 +3731,6 @@ private fun imageGlyphReferenceScore(
         0f
     }
     val strokeError = abs(reference.strokeWidthPx * scaleToRow - targetStroke) / targetStroke
-    val rawAngle = abs(reference.angleDegrees - targetAngle) % 180f
-    val angleError = min(rawAngle, 180f - rawAngle) / 90f
     val boldPenalty = if (context != null && reference.isBold != context.isBold) 0.20f else 0f
 
     // 同图取样时先选同一视觉行/列的真实字形，优先保留当前文字的透视、字号和基线。
@@ -3757,7 +3754,7 @@ private fun imageGlyphReferenceScore(
         (advanceDistance / targetHeight).coerceIn(0f, 8f) * 0.035f
 
     return heightError * 0.8f + resamplingPenalty +
-        strokeError * 2f + angleError * 0.35f +
+        strokeError * 2f +
         edgeSoftnessPenalty + edgeCoveragePenalty +
         widthOverflowPenalty + boldPenalty + lineDistancePenalty + nearbyGlyphPenalty +
         (1f - reference.confidence.coerceIn(0f, 1f)) * 0.05f
@@ -4343,7 +4340,7 @@ private fun drawImageGlyphReferenceMask(
             usedSlotWidthPx = snapshot.slotWidth,
             usedBaselineOffsetPx = snapshot.baselineOffset,
             pathBaselineAnchorPx = destinationInkBottom,
-            usedRotationDegrees = snapshot.rendererRotationDegrees,
+            usedRotationDegrees = 0f,
             actualPaintStrokeWidthPx = reference.strokeWidthPx * geometry.scale,
             actualBlurFilterRadiusPx = 0f,
             actualInkWidthPx = actualWidth,
@@ -4933,8 +4930,9 @@ internal fun renderTextReplacementPatch(
                     if (actualMetrics.usedBaselineOffsetPx != snapshot.baselineOffset) {
                         parameterIssues += "实际绘制输入基线偏移与原始档案不一致：保存 ${snapshot.baselineOffset}px，实际调用 ${actualMetrics.usedBaselineOffsetPx}px。"
                     }
-                    if (actualMetrics.usedRotationDegrees != snapshot.rotationDegrees ||
-                        actualMetrics.usedRotationDegrees != snapshot.rendererRotationDegrees
+                    if (actualMetrics.renderMethod != "image-ocr-copy" &&
+                        (actualMetrics.usedRotationDegrees != snapshot.rotationDegrees ||
+                            actualMetrics.usedRotationDegrees != snapshot.rendererRotationDegrees)
                     ) {
                         parameterIssues += "实际 Canvas 旋转角度与原始档案不一致：保存 ${snapshot.rotationDegrees}°，实际调用 ${actualMetrics.usedRotationDegrees}°。"
                     }
