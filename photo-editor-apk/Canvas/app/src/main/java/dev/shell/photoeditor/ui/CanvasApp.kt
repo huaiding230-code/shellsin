@@ -294,12 +294,35 @@ fun CanvasApp(
                     }
                 }
                 val requiredModels = listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml")
+                fun inspectModelFile(name: String): String {
+                    val file = java.io.File(modelDirectory, name)
+                    val readable = runCatching {
+                        file.inputStream().use { it.read() >= 0 }
+                    }.getOrDefault(false)
+                    return "$name{exists=${file.exists()},file=${file.isFile},bytes=${runCatching { file.length() }.getOrDefault(-1L)},readable=$readable}"
+                }
                 val missingModels = requiredModels.filter { name ->
                     val file = java.io.File(modelDirectory, name)
                     !file.isFile || file.length() <= 0L
                 }
-                check(missingModels.isEmpty()) {
-                    "OCR 模型文件缺失或为空：${missingModels.joinToString("、")}。请将 OCR 模型包内的三个文件直接放入：${modelDirectory.absolutePath}"
+                if (missingModels.isNotEmpty()) {
+                    val visibleFiles = runCatching {
+                        modelDirectory.listFiles()
+                            ?.sortedBy { it.name }
+                            ?.joinToString { entry ->
+                                "${entry.name}(${if (entry.isFile) entry.length() else "dir"})"
+                            } ?: "<listFiles=null>"
+                    }.getOrElse { "<list error: ${it.javaClass.simpleName}: ${it.message}>" }
+                    val storageState = runCatching {
+                        android.os.Environment.getExternalStorageState(externalFilesDir)
+                    }.getOrDefault("<unknown>")
+                    error(
+                        "OCR 模型缺失：${missingModels.joinToString("、")}；" +
+                            "目录=${runCatching { modelDirectory.canonicalPath }.getOrDefault(modelDirectory.absolutePath)}；" +
+                            "目录存在=${modelDirectory.exists()}，目录可读=${modelDirectory.canRead()}，" +
+                            "存储状态=$storageState；应用实际看到的内容=[$visibleFiles]；" +
+                            "文件检查=[${requiredModels.joinToString("；") { inspectModelFile(it) }}]"
+                    )
                 }
                 check(OpenCVUtils.init(context)) { "OpenCV 初始化失败，无法加载 opencv_java4" }
                 recognizer = PaddleOCR.create(
@@ -328,7 +351,7 @@ fun CanvasApp(
                         append(": ")
                         append(causes.joinToString(" → "))
                     }
-                }.take(600)
+                }.take(1400)
                 ocrError = true
             } finally {
                 runCatching { recognizer?.release() }
