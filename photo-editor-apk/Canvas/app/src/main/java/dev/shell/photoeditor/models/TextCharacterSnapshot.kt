@@ -42,7 +42,9 @@ data class TextStyleReferenceContext(
     val backgroundLuminance: Float,
     val isBold: Boolean,
     val angleDegrees: Float,
+    // 上边线与下边线独立保存；baselineProjectionPx 表示下边线/共同基线。
     val baselineProjectionPx: Float,
+    val topEdgeProjectionPx: Float = Float.NaN,
     val cellWidthPx: Float,
     val cellHeightPx: Float,
 )
