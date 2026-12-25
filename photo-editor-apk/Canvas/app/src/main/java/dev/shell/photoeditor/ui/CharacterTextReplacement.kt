@@ -184,16 +184,19 @@ internal fun captureTextCharacterSnapshots(
         sourceWidth = source.width,
         sourceHeight = source.height,
     )
-    val pixelRegionsByIndex = scannedGlyphs.mapIndexed { index, glyph ->
-        val label = ocrLabelsByGlyphIndex[index]
-        val id = label?.id ?: (Int.MIN_VALUE + index)
+    // 未能附加文字标签的像素候选仍由扫描器发现，但不进入字形/颜色/字号投票，
+    // 避免照片纹理和孤立噪点被当作未知字符参考。
+    val labelledGlyphIndices = ocrLabelsByGlyphIndex.keys.sorted()
+    val pixelRegionsByIndex = labelledGlyphIndices.map { index ->
+        val glyph = scannedGlyphs[index]
+        val label = checkNotNull(ocrLabelsByGlyphIndex[index])
         OcrCharacterRegion(
-            id = id,
-            text = label?.text.orEmpty(),
+            id = label.id,
+            text = label.text,
             quadrilateral = pixelCellQuadrilateral(glyph.cell),
-            confidence = label?.confidence ?: 0f,
+            confidence = label.confidence,
             isVertical = glyph.cell.isVertical,
-            regionId = label?.regionId ?: -1,
+            regionId = label.regionId,
         )
     }
     val allCharacters = pixelRegionsByIndex
@@ -202,15 +205,17 @@ internal fun captureTextCharacterSnapshots(
             ?: error("所选字符没有对应的全图像素区域")
     }
     val selectedCharacterIds = selectedPixelCharacters.mapTo(mutableSetOf()) { it.id }
+    // 全图检测到的所有像素格仍保留其像素档案；只有已贴标签的格子参与语义参考。
     val pixelCellsById = scannedGlyphs.indices.associate { index ->
-        pixelRegionsByIndex[index].id to scannedGlyphs[index].cell
+        val id = ocrLabelsByGlyphIndex[index]?.id ?: (Int.MIN_VALUE + index)
+        id to scannedGlyphs[index].cell
     }
-    val lineIdByCharacterId = scannedGlyphs.indices.associate { index ->
-        pixelRegionsByIndex[index].id to scannedGlyphs[index].lineId
+    val lineIdByCharacterId = labelledGlyphIndices.associate { index ->
+        checkNotNull(ocrLabelsByGlyphIndex[index]).id to scannedGlyphs[index].lineId
     }
-    val pixelCharactersByLineId = scannedGlyphs.indices
-        .groupBy { scannedGlyphs[it].lineId }
-        .mapValues { (_, indices) -> indices.map(pixelRegionsByIndex::get) }
+    val pixelCharactersByLineId = pixelRegionsByIndex.groupBy { character ->
+        lineIdByCharacterId.getValue(character.id)
+    }
 
     // 候选字形按 OCR 标签匹配，几何仍全部来自像素扫描结果。
     val imageGlyphCandidatesByTargetId = selectedPixelCharacters.mapIndexed { index, target ->
