@@ -464,14 +464,23 @@ internal fun captureTextCharacterSnapshots(
         )
         val slotWidth = (sameClassPitch ?: typicalClassCellAdvance).coerceAtLeast(1f)
 
-        // 目标原字占位在两个同类字符之间时，按两侧预测位置取中值；
-        // 只有左侧/右侧同类参照时，按该类别的典型字距延伸一个字符位置。
-        val previousPredictedCenter = previousClassEntry?.let { entry ->
-            sameClassPitch?.let { entry.second + it }
-        }
-        val nextPredictedCenter = nextClassEntry?.let { entry ->
-            sameClassPitch?.let { entry.second - it }
-        }
+        // 只有目标到最近同类字符的距离与实测投票字距接近时，才允许反推字符中心。
+        // 若中间隔着空格/缺字，距离明显大于正常字距，则保留原 OCR 字格位置，不跨空白外推。
+        val maximumPitchDeviation = sameClassPitch?.let {
+            max(pitchVoteTolerance * 2f, it * 0.20f)
+        } ?: 0f
+        val previousGapMatchesPitch = previousClassEntry != null &&
+            sameClassPitch != null &&
+            abs(previousGap - sameClassPitch) <= maximumPitchDeviation
+        val nextGapMatchesPitch = nextClassEntry != null &&
+            sameClassPitch != null &&
+            abs(nextGap - sameClassPitch) <= maximumPitchDeviation
+        val previousPredictedCenter = previousClassEntry
+            ?.takeIf { previousGapMatchesPitch }
+            ?.let { entry -> sameClassPitch?.let { entry.second + it } }
+        val nextPredictedCenter = nextClassEntry
+            ?.takeIf { nextGapMatchesPitch }
+            ?.let { entry -> sameClassPitch?.let { entry.second - it } }
         val resolvedAlongProjection = when {
             previousPredictedCenter != null && nextPredictedCenter != null ->
                 (previousPredictedCenter + nextPredictedCenter) * 0.5f
@@ -1421,21 +1430,26 @@ private fun analyzeCharacter(
             Rect(0f, 0f, width.toFloat(), height.toFloat())
         }
 
-        // 每个字符单独按与背景的对比度排序，只取第 60 百分位附近的窄区间，
+        // 每个字符单独按与背景的对比度排序，只取第 70 百分位附近的窄区间，
         // 避免大范围采样造成取色波动；最终颜色仍必须是样本中真实存在的 RGB。
         val sortedInkIndices = filteredInkMask.indices
             .filter { filteredInkMask[it] }
             .sortedBy { contrasts[it] }
-        val percentileBandStart = ((sortedInkIndices.size - 1).coerceAtLeast(0) * 0.59f)
-            .roundToInt()
-            .coerceIn(0, (sortedInkIndices.size - 1).coerceAtLeast(0))
-        val percentileBandEndExclusive = (
-            ((sortedInkIndices.size - 1).coerceAtLeast(0) * 0.61f).roundToInt() + 1
-        ).coerceIn(percentileBandStart + 1, sortedInkIndices.size)
-        val middleInkIndices = sortedInkIndices.subList(
-            percentileBandStart,
-            percentileBandEndExclusive,
-        )
+        val middleInkIndices = if (sortedInkIndices.isEmpty()) {
+            emptyList()
+        } else {
+            val lastIndex = sortedInkIndices.lastIndex
+            val percentileBandStart = (lastIndex * 0.69f)
+                .roundToInt()
+                .coerceIn(0, lastIndex)
+            val percentileBandEndInclusive = (lastIndex * 0.71f)
+                .roundToInt()
+                .coerceIn(percentileBandStart, lastIndex)
+            sortedInkIndices.subList(
+                percentileBandStart,
+                percentileBandEndInclusive + 1,
+            )
+        }
         val middleContrast = median(
             middleInkIndices.map { contrasts[it].toFloat() },
             0f,
@@ -3217,11 +3231,23 @@ private fun matchingImageGlyphReference(
         .filter { it.text == replacement && it.isVertical == snapshot.isVertical }
     if (candidates.isEmpty()) return null
 
+    // 数字样本宽度必须符合目标字格；避免 OCR 把“199”等多个数字误框为单个“9”后整块复制。
+    val maximumDigitInkWidth = max(
+        snapshot.slotWidth * 1.60f,
+        (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize) * 1.20f,
+    )
+    val shapePlausibleCandidates = if (replacement.singleOrNull()?.isDigit() == true) {
+        candidates.filter { it.inkWidthPx <= maximumDigitInkWidth }
+    } else {
+        candidates
+    }
+    if (shapePlausibleCandidates.isEmpty()) return null
+
     // 有同行/同列的真实样本时必须优先使用；不能因为跨行样本的某个统计值更接近就换样本。
-    val sameVisualLineCandidates = candidates.filter {
+    val sameVisualLineCandidates = shapePlausibleCandidates.filter {
         imageGlyphTargetGeometry(snapshot, it).sameVisualLine
     }
-    return (sameVisualLineCandidates.ifEmpty { candidates })
+    return (sameVisualLineCandidates.ifEmpty { shapePlausibleCandidates })
         .minByOrNull { imageGlyphReferenceScore(snapshot, it) }
 }
 
