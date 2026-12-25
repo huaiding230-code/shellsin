@@ -304,26 +304,61 @@ internal fun captureTextCharacterSnapshots(
                 ?.let { it.isLowerCase() && it in setOf('g', 'j', 'p', 'q', 'y') } == true
         fun isBaselineBearing(stats: CharacterInkStats): Boolean =
             stats.character.text.singleOrNull()?.let { it.isLetterOrDigit() && !isDescender(stats) } == true
-        fun inkTopCenter(stats: CharacterInkStats): Offset {
+        // 上/下边界都按最终会被复制的可见遮罩计算：实心核心或 alpha 覆盖率达到 128。
+        // 不能只看实心 inkMask，否则会漏掉参与最终绘制的抗锯齿边缘像素。
+        fun visibleInkBoundaryCenter(stats: CharacterInkStats, top: Boolean): Offset {
             val width = stats.bounds.width
             val height = stats.bounds.height
-            val topRow = stats.inkBounds.top.toInt().coerceIn(0, height - 1)
-            val left = stats.inkBounds.left.toInt().coerceIn(0, width - 1)
-            val right = stats.inkBounds.right.roundToInt().coerceIn(left + 1, width)
+            val expectedPixels = width.toLong() * height
+            if (width <= 0 || height <= 0 ||
+                expectedPixels != stats.inkMask.size.toLong() ||
+                expectedPixels != stats.edgeCoverage.size.toLong()
+            ) {
+                val fallback = stats.inkBounds
+                return Offset(
+                    stats.bounds.left + fallback.center.x,
+                    stats.bounds.top + if (top) fallback.top + 0.5f else fallback.bottom - 0.5f,
+                )
+            }
+            var boundaryRow = if (top) height else -1
+            for (y in 0 until height) {
+                for (x in 0 until width) {
+                    val index = y * width + x
+                    val solid = (stats.inkMask[index].toInt() and 0xFF) >= 128
+                    val edge = (stats.edgeCoverage[index].toInt() and 0xFF) >= 128
+                    if (solid || edge) {
+                        boundaryRow = if (top) min(boundaryRow, y) else max(boundaryRow, y)
+                    }
+                }
+            }
+            if (boundaryRow !in 0 until height) {
+                val fallback = stats.inkBounds
+                return Offset(
+                    stats.bounds.left + fallback.center.x,
+                    stats.bounds.top + if (top) fallback.top + 0.5f else fallback.bottom - 0.5f,
+                )
+            }
             var sumX = 0f
             var count = 0
-            for (x in left until right) {
-                if ((stats.inkMask[topRow * width + x].toInt() and 0xFF) >= 128) {
+            for (x in 0 until width) {
+                val index = boundaryRow * width + x
+                val solid = (stats.inkMask[index].toInt() and 0xFF) >= 128
+                val edge = (stats.edgeCoverage[index].toInt() and 0xFF) >= 128
+                if (solid || edge) {
                     sumX += x + 0.5f
                     count++
                 }
             }
-            val topCenterX = if (count > 0) sumX / count else stats.inkBounds.center.x
+            val localCenterX = if (count > 0) sumX / count else stats.inkBounds.center.x
             return Offset(
-                stats.bounds.left + topCenterX,
-                stats.bounds.top + topRow + 0.5f,
+                stats.bounds.left + localCenterX,
+                stats.bounds.top + boundaryRow + 0.5f,
             )
         }
+        fun inkTopCenter(stats: CharacterInkStats): Offset =
+            visibleInkBoundaryCenter(stats, top = true)
+        fun inkBottomCenter(stats: CharacterInkStats): Offset =
+            visibleInkBoundaryCenter(stats, top = false)
 
         val candidateLayoutStats = rowLayoutRegions.mapNotNull { statsById[it.id] }
         val targetInkCenter = inkCenter(target)
@@ -548,7 +583,7 @@ internal fun captureTextCharacterSnapshots(
         // 字高、笔画和横向比例也只从目标类别的字符读取，避免数字与小写字母互相拉偏。
         fun renderCrossProjection(point: Offset): Float =
             point.x * baselineAxis.x + point.y * baselineAxis.y
-        val targetInkBottomOnRenderAxis = renderCrossProjection(target.inkBottomCenter) +
+        val targetInkBottomOnRenderAxis = renderCrossProjection(inkBottomCenter(target)) +
             pixelHalfExtentOnAxis(baselineAxis)
         fun topProjection(stats: CharacterInkStats): Float =
             renderCrossProjection(inkTopCenter(stats)) - pixelHalfExtentOnAxis(baselineAxis)
@@ -575,12 +610,12 @@ internal fun captureTextCharacterSnapshots(
         // 左右均有同类字符时，上边线和下边线分别取中值；只有一侧时直接跟随该侧。
         val baselineAnchorBottom = median(
             baselineAnchors.map {
-                renderCrossProjection(it.inkBottomCenter) + pixelHalfExtentOnAxis(baselineAxis)
+                renderCrossProjection(inkBottomCenter(it)) + pixelHalfExtentOnAxis(baselineAxis)
             },
             median(
                 styleReferences.filter { it.character.id != target.character.id && isBaselineBearing(it) }
                     .map {
-                        renderCrossProjection(it.inkBottomCenter) + pixelHalfExtentOnAxis(baselineAxis)
+                        renderCrossProjection(inkBottomCenter(it)) + pixelHalfExtentOnAxis(baselineAxis)
                     },
                 targetInkBottomOnRenderAxis,
             ),
@@ -597,7 +632,7 @@ internal fun captureTextCharacterSnapshots(
             .filter { it.character.id != target.character.id }
             .filter(::isBaselineBearing)
             .map {
-                renderCrossProjection(it.inkBottomCenter) + pixelHalfExtentOnAxis(baselineAxis)
+                renderCrossProjection(inkBottomCenter(it)) + pixelHalfExtentOnAxis(baselineAxis)
             }
             .toList()
         val peerCrossCenters = peerInkCenters.map(::renderCrossProjection)
@@ -606,7 +641,7 @@ internal fun captureTextCharacterSnapshots(
         } else {
             median(
                 baselineAnchors.map {
-                renderCrossProjection(it.inkBottomCenter) + pixelHalfExtentOnAxis(baselineAxis)
+                renderCrossProjection(inkBottomCenter(it)) + pixelHalfExtentOnAxis(baselineAxis)
             },
                 median(peerBaselineProjections, targetInkBottomOnRenderAxis),
             )
@@ -645,9 +680,10 @@ internal fun captureTextCharacterSnapshots(
                 allCharacters = allCharacters,
                 excludedIds = selectedCharacterIds + candidate.id,
             )
+            val sampleInkBottomCenter = visibleInkBoundaryCenter(reference, top = false)
             val sampleInkBottomProjection =
-                reference.inkBottomCenter.x * sampleCrossAxis.x +
-                    reference.inkBottomCenter.y * sampleCrossAxis.y +
+                sampleInkBottomCenter.x * sampleCrossAxis.x +
+                    sampleInkBottomCenter.y * sampleCrossAxis.y +
                     pixelHalfExtentOnAxis(sampleCrossAxis)
             val sameClassSampleNeighbours = sampleLineNeighbours.filter {
                 spacingClass(it.text) == spacingClass(candidate.text)
@@ -656,9 +692,11 @@ internal fun captureTextCharacterSnapshots(
             val sampleBaselineValues = baselineSampleNeighbours.mapNotNull { neighbour ->
                 val neighbourStats = statsById[neighbour.id] ?: return@mapNotNull null
                 if (!isBaselineBearing(neighbourStats)) return@mapNotNull null
-                neighbourStats.inkBottomCenter.x * sampleCrossAxis.x +
-                    neighbourStats.inkBottomCenter.y * sampleCrossAxis.y +
-                    pixelHalfExtentOnAxis(sampleCrossAxis)
+                visibleInkBoundaryCenter(neighbourStats, top = false).let { bottomCenter ->
+                    bottomCenter.x * sampleCrossAxis.x +
+                        bottomCenter.y * sampleCrossAxis.y +
+                        pixelHalfExtentOnAxis(sampleCrossAxis)
+                }
             }
             val sampleBaseline = median(sampleBaselineValues, sampleInkBottomProjection)
             // 数字也必须保留实际测得的底边偏移；不再把所有数字强制当作 0px 下伸。
