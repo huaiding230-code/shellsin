@@ -1617,20 +1617,35 @@ private fun resolveImageGlyphSampleCell(
         ?.toFloat()
         ?: 0f
 
-    fun selectActualBlankGap(firstCenter: Float, secondCenter: Float): BlankGap? {
+    val targetProjectedBounds = points.map(::along)
+    val targetLeftBoxEdge = targetProjectedBounds.minOrNull() ?: targetCenterAlong
+    val targetRightBoxEdge = targetProjectedBounds.maxOrNull() ?: targetCenterAlong
+
+    fun selectActualBlankGap(
+        firstCenter: Float,
+        secondCenter: Float,
+        targetBoxEdge: Float,
+        useGapEnd: Boolean,
+    ): BlankGap? {
         val gaps = blankGapsBetween(firstCenter, secondCenter)
             .filter { it.width >= 1f }
         if (gaps.isEmpty()) return null
-        // 选择相邻字符中心之间最宽的连续真实空白段；窄段可能是字形内部断笔形成的假间隙。
-        // 与前面的间隔宽度投票使用同一规则，避免从笔画中间裁切样本。
-        return gaps.maxByOrNull { it.width }
+        // 在所有真实空白段中，选择最靠近目标 OCR 字框这一侧的空白段。
+        // 不按空白段宽窄决定字符边界，避免把「6」内部开口误认为左/右字间隙。
+        return gaps.minWithOrNull(
+            compareBy<BlankGap> {
+                abs((if (useGapEnd) it.end else it.start) - targetBoxEdge)
+            }.thenByDescending { it.width }
+        )
     }
 
-    // 边界不取两个字符中心的中点，而是直接落在真实空白带靠当前字符一侧的边缘。
-    val leftGap = previousCenter?.let { selectActualBlankGap(it, targetCenterAlong) }
-    val rightGap = nextCenter?.let { selectActualBlankGap(targetCenterAlong, it) }
-
-    val targetProjectedBounds = points.map(::along)
+    // 边界来自真实空白段，并以目标 OCR 框对应一侧为锚点；不使用字符中心中点切字。
+    val leftGap = previousCenter?.let {
+        selectActualBlankGap(it, targetCenterAlong, targetLeftBoxEdge, useGapEnd = true)
+    }
+    val rightGap = nextCenter?.let {
+        selectActualBlankGap(targetCenterAlong, it, targetRightBoxEdge, useGapEnd = false)
+    }
     val fallbackHalfAdvance = typicalAdvance * 0.5f
     val firstOccupiedBeforeCenter = (0 until alongCount)
         .firstOrNull { i ->
@@ -4003,18 +4018,12 @@ private fun imageGlyphTargetGeometry(
     } else {
         0f
     }
-    // 尺寸统一按实心笔画和可见抗锯齿边缘的外轮廓计算，保证绘制与像素审计使用同一边界。
-    // 跨行按原比例缩放；宽度超过本行字格时，只收窄横向尺寸，不侵入相邻字符。
+    // 复制真实字符时不能为适应错误的字距估计而横向压窄，否则会改变原字形比例。
+    // 同行保持原像素宽度；跨行只按与字高相同的比例缩放宽度，不再单独收窄。
     val naturalWidthScale = if (sameVisualLine) 1f else heightScale
     val naturalWidth = visualWidth * naturalWidthScale
-    val maximumWidth = maximumImageGlyphInkWidth(snapshot)
-    val fittedWidth = if (sameVisualLine || !maximumWidth.isFinite()) {
-        naturalWidth
-    } else {
-        min(naturalWidth, maximumWidth)
-    }
     return ImageGlyphTargetGeometry(
-        widthPx = fittedWidth.coerceAtLeast(1f),
+        widthPx = naturalWidth.coerceAtLeast(1f),
         // 高度始终由本行独立测得的上、下边线决定，不能用所选样本自身高度代替目标边界。
         heightPx = (preferredHeight + scaledDescender).coerceAtLeast(1f),
         // 同行样本也必须服从目标上下边线；尺寸一致时比例自然为 1。
@@ -4083,15 +4092,14 @@ private fun measureLocalGlyphMask(
     bitmap.getPixels(pixels, 0, scanWidth, left, top, scanWidth, scanHeight)
     val maximumAlpha = pixels.maxOfOrNull { (it ushr 24) and 0xFF } ?: 0
     if (maximumAlpha == 0) return null
-    val alphaScale = if (maximumAlpha < 255) 255f / maximumAlpha else 1f
 
     var minAdvance = Float.POSITIVE_INFINITY
     var maxAdvance = Float.NEGATIVE_INFINITY
     var minCross = Float.POSITIVE_INFINITY
     var maxCross = Float.NEGATIVE_INFINITY
     for (index in pixels.indices) {
-        val alpha = (((pixels[index] ushr 24) and 0xFF) * alphaScale)
-            .roundToInt().coerceIn(0, 255)
+        // 直接使用真实输出 alpha；不能把很淡的抗锯齿像素归一化放大成实心笔画。
+        val alpha = (pixels[index] ushr 24) and 0xFF
         if (alpha < 128) continue
         val x = left + index % scanWidth + 0.5f
         val y = top + index / scanWidth + 0.5f
