@@ -51,24 +51,9 @@ class LaMaInpaintingEngine private constructor(
             check(modelDirectory.exists() || modelDirectory.mkdirs()) {
                 "Unable to access the model folder: ${modelDirectory.absolutePath}"
             }
-            val expectedModel = File(modelDirectory, "lama_fp16w.onnx")
-            val searchRoot = if (expectedModel.isDirectory) expectedModel else modelDirectory
-            val modelFile = if (expectedModel.isFile) {
-                expectedModel
-            } else {
-                searchRoot.walkTopDown()
-                    .maxDepth(5)
-                    .firstOrNull {
-                        it.isFile && it.length() == MODEL_SIZE &&
-                            it.extension.equals("onnx", ignoreCase = true) &&
-                            !it.name.startsWith("._")
-                    }
-            } ?: error(
-                "LaMa 模型文件未找到或目录内没有有效 ONNX 文件：" +
-                    expectedModel.absolutePath
-            )
-            require(modelFile.length() == MODEL_SIZE) {
-                "LaMa model is incomplete: ${modelFile.absolutePath}"
+            val modelFile = File(modelDirectory, "lama_fp16w.onnx")
+            require(modelFile.isFile && modelFile.length() == MODEL_SIZE) {
+                "LaMa model is missing or incomplete: ${modelFile.absolutePath}"
             }
 
             val environment = OrtEnvironment.getEnvironment()
