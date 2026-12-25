@@ -1131,31 +1131,21 @@ private fun resolveImageGlyphSampleCell(
     val crossCount = (crossEnd - crossStart).coerceAtLeast(1)
     if (alongCount.toLong() * crossCount.toLong() > 4_000_000L) return null
 
-    fun sampleDistance(alongIndex: Int, crossIndex: Int): Int? {
-        val alongPosition = alongStart + alongIndex + 0.5f
-        val crossPosition = crossStart + crossIndex + 0.5f
-        val x = kotlin.math.floor(
-            advanceAxis.x * alongPosition + crossAxis.x * crossPosition
-        ).toInt()
-        val y = kotlin.math.floor(
-            advanceAxis.y * alongPosition + crossAxis.y * crossPosition
-        ).toInt()
-        return if (x in left until right && y in top until bottom) {
-            distances[(y - top) * width + (x - left)]
-        } else {
-            null
-        }
-    }
-
     val anchorAlong = along(anchor)
     val anchorAcross = across(anchor)
     val crossOccupied = BooleanArray(crossCount)
-    for (alongIndex in 0 until alongCount) {
-        for (crossIndex in 0 until crossCount) {
-            val distance = sampleDistance(alongIndex, crossIndex) ?: continue
-            if (distance.toFloat() >= thresholdDistance) {
-                crossOccupied[crossIndex] = true
-            }
+
+    // 将原图每个真实前景像素投影到行法线网格，不用旋转后逐格反采样。
+    // 这样不会因为 floor() 重复采样或跳过单像素笔画，误把字符内部当成空白分隔符。
+    for (index in rawInk.indices) {
+        if (!rawInk[index]) continue
+        val point = Offset(
+            left + index % width + 0.5f,
+            top + index / width + 0.5f,
+        )
+        val crossIndex = kotlin.math.floor(across(point) - crossStart).toInt()
+        if (crossIndex in crossOccupied.indices) {
+            crossOccupied[crossIndex] = true
         }
     }
 
@@ -1186,13 +1176,17 @@ private fun resolveImageGlyphSampleCell(
     val rowHeight = (targetRow.end - targetRow.start).coerceAtLeast(1f)
 
     val occupied = BooleanArray(alongCount)
-    for (alongIndex in 0 until alongCount) {
-        for (crossIndex in targetRow.startIndex until targetRow.endIndexExclusive) {
-            val distance = sampleDistance(alongIndex, crossIndex) ?: continue
-            if (distance.toFloat() >= thresholdDistance) {
-                occupied[alongIndex] = true
-                break
-            }
+    for (index in rawInk.indices) {
+        if (!rawInk[index]) continue
+        val point = Offset(
+            left + index % width + 0.5f,
+            top + index / width + 0.5f,
+        )
+        val crossIndex = kotlin.math.floor(across(point) - crossStart).toInt()
+        if (crossIndex !in targetRow.startIndex until targetRow.endIndexExclusive) continue
+        val alongIndex = kotlin.math.floor(along(point) - alongStart).toInt()
+        if (alongIndex in occupied.indices) {
+            occupied[alongIndex] = true
         }
     }
 
