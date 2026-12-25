@@ -359,22 +359,6 @@ internal fun captureTextCharacterSnapshots(
         } else {
             Offset(-sin(radians), cos(radians))
         }
-        val radians = Math.toRadians(groupAngle.toDouble()).toFloat()
-        val advanceRadians = if (character.isVertical) {
-            atan2(
-                (targetPoints[3].y - targetPoints[0].y).toDouble(),
-                (targetPoints[3].x - targetPoints[0].x).toDouble(),
-            ).toFloat()
-        } else {
-            radians
-        }
-        val advanceAxis = Offset(cos(advanceRadians), sin(advanceRadians))
-        val baselineAxis = if (character.isVertical) {
-            Offset(advanceAxis.y, -advanceAxis.x)
-        } else {
-            Offset(-sin(radians), cos(radians))
-        }
-
         // 用同行真实墨迹中心建立字符格，不再把 OCR 检测框中心当成绘制位置。
         val targetInkCenterForSlot = inkCenter(target)
         val targetAlongProjection =
@@ -392,8 +376,12 @@ internal fun captureTextCharacterSnapshots(
             if (character.isVertical) target.boxHeight else target.boxWidth,
         ).coerceAtLeast(1f)
         val measuredPitches = orderedPeerPositions.zipWithNext { first, second ->
-            second - first
-        }.filter {
+            if (targetAlongProjection > first && targetAlongProjection < second) {
+                listOf(targetAlongProjection - first, second - targetAlongProjection)
+            } else {
+                listOf(second - first)
+            }
+        }.flatten().filter {
             it >= max(1f, referenceInkHeight * 0.42f) &&
                 it <= max(referenceInkHeight * 1.8f, typicalCellAdvance * 2.2f)
         }
@@ -419,18 +407,19 @@ internal fun captureTextCharacterSnapshots(
                 targetAlongProjection
         }
 
+        fun renderCrossProjection(point: Offset): Float =
+            point.x * baselineAxis.x + point.y * baselineAxis.y
+        val targetInkBottomOnRenderAxis = renderCrossProjection(target.inkBottomCenter)
         val peerBaselineProjections = styleReferences.asSequence()
             .filter { it.character.id != target.character.id }
             .filterNot(::isDescender)
-            .map { crossProjection(it.inkBottomCenter) }
+            .map { renderCrossProjection(it.inkBottomCenter) }
             .toList()
-        val peerCrossCenters = peerInkCenters.map {
-            it.x * baselineAxis.x + it.y * baselineAxis.y
-        }
+        val peerCrossCenters = peerInkCenters.map(::renderCrossProjection)
         val baselineProjection = if (character.isVertical) {
-            median(peerCrossCenters, targetInkCenterCross)
+            median(peerCrossCenters, renderCrossProjection(targetInkCenter))
         } else {
-            median(peerBaselineProjections, targetInkBottomProjection)
+            median(peerBaselineProjections, targetInkBottomOnRenderAxis)
         }
         // 目标字格由同行左右邻字间距推导；横排上下位置直接落在同行共同基线上。
         val targetCenter = Offset(
