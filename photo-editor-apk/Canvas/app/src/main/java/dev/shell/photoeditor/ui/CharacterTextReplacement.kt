@@ -304,16 +304,33 @@ internal fun captureTextCharacterSnapshots(
                 ?.let { it.isLowerCase() && it in setOf('g', 'j', 'p', 'q', 'y') } == true
         fun isBaselineBearing(stats: CharacterInkStats): Boolean =
             stats.character.text.singleOrNull()?.let { it.isLetterOrDigit() && !isDescender(stats) } == true
-        fun inkTopCenter(stats: CharacterInkStats): Offset = Offset(
-            stats.bounds.left + stats.inkBounds.center.x,
-            stats.bounds.top + stats.inkBounds.top,
-        )
+        fun inkTopCenter(stats: CharacterInkStats): Offset {
+            val width = stats.bounds.width
+            val height = stats.bounds.height
+            val topRow = stats.inkBounds.top.toInt().coerceIn(0, height - 1)
+            val left = stats.inkBounds.left.toInt().coerceIn(0, width - 1)
+            val right = stats.inkBounds.right.roundToInt().coerceIn(left + 1, width)
+            var sumX = 0f
+            var count = 0
+            for (x in left until right) {
+                if ((stats.inkMask[topRow * width + x].toInt() and 0xFF) >= 128) {
+                    sumX += x + 0.5f
+                    count++
+                }
+            }
+            val topCenterX = if (count > 0) sumX / count else stats.inkBounds.center.x
+            return Offset(
+                stats.bounds.left + topCenterX,
+                stats.bounds.top + topRow + 0.5f,
+            )
+        }
 
         val candidateLayoutStats = rowLayoutRegions.mapNotNull { statsById[it.id] }
         val targetInkCenter = inkCenter(target)
         val targetInkCenterCross = crossProjection(targetInkCenter)
         val targetInkBottomProjection = crossProjection(target.inkBottomCenter)
-        val targetInkTopProjection = crossProjection(inkTopCenter(target))
+        val targetInkTopProjection =
+            crossProjection(inkTopCenter(target)) - pixelHalfExtentOnAxis(targetBaselineAxis)
         val targetAlongProjectionForClass =
             targetInkCenter.x * targetAdvanceAxis.x + targetInkCenter.y * targetAdvanceAxis.y
         val sameLineTolerance = max(3f, target.inkHeight * 0.22f)
@@ -534,7 +551,7 @@ internal fun captureTextCharacterSnapshots(
         val targetInkBottomOnRenderAxis = renderCrossProjection(target.inkBottomCenter) +
             pixelHalfExtentOnAxis(baselineAxis)
         fun topProjection(stats: CharacterInkStats): Float =
-            renderCrossProjection(inkTopCenter(stats))
+            renderCrossProjection(inkTopCenter(stats)) - pixelHalfExtentOnAxis(baselineAxis)
         val targetInkTopOnRenderAxis = topProjection(target)
         val peerInkCenters = styleReferences.asSequence()
             .filter { it.character.id != target.character.id }
@@ -3609,14 +3626,36 @@ private fun imageGlyphBaselineProjection(
             reference.cropOffset.y + reference.inkBounds.center.y,
         )
     } else {
+        // 与采集阶段使用的「最末实心像素行中心 + 半像素外沿」采用同一坐标定义。
+        val expectedPixels = reference.cropWidthPx.toLong() * reference.cropHeightPx
+        var bottomCenterX = reference.inkBounds.center.x
+        if (expectedPixels in 1..Int.MAX_VALUE.toLong() &&
+            reference.inkMask.size.toLong() == expectedPixels
+        ) {
+            val bottomRow = (reference.inkBounds.bottom - 0.5f)
+                .roundToInt().coerceIn(0, reference.cropHeightPx - 1)
+            val left = reference.inkBounds.left.toInt().coerceIn(0, reference.cropWidthPx - 1)
+            val right = reference.inkBounds.right.roundToInt()
+                .coerceIn(left + 1, reference.cropWidthPx)
+            var sumX = 0f
+            var count = 0
+            for (x in left until right) {
+                if ((reference.inkMask[bottomRow * reference.cropWidthPx + x].toInt() and 0xFF) >= 128) {
+                    sumX += x + 0.5f
+                    count++
+                }
+            }
+            if (count > 0) bottomCenterX = sumX / count
+        }
         Offset(
-            reference.cropOffset.x + reference.inkBounds.center.x,
-            reference.cropOffset.y + reference.inkBounds.bottom,
+            reference.cropOffset.x + bottomCenterX,
+            reference.cropOffset.y + reference.inkBounds.bottom - 0.5f,
         )
     }
-    return anchor.x * snapshot.sourceCrossAxis.x +
-        anchor.y * snapshot.sourceCrossAxis.y -
-        reference.bottomOffsetFromBaselinePx
+    val edgeProjection = anchor.x * snapshot.sourceCrossAxis.x +
+        anchor.y * snapshot.sourceCrossAxis.y +
+        if (snapshot.isVertical) 0f else pixelHalfExtentOnAxis(snapshot.sourceCrossAxis)
+    return edgeProjection - reference.bottomOffsetFromBaselinePx
 }
 
 private fun imageGlyphReferenceScore(
