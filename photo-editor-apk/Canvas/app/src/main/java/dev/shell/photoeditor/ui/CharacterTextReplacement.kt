@@ -1060,9 +1060,9 @@ private fun resolveImageGlyphSampleCell(
         18f,
         max(otsuThreshold.toFloat(), borderMedian + max(6f, borderMad * 5.93f)),
     )
-    val thresholdSquared = thresholdDistance * thresholdDistance
+    // distances 已经是 RGB 欧氏距离，必须直接与同单位阈值比较，不能再次平方。
     val rawInk = BooleanArray(distances.size) {
-        distances[it].toFloat() >= thresholdSquared
+        distances[it].toFloat() >= thresholdDistance
     }
 
     // 从原图前景像素主方向估计文字行方向，完全不读取 OCR 四边形角度。
@@ -1213,14 +1213,14 @@ private fun resolveImageGlyphSampleCell(
         while (runCursor < alongCount && occupied[runCursor]) runCursor++
         inkRuns += InkRun(runStart, runCursor)
     }
-    if (inkRuns.size < 3) return null
+    if (inkRuns.isEmpty()) return null
 
     val targetRunIndex = inkRuns.indices.minByOrNull { index ->
         abs(inkRuns[index].center - anchorAlong)
     } ?: return null
     val targetRun = inkRuns[targetRunIndex]
-    val previousRun = inkRuns.getOrNull(targetRunIndex - 1) ?: return null
-    val nextRun = inkRuns.getOrNull(targetRunIndex + 1) ?: return null
+    val previousRun = inkRuns.getOrNull(targetRunIndex - 1)
+    val nextRun = inkRuns.getOrNull(targetRunIndex + 1)
 
     fun spacingClass(text: String): Int = when (text.singleOrNull()) {
         null -> 2
@@ -1281,8 +1281,12 @@ private fun resolveImageGlyphSampleCell(
         ?.toFloat()
         ?: 0f
 
-    val leftGapWidth = targetRun.start - previousRun.end
-    val rightGapWidth = nextRun.start - targetRun.end
+    // 字符位于整行首尾时，搜索区域边缘的连续空白也是真实像素分隔区；
+    // 不能因为缺少框外的相邻 OCR 字符而拒绝目标。
+    val leftSeparatorStart = previousRun?.end ?: alongStart.toFloat()
+    val rightSeparatorEnd = nextRun?.start ?: alongEnd.toFloat()
+    val leftGapWidth = targetRun.start - leftSeparatorStart
+    val rightGapWidth = rightSeparatorEnd - targetRun.end
     if (leftGapWidth < 1f || rightGapWidth < 1f) return null
     val leftGapInset = min(leftGapWidth * 0.5f, minimumBlankGap * 0.5f)
     val rightGapInset = min(rightGapWidth * 0.5f, minimumBlankGap * 0.5f)
