@@ -294,45 +294,22 @@ fun CanvasApp(
                     }
                 }
                 val requiredModels = listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml")
-                fun locateModelFile(name: String): java.io.File? {
-                    val expected = java.io.File(modelDirectory, name)
-                    if (expected.isFile && expected.length() > 0L) return expected
-
-                    // Some Android archive managers extract each archive entry into a
-                    // same-named folder. Search that folder for the real model file.
-                    val searchRoot = if (expected.isDirectory) expected else modelDirectory
-                    val extension = name.substringAfterLast('.', "")
-                    val candidates = runCatching {
-                        searchRoot.walkTopDown()
-                            .maxDepth(5)
-                            .filter { it.isFile && it.length() > 0L && !it.name.startsWith("._") }
-                            .toList()
-                    }.getOrDefault(emptyList())
-                    return candidates.firstOrNull { it.name.equals(name, ignoreCase = true) }
-                        ?: candidates.filter {
-                            it.extension.equals(extension, ignoreCase = true)
-                        }.singleOrNull()
+                val modelFiles = requiredModels.associateWith { name ->
+                    java.io.File(modelDirectory, name)
                 }
-                val modelFiles = requiredModels.associateWith(::locateModelFile)
-                val missingModels = requiredModels.filter { modelFiles[it] == null }
-                if (missingModels.isNotEmpty()) {
-                    val visibleFiles = runCatching {
-                        modelDirectory.walkTopDown()
-                            .maxDepth(5)
-                            .drop(1)
-                            .take(80)
-                            .joinToString { entry ->
-                                val relative = entry.relativeTo(modelDirectory).path
-                                "$relative(${if (entry.isDirectory) "dir" else "${entry.length()}B"})"
-                            }.ifBlank { "<empty>" }
-                    }.getOrElse { "<list error: ${it.javaClass.simpleName}: ${it.message}>" }
-                    val storageState = runCatching {
-                        android.os.Environment.getExternalStorageState(externalFilesDir)
-                    }.getOrDefault("<unknown>")
+                val invalidModels = requiredModels.filter { name ->
+                    val file = checkNotNull(modelFiles[name])
+                    !file.isFile || file.length() <= 0L
+                }
+                if (invalidModels.isNotEmpty()) {
+                    val fileStates = requiredModels.joinToString("；") { name ->
+                        val file = checkNotNull(modelFiles[name])
+                        "$name{path=${file.absolutePath},exists=${file.exists()},file=${file.isFile},directory=${file.isDirectory},bytes=${file.length()},readable=${file.canRead()}}"
+                    }
                     error(
-                        "OCR 模型缺失：${missingModels.joinToString("、")}；" +
-                            "目录=${runCatching { modelDirectory.canonicalPath }.getOrDefault(modelDirectory.absolutePath)}；" +
-                            "存储状态=$storageState；目录内容=[$visibleFiles]"
+                        "OCR 模型文件无效：${invalidModels.joinToString("、")}；" +
+                            "必须将模型文件直接放在：${modelDirectory.absolutePath}；" +
+                            "检查结果：$fileStates"
                     )
                 }
                 val detModelFile = checkNotNull(modelFiles["ocr_det.onnx"])
