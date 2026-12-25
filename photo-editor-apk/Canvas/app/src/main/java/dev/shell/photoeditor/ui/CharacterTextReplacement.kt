@@ -1050,9 +1050,6 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
     val background = Mat()
     val darkDelta = Mat()
     val lightDelta = Mat()
-    val darkMask = Mat()
-    val lightMask = Mat()
-    val binaryMask = Mat()
     val labels = Mat()
     val stats = Mat()
     val centroids = Mat()
@@ -1076,15 +1073,16 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         Core.subtract(background, gray, darkDelta)
         Core.subtract(gray, background, lightDelta)
         val contrastFloor = 7.0
-        Imgproc.threshold(darkDelta, darkMask, contrastFloor, 255.0, Imgproc.THRESH_BINARY)
-        Imgproc.threshold(lightDelta, lightMask, contrastFloor, 255.0, Imgproc.THRESH_BINARY)
+        // 原地阈值化，复用差分矩阵作为前景掩码，减少整图 Mat 内存占用。
+        Imgproc.threshold(darkDelta, darkDelta, contrastFloor, 255.0, Imgproc.THRESH_BINARY)
+        Imgproc.threshold(lightDelta, lightDelta, contrastFloor, 255.0, Imgproc.THRESH_BINARY)
 
         val grayPixels = ByteArray(pixelCount)
         val darkPixels = ByteArray(pixelCount)
         val lightPixels = ByteArray(pixelCount)
         check(gray.get(0, 0, grayPixels) > 0)
-        check(darkMask.get(0, 0, darkPixels) > 0)
-        check(lightMask.get(0, 0, lightPixels) > 0)
+        check(darkDelta.get(0, 0, darkPixels) > 0)
+        check(lightDelta.get(0, 0, lightPixels) > 0)
 
         // 每个小区域按其中位亮度选择前景极性，兼容深底浅字和浅底深字。
         val tileSize = (shortSide / 8).coerceIn(64, 160)
@@ -1145,10 +1143,14 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             tileTop = tileBottom
         }
 
-        binaryMask.create(height, width, CvType.CV_8UC1)
-        binaryMask.put(0, 0, foregroundPixels)
+        // 复用 darkDelta 作为最终二值掩码；其它整图临时矩阵此后不再需要。
+        darkDelta.put(0, 0, foregroundPixels)
+        rgba.release()
+        gray.release()
+        background.release()
+        lightDelta.release()
         Imgproc.connectedComponentsWithStats(
-            binaryMask,
+            darkDelta,
             labels,
             stats,
             centroids,
@@ -1449,9 +1451,6 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         background.release()
         darkDelta.release()
         lightDelta.release()
-        darkMask.release()
-        lightMask.release()
-        binaryMask.release()
         labels.release()
         stats.release()
         centroids.release()
