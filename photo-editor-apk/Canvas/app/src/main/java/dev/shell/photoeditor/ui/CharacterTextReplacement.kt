@@ -174,8 +174,9 @@ internal fun captureTextCharacterSnapshots(
     // 只分析命中的同字符样本及同行样式参照，不对其他无关字符反复处理像素。
     val imageGlyphCandidatesByTargetId = characters.mapIndexed { index, target ->
         target.id to allCharacters.filter { candidate ->
-            candidate.id !in selectedCharacterIds &&
-                candidate.text == replacements[index] &&
+            // 所有样本都在背景清理前采集；本次选中的其它字符也可提供真实原图字形，
+            // 不能因为它们稍后会被替换，就提前从 OCR 字形库中排除。
+            candidate.text == replacements[index] &&
                 candidate.isVertical == target.isVertical
         }
     }.toMap()
