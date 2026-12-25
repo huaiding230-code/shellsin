@@ -46,6 +46,7 @@ import com.paddle.ocr.model.OCRResult
 import com.paddle.ocr.util.OpenCVUtils
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.models.Action
+import dev.shell.photoeditor.models.ModelStorage
 import dev.shell.photoeditor.ext.GaRNetInpaintingEngine
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.OcrResultDialog
@@ -286,14 +287,7 @@ fun CanvasApp(
         ocrScope.launch {
             var recognizer: PaddleOCR? = null
             try {
-                val externalFilesDir = context.getExternalFilesDir(null)
-                    ?: error("无法访问应用外部文件目录")
-                val modelDirectory = java.io.File(externalFilesDir, "models")
-                if (!modelDirectory.isDirectory) {
-                    check(modelDirectory.mkdirs()) {
-                        "无法创建 OCR 模型目录：${modelDirectory.absolutePath}"
-                    }
-                }
+                val modelDirectory = ModelStorage.directory(context)
                 val requiredModels = listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml")
                 val modelFiles = requiredModels.associateWith { name ->
                     java.io.File(modelDirectory, name)
