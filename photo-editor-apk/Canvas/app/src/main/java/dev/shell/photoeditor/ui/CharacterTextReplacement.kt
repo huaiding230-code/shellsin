@@ -234,18 +234,9 @@ internal fun captureTextCharacterSnapshots(
         val styleMetrics = styleReferences.ifEmpty { listOf(target) }
 
         val referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
-        // 整行共用同一个前景颜色；通过同行字符的实心笔画像素颜色估计，避免单个字符抗锯齿造成偏差。
-        fun rowColorChannel(shift: Int): Int = median(
-            styleMetrics.map { ((it.color.toArgb() ushr shift) and 0xFF).toFloat() },
-            ((target.color.toArgb() ushr shift) and 0xFF).toFloat(),
-        ).roundToInt().coerceIn(0, 255)
-        val textColor = Color(
-            android.graphics.Color.rgb(
-                rowColorChannel(16),
-                rowColorChannel(8),
-                rowColorChannel(0),
-            )
-        )
+        // 替换字符必须继承被替换原字的真实实心像素 RGB。
+        // 行内中位数只用于笔画/边缘统计，不能覆盖目标原字的颜色。
+        val textColor = target.color
         val referenceStrokeWidth = median(styleMetrics.map { it.strokeWidthPx }, target.strokeWidthPx)
         val referenceInkWidth = median(
             styleMetrics.map { it.inkBounds.width },
@@ -307,14 +298,37 @@ internal fun captureTextCharacterSnapshots(
             fallbackAdvancePx = fallbackCellAdvance,
         )
         val targetCenter = slotLayout.center
-        val baselineProjection = median(
-            styleReferences.map {
-                it.inkBottomCenter.x * baselineAxis.x +
-                    it.inkBottomCenter.y * baselineAxis.y
-            },
+        val targetInkBottomProjection =
             target.inkBottomCenter.x * baselineAxis.x +
-                target.inkBottomCenter.y * baselineAxis.y,
+                target.inkBottomCenter.y * baselineAxis.y
+        val peerBaselineProjections = styleReferences.asSequence()
+            .filter { it.character.id != target.character.id }
+            .filter { reference ->
+                val value = reference.character.text.singleOrNull()?.lowercaseChar()
+                value !in setOf('g', 'j', 'p', 'q', 'y')
+            }
+            .map { reference ->
+                reference.inkBottomCenter.x * baselineAxis.x +
+                    reference.inkBottomCenter.y * baselineAxis.y
+            }
+            .toList()
+        val peerBaselineProjection = median(
+            peerBaselineProjections,
+            targetInkBottomProjection,
         )
+        val targetIsDescender = character.text.singleOrNull()?.lowercaseChar()
+            in setOf('g', 'j', 'p', 'q', 'y')
+        val baselineTolerance = max(2f, referenceInkHeight * 0.12f)
+        // 目标原字自身是最直接的位置依据：与同行基线接近时保留它的原始墨迹底边，
+        // 只有明显偏离同行或目标字本身带下伸笔画时，才使用同行非下伸字符的基线。
+        val baselineProjection = when {
+            character.isVertical -> targetInkBottomProjection
+            peerBaselineProjections.isEmpty() -> targetInkBottomProjection
+            targetIsDescender -> peerBaselineProjection
+            abs(targetInkBottomProjection - peerBaselineProjection) <= baselineTolerance ->
+                targetInkBottomProjection
+            else -> peerBaselineProjection
+        }
         val baselineOffset = if (character.isVertical) {
             0f
         } else {
@@ -349,22 +363,24 @@ internal fun captureTextCharacterSnapshots(
                 allCharacters = allCharacters,
                 excludedIds = selectedCharacterIds + candidate.id,
             )
-            val sampleBaseline = median(
-                sampleLineNeighbours.map { neighbour ->
-                    (neighbour.quadrilateral[2].x + neighbour.quadrilateral[3].x) * 0.5f * sampleCrossAxis.x +
-                        (neighbour.quadrilateral[2].y + neighbour.quadrilateral[3].y) * 0.5f * sampleCrossAxis.y
-                },
-                (samplePoints[2].x + samplePoints[3].x) * 0.5f * sampleCrossAxis.x +
-                    (samplePoints[2].y + samplePoints[3].y) * 0.5f * sampleCrossAxis.y,
-            )
-            val inkBottomProjection = reference.inkBottomCenter.x * sampleCrossAxis.x +
-                reference.inkBottomCenter.y * sampleCrossAxis.y
-            val bottomOffsetFromBaseline = if (
-                candidate.isVertical || candidate.text.singleOrNull()?.isDigit() == true
-            ) {
+            val sampleInkBottomProjection =
+                reference.inkBottomCenter.x * sampleCrossAxis.x +
+                    reference.inkBottomCenter.y * sampleCrossAxis.y
+            val sampleBaselineValues = sampleLineNeighbours.mapNotNull { neighbour ->
+                val value = neighbour.text.singleOrNull()?.lowercaseChar()
+                if (value in setOf('g', 'j', 'p', 'q', 'y')) return@mapNotNull null
+                val neighbourStats = statsById[neighbour.id] ?: return@mapNotNull null
+                neighbourStats.inkBottomCenter.x * sampleCrossAxis.x +
+                    neighbourStats.inkBottomCenter.y * sampleCrossAxis.y
+            }
+            val sampleBaseline = median(sampleBaselineValues, sampleInkBottomProjection)
+            // 数字也必须保留实际测得的底边偏移；不再把所有数字强制当作 0px 下伸。
+            val maximumBaselineOffset = max(2f, reference.inkHeight * 0.25f)
+            val bottomOffsetFromBaseline = if (candidate.isVertical) {
                 0f
             } else {
-                (inkBottomProjection - sampleBaseline).coerceAtLeast(0f)
+                (sampleInkBottomProjection - sampleBaseline)
+                    .coerceIn(-maximumBaselineOffset, maximumBaselineOffset)
             }
             TextGlyphReference(
                 text = reference.character.text,
@@ -583,8 +599,8 @@ internal fun captureTextCharacterSnapshots(
             rendererTextSizePx = 0f,
             rendererTextScaleXPx = 1f,
             rendererStrokeWidthPx = 0f,
-            // 使用整行统一计算的前景 RGB，所有替换字符共享同一个颜色。
-            rendererColor = textColor.toArgb(),
+            // 直接使用被替换原字采集的真实前景 RGB。
+            rendererColor = target.color.toArgb(),
             rendererAlpha = 255,
             rendererBaselinePx = 0f,
             rendererRotationDegrees = groupAngle,
@@ -854,7 +870,8 @@ private fun findNearbyReferenceCharacters(
             } else {
                 distance(candidatePoints[0], candidatePoints[3])
             }.coerceAtLeast(1f)
-            val lineTolerance = max(6f, (targetCrossSize + candidateCrossSize) * 0.42f)
+            // 避免把上下相邻行误并入当前行；只容忍 OCR 框轻微的垂直抖动。
+            val lineTolerance = max(3f, (targetCrossSize + candidateCrossSize) * 0.18f)
 
             // 同行不限制沿文字方向的距离；整条同基线文字中的未选中字都参与参照。
             if (along <= 1f || across > lineTolerance) {
@@ -2946,13 +2963,14 @@ private fun imageGlyphTargetGeometry(
         deltaX * snapshot.sourceCrossAxis.x +
             deltaY * snapshot.sourceCrossAxis.y
     )
-    val sameVisualLine = crossDistance <= max(4f, preferredHeight * 0.40f)
-
-    // 不论样本来自同行还是跨行，最终高度都服从目标行统一字高。
-    // 同行同尺寸样本的 scale 自然为 1，可继续走整数像素复制；
-    // 同行检测框高度偏差或跨行取样则按同一比例缩放，保持字形宽高比。
-    val scale = (preferredHeight / reference.inkHeightPx.coerceAtLeast(1f))
-        .coerceAtLeast(0.01f)
+    // 同行/同列必须严格保持真实像素尺寸；只有跨行样本才允许按目标行字高缩放。
+    val sameVisualLine = crossDistance <= max(3f, preferredHeight * 0.18f)
+    val scale = if (sameVisualLine) {
+        1f
+    } else {
+        (preferredHeight / reference.inkHeightPx.coerceAtLeast(1f))
+            .coerceAtLeast(0.01f)
+    }
     return ImageGlyphTargetGeometry(
         widthPx = reference.inkWidthPx * scale,
         heightPx = reference.inkHeightPx * scale,
