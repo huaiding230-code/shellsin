@@ -2480,6 +2480,7 @@ private fun auditReplacementPixelLayer(
     expectedStyleBlurRadiusPx: Float?,
     expectedStyleMeanEdgeCoverage: Float?,
     nativePixelCopyMismatchPixels: Int?,
+    useMaskCoverageAsAlpha: Boolean,
 ): ReplacementPixelAudit {
     val outputWidth = pixelLayer.width
     val outputHeight = pixelLayer.height
@@ -2712,20 +2713,20 @@ private fun auditReplacementPixelLayer(
     if (nativePixelCopyMismatchPixels != null && nativePixelCopyMismatchPixels > 0) {
         issues += "同行原始字形逐像素复制不一致：${nativePixelCopyMismatchPixels} 个 alpha 像素与源样本不同。"
     }
-    if (nativePixelCopyMismatchPixels == null &&
+    if (nativePixelCopyMismatchPixels == null && !useMaskCoverageAsAlpha &&
         !isOriginalGlyph && !expectEmptyGlyph && targetStyleStrokeWidth > 0f &&
         abs(actualStrokeWidth - targetStyleStrokeWidth) >
         max(0.9f, targetStyleStrokeWidth * 0.25f)
     ) {
         issues += "最终像素笔画粗细与本次实际采用的原始样本/整行参照不符：目标 ${targetStyleStrokeWidth}px，像素实测 ${actualStrokeWidth}px。"
     }
-    if (nativePixelCopyMismatchPixels == null &&
+    if (nativePixelCopyMismatchPixels == null && !useMaskCoverageAsAlpha &&
         !isOriginalGlyph && !expectEmptyGlyph &&
         abs(actualBlurRadius - targetStyleBlurRadius) > 0.55f
     ) {
         issues += "最终像素边缘扩散与本次实际采用的原始样本/整行参照不符：目标 ${targetStyleBlurRadius}px，像素实测 ${actualBlurRadius}px。"
     }
-    if (nativePixelCopyMismatchPixels == null &&
+    if (nativePixelCopyMismatchPixels == null && !useMaskCoverageAsAlpha &&
         !isOriginalGlyph && !expectEmptyGlyph && expectedStyleMeanEdgeCoverage != null &&
         edgePixelCount > 0 &&
         abs(actualMeanEdgeCoverage - expectedStyleMeanEdgeCoverage) > 45f
@@ -2761,6 +2762,8 @@ private fun auditReplacementPixelLayer(
         }
         if (nativePixelCopyMismatchPixels != null) {
             "同行原样像素复制：源/输出 alpha 不一致 ${nativePixelCopyMismatchPixels} 个；覆盖 $maskPixelsCount 像素；可见 $visiblePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
+        } else if (useMaskCoverageAsAlpha) {
+            "OCR 样本边缘覆盖直接合成：已复用保存的真实抗锯齿 alpha；覆盖 $maskPixelsCount 像素；可见 $visiblePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
         } else {
             "新字形像素实测：覆盖 $maskPixelsCount 像素；可见 $visiblePixels；实心核心 $corePixels；抗锯齿边缘 $edgePixels；目标/实测宽度 ${expectedGlyphWidthPx ?: 0f}/${actualInkWidth}px；目标/实测高度 ${expectedGlyphHeightPx ?: 0f}/${actualInkHeight}px；目标/实测笔画宽度 ${targetStyleStrokeWidth}/${actualStrokeWidth}px；目标/实测边缘扩散 ${targetStyleBlurRadius}/${actualBlurRadius}px；实测边缘平均覆盖率 ${actualMeanEdgeCoverage.roundToInt()}；基线偏差 ${baselineDelta}px；目标/实测颜色 ${colorHex(expectedCoreColor)}/${colorHex(actualCoreColor)}；RGB 差值 $colorDeltaRed/$colorDeltaGreen/$colorDeltaBlue；透明度差异 $alphaMismatchPixels；输出边界 $bounds。"
         }
@@ -3781,7 +3784,9 @@ internal fun renderTextReplacementPatch(
             } else {
                 buildRowStyleEdgeCoverageProfile(snapshot)
             }
-            // 新字只从样本取得轮廓形状；边缘覆盖率统一使用目标原字/整行的边缘配置。
+            // OCR 样本已经保存真实边缘 alpha：直接合成，不再用平均覆盖率/模糊半径重建边缘。
+            val useReferenceEdgeCoverage =
+                drawnGlyphMetrics?.renderMethod == "image-ocr-copy"
             // 独立保留最终生成的覆盖率遮罩，供像素审计检查真正输出的边缘，而不是检查输入样本边缘。
             val auditCoverageMask = if (isOriginalGlyph) null else IntArray(output.width * output.height)
             val pixelLayer = createReplacementPixelLayer(
@@ -3801,7 +3806,7 @@ internal fun renderTextReplacementPatch(
                 sourceCropHeight = snapshot.cropHeightPx,
                 sourceCropOutputLeft = snapshot.cropOffset.x - repaired.offset.x,
                 sourceCropOutputTop = snapshot.cropOffset.y - repaired.offset.y,
-                useMaskCoverageAsAlpha = false,
+                useMaskCoverageAsAlpha = useReferenceEdgeCoverage,
                 coverageMaskOutput = auditCoverageMask,
             )
             try {
@@ -3839,6 +3844,7 @@ internal fun renderTextReplacementPatch(
                     expectedStyleMeanEdgeCoverage =
                         snapshot.sourceReferenceContext?.meanEdgeCoverage ?: snapshot.sourceMeanEdgeCoverage,
                     nativePixelCopyMismatchPixels = glyphMetrics?.nativePixelCopyMismatchPixels,
+                    useMaskCoverageAsAlpha = useReferenceEdgeCoverage,
                 )
                 reportChecks += "$label：${audit.summary}"
                 if (!isOriginalGlyph && !isEmptyGlyph && audit.issues.isNotEmpty()) {
@@ -3864,7 +3870,7 @@ internal fun renderTextReplacementPatch(
                         snapshot.sourceCenter.x - originalOcrCenter.x,
                         snapshot.sourceCenter.y - originalOcrCenter.y,
                     )
-                    reportChecks += "$label：原始 OCR 框中心 ${originalOcrCenter.x},${originalOcrCenter.y}px；整行字格中心 ${snapshot.sourceCenter.x},${snapshot.sourceCenter.y}px；布局校正 ${slotCorrection}px；前后邻距 ${snapshot.sourcePreviousNeighborGapPx}/${snapshot.sourceNextNeighborGapPx}px；新字不再进行第二次位置外推；统一行基线投影 ${glyphMetrics.targetInkBottomProjectionPx}px；新字边缘覆盖使用整行共同参数。"
+                    reportChecks += "$label：原始 OCR 框中心 ${originalOcrCenter.x},${originalOcrCenter.y}px；整行字格中心 ${snapshot.sourceCenter.x},${snapshot.sourceCenter.y}px；布局校正 ${slotCorrection}px；前后邻距 ${snapshot.sourcePreviousNeighborGapPx}/${snapshot.sourceNextNeighborGapPx}px；新字不再进行第二次位置外推；统一行基线投影 ${glyphMetrics.targetInkBottomProjectionPx}px；已直接使用所选 OCR 样本保存的边缘覆盖率，同视觉行保留原像素，跨行仅进行抗锯齿滤波缩放，不再重建平均边缘曲线。"
                 } else if (!isOriginalGlyph && !isEmptyGlyph) {
                     reportChecks += "$label：整张图片 OCR 中没有找到目标字符「$replacement」的可用样本（候选 ${snapshot.sourceImageGlyphReferences.size} 个）；使用本地矢量生成，并以整行样式作为目标。"
                 }
