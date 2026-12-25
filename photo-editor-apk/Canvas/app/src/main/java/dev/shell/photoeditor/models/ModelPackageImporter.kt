@@ -75,7 +75,7 @@ object ModelPackageImporter {
                         while (true) {
                             val entry = zip.nextEntry ?: break
                             if (!entry.isDirectory) {
-                                val normalizedName = entry.name.replace('\\\\', '/')
+                                val normalizedName = entry.name.replace('\\', '/')
                                 val fileName = normalizedName.substringAfterLast('/')
                                 val spec = modelSpecs[fileName]
                                 if (spec != null) {
@@ -105,7 +105,9 @@ object ModelPackageImporter {
                                         "$fileName 文件不完整：$totalBytes bytes"
                                     }
                                     val actualHash = digest.digest()
-                                        .joinToString("") { "%02x".format(it) }
+                                        .joinToString("") { byte ->
+                                            (byte.toInt() and 0xFF).toString(16).padStart(2, '0')
+                                        }
                                     require(actualHash == spec.sha256) {
                                         "$fileName 校验失败，文件可能损坏或版本不匹配。"
                                     }
