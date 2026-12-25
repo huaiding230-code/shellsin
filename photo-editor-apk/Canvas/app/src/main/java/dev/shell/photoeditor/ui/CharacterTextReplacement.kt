@@ -202,9 +202,10 @@ internal fun captureTextCharacterSnapshots(
             // 选中字保留少量背景边距；作为同字符模板的候选要扩大搜索窗，
             // 用像素连通域找回被 OCR 框截掉的上下笔画，而不是照抄不完整框。
             val cropPadding = when {
-                // 新字形样本只留 1px 抗锯齿余量，禁止把 OCR 框外相邻数字带入同一个样本。
+                // 候选样本多留少量外围像素，避免 OCR 框贴边时截掉字钩、断笔和下伸笔画。
+                // 真正归属仍在下方按原 OCR 字符框筛选，不直接把邻字框外的像素并入样本。
                 character.id in imageGlyphCandidateIds ->
-                    max(1, (character.bounds.height * 0.05f).roundToInt())
+                    max(3, (character.bounds.height * 0.12f).roundToInt())
                 character.id in selectedCharacterIds ->
                     max(2, (character.bounds.height * 0.10f).roundToInt())
                 else -> 0
@@ -1397,32 +1398,21 @@ private fun analyzeCharacter(
                 val coreTop = padding.toFloat()
                 val coreRight = (padding + bounds.width).toFloat()
                 val coreBottom = (padding + bounds.height).toFloat()
+                // OCR 框偶尔会在笔画边缘留出少量误差；允许组件中心在框外最多 2px，
+                // 但只读取当前样本自身扩大的小裁剪区，避免把相邻字符主体带入。
+                val componentMargin = max(2f, bounds.height * 0.10f)
                 fun belongsToCharacterBox(component: InkComponent): Boolean {
                     val centerX = (component.left + component.right) * 0.5f
                     val centerY = (component.top + component.bottom) * 0.5f
-                    return centerX >= coreLeft && centerX < coreRight &&
-                        centerY >= coreTop && centerY < coreBottom
+                    return centerX >= coreLeft - componentMargin &&
+                        centerX < coreRight + componentMargin &&
+                        centerY >= coreTop - componentMargin &&
+                        centerY < coreBottom + componentMargin
                 }
-                val inCharacterBox = components.filter(::belongsToCharacterBox)
-                val mainComponent = inCharacterBox.maxByOrNull { it.pixels.size }
-                if (mainComponent != null) {
-                    inCharacterBox.forEach { component ->
-                        val gapX = max(
-                            0,
-                            max(mainComponent.left - component.right, component.left - mainComponent.right),
-                        )
-                        val gapY = max(
-                            0,
-                            max(mainComponent.top - component.bottom, component.top - mainComponent.bottom),
-                        )
-                        // 只保留原字框内、紧贴主笔画的断开部分（如数字 1 的短横），
-                        // 不纳入字符框外的邻字笔画。
-                        if (component === mainComponent ||
-                            hypot(gapX.toFloat(), gapY.toFloat()) <= 2.1f
-                        ) {
-                            component.pixels.forEach { filteredInkMask[it] = true }
-                        }
-                    }
+                // 不再按“距离主笔画 2.1px”删除断开组件：小字钩、断开的斜线端点
+                // 和数字 4 的分离笔画都是字形本身，必须完整留在真实像素遮罩中。
+                components.filter(::belongsToCharacterBox).forEach { component ->
+                    component.pixels.forEach { filteredInkMask[it] = true }
                 }
             } else {
                 // 目标原字仍保留既有的邻近断笔连接方式，避免改变原始档案提取。
