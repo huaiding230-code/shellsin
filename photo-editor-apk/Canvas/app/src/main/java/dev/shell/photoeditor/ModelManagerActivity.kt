@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.shell.photoeditor.models.ModelPackageImporter
+import dev.shell.photoeditor.models.ModelStorage
 import dev.shell.photoeditor.ui.theme.CanvasTheme
 import kotlinx.coroutines.launch
 import java.io.File
@@ -76,7 +77,7 @@ private fun ModelManagerScreen(
     var launcherVisible by remember { mutableStateOf(true) }
 
     fun refreshStatuses() {
-        val directory = context.getExternalFilesDir(null)?.let { File(it, "models") }
+        val directory = ModelStorage.directory(context)
         statuses = modelNames.map { name ->
             val file = directory?.let { File(it, name) }
             when {
@@ -192,7 +193,7 @@ private fun ModelManagerScreen(
             }
 
             Text(
-                "模型目录：${context.getExternalFilesDir(null)?.let { File(it, "models").absolutePath } ?: "不可用"}",
+                "模型目录：${ModelStorage.directory(context).absolutePath}",
                 style = MaterialTheme.typography.bodySmall,
             )
 
