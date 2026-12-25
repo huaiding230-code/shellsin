@@ -931,7 +931,7 @@ private fun replacementEraseBoundsFromBaseline(
 
     val hasMeasuredCellBounds = cellMinAdvance?.isFinite() == true &&
         cellMaxAdvance?.isFinite() == true &&
-        cellMaxAdvance > cellMinAdvance
+        cellMaxAdvance!! > cellMinAdvance!!
     val safeLeft = when {
         hasMeasuredCellBounds -> cellMinAdvance!!
         rightBoundary > leftBoundary -> leftBoundary
