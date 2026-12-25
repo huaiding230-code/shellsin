@@ -21,11 +21,11 @@ import androidx.compose.runtime.getValue
 import androidx.core.util.Consumer
 import dev.shell.photoeditor.models.EditStatus
 import dev.shell.photoeditor.models.ImageFormat
+import dev.shell.photoeditor.models.ModelStorage
 import dev.shell.photoeditor.ui.CanvasApp
 import dev.shell.photoeditor.ui.theme.CanvasTheme
 import dev.shell.photoeditor.viewmodels.EditViewModel
 import dev.shell.photoeditor.viewmodels.ResultOpsViewModel
-import java.io.File
 
 class MainActivity : ComponentActivity() {
     // View models
@@ -52,9 +52,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        getExternalFilesDir(null)?.let { externalFilesDir ->
-            File(externalFilesDir, "models").mkdirs()
-        }
+        ModelStorage.directory(this)
 
         onNewIntentListener.accept(intent)
         addOnNewIntentListener(onNewIntentListener)
