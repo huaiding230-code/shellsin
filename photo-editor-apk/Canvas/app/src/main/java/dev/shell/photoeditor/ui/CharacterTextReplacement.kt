@@ -3840,7 +3840,7 @@ private fun matchingImageGlyphReference(
     val shapeScores = glyphShapeConsensusScores(preferredCandidates)
     val minimumShapeScore = shapeScores.minOfOrNull { it.second } ?: 0f
     val consensusCandidates = shapeScores
-        .filter { it.second <= minimumShapeScore + 0.035f }
+        .filter { it.second <= minimumShapeScore + 0.015f }
         .map { it.first }
         .ifEmpty { preferredCandidates }
 
@@ -3884,7 +3884,7 @@ private fun imageGlyphTargetGeometry(
         imageGlyphBaselineProjection(snapshot, reference) -
             snapshot.sourceLineBaselineProjectionPx
     )
-    val sameVisualLine = crossDistance <= max(4f, preferredHeight * 0.38f)
+    val sameVisualLine = crossDistance <= max(3f, preferredHeight * 0.18f)
     val visualBounds = imageGlyphVisibleBounds(reference)
     val visualWidth = visualBounds.width.coerceAtLeast(1f)
     val visualHeight = visualBounds.height.coerceAtLeast(1f)
