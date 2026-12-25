@@ -1457,11 +1457,12 @@ private fun analyzeCharacter(
             (color.toArgb() shr 8) and 0xFF,
             color.toArgb() and 0xFF,
         )
-        val colorStdDev = if (strongest.isEmpty()) 0f else {
-            val meanR = strongest.map { (it shr 16) and 0xFF }.average()
-            val meanG = strongest.map { (it shr 8) and 0xFF }.average()
-            val meanB = strongest.map { it and 0xFF }.average()
-            val variance = strongest.map { pixel ->
+        // 颜色离散度只用于记录实心笔画原像素的分布，不再依赖已移除的“最深像素”子集。
+        val colorStdDev = if (inkPixels.isEmpty()) 0f else {
+            val meanR = inkPixels.map { (it shr 16) and 0xFF }.average()
+            val meanG = inkPixels.map { (it shr 8) and 0xFF }.average()
+            val meanB = inkPixels.map { it and 0xFF }.average()
+            val variance = inkPixels.map { pixel ->
                 val dr = ((pixel shr 16) and 0xFF) - meanR
                 val dg = ((pixel shr 8) and 0xFF) - meanG
                 val db = (pixel and 0xFF) - meanB
