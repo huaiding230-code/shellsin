@@ -85,9 +85,26 @@ class GaRNetInpaintingEngine private constructor(
                 "Unable to access the model folder: ${modelDirectory.absolutePath}"
             }
 
-            val modelFile = File(modelDirectory, MODEL_FILE_NAME)
-            require(modelFile.isFile && modelFile.length() >= MODEL_MIN_BYTES) {
-                "GaRNet model is missing. Place ${MODEL_FILE_NAME} in: ${modelDirectory.absolutePath}"
+            val expectedModel = File(modelDirectory, MODEL_FILE_NAME)
+            val searchRoot = if (expectedModel.isDirectory) expectedModel else modelDirectory
+            val candidates = searchRoot.walkTopDown()
+                .maxDepth(5)
+                .filter {
+                    it.isFile && it.length() >= MODEL_MIN_BYTES &&
+                        it.extension.equals("onnx", ignoreCase = true) &&
+                        !it.name.startsWith("._")
+                }
+                .toList()
+            val modelFile = if (expectedModel.isFile) {
+                expectedModel
+            } else {
+                candidates.firstOrNull { it.name.equals(MODEL_FILE_NAME, ignoreCase = true) }
+                    ?: candidates.singleOrNull()
+            } ?: error(
+                "GaRNet model file not found in: ${expectedModel.absolutePath}"
+            )
+            require(modelFile.length() >= MODEL_MIN_BYTES) {
+                "GaRNet model is incomplete: ${modelFile.absolutePath}"
             }
             require(sha256(modelFile) == MODEL_SHA256) {
                 "GaRNet model checksum mismatch: ${modelFile.absolutePath}"
