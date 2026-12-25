@@ -221,12 +221,76 @@ internal fun captureTextCharacterSnapshots(
             layoutNeighboursById[character.id].orEmpty() +
                 sameRegionLayoutById[character.id].orEmpty()
             ).distinctBy { it.id }
+        // 先用目标框的方向建立同行坐标轴；同行判断随后使用真实墨迹像素，不用 OCR 框中心。
+        val targetPoints = character.quadrilateral
+        val targetAdvanceVector = if (character.isVertical) {
+            Offset(
+                targetPoints[3].x - targetPoints[0].x,
+                targetPoints[3].y - targetPoints[0].y,
+            )
+        } else {
+            Offset(
+                targetPoints[1].x - targetPoints[0].x,
+                targetPoints[1].y - targetPoints[0].y,
+            )
+        }
+        val targetAdvanceLength = hypot(targetAdvanceVector.x, targetAdvanceVector.y).coerceAtLeast(1f)
+        val targetAdvanceAxis = Offset(
+            targetAdvanceVector.x / targetAdvanceLength,
+            targetAdvanceVector.y / targetAdvanceLength,
+        )
+        val targetBaselineAxis = if (character.isVertical) {
+            Offset(targetAdvanceAxis.y, -targetAdvanceAxis.x)
+        } else {
+            Offset(-targetAdvanceAxis.y, targetAdvanceAxis.x)
+        }
+        fun inkCenter(stats: CharacterInkStats): Offset = Offset(
+            stats.bounds.left + stats.inkBounds.center.x,
+            stats.bounds.top + stats.inkBounds.center.y,
+        )
+        fun crossProjection(point: Offset): Float =
+            point.x * targetBaselineAxis.x + point.y * targetBaselineAxis.y
+        fun isDescender(stats: CharacterInkStats): Boolean =
+            stats.character.text.singleOrNull()?.lowercaseChar()
+                ?.let { it in setOf('g', 'j', 'p', 'q', 'y') } == true
+
+        val candidateLayoutStats = rowLayoutRegions.mapNotNull { statsById[it.id] }
+        val targetInkCenter = inkCenter(target)
+        val targetInkCenterCross = crossProjection(targetInkCenter)
+        val targetInkBottomProjection = crossProjection(target.inkBottomCenter)
+        val targetIsDescender = isDescender(target)
+        val candidateBaselineProjections = candidateLayoutStats
+            .filterNot(::isDescender)
+            .map { crossProjection(it.inkBottomCenter) }
+        // 普通字符以自身真实墨迹底边为基准；下伸字符则借同行非下伸字符恢复基线。
+        val baselineSeed = if (targetIsDescender) {
+            median(candidateBaselineProjections, targetInkBottomProjection)
+        } else {
+            targetInkBottomProjection
+        }
+        val sameLineTolerance = max(3f, target.inkHeight * 0.22f)
+        val rowLayoutStats = candidateLayoutStats.filter { candidate ->
+            if (character.isVertical) {
+                abs(crossProjection(inkCenter(candidate)) - targetInkCenterCross) <=
+                    max(3f, target.inkHeight * 0.28f)
+            } else {
+                !isDescender(candidate) &&
+                    abs(crossProjection(candidate.inkBottomCenter) - baselineSeed) <= sameLineTolerance
+            }
+        }.ifEmpty {
+            // 参考不足时只回退到基线最接近的真实字形，不把其它行混进样式统计。
+            candidateLayoutStats.filterNot(::isDescender)
+                .minByOrNull { abs(crossProjection(it.inkBottomCenter) - baselineSeed) }
+                ?.let(::listOf)
+                .orEmpty()
+        }
+        val rowCharacters = (rowLayoutStats + target).distinctBy { it.character.id }
         val neighbours = (
             neighboursById[character.id].orEmpty() +
                 sameRegionLayoutById[character.id].orEmpty()
-            ).distinctBy { it.id }.mapNotNull { statsById[it.id] }
-        val layoutNeighbours = rowLayoutRegions.mapNotNull { statsById[it.id] }
-        val rowCharacters = (layoutNeighbours + target).distinctBy { it.character.id }
+            ).distinctBy { it.id }
+            .mapNotNull { statsById[it.id] }
+            .filter { candidate -> rowLayoutStats.any { it.character.id == candidate.character.id } }
         val glyphReferences = rowCharacters.filter { reference ->
             reference.character.text.any { it.isLetterOrDigit() }
         }
@@ -234,8 +298,7 @@ internal fun captureTextCharacterSnapshots(
         val styleMetrics = styleReferences.ifEmpty { listOf(target) }
 
         val referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
-        // 替换字颜色以同行未选中字符的真实前景像素为准。
-        // 不读取被替换字符自身的颜色，避免它与整行原有文字颜色不一致。
+        // 颜色只从已经按真实像素基线筛出的同行字符采样。
         val colorReferences = styleReferences.filter { it.character.id != target.character.id }
         fun rowColorChannel(shift: Int): Int = median(
             colorReferences.map { ((it.color.toArgb() ushr shift) and 0xFF).toFloat() },
@@ -296,61 +359,91 @@ internal fun captureTextCharacterSnapshots(
         } else {
             Offset(-sin(radians), cos(radians))
         }
-        // 先保留原始 OCR 四边形，再用整行邻字和原 OCR regionId 判断目标是独立字符还是连续字符组。
-        // 连续组优先用两侧邻字中心确定字格；组首/组尾只在一个 pitch 内才允许从邻字恢复位置。
-        val layoutRegions = rowLayoutRegions
-        val fallbackCellAdvance = if (character.isVertical) target.boxHeight else target.boxWidth
-        val slotLayout = resolveCharacterSlotLayout(
-            target = character,
-            allCharacters = allCharacters,
-            sameLineCharacters = layoutRegions,
-            advanceAxis = advanceAxis,
-            referenceInkHeightPx = referenceInkHeight,
-            fallbackAdvancePx = fallbackCellAdvance,
-        )
-        // 真实像素字形直接锚定原 OCR 框中心；slotLayout 只提供间距统计，
-        // 不再把目标字符横向/沿文字方向外推，避免产生可见的右移或左移。
-        val targetCenter = centerOf(character.quadrilateral)
-        val targetInkBottomProjection =
-            target.inkBottomCenter.x * baselineAxis.x +
-                target.inkBottomCenter.y * baselineAxis.y
+        val radians = Math.toRadians(groupAngle.toDouble()).toFloat()
+        val advanceRadians = if (character.isVertical) {
+            atan2(
+                (targetPoints[3].y - targetPoints[0].y).toDouble(),
+                (targetPoints[3].x - targetPoints[0].x).toDouble(),
+            ).toFloat()
+        } else {
+            radians
+        }
+        val advanceAxis = Offset(cos(advanceRadians), sin(advanceRadians))
+        val baselineAxis = if (character.isVertical) {
+            Offset(advanceAxis.y, -advanceAxis.x)
+        } else {
+            Offset(-sin(radians), cos(radians))
+        }
+
+        // 用同行真实墨迹中心建立字符格，不再把 OCR 检测框中心当成绘制位置。
+        val targetInkCenterForSlot = inkCenter(target)
+        val targetAlongProjection =
+            targetInkCenterForSlot.x * advanceAxis.x +
+                targetInkCenterForSlot.y * advanceAxis.y
+        val peerInkCenters = styleReferences.asSequence()
+            .filter { it.character.id != target.character.id }
+            .map(::inkCenter)
+            .toList()
+        val orderedPeerPositions = peerInkCenters
+            .map { it.x * advanceAxis.x + it.y * advanceAxis.y }
+            .sorted()
+        val typicalCellAdvance = median(
+            styleMetrics.map { if (character.isVertical) it.boxHeight else it.boxWidth },
+            if (character.isVertical) target.boxHeight else target.boxWidth,
+        ).coerceAtLeast(1f)
+        val measuredPitches = orderedPeerPositions.zipWithNext { first, second ->
+            second - first
+        }.filter {
+            it >= max(1f, referenceInkHeight * 0.42f) &&
+                it <= max(referenceInkHeight * 1.8f, typicalCellAdvance * 2.2f)
+        }
+        val slotWidth = median(measuredPitches, typicalCellAdvance).coerceAtLeast(1f)
+        val previousPeer = orderedPeerPositions.lastOrNull { it < targetAlongProjection - 0.5f }
+        val nextPeer = orderedPeerPositions.firstOrNull { it > targetAlongProjection + 0.5f }
+        val previousGap = previousPeer?.let { targetAlongProjection - it } ?: 0f
+        val nextGap = nextPeer?.let { it - targetAlongProjection } ?: 0f
+        val minimumAdjacentGap = max(1f, slotWidth * 0.35f)
+        val maximumAdjacentGap = max(slotWidth * 1.8f, referenceInkHeight * 0.75f)
+        val hasPreviousSlotPeer =
+            previousGap >= minimumAdjacentGap && previousGap <= maximumAdjacentGap
+        val hasNextSlotPeer =
+            nextGap >= minimumAdjacentGap && nextGap <= maximumAdjacentGap
+        val resolvedAlongProjection = when {
+            hasPreviousSlotPeer && hasNextSlotPeer ->
+                (previousPeer!! + nextPeer!!) * 0.5f
+            hasPreviousSlotPeer ->
+                previousPeer!! + slotWidth
+            hasNextSlotPeer ->
+                nextPeer!! - slotWidth
+            else ->
+                targetAlongProjection
+        }
+
         val peerBaselineProjections = styleReferences.asSequence()
             .filter { it.character.id != target.character.id }
-            .filter { reference ->
-                val value = reference.character.text.singleOrNull()?.lowercaseChar()
-                value == null || value !in setOf('g', 'j', 'p', 'q', 'y')
-            }
-            .map { reference ->
-                reference.inkBottomCenter.x * baselineAxis.x +
-                    reference.inkBottomCenter.y * baselineAxis.y
-            }
+            .filterNot(::isDescender)
+            .map { crossProjection(it.inkBottomCenter) }
             .toList()
-        val peerBaselineProjection = median(
-            peerBaselineProjections,
-            targetInkBottomProjection,
-        )
-        val targetIsDescender = character.text.singleOrNull()
-            ?.lowercaseChar()
-            ?.let { it in setOf('g', 'j', 'p', 'q', 'y') } == true
-        // 新字必须跟随同行未选中字符的共同基线，不能沿用被替换原字可能偏高的墨迹底边。
-        // 目标本身为下伸字符时也仍使用同行基线；下伸量由实际复制的字形样本单独提供。
-        val baselineProjection = if (character.isVertical || peerBaselineProjections.isEmpty()) {
-            targetInkBottomProjection
-        } else {
-            peerBaselineProjection
+        val peerCrossCenters = peerInkCenters.map {
+            it.x * baselineAxis.x + it.y * baselineAxis.y
         }
+        val baselineProjection = if (character.isVertical) {
+            median(peerCrossCenters, targetInkCenterCross)
+        } else {
+            median(peerBaselineProjections, targetInkBottomProjection)
+        }
+        // 目标字格由同行左右邻字间距推导；横排上下位置直接落在同行共同基线上。
+        val targetCenter = Offset(
+            advanceAxis.x * resolvedAlongProjection + baselineAxis.x * baselineProjection,
+            advanceAxis.y * resolvedAlongProjection + baselineAxis.y * baselineProjection,
+        )
+        val originalOcrCenter = centerOf(character.quadrilateral)
         val baselineOffset = if (character.isVertical) {
             0f
         } else {
             baselineProjection -
-                (targetCenter.x * baselineAxis.x + targetCenter.y * baselineAxis.y)
+                (originalOcrCenter.x * baselineAxis.x + originalOcrCenter.y * baselineAxis.y)
         }
-
-        // 字符格推进间距与目标 OCR 框宽度分开：优先使用整行相邻字符中心距的稳健中位数。
-        // 不再把偏左/偏右的目标 OCR 框中心当成最终替换位置。
-        val previousGap = slotLayout.previousGapPx
-        val nextGap = slotLayout.nextGapPx
-        val slotWidth = slotLayout.pitchPx
 
         val savedImageGlyphReferences = imageGlyphCandidatesByTargetId[character.id].orEmpty().mapNotNull { candidate ->
             val reference = statsById[candidate.id] ?: return@mapNotNull null
@@ -883,7 +976,7 @@ private fun findNearbyReferenceCharacters(
                 distance(candidatePoints[0], candidatePoints[3])
             }.coerceAtLeast(1f)
             // 避免把上下相邻行误并入当前行；只容忍 OCR 框轻微的垂直抖动。
-            val lineTolerance = max(3f, (targetCrossSize + candidateCrossSize) * 0.18f)
+            val lineTolerance = max(4f, (targetCrossSize + candidateCrossSize) * 0.38f)
 
             // 同行不限制沿文字方向的距离；整条同基线文字中的未选中字都参与参照。
             if (along <= 1f || across > lineTolerance) {
@@ -2900,6 +2993,26 @@ private data class ImageGlyphTargetGeometry(
     val sameVisualLine: Boolean,
 )
 
+private fun imageGlyphBaselineProjection(
+    snapshot: TextCharacterSnapshot,
+    reference: TextGlyphReference,
+): Float {
+    val anchor = if (snapshot.isVertical) {
+        Offset(
+            reference.cropOffset.x + reference.inkBounds.center.x,
+            reference.cropOffset.y + reference.inkBounds.center.y,
+        )
+    } else {
+        Offset(
+            reference.cropOffset.x + reference.inkBounds.center.x,
+            reference.cropOffset.y + reference.inkBounds.bottom,
+        )
+    }
+    return anchor.x * snapshot.sourceCrossAxis.x +
+        anchor.y * snapshot.sourceCrossAxis.y -
+        reference.bottomOffsetFromBaselinePx
+}
+
 private fun imageGlyphReferenceScore(
     snapshot: TextCharacterSnapshot,
     reference: TextGlyphReference,
@@ -2926,7 +3039,8 @@ private fun imageGlyphReferenceScore(
     val deltaX = sampleCenter.x - snapshot.sourceCenter.x
     val deltaY = sampleCenter.y - snapshot.sourceCenter.y
     val crossDistance = abs(
-        deltaX * snapshot.sourceCrossAxis.x + deltaY * snapshot.sourceCrossAxis.y
+        imageGlyphBaselineProjection(snapshot, reference) -
+            snapshot.sourceLineBaselineProjectionPx
     )
     val advanceDistance = abs(
         deltaX * snapshot.sourceAdvanceAxis.x + deltaY * snapshot.sourceAdvanceAxis.y
@@ -2972,8 +3086,8 @@ private fun imageGlyphTargetGeometry(
     val deltaX = sampleCenterX - snapshot.sourceCenter.x
     val deltaY = sampleCenterY - snapshot.sourceCenter.y
     val crossDistance = abs(
-        deltaX * snapshot.sourceCrossAxis.x +
-            deltaY * snapshot.sourceCrossAxis.y
+        imageGlyphBaselineProjection(snapshot, reference) -
+            snapshot.sourceLineBaselineProjectionPx
     )
     // 同行/同列必须严格保持真实像素尺寸；只有跨行样本才允许按目标行字高缩放。
     val sameVisualLine = crossDistance <= max(3f, preferredHeight * 0.18f)
