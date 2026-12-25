@@ -96,7 +96,7 @@ data class TextCharacterSnapshot(
     val sourceBounds: IntRect,
     val bounds: IntRect,
     val quadrilateral: List<Offset>,
-    val sourceCenter: Offset,
+    val sourceCenter: Offset, // 按原始 OCR 分组与整行间距解析后的目标字格中心；原始框中心由 quadrilateral 推导。
     val cropOffset: IntOffset,
     val cropWidthPx: Int,
     val cropHeightPx: Int,
