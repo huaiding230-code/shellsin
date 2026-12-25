@@ -3251,8 +3251,8 @@ private fun maximumImageGlyphInkWidth(snapshot: TextCharacterSnapshot): Float {
         slotAdvance != null -> slotAdvance
         else -> return Float.POSITIVE_INFINITY
     }
-    // 给相邻字符保留至少 1px 空隙，避免真实字形像素侵入左右数字。
-    return (availableAdvance - 1f).coerceAtLeast(1f)
+    // 给两侧抗锯齿边缘预留空间，核心墨迹至少比最近字距窄 2px。
+    return (availableAdvance - 2f).coerceAtLeast(1f)
 }
 
 private fun matchingImageGlyphReference(
