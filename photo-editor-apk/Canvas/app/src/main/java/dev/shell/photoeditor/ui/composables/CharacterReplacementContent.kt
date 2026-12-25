@@ -141,15 +141,9 @@ internal fun CharacterReplacementContent(
     val currentZoom by rememberUpdatedState(zoom)
     val currentPan by rememberUpdatedState(pan)
 
+    // 选框的视觉偏移只用于点击命中和高亮显示；传给替换引擎的字符必须保留原始 OCR 四边形。
+    // 否则同 ID 去重时会用偏移后的目标框覆盖整行参照里的原始坐标。
     val selected = selectedIds.mapNotNull { id -> characters.firstOrNull { it.id == id } }
-        .map { character ->
-            val shiftLeftPx = characterSelectionShiftLeftPx(character)
-            character.copy(
-                quadrilateral = character.quadrilateral.map { point ->
-                    Offset(point.x - shiftLeftPx, point.y)
-                },
-            )
-        }
     val replacementCharacters = splitReplacementGraphemes(replacementText)
     val countMatches = selected.isNotEmpty() &&
         replacementCharacters.size == selected.size
