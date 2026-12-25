@@ -477,8 +477,6 @@ internal fun captureTextCharacterSnapshots(
                 (previousPredictedCenter + nextPredictedCenter) * 0.5f
             previousPredictedCenter != null -> previousPredictedCenter
             nextPredictedCenter != null -> nextPredictedCenter
-            previousClassEntry != null && nextClassEntry != null ->
-                (previousClassEntry.second + nextClassEntry.second) * 0.5f
             else -> targetAlongProjection
         }
 
