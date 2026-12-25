@@ -2815,23 +2815,17 @@ private fun imageGlyphTargetGeometry(
             deltaY * snapshot.sourceCrossAxis.y
     )
     val sameVisualLine = crossDistance <= max(4f, preferredHeight * 0.40f)
-    if (sameVisualLine) {
-        return ImageGlyphTargetGeometry(
-            widthPx = reference.inkWidthPx,
-            heightPx = reference.inkHeightPx,
-            scale = 1f,
-            sameVisualLine = true,
-        )
-    }
 
-    // 跨行取样只按字高做等比例缩放，保持原字形宽高比；不再用经验比例强行压窄。
+    // 不论样本来自同行还是跨行，最终高度都服从目标行统一字高。
+    // 同行同尺寸样本的 scale 自然为 1，可继续走整数像素复制；
+    // 同行检测框高度偏差或跨行取样则按同一比例缩放，保持字形宽高比。
     val scale = (preferredHeight / reference.inkHeightPx.coerceAtLeast(1f))
         .coerceAtLeast(0.01f)
     return ImageGlyphTargetGeometry(
         widthPx = reference.inkWidthPx * scale,
         heightPx = reference.inkHeightPx * scale,
         scale = scale,
-        sameVisualLine = false,
+        sameVisualLine = sameVisualLine,
     )
 }
 private fun expectedReplacementGlyphWidthFromArchive(
