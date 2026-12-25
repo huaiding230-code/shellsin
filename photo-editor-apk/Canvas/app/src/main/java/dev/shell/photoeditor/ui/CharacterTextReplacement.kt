@@ -201,7 +201,7 @@ internal fun captureTextCharacterSnapshots(
             character.id to analyzeCharacter(source, character, cropPadding)
         }
 
-    return characters.map { character ->
+    return characters.mapIndexed { characterIndex, character ->
         val target = statsById[character.id]
             ?: error("Selected character statistics are missing")
 
@@ -594,6 +594,16 @@ internal fun captureTextCharacterSnapshots(
             sourceReferenceContext = referenceStyleContext,
             sourceImageGlyphReferences = savedImageGlyphReferences,
         )
+        val requestedReplacement = replacements[characterIndex]
+        if (requestedReplacement != character.text && requestedReplacement.isNotBlank()) {
+            require(requestedReplacement.length == 1) {
+                "每个 OCR 字符格只能替换为一个字符"
+            }
+            require(matchingImageGlyphReference(snapshot, requestedReplacement) != null) {
+                "原图 OCR 中没有找到与目标行样式相符的「$requestedReplacement」真实字形像素样本；" +
+                    "已在背景清理前停止，避免再用不匹配的矢量字形生成错误结果。"
+            }
+        }
         // 清理背景之前逐字段封存档案指纹，后续重绘逐项核对。
         sealOriginalCharacterArchive(snapshot)
     }
@@ -2836,49 +2846,18 @@ private fun expectedReplacementGlyphWidthFromArchive(
     snapshot: TextCharacterSnapshot,
     replacement: String,
 ): Float? {
-    val imageReference = matchingImageGlyphReference(snapshot, replacement)
-    if (imageReference != null) return imageGlyphTargetGeometry(snapshot, imageReference).widthPx
-    val glyph = replacement.singleOrNull()?.let { LOCAL_VECTOR_GLYPHS[it] } ?: return null
-    if (glyph.pathData.isEmpty()) return 0f
-    val fontSize = snapshot.fontSize.coerceAtLeast(1f)
-    val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
-    val normalizedPath = createLocalVectorGlyphPath(glyph, 0f, 0f, 1f, 1f)
-    val normalizedBounds = RectF()
-    normalizedPath.computeBounds(normalizedBounds, true)
-    // 只有几何上没有横向跨度的字符（如 i、!、|、.）才由描边本身决定字宽。
-    if (normalizedBounds.width() < 0.05f) return strokeWidth + 1f
-    val glyphWidthFactor = glyph.widthEm / 0.66f
-    val targetCellWidth = if (snapshot.isVertical) {
-        snapshot.sourceReferenceContext?.cellWidthPx ?: snapshot.sourceCellWidthPx
-    } else {
-        snapshot.slotWidth
-    }
-    val availableInkWidth = (targetCellWidth * 0.88f).coerceAtLeast(1f)
-    return min(
-        fontSize * snapshot.horizontalScale * glyphWidthFactor,
-        availableInkWidth,
-    ).coerceAtLeast(strokeWidth + 1f)
+    if (replacement.isBlank()) return 0f
+    val reference = matchingImageGlyphReference(snapshot, replacement) ?: return null
+    return imageGlyphTargetGeometry(snapshot, reference).widthPx
 }
 
 private fun expectedReplacementGlyphHeightFromArchive(
     snapshot: TextCharacterSnapshot,
     replacement: String,
 ): Float? {
-    val imageReference = matchingImageGlyphReference(snapshot, replacement)
-    if (imageReference != null) return imageGlyphTargetGeometry(snapshot, imageReference).heightPx
-    val character = replacement.singleOrNull() ?: return null
-    val glyph = LOCAL_VECTOR_GLYPHS[character] ?: return null
-    if (glyph.pathData.isEmpty()) return 0f
-    val fontSize = snapshot.fontSize.coerceAtLeast(1f)
-    val strokeWidth = snapshot.referenceStrokeWidthPx.coerceAtLeast(0.5f)
-    // 字母和数字沿用同行实测字高；标点/符号按各自路径的纵向设计范围，
-    // 防止句点、冒号、横线等被错误拉伸成整行高度。
-    if (character.isLetterOrDigit()) return fontSize
-    val normalizedPath = createLocalVectorGlyphPath(glyph, 0f, 0f, 1f, 1f)
-    val normalizedBounds = RectF()
-    normalizedPath.computeBounds(normalizedBounds, true)
-    val designHeight = normalizedBounds.height().coerceIn(0f, 1f)
-    return max(strokeWidth + 1f, fontSize * designHeight)
+    if (replacement.isBlank()) return 0f
+    val reference = matchingImageGlyphReference(snapshot, replacement) ?: return null
+    return imageGlyphTargetGeometry(snapshot, reference).heightPx
 }
 
 private data class LocalGlyphMaskMeasurement(
@@ -3346,7 +3325,10 @@ private fun drawLocalVectorGlyphMask(
     val character = replacement.singleOrNull()
         ?: throw IllegalArgumentException("每个 OCR 字符框只能替换为一个字符")
     val glyph = LOCAL_VECTOR_GLYPHS[character]
-        ?: throw IllegalArgumentException("当前本地字形引擎暂不支持字符：$character")
+        ?: throw IllegalArgumentException("当前空白字符处理不支持字符：$character")
+    require(glyph.pathData.isEmpty()) {
+        "普通字符必须使用原图 OCR 同字符像素样本，禁止调用本地矢量字形生成器"
+    }
     val rowStyle = snapshot.sourceReferenceContext
     if (glyph.pathData.isEmpty()) {
         return drawLocalVectorGlyphCandidate(canvas, maskBitmap, snapshot, replacement, centerX, centerY, 1f, 1f)
@@ -3491,7 +3473,7 @@ internal fun renderTextReplacementPatch(
         val centerX = quad.map { it.x }.average().toFloat() - repaired.offset.x
         val centerY = quad.map { it.y }.average().toFloat() - repaired.offset.y
         val isOriginalGlyph = replacement == snapshot.originalText
-        val isEmptyGlyph = replacement.singleOrNull()?.let {
+        val isEmptyGlyph = replacement.isBlank() || replacement.singleOrNull()?.let {
             LOCAL_VECTOR_GLYPHS[it]?.pathData?.isEmpty()
         } == true
         val maskBitmap = Bitmap.createBitmap(output.width, output.height, Bitmap.Config.ARGB_8888)
@@ -3518,7 +3500,12 @@ internal fun renderTextReplacementPatch(
                         replacement = replacement,
                         centerX = centerX,
                         centerY = centerY,
-                    ) ?: drawLocalVectorGlyphMask(
+                    ) ?: throw IllegalStateException(
+                        "已选中的 OCR 同字符样本无法生成像素遮罩；已停止合成，未回退到矢量生成。"
+                    )
+                } else if (isEmptyGlyph) {
+                    // 空白字符只产生空遮罩；普通字符绝不调用本地手绘矢量生成器。
+                    drawLocalVectorGlyphMask(
                         canvas = maskCanvas,
                         maskBitmap = maskBitmap,
                         snapshot = snapshot,
@@ -3527,13 +3514,8 @@ internal fun renderTextReplacementPatch(
                         centerY = centerY,
                     )
                 } else {
-                    drawLocalVectorGlyphMask(
-                        canvas = maskCanvas,
-                        maskBitmap = maskBitmap,
-                        snapshot = snapshot,
-                        replacement = replacement,
-                        centerX = centerX,
-                        centerY = centerY,
+                    throw IllegalStateException(
+                        "缺少可用的 OCR 同字符真实像素样本；已停止合成，未使用旧矢量生成算法。"
                     )
                 }
                 maskBitmap.getPixels(
