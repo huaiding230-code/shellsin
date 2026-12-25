@@ -162,6 +162,14 @@ internal fun captureTextCharacterSnapshots(
             excludedIds = selectedCharacterIds,
         )
     }
+    // 排版定位必须保留本次也被选中的邻字：它们不能充当新字形模板，但原 OCR 字符格仍是有效几何参照。
+    val layoutNeighboursById = characters.associate { character ->
+        character.id to findNearbyReferenceCharacters(
+            target = character,
+            allCharacters = allCharacters,
+            excludedIds = emptySet(),
+        )
+    }
     // 在整张图片所有 OCR 字符中，按本次指定的新字符查找完全相同的样本。
     // 只分析命中的同字符样本及同行样式参照，不对其他无关字符反复处理像素。
     val imageGlyphCandidatesByTargetId = characters.mapIndexed { index, target ->
@@ -277,9 +285,13 @@ internal fun captureTextCharacterSnapshots(
         // 原字符“1”本身很窄，不能直接用它的笔画宽度限制替换字符。
         // 参考相邻字符的字形宽度，同时用目标字符格和相邻间距防止新字符互相覆盖。
         val targetPosition = targetCenter.x * advanceAxis.x + targetCenter.y * advanceAxis.y
-        val groupStats = (neighbours + target).distinctBy { it.character.id }
-        val orderedPositions = groupStats
-            .map { it.center.x * advanceAxis.x + it.center.y * advanceAxis.y }
+        val layoutNeighbours = layoutNeighboursById[character.id].orEmpty()
+        val orderedPositions = (layoutNeighbours + character)
+            .distinctBy { it.id }
+            .map { region ->
+                val center = centerOf(region.quadrilateral)
+                center.x * advanceAxis.x + center.y * advanceAxis.y
+            }
             .sorted()
         val previousPosition = orderedPositions.filter { it < targetPosition - 1f }.maxOrNull()
         val nextPosition = orderedPositions.filter { it > targetPosition + 1f }.minOrNull()
