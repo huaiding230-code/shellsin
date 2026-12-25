@@ -298,17 +298,40 @@ internal fun captureTextCharacterSnapshots(
         val styleMetrics = styleReferences.ifEmpty { listOf(target) }
 
         val referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
-        // 颜色只从已经按真实像素基线筛出的同行字符采样。
+        // 颜色只从已经按真实像素基线筛出的同行字符采样；每个字符一票。
         val colorReferences = styleReferences.filter { it.character.id != target.character.id }
         fun rowColorChannel(shift: Int): Int = median(
             colorReferences.map { ((it.color.toArgb() ushr shift) and 0xFF).toFloat() },
             ((target.color.toArgb() ushr shift) and 0xFF).toFloat(),
         ).roundToInt().coerceIn(0, 255)
+        val rowMedianColor = android.graphics.Color.rgb(
+            rowColorChannel(16),
+            rowColorChannel(8),
+            rowColorChannel(0),
+        )
+        val rowColorCandidates = colorReferences.map { it.color.toArgb() and 0x00FFFFFF }
+        fun colorDistanceSquared(first: Int, second: Int): Int {
+            val red = ((first ushr 16) and 0xFF) - ((second ushr 16) and 0xFF)
+            val green = ((first ushr 8) and 0xFF) - ((second ushr 8) and 0xFF)
+            val blue = (first and 0xFF) - (second and 0xFF)
+            return red * red + green * green + blue * blue
+        }
+        // 选出同行最常见的真实颜色；每通道允许 4 级采样误差，以容纳压缩/取样噪声。
+        // 平票时选最接近同行中位颜色的样本颜色，保证最终值来自同行实际样本，而非拼接 RGB。
+        val majorityRowColor = rowColorCandidates.maxWithOrNull(
+            compareBy<Int> { candidate ->
+                rowColorCandidates.count { peer ->
+                    abs(((candidate ushr 16) and 0xFF) - ((peer ushr 16) and 0xFF)) <= 4 &&
+                        abs(((candidate ushr 8) and 0xFF) - ((peer ushr 8) and 0xFF)) <= 4 &&
+                        abs((candidate and 0xFF) - (peer and 0xFF)) <= 4
+                }
+            }.thenByDescending { -colorDistanceSquared(it, rowMedianColor) }
+        ) ?: rowMedianColor
         val textColor = Color(
             android.graphics.Color.rgb(
-                rowColorChannel(16),
-                rowColorChannel(8),
-                rowColorChannel(0),
+                (majorityRowColor ushr 16) and 0xFF,
+                (majorityRowColor ushr 8) and 0xFF,
+                majorityRowColor and 0xFF,
             )
         )
         val referenceStrokeWidth = median(styleMetrics.map { it.strokeWidthPx }, target.strokeWidthPx)
