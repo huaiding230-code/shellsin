@@ -2752,13 +2752,10 @@ private fun imageGlyphReferenceScore(
     val targetAngle = context?.angleDegrees ?: snapshot.rotationDegrees
     fun channel(color: Color, shift: Int): Float = ((color.toArgb() ushr shift) and 0xFF).toFloat()
     val heightError = abs(reference.inkHeightPx - targetHeight) / targetHeight
-    val strokeError = abs(reference.strokeWidthPx - targetStroke) / targetStroke
-    val blurError = abs(reference.edgeBlurRadiusPx - targetBlur) / max(1f, targetBlur)
-    val softnessError = abs(reference.edgeSoftness - targetSoftness)
-    val red = channel(reference.color, 16) - channel(targetColor, 16)
-    val green = channel(reference.color, 8) - channel(targetColor, 8)
-    val blue = channel(reference.color, 0) - channel(targetColor, 0)
-    val colorError = sqrt((red * red + green * green + blue * blue).toFloat()) / 441.7f
+    // 同行/跨行样本的轮廓宽高可不同；比较笔画时先按目标行字高折算。
+    // 颜色、抗锯齿和模糊不参与字形样本评分，因为最终统一由目标行样式重绘。
+    val scaleToRow = targetHeight / reference.inkHeightPx.coerceAtLeast(1f)
+    val strokeError = abs(reference.strokeWidthPx * scaleToRow - targetStroke) / targetStroke
     val rawAngle = abs(reference.angleDegrees - targetAngle) % 180f
     val angleError = min(rawAngle, 180f - rawAngle) / 90f
     val boldPenalty = if (context != null && reference.isBold != context.isBold) 0.20f else 0f
@@ -2782,8 +2779,7 @@ private fun imageGlyphReferenceScore(
     val nearbyGlyphPenalty =
         (advanceDistance / targetHeight).coerceIn(0f, 8f) * 0.035f
 
-    return heightError * 1.2f + strokeError * 2f + colorError * 1.5f +
-        blurError * 0.5f + softnessError * 0.6f + angleError * 0.35f +
+    return heightError * 0.8f + strokeError * 2f + angleError * 0.35f +
         boldPenalty + lineDistancePenalty + nearbyGlyphPenalty +
         (1f - reference.confidence.coerceIn(0f, 1f)) * 0.05f
 }
@@ -3138,7 +3134,7 @@ private fun drawImageGlyphReferenceMask(
         return LocalGlyphRenderMetrics(
             targetInkWidthPx = geometry.widthPx,
             targetInkHeightPx = geometry.heightPx,
-            strokeWidthPx = snapshot.sourceReferenceContext?.strokeWidthPx ?: reference.strokeWidthPx * geometry.scale,
+            strokeWidthPx = reference.strokeWidthPx * geometry.scale,
             blurRadiusPx = snapshot.sourceReferenceContext?.edgeBlurRadiusPx ?: reference.edgeBlurRadiusPx * geometry.scale,
             usedFontSizePx = geometry.heightPx,
             usedHorizontalScale = geometry.widthPx / geometry.heightPx.coerceAtLeast(1f),
@@ -3146,7 +3142,7 @@ private fun drawImageGlyphReferenceMask(
             usedBaselineOffsetPx = snapshot.baselineOffset,
             pathBaselineAnchorPx = destinationInkBottom,
             usedRotationDegrees = snapshot.rendererRotationDegrees,
-            actualPaintStrokeWidthPx = snapshot.sourceReferenceContext?.strokeWidthPx ?: reference.strokeWidthPx * geometry.scale,
+            actualPaintStrokeWidthPx = reference.strokeWidthPx * geometry.scale,
             actualBlurFilterRadiusPx = 0f,
             actualInkWidthPx = actualWidth,
             actualInkHeightPx = actualHeight,
