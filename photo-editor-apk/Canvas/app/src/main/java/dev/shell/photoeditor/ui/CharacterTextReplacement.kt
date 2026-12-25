@@ -250,24 +250,24 @@ internal fun captureTextCharacterSnapshots(
         )
         fun crossProjection(point: Offset): Float =
             point.x * targetBaselineAxis.x + point.y * targetBaselineAxis.y
+        // 只有小写 g/j/p/q/y 属于下伸字母；对应大写字符不能被误判为下伸字形。
         fun isDescender(stats: CharacterInkStats): Boolean =
-            stats.character.text.singleOrNull()?.lowercaseChar()
-                ?.let { it in setOf('g', 'j', 'p', 'q', 'y') } == true
+            stats.character.text.singleOrNull()
+                ?.let { it.isLowerCase() && it in setOf('g', 'j', 'p', 'q', 'y') } == true
+        fun isBaselineBearing(stats: CharacterInkStats): Boolean =
+            stats.character.text.singleOrNull()?.let { it.isLetterOrDigit() && !isDescender(stats) } == true
 
         val candidateLayoutStats = rowLayoutRegions.mapNotNull { statsById[it.id] }
         val targetInkCenter = inkCenter(target)
         val targetInkCenterCross = crossProjection(targetInkCenter)
         val targetInkBottomProjection = crossProjection(target.inkBottomCenter)
         val targetIsDescender = isDescender(target)
+        // 基线由整行真正有基线的数字/字母共同确定，不再被当前目标框自己的偏移带跑。
+        // 仅在没有任何同行基线参照时，才回退到目标字符自己的墨迹底边。
         val candidateBaselineProjections = candidateLayoutStats
-            .filterNot(::isDescender)
+            .filter(::isBaselineBearing)
             .map { crossProjection(it.inkBottomCenter) }
-        // 普通字符以自身真实墨迹底边为基准；下伸字符则借同行非下伸字符恢复基线。
-        val baselineSeed = if (targetIsDescender) {
-            median(candidateBaselineProjections, targetInkBottomProjection)
-        } else {
-            targetInkBottomProjection
-        }
+        val baselineSeed = median(candidateBaselineProjections, targetInkBottomProjection)
         val sameLineTolerance = max(3f, target.inkHeight * 0.22f)
         val rowLayoutStats = candidateLayoutStats.filter { candidate ->
             if (character.isVertical) {
@@ -279,7 +279,7 @@ internal fun captureTextCharacterSnapshots(
             }
         }.ifEmpty {
             // 参考不足时只回退到基线最接近的真实字形，不把其它行混进样式统计。
-            candidateLayoutStats.filterNot(::isDescender)
+            candidateLayoutStats.filter(::isBaselineBearing)
                 .minByOrNull { abs(crossProjection(it.inkBottomCenter) - baselineSeed) }
                 ?.let(::listOf)
                 .orEmpty()
@@ -375,52 +375,80 @@ internal fun captureTextCharacterSnapshots(
         } else {
             Offset(-sin(radians), cos(radians))
         }
-        // 用同行真实墨迹中心建立字符格，不再把 OCR 检测框中心当成绘制位置。
+        // 横向字符格按替换字符类别分别估算：数字、字母、符号不共用一个间距中位数。
+        // 只用当前行真实相邻字符对的中心距，避免把远处数字跨过字母合并统计。
         val targetInkCenterForSlot = inkCenter(target)
         val targetAlongProjection =
             targetInkCenterForSlot.x * advanceAxis.x +
                 targetInkCenterForSlot.y * advanceAxis.y
-        val peerInkCenters = styleReferences.asSequence()
-            .filter { it.character.id != target.character.id }
-            .map(::inkCenter)
-            .toList()
-        val orderedPeerPositions = peerInkCenters
-            .map { it.x * advanceAxis.x + it.y * advanceAxis.y }
-            .sorted()
-        val typicalCellAdvance = median(
-            styleMetrics.map { if (character.isVertical) it.boxHeight else it.boxWidth },
+        fun spacingClass(text: String): Int = when (text.singleOrNull()?.let {
+            when {
+                it.isDigit() -> 0
+                it.isLetter() -> 1
+                else -> 2
+            }
+        } ?: 2) {
+            0 -> 0 // 数字
+            1 -> 1 // 大小写字母
+            else -> 2 // 符号
+        }
+        val targetSpacingClass = spacingClass(replacements[characterIndex])
+        val orderedRowEntries = rowCharacters.map { stats ->
+            val center = inkCenter(stats)
+            Triple(
+                stats,
+                center.x * advanceAxis.x + center.y * advanceAxis.y,
+                spacingClass(stats.character.text),
+            )
+        }.sortedBy { it.second }
+        val targetEntryIndex = orderedRowEntries.indexOfFirst {
+            it.first.character.id == target.character.id
+        }
+        val previousEntry = orderedRowEntries.getOrNull(targetEntryIndex - 1)
+        val nextEntry = orderedRowEntries.getOrNull(targetEntryIndex + 1)
+        val previousGap = previousEntry?.let { targetAlongProjection - it.second } ?: 0f
+        val nextGap = nextEntry?.let { it.second - targetAlongProjection } ?: 0f
+
+        // 统计同行中未被替换的相邻字符对；例如“数字→字母”与“字母→数字”分开保留。
+        val pairPitchSamples = orderedRowEntries.zipWithNext().mapNotNull { (first, second) ->
+            if (first.first.character.id == target.character.id ||
+                second.first.character.id == target.character.id
+            ) {
+                null
+            } else {
+                (first.third * 3 + second.third) to (second.second - first.second)
+            }
+        }.groupBy({ it.first }, { it.second })
+        fun pairPitch(firstClass: Int, secondClass: Int): Float? {
+            val samples = pairPitchSamples[firstClass * 3 + secondClass].orEmpty()
+            return samples.takeIf { it.isNotEmpty() }?.let { median(it, 0f) }
+        }
+        val previousPredictedCenter = previousEntry
+            ?.let { peer -> pairPitch(peer.third, targetSpacingClass)?.let { peer.second + it } }
+        val nextPredictedCenter = nextEntry
+            ?.let { peer -> pairPitch(targetSpacingClass, peer.third)?.let { peer.second - it } }
+
+        // 字格宽度的回退值也按目标字符类别统计，不把窄字母间距套到数字上。
+        val classCellWidths = rowCharacters
+            .filter { spacingClass(it.character.text) == targetSpacingClass }
+            .map { if (character.isVertical) it.boxHeight else it.boxWidth }
+        val targetClassPitches = pairPitchSamples
+            .filterKeys { it / 3 == targetSpacingClass || it % 3 == targetSpacingClass }
+            .values.flatten()
+        val fallbackCellAdvance = median(
+            classCellWidths,
             if (character.isVertical) target.boxHeight else target.boxWidth,
         ).coerceAtLeast(1f)
-        val measuredPitches = orderedPeerPositions.zipWithNext { first, second ->
-            if (targetAlongProjection > first && targetAlongProjection < second) {
-                listOf(targetAlongProjection - first, second - targetAlongProjection)
-            } else {
-                listOf(second - first)
-            }
-        }.flatten().filter {
-            it >= max(1f, referenceInkHeight * 0.42f) &&
-                it <= max(referenceInkHeight * 1.8f, typicalCellAdvance * 2.2f)
-        }
-        val slotWidth = median(measuredPitches, typicalCellAdvance).coerceAtLeast(1f)
-        val previousPeer = orderedPeerPositions.lastOrNull { it < targetAlongProjection - 0.5f }
-        val nextPeer = orderedPeerPositions.firstOrNull { it > targetAlongProjection + 0.5f }
-        val previousGap = previousPeer?.let { targetAlongProjection - it } ?: 0f
-        val nextGap = nextPeer?.let { it - targetAlongProjection } ?: 0f
-        val minimumAdjacentGap = max(1f, slotWidth * 0.35f)
-        val maximumAdjacentGap = max(slotWidth * 1.8f, referenceInkHeight * 0.75f)
-        val hasPreviousSlotPeer =
-            previousGap >= minimumAdjacentGap && previousGap <= maximumAdjacentGap
-        val hasNextSlotPeer =
-            nextGap >= minimumAdjacentGap && nextGap <= maximumAdjacentGap
+        val slotWidth = median(targetClassPitches, fallbackCellAdvance).coerceAtLeast(1f)
+
+        // 两侧都有同类配对证据时取两侧预测中心；只有一侧有可靠类别间距时用该侧，
+        // 没有同类证据则保留原始墨迹中心，不拿其它类别的间距强行推算。
         val resolvedAlongProjection = when {
-            hasPreviousSlotPeer && hasNextSlotPeer ->
-                (previousPeer!! + nextPeer!!) * 0.5f
-            hasPreviousSlotPeer ->
-                previousPeer!! + slotWidth
-            hasNextSlotPeer ->
-                nextPeer!! - slotWidth
-            else ->
-                targetAlongProjection
+            previousPredictedCenter != null && nextPredictedCenter != null ->
+                (previousPredictedCenter + nextPredictedCenter) * 0.5f
+            previousPredictedCenter != null -> previousPredictedCenter
+            nextPredictedCenter != null -> nextPredictedCenter
+            else -> targetAlongProjection
         }
 
         fun renderCrossProjection(point: Offset): Float =
