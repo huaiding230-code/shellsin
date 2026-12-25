@@ -1054,7 +1054,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
     val stats = Mat()
     val centroids = Mat()
 
-    try {
+    return try {
         Utils.bitmapToMat(source, rgba)
         Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
 
