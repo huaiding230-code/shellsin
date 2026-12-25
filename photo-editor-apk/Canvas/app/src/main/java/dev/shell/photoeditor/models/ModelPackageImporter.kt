@@ -125,12 +125,7 @@ object ModelPackageImporter {
                     }
                 }
 
-                val externalFiles = context.getExternalFilesDir(null)
-                    ?: error("应用专属外部存储不可用。")
-                val modelDirectory = File(externalFiles, "models")
-                check(modelDirectory.isDirectory || modelDirectory.mkdirs()) {
-                    "无法创建模型目录：${modelDirectory.absolutePath}"
-                }
+                val modelDirectory = ModelStorage.directory(context)
 
                 // All selected entries are verified before replacing anything in the model folder.
                 for ((fileName, stagedFile) in stagedFiles) {
