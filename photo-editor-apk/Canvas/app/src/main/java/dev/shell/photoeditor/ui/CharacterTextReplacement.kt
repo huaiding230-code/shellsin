@@ -954,8 +954,9 @@ private fun resolveCharacterSlotLayout(
     val isGrouped = groupedByOcrRegion || groupedByRowSpacing
 
     val resolvedProjection = when {
-        // 中间字符：用左右真实字符中心的中点确定其字格，不受目标框向左/右偏移影响。
-        hasImmediatePrevious && hasImmediateNext ->
+        // 先按原 OCR region 分组结果/整行两侧邻字确定是否处于连续字符组，
+        // 只有已经确认是连续组的目标才使用两侧中心推导格心。
+        isGrouped && hasImmediatePrevious && hasImmediateNext ->
             (previous!!.second + next!!.second) * 0.5f
 
         // 连续 OCR 文本的首尾字符：只有明确属于同一多字符 region，且邻字间距接近一格，
