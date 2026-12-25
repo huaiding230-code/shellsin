@@ -3291,11 +3291,11 @@ private fun auditReplacementPixelLayer(
         issues += "实际墨迹宽度没有达到保存的参考宽度：目标 ${expectedGlyphWidthPx}px，像素实测 ${actualInkWidth}px。"
     }
     if (!isOriginalGlyph && !snapshot.isVertical && expectedGlyphTopOffsetPx != null &&
-        abs(topEdgeDelta) > 1f
+        abs(topEdgeDelta) > 0.001f
     ) {
         issues += "实际字形顶部没有对齐同行同类别字符的上边线：目标投影 ${expectedGlyphTopProjection}px，像素实测 ${minCross}px，偏差 ${topEdgeDelta}px。"
     }
-    if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 1f) {
+    if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 0.001f) {
         issues += "实际字形底部没有对齐同行同类别字符的下边线（已计入该字形下伸笔画）：目标投影 ${expectedGlyphBottomProjection}px，像素实测 ${maxCross}px，偏差 ${baselineDelta}px。"
     }
     if (nativePixelCopyMismatchPixels != null && nativePixelCopyMismatchPixels > 0) {
@@ -3920,12 +3920,10 @@ private fun imageGlyphTargetGeometry(
     }
     return ImageGlyphTargetGeometry(
         widthPx = fittedWidth.coerceAtLeast(1f),
-        heightPx = if (sameVisualLine) {
-            visualHeight
-        } else {
-            (preferredHeight + scaledDescender).coerceAtLeast(1f)
-        },
-        scale = if (sameVisualLine) 1f else heightScale,
+        // 高度始终由本行独立测得的上、下边线决定，不能用所选样本自身高度代替目标边界。
+        heightPx = (preferredHeight + scaledDescender).coerceAtLeast(1f),
+        // 同行样本也必须服从目标上下边线；尺寸一致时比例自然为 1。
+        scale = heightScale,
         sameVisualLine = sameVisualLine,
     )
 }
@@ -4093,14 +4091,12 @@ private fun drawImageGlyphReferenceMask(
     } else {
         sampleVisualBottom * geometry.scale
     }
-    val targetTopProjection = if (!snapshot.isVertical && geometry.sameVisualLine) {
-        targetBaselineProjection + descender - visualBounds.height
-    } else {
-        snapshot.sourceReferenceContext
-            ?.topEdgeProjectionPx
-            ?.takeIf { !snapshot.isVertical && it.isFinite() }
-            ?: (targetBaselineProjection - geometry.heightPx)
-    }
+    // 上边线必须使用清理前从同行同类别字符独立投票得到的真实位置；
+    // 不得再用「目标底边 - 被选样本高度」反推，否则会把样本自身的高度误差带进来。
+    val targetTopProjection = snapshot.sourceReferenceContext
+        ?.topEdgeProjectionPx
+        ?.takeIf { !snapshot.isVertical && it.isFinite() }
+        ?: (targetBaselineProjection + descender - geometry.heightPx)
     val targetInkTopOffset = targetTopProjection - sourceCenterCross
     val patchCenterCross = centerX * snapshot.sourceCrossAxis.x +
         centerY * snapshot.sourceCrossAxis.y
@@ -4143,9 +4139,7 @@ private fun drawImageGlyphReferenceMask(
         val exactPixelCopy =
             abs(scaleX - 1f) <= 0.001f &&
             abs(scaleY - 1f) <= 0.001f &&
-            (geometry.sameVisualLine ||
-                (abs(snapshot.rendererRotationDegrees) <= 0.05f &&
-                    abs(reference.angleDegrees) <= 0.05f))
+            abs(snapshot.rendererRotationDegrees - reference.angleDegrees) <= 0.05f
         canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
         var nativePixelCopyMismatchPixels: Int? = null
         if (exactPixelCopy) {
@@ -4201,11 +4195,8 @@ private fun drawImageGlyphReferenceMask(
             }
             canvas.save()
             canvas.translate(centerX, centerY)
-            val rotationDelta = if (geometry.sameVisualLine) {
-                0f
-            } else {
-                snapshot.rendererRotationDegrees - reference.angleDegrees
-            }
+            // 同行也不能忽略角度差；否则复制的像素不会落在目标行的真实上下边线方向。
+            val rotationDelta = snapshot.rendererRotationDegrees - reference.angleDegrees
             canvas.rotate(rotationDelta)
             canvas.drawBitmap(sourceMask, sourceRect, destination, paint)
             canvas.restore()
@@ -4222,8 +4213,8 @@ private fun drawImageGlyphReferenceMask(
             abs(actualWidth - geometry.widthPx) <= 1f &&
             abs(actualHeight - geometry.heightPx) <= 1f &&
             (snapshot.isVertical ||
-                (abs(actualTop - targetTopForPatch) <= 1f &&
-                    abs(actualBottom - targetBottomProjection) <= 1f))
+                (abs(actualTop - targetTopForPatch) <= 0.001f &&
+                    abs(actualBottom - targetBottomProjection) <= 0.001f))
         val selectionScore = imageGlyphReferenceScore(snapshot, reference)
         return LocalGlyphRenderMetrics(
             targetInkWidthPx = geometry.widthPx,
