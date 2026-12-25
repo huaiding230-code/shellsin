@@ -551,7 +551,7 @@ fun CanvasApp(
                             text = buildString {
                                 append(stringResource(R.string.ocr_failed))
                                 if (ocrErrorMessage.isNotBlank()) {
-                                    append("\\n\\n")
+                                    append("\n\n")
                                     append(ocrErrorMessage)
                                 }
                             },
