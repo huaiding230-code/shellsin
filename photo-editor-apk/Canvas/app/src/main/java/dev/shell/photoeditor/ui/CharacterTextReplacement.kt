@@ -1421,16 +1421,20 @@ private fun analyzeCharacter(
             Rect(0f, 0f, width.toFloat(), height.toFloat())
         }
 
-        // 每个字符单独按与背景的对比度排序，去掉最浅和最深的两端各 20%，
-        // 只在中间 60% 的实心笔画像素中选出现最多的真实 RGB。
+        // 每个字符单独按与背景的对比度排序，只取第 60 百分位附近的窄区间，
+        // 避免大范围采样造成取色波动；最终颜色仍必须是样本中真实存在的 RGB。
         val sortedInkIndices = filteredInkMask.indices
             .filter { filteredInkMask[it] }
             .sortedBy { contrasts[it] }
-        val trimInkCount = (sortedInkIndices.size * 0.20f).roundToInt()
-            .coerceAtMost((sortedInkIndices.size - 1).coerceAtLeast(0) / 2)
+        val percentileBandStart = ((sortedInkIndices.size - 1).coerceAtLeast(0) * 0.59f)
+            .roundToInt()
+            .coerceIn(0, (sortedInkIndices.size - 1).coerceAtLeast(0))
+        val percentileBandEndExclusive = (
+            ((sortedInkIndices.size - 1).coerceAtLeast(0) * 0.61f).roundToInt() + 1
+        ).coerceIn(percentileBandStart + 1, sortedInkIndices.size)
         val middleInkIndices = sortedInkIndices.subList(
-            trimInkCount,
-            (sortedInkIndices.size - trimInkCount).coerceAtLeast(trimInkCount),
+            percentileBandStart,
+            percentileBandEndExclusive,
         )
         val middleContrast = median(
             middleInkIndices.map { contrasts[it].toFloat() },
