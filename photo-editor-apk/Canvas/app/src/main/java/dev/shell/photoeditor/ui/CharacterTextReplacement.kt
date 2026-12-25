@@ -3475,15 +3475,12 @@ private fun matchingImageGlyphReference(
         .map { it.first }
         .ifEmpty { sizeMatchedCandidates }
 
-    // 第三优先级：同尺寸、相近轮廓的样本中，再优先同行，并比较缩放、笔画和基线。
-    val sameVisualLineCandidates = consensusCandidates.filter {
-        imageGlyphTargetGeometry(snapshot, it).sameVisualLine
-    }
-    return (sameVisualLineCandidates.ifEmpty { consensusCandidates })
-        .minWithOrNull(
-            compareBy<TextGlyphReference> { imageGlyphSizeSimilarityScore(snapshot, it) }
-                .thenBy { imageGlyphReferenceScore(snapshot, it) }
-        )
+    // 第三优先级：先选尺寸评分最低的样本；尺寸相同时才优先同行，再比较笔画和基线。
+    return consensusCandidates.minWithOrNull(
+        compareBy<TextGlyphReference> { imageGlyphSizeSimilarityScore(snapshot, it) }
+            .thenBy { if (imageGlyphTargetGeometry(snapshot, it).sameVisualLine) 0 else 1 }
+            .thenBy { imageGlyphReferenceScore(snapshot, it) }
+    )
 }
 
 private fun imageGlyphTargetGeometry(
