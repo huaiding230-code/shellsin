@@ -3411,6 +3411,30 @@ private fun glyphShapeConsensusScores(
     }
 }
 
+private fun imageGlyphSizeSimilarityScore(
+    snapshot: TextCharacterSnapshot,
+    reference: TextGlyphReference,
+): Float {
+    val context = snapshot.sourceReferenceContext
+    val targetInkWidth = (context?.inkWidthPx ?: snapshot.sourceInkWidthPx).coerceAtLeast(1f)
+    val targetInkHeight = (context?.inkHeightPx ?: snapshot.sourceInkHeightPx).coerceAtLeast(1f)
+    val targetCellWidth = (context?.cellWidthPx ?: snapshot.slotWidth).coerceAtLeast(1f)
+    val targetCellHeight = (context?.cellHeightPx ?: snapshot.fontSize).coerceAtLeast(1f)
+
+    fun relativeDifference(first: Float, second: Float): Float =
+        abs(first - second) / max(max(first, second), 1f)
+
+    // 先比较 OCR 保存的实心墨迹宽高与字格宽高；不让轮廓多数投票先排除尺寸更合适的原图样本。
+    val inkWidthError = relativeDifference(reference.inkWidthPx, targetInkWidth)
+    val inkHeightError = relativeDifference(reference.inkHeightPx, targetInkHeight)
+    val cellWidthError = relativeDifference(reference.cellWidthPx, targetCellWidth)
+    val cellHeightError = relativeDifference(reference.cellHeightPx, targetCellHeight)
+    return inkHeightError * 0.35f +
+        inkWidthError * 0.25f +
+        cellHeightError * 0.25f +
+        cellWidthError * 0.15f
+}
+
 private fun matchingImageGlyphReference(
     snapshot: TextCharacterSnapshot,
     replacement: String,
@@ -3432,20 +3456,34 @@ private fun matchingImageGlyphReference(
     }
     if (shapePlausibleCandidates.isEmpty()) return null
 
-    // 多个候选同字符时，先选轮廓最接近全图多数样本的形状，避免把孤立的异形“7”当模板。
-    val shapeScores = glyphShapeConsensusScores(shapePlausibleCandidates)
+    // 第一优先级：比较墨迹宽高和 OCR 字格宽高，先保留与目标尺寸相同或最接近的原图样本。
+    // 只在尺寸接近的一组候选中做轮廓多数投票，避免小字形仅因轮廓常见而被选中放大。
+    val sizeScores = shapePlausibleCandidates.map { candidate ->
+        candidate to imageGlyphSizeSimilarityScore(snapshot, candidate)
+    }
+    val minimumSizeScore = sizeScores.minOfOrNull { it.second } ?: 0f
+    val sizeMatchedCandidates = sizeScores
+        .filter { it.second <= minimumSizeScore + 0.08f }
+        .map { it.first }
+        .ifEmpty { shapePlausibleCandidates }
+
+    // 第二优先级：尺寸接近的候选中，优先选择轮廓最接近多数真实样本的字形。
+    val shapeScores = glyphShapeConsensusScores(sizeMatchedCandidates)
     val minimumShapeScore = shapeScores.minOfOrNull { it.second } ?: 0f
     val consensusCandidates = shapeScores
         .filter { it.second <= minimumShapeScore + 0.035f }
         .map { it.first }
-        .ifEmpty { shapePlausibleCandidates }
+        .ifEmpty { sizeMatchedCandidates }
 
-    // 多数轮廓一致的候选中，再优先同行样本，并按字号、笔画和基线选择最合适者。
+    // 第三优先级：同尺寸、相近轮廓的样本中，再优先同行，并比较缩放、笔画和基线。
     val sameVisualLineCandidates = consensusCandidates.filter {
         imageGlyphTargetGeometry(snapshot, it).sameVisualLine
     }
     return (sameVisualLineCandidates.ifEmpty { consensusCandidates })
-        .minByOrNull { imageGlyphReferenceScore(snapshot, it) }
+        .minWithOrNull(
+            compareBy<TextGlyphReference> { imageGlyphSizeSimilarityScore(snapshot, it) }
+                .thenBy { imageGlyphReferenceScore(snapshot, it) }
+        )
 }
 
 private fun imageGlyphTargetGeometry(
