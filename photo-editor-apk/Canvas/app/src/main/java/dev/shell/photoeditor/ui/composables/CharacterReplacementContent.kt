@@ -49,7 +49,7 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-// 选框、点击命中和最终替换位置共用同一个轻微左移量；本次减小偏移，让选框向右回调一点。
+// 轻微左移只用于界面选框和点击命中；最终替换位置始终从原始 OCR 坐标与整行间距重新推导。
 private fun characterSelectionShiftLeftPx(character: OcrCharacterRegion): Float {
     val points = character.quadrilateral
     if (points.size != 4) return 0f
