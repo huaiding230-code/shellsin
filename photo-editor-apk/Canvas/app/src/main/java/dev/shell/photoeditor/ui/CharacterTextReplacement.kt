@@ -229,11 +229,7 @@ internal fun captureTextCharacterSnapshots(
         sameRegionLayoutById.values.flatten().map { it.id } +
         imageGlyphCandidateIds
     val statsById = allCharacters
-        .filter {
-            it.id in requiredIds &&
-                (it.id !in imageGlyphCandidateIds ||
-                    imageGlyphSampleCellsById[it.id] != null)
-        }
+        .filter { it.id in requiredIds }
         .associate { character ->
             // 选中字保留少量背景边距；作为同字符模板的候选要扩大搜索窗，
             // 用像素连通域找回被 OCR 框截掉的上下笔画，而不是照抄不完整框。
@@ -666,6 +662,8 @@ internal fun captureTextCharacterSnapshots(
         }
 
         val savedImageGlyphReferences = imageGlyphCandidatesByTargetId[character.id].orEmpty().mapNotNull { candidate ->
+            // 没有找到左右两侧真实像素分隔符的候选，仅可作为行布局参考，不能作为字形来源。
+            if (imageGlyphSampleCellsById[candidate.id] == null) return@mapNotNull null
             val reference = statsById[candidate.id] ?: return@mapNotNull null
             if (reference.inkPixelCount <= 0 || reference.inkBounds.width <= 0f || reference.inkBounds.height <= 0f) return@mapNotNull null
             val samplePoints = candidate.quadrilateral
@@ -1662,7 +1660,6 @@ private fun resolveImageGlyphSampleCell(
 
     // 两边分隔符之间就是原字符格；只按同行同类别的多数间隔票留出半个正常字距。
     // 没有可靠投票时不猜测，直接使用真实空白段边缘。
-    val fallbackHalfAdvance = typicalAdvance * 0.5f
     val leftGapInset = min(leftGap.width * 0.5f, minimumBlankGap * 0.5f)
     val rightGapInset = min(rightGap.width * 0.5f, minimumBlankGap * 0.5f)
     val minAdvance = leftGap.end - leftGapInset
