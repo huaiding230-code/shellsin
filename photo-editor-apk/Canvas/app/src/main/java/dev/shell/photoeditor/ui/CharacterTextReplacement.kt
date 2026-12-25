@@ -1480,19 +1480,34 @@ private fun resolveImageGlyphSampleCell(
         return gaps
     }
 
+    fun spacingClass(text: String): Int = when (text.singleOrNull()) {
+        null -> 2
+        else -> when {
+            text.single().isDigit() -> 0 // 数字
+            text.single().isLetter() -> 1 // 字母
+            else -> 2 // 符号
+        }
+    }
+    val targetSpacingClass = spacingClass(target.text)
+
+    // 最小字间隔必须按字符类别分别统计：数字-数字、字母-字母、符号-符号互不混用。
+    // 例如数字样本不会拿字母之间更窄的空白作为边界，避免误切掉数字笔画。
     val adjacentPairs = orderedCenters.zipWithNext()
     val measuredGapWidths = adjacentPairs.mapNotNull { (first, second) ->
+        if (spacingClass(first.first.text) != targetSpacingClass ||
+            spacingClass(second.first.text) != targetSpacingClass
+        ) {
+            return@mapNotNull null
+        }
         blankGapsBetween(first.second, second.second)
             .maxByOrNull { it.width }
             ?.width
             ?.takeIf { it >= 1f }
     }
-    // 连续字符之间的正常空白通常是同行较小的字间隙；宽空白可能包含多个空格，
-    // 不能用它扩大单字范围。只取同行实际测得的最小有效空白作为边缘余量上限。
-    val minimumBlankGap = measuredGapWidths
-        .filter { it >= 1f }
-        .minOrNull()
-        ?: max(1f, typicalAdvance * 0.12f)
+
+    // 只取当前类别同行连续字符中最小的真实空白间隔；较大的空格/词间距不参与放宽。
+    val minimumBlankGap = measuredGapWidths.minOrNull()
+        ?: max(1f, advanceSize(target) * 0.12f)
 
     fun selectActualBlankGap(firstCenter: Float, secondCenter: Float): BlankGap? {
         val gaps = blankGapsBetween(firstCenter, secondCenter)
