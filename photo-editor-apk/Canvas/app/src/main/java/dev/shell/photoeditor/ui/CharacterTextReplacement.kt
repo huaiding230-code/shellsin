@@ -2950,7 +2950,8 @@ private fun drawImageGlyphReferenceMask(
     val targetInkLeftOffset = if (snapshot.isVertical) {
         -geometry.widthPx / 2f
     } else {
-        targetMinAdvance - sourceCenterAdvance
+        targetMinAdvance - sourceCenterAdvance -
+            if (geometry.sameVisualLine) 1f else 0f
     }
     val sampleBottomPoint = Offset(
         reference.cropOffset.x + reference.inkBounds.center.x,
@@ -3484,7 +3485,11 @@ internal fun renderTextReplacementPatch(
                 outputHeight = output.height,
                 maskPixels = maskPixels,
                 paintColor = snapshot.rendererColor,
-                rendererAlpha = snapshot.rendererAlpha,
+                // 用户实测同行复制字色略深：轻微降低不透明度，保留原始 RGB 色相与色值。
+                rendererAlpha = if (glyphMetrics?.renderMethod == "image-ocr-copy" &&
+                    snapshot.sourceImageGlyphReferences.any { it.text == replacement }
+                ) (snapshot.rendererAlpha * 0.96f).roundToInt().coerceIn(0, 255)
+                else snapshot.rendererAlpha,
                 profile = edgeProfile,
                 sourcePixelCoverage = if (isOriginalGlyph) {
                     edgeProfile.sourcePixelCoverage
@@ -3502,7 +3507,11 @@ internal fun renderTextReplacementPatch(
                 val audit = auditReplacementPixelLayer(
                     pixelLayer = pixelLayer,
                     maskPixels = maskPixels,
-                    snapshot = snapshot,
+                    snapshot = if (glyphMetrics?.renderMethod == "image-ocr-copy" &&
+                        snapshot.sourceImageGlyphReferences.any { it.text == replacement }
+                    ) snapshot.copy(
+                        rendererAlpha = (snapshot.rendererAlpha * 0.96f).roundToInt().coerceIn(0, 255),
+                    ) else snapshot,
                     isOriginalGlyph = isOriginalGlyph,
                     patchOffset = repaired.offset,
                     sourcePixelCoverage = edgeProfile.sourcePixelCoverage,
@@ -3571,7 +3580,10 @@ internal fun renderTextReplacementPatch(
                     rendererStrokeWidthPx = actualMetrics?.actualPaintStrokeWidthPx ?: 0f,
                     // 颜色和 alpha 的实际效果由最终像素 audit 核验，不用复制值冒充像素结果。
                     rendererColor = snapshot.rendererColor,
-                    rendererAlpha = snapshot.rendererAlpha,
+                    rendererAlpha = if (actualMetrics?.renderMethod == "image-ocr-copy" &&
+                        snapshot.sourceImageGlyphReferences.any { it.text == replacement }
+                    ) (snapshot.rendererAlpha * 0.96f).roundToInt().coerceIn(0, 255)
+                    else snapshot.rendererAlpha,
                     rendererBaselinePx = actualMetrics?.pathBaselineAnchorPx ?: Float.NaN,
                     rendererRotationDegrees = actualMetrics?.usedRotationDegrees ?: Float.NaN,
                     rendererAntiAlias = true,
