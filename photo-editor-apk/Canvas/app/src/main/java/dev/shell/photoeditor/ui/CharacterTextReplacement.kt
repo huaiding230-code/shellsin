@@ -440,15 +440,19 @@ internal fun captureTextCharacterSnapshots(
         val nextGap = nextClassEntry?.let { it.second - targetAlongProjection } ?: 0f
 
         // 只统计同行同类别字符之间的中心距，不让字母的紧凑间距拉低数字间距。
-        val classPeerPositions = rowSameClassEntries
-            .filter { it.first.character.id != target.character.id }
-            .map { it.second }
         val typicalClassCellAdvance = median(
             styleMetrics.map { if (character.isVertical) it.boxHeight else it.boxWidth },
             if (character.isVertical) target.boxHeight else target.boxWidth,
         ).coerceAtLeast(1f)
-        val classPitchSamples = classPeerPositions.zipWithNext { first, second ->
-            second - first
+        // 只统计不跨过当前目标格的同类相邻对，避免把左右两个数字之间的双倍距离当成单字间距。
+        val classPitchSamples = rowSameClassEntries.zipWithNext().mapNotNull { (first, second) ->
+            if (first.first.character.id == target.character.id ||
+                second.first.character.id == target.character.id
+            ) {
+                null
+            } else {
+                second.second - first.second
+            }
         }.filter { pitch ->
             pitch >= max(1f, referenceInkHeight * 0.42f) &&
                 pitch <= max(referenceInkHeight * 1.8f, typicalClassCellAdvance * 2.2f)
