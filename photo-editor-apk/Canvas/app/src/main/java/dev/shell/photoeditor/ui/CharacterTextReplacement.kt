@@ -1326,21 +1326,21 @@ private fun analyzeCharacter(
             Rect(0f, 0f, width.toFloat(), height.toFloat())
         }
 
-        val strongestCount = max(1, inkPixels.size / 3)
-        val strongest = inkPixels.sortedByDescending { pixel ->
-            val red = ((pixel ushr 16) and 0xFF) - backgroundRed
-            val green = ((pixel ushr 8) and 0xFF) - backgroundGreen
-            val blue = (pixel and 0xFF) - backgroundBlue
-            red * red + green * green + blue * blue
-        }.take(strongestCount)
-        val color = if (strongest.isEmpty()) {
-            Color.Black
-        } else {
-            val red = strongest.map { (it ushr 16) and 0xFF }.average().toInt()
-            val green = strongest.map { (it ushr 8) and 0xFF }.average().toInt()
-            val blue = strongest.map { it and 0xFF }.average().toInt()
-            Color(android.graphics.Color.rgb(red, green, blue))
-        }
+        // 不再挑选对比度最高（最深）的前三分之一像素求平均。
+        // 直接统计实心笔画像素中真实出现的 RGB，取出现次数最多的原始颜色值。
+        // 该颜色必定来自原图像素，不会通过平均通道生成一个不存在的颜色。
+        val dominantInkRgb = inkPixels
+            .asSequence()
+            .map { it and 0x00FFFFFF }
+            .groupingBy { it }
+            .eachCount()
+            .maxByOrNull { it.value }
+            ?.key
+        val color = dominantInkRgb?.let { Color(android.graphics.Color.rgb(
+            (it ushr 16) and 0xFF,
+            (it ushr 8) and 0xFF,
+            it and 0xFF,
+        )) } ?: Color.Black
 
         val inkWidth = inkBounds.width.coerceAtLeast(1f)
         val inkHeight = inkBounds.height.coerceAtLeast(1f)
