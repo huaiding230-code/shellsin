@@ -74,6 +74,7 @@ android {
 
 dependencies {
     implementation(project(":ppocr-sdk"))
+    implementation(libs.opencv.android)
     implementation(libs.onnxruntime.android)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.ui)
