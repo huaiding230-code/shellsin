@@ -1394,14 +1394,33 @@ private fun analyzeCharacter(
                 val coreTop = padding.toFloat()
                 val coreRight = (padding + bounds.width).toFloat()
                 val coreBottom = (padding + bounds.height).toFloat()
-                val inCharacterBox = components.filter { component ->
+                fun belongsToCharacterBox(component: InkComponent): Boolean {
                     val centerX = (component.left + component.right) * 0.5f
                     val centerY = (component.top + component.bottom) * 0.5f
-                    centerX >= coreLeft && centerX < coreRight &&
+                    return centerX >= coreLeft && centerX < coreRight &&
                         centerY >= coreTop && centerY < coreBottom
                 }
+                val inCharacterBox = components.filter(::belongsToCharacterBox)
                 val mainComponent = inCharacterBox.maxByOrNull { it.pixels.size }
-                mainComponent?.pixels?.forEach { filteredInkMask[it] = true }
+                if (mainComponent != null) {
+                    inCharacterBox.forEach { component ->
+                        val gapX = max(
+                            0,
+                            max(mainComponent.left - component.right, component.left - mainComponent.right),
+                        )
+                        val gapY = max(
+                            0,
+                            max(mainComponent.top - component.bottom, component.top - mainComponent.bottom),
+                        )
+                        // 只保留原字框内、紧贴主笔画的断开部分（如数字 1 的短横），
+                        // 不纳入字符框外的邻字笔画。
+                        if (component === mainComponent ||
+                            hypot(gapX.toFloat(), gapY.toFloat()) <= 2.1f
+                        ) {
+                            component.pixels.forEach { filteredInkMask[it] = true }
+                        }
+                    }
+                }
             } else {
                 // 目标原字仍保留既有的邻近断笔连接方式，避免改变原始档案提取。
                 val mainComponent = components.maxByOrNull { it.pixels.size }
