@@ -234,9 +234,20 @@ internal fun captureTextCharacterSnapshots(
         val styleMetrics = styleReferences.ifEmpty { listOf(target) }
 
         val referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
-        // 替换字符必须继承被替换原字的真实实心像素 RGB。
-        // 行内中位数只用于笔画/边缘统计，不能覆盖目标原字的颜色。
-        val textColor = target.color
+        // 替换字颜色以同行未选中字符的真实前景像素为准。
+        // 不读取被替换字符自身的颜色，避免它与整行原有文字颜色不一致。
+        val colorReferences = styleReferences.filter { it.character.id != target.character.id }
+        fun rowColorChannel(shift: Int): Int = median(
+            colorReferences.map { ((it.color.toArgb() ushr shift) and 0xFF).toFloat() },
+            ((target.color.toArgb() ushr shift) and 0xFF).toFloat(),
+        ).roundToInt().coerceIn(0, 255)
+        val textColor = Color(
+            android.graphics.Color.rgb(
+                rowColorChannel(16),
+                rowColorChannel(8),
+                rowColorChannel(0),
+            )
+        )
         val referenceStrokeWidth = median(styleMetrics.map { it.strokeWidthPx }, target.strokeWidthPx)
         val referenceInkWidth = median(
             styleMetrics.map { it.inkBounds.width },
@@ -297,7 +308,9 @@ internal fun captureTextCharacterSnapshots(
             referenceInkHeightPx = referenceInkHeight,
             fallbackAdvancePx = fallbackCellAdvance,
         )
-        val targetCenter = slotLayout.center
+        // 真实像素字形直接锚定原 OCR 框中心；slotLayout 只提供间距统计，
+        // 不再把目标字符横向/沿文字方向外推，避免产生可见的右移或左移。
+        val targetCenter = centerOf(character.quadrilateral)
         val targetInkBottomProjection =
             target.inkBottomCenter.x * baselineAxis.x +
                 target.inkBottomCenter.y * baselineAxis.y
@@ -319,16 +332,12 @@ internal fun captureTextCharacterSnapshots(
         val targetIsDescender = character.text.singleOrNull()
             ?.lowercaseChar()
             ?.let { it in setOf('g', 'j', 'p', 'q', 'y') } == true
-        val baselineTolerance = max(2f, referenceInkHeight * 0.12f)
-        // 目标原字自身是最直接的位置依据：与同行基线接近时保留它的原始墨迹底边，
-        // 只有明显偏离同行或目标字本身带下伸笔画时，才使用同行非下伸字符的基线。
-        val baselineProjection = when {
-            character.isVertical -> targetInkBottomProjection
-            peerBaselineProjections.isEmpty() -> targetInkBottomProjection
-            targetIsDescender -> peerBaselineProjection
-            abs(targetInkBottomProjection - peerBaselineProjection) <= baselineTolerance ->
-                targetInkBottomProjection
-            else -> peerBaselineProjection
+        // 新字必须跟随同行未选中字符的共同基线，不能沿用被替换原字可能偏高的墨迹底边。
+        // 目标本身为下伸字符时也仍使用同行基线；下伸量由实际复制的字形样本单独提供。
+        val baselineProjection = if (character.isVertical || peerBaselineProjections.isEmpty()) {
+            targetInkBottomProjection
+        } else {
+            peerBaselineProjection
         }
         val baselineOffset = if (character.isVertical) {
             0f
