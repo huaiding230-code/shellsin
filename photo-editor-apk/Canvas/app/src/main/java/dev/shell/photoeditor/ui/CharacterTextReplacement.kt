@@ -1228,14 +1228,15 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         val maxComponentDimension = max(20, (shortSide * 0.35f).roundToInt())
         val maxComponentArea = max(128, (pixelCount * 0.02f).roundToInt())
         val components = ArrayList<PixelTextComponent>(labelCount - 1)
-        val statValues = DoubleArray(5)
+        // connectedComponentsWithStats 的统计矩阵是 CV_32S，必须用 IntArray 读取。
+        val statValues = IntArray(5)
         for (label in 1 until labelCount) {
             if (stats.get(label, 0, statValues) <= 0) continue
-            val left = statValues[Imgproc.CC_STAT_LEFT].roundToInt()
-            val top = statValues[Imgproc.CC_STAT_TOP].roundToInt()
-            val componentWidth = statValues[Imgproc.CC_STAT_WIDTH].roundToInt()
-            val componentHeight = statValues[Imgproc.CC_STAT_HEIGHT].roundToInt()
-            val area = statValues[Imgproc.CC_STAT_AREA].roundToInt()
+            val left = statValues[Imgproc.CC_STAT_LEFT]
+            val top = statValues[Imgproc.CC_STAT_TOP]
+            val componentWidth = statValues[Imgproc.CC_STAT_WIDTH]
+            val componentHeight = statValues[Imgproc.CC_STAT_HEIGHT]
+            val area = statValues[Imgproc.CC_STAT_AREA]
             if (componentWidth <= 0 || componentHeight <= 0 || area <= 0) continue
             if (componentWidth > maxComponentDimension ||
                 componentHeight > maxComponentDimension ||
