@@ -144,5 +144,10 @@ class MainActivity : ComponentActivity() {
         removeOnNewIntentListener(onNewIntentListener)
 
         super.onDestroy()
+
+        // 编辑会话结束后直接退出本进程，避免被系统留在后台缓存。
+        if (isFinishing && !isChangingConfigurations) {
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
     }
 }
