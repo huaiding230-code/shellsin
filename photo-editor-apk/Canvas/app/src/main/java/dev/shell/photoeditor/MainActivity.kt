@@ -25,6 +25,7 @@ import dev.shell.photoeditor.ui.CanvasApp
 import dev.shell.photoeditor.ui.theme.CanvasTheme
 import dev.shell.photoeditor.viewmodels.EditViewModel
 import dev.shell.photoeditor.viewmodels.ResultOpsViewModel
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     // View models
@@ -50,6 +51,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        getExternalFilesDir(null)?.let { externalFilesDir ->
+            File(externalFilesDir, "models").mkdirs()
+        }
 
         onNewIntentListener.accept(intent)
         addOnNewIntentListener(onNewIntentListener)
