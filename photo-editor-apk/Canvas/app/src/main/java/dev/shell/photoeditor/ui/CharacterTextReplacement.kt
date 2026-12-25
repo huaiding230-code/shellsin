@@ -189,28 +189,28 @@ internal fun captureTextCharacterSnapshots(
             resolveImageGlyphSampleCell(it, allCharacters, source)
         }
     }
-    // 选中字的清理范围也必须使用真实同行空白边界，不能被 OCR 单字框截断。
-    // 额外扫描目标字格内的完整像素，只用于清理边界；不改变原有排版、颜色和重绘档案。
-    val selectedGlyphSampleCellsById = characters.associate { target ->
-        target.id to resolveImageGlyphSampleCell(target, allCharacters, source)
-    }
+    // 背景清理单独扩大扫描旧字周围像素，避免 OCR 框外的原笔画未进入清理范围。
+    // 使用空文本副本关闭数字连通域筛选；整段扩展扫描只用于清理边界，不参与字形、颜色或基线统计。
     val selectedCleanupInkBoundsById = characters.associate { target ->
-        val cleanupBounds = selectedGlyphSampleCellsById[target.id]?.let { cell ->
-            runCatching {
-                val cleanupStats = analyzeCharacter(
-                    source = source,
-                    character = target,
-                    cropPaddingPx = 0,
-                    isolateSingleGlyph = false,
-                    glyphSampleCell = cell,
-                )
-                Rect(
-                    left = cleanupStats.bounds.left + cleanupStats.inkBounds.left,
-                    top = cleanupStats.bounds.top + cleanupStats.inkBounds.top,
-                    right = cleanupStats.bounds.left + cleanupStats.inkBounds.right,
-                    bottom = cleanupStats.bounds.top + cleanupStats.inkBounds.bottom,
-                )
-            }.getOrNull()
+        val cleanupPadding = max(
+            8,
+            (max(target.bounds.width, target.bounds.height) * 0.35f).roundToInt(),
+        )
+        val cleanupStats = runCatching {
+            analyzeCharacter(
+                source = source,
+                character = target.copy(text = ""),
+                cropPaddingPx = cleanupPadding,
+                isolateSingleGlyph = false,
+            )
+        }.getOrNull()
+        val cleanupBounds = cleanupStats?.let { stats ->
+            Rect(
+                left = stats.bounds.left + stats.inkBounds.left,
+                top = stats.bounds.top + stats.inkBounds.top,
+                right = stats.bounds.left + stats.inkBounds.right,
+                bottom = stats.bounds.top + stats.inkBounds.bottom,
+            )
         }
         target.id to cleanupBounds
     }
@@ -786,8 +786,6 @@ internal fun captureTextCharacterSnapshots(
                 ),
                 imageWidth = source.width,
                 imageHeight = source.height,
-                cellMinAdvance = selectedGlyphSampleCellsById[character.id]?.minAdvance,
-                cellMaxAdvance = selectedGlyphSampleCellsById[character.id]?.maxAdvance,
             )
         }
 
@@ -909,8 +907,6 @@ private fun replacementEraseBoundsFromBaseline(
     horizontalBounds: Rect,
     imageWidth: Int,
     imageHeight: Int,
-    cellMinAdvance: Float?,
-    cellMaxAdvance: Float?,
 ): IntRect {
     val targetPosition =
         targetCenter.x * advanceAxis.x + targetCenter.y * advanceAxis.y
@@ -929,18 +925,15 @@ private fun replacementEraseBoundsFromBaseline(
         (it + targetPosition) / 2f - 1.25f
     } ?: (targetPosition + fallbackHalf)
 
-    val hasMeasuredCellBounds = cellMinAdvance?.isFinite() == true &&
-        cellMaxAdvance?.isFinite() == true &&
-        cellMaxAdvance!! > cellMinAdvance!!
-    val safeLeft = when {
-        hasMeasuredCellBounds -> cellMinAdvance!!
-        rightBoundary > leftBoundary -> leftBoundary
-        else -> targetPosition - fallbackHalf
+    val safeLeft = if (rightBoundary > leftBoundary) {
+        leftBoundary
+    } else {
+        targetPosition - fallbackHalf
     }
-    val safeRight = when {
-        hasMeasuredCellBounds -> cellMaxAdvance!!
-        rightBoundary > leftBoundary -> rightBoundary
-        else -> targetPosition + fallbackHalf
+    val safeRight = if (rightBoundary > leftBoundary) {
+        rightBoundary
+    } else {
+        targetPosition + fallbackHalf
     }
 
     val inkCorners = listOf(
@@ -964,22 +957,14 @@ private fun replacementEraseBoundsFromBaseline(
         it.x * baselineAxis.x + it.y * baselineAxis.y
     }
 
-    // 字格边界可用时直接使用真实空白带边缘；只有空白检测失败才回退到邻字中心保护线。
-    val leftLimit = if (hasMeasuredCellBounds) {
-        cellMinAdvance!!
-    } else {
-        previousPosition?.let { (it + targetPosition) / 2f + 0.75f }
-            ?: Float.NEGATIVE_INFINITY
-    }
-    val rightLimit = if (hasMeasuredCellBounds) {
-        cellMaxAdvance!!
-    } else {
-        nextPosition?.let { (it + targetPosition) / 2f - 0.75f }
-            ?: Float.POSITIVE_INFINITY
-    }
-    // OCR 字符框有时会漏掉少量抗锯齿边缘，只加 2～4px 保护边距。
-    // 不再按整字高度扩张，避免清理区域穿透到上一行或下一行。
-    val eraseMargin = max(2f, min(4f, glyphHeight.coerceAtLeast(1f) * 0.10f))
+    // 清理区允许越过不完整 OCR 框，最终仍限制在左右相邻字符的中点内。
+    val leftLimit = previousPosition?.let { (it + targetPosition) / 2f + 0.75f }
+        ?: Float.NEGATIVE_INFINITY
+    val rightLimit = nextPosition?.let { (it + targetPosition) / 2f - 0.75f }
+        ?: Float.POSITIVE_INFINITY
+    // 旧字符可能有 6～8px 笔画落在 OCR 框外；扩大真实墨迹扫描后的保护边距，
+    // 并由左右邻字的中点严格限位，不把清理范围扩进相邻字符。
+    val eraseMargin = max(6f, min(10f, glyphHeight.coerceAtLeast(1f) * 0.30f))
     val eraseLeft = min(safeLeft, (eraseAlong.minOrNull() ?: safeLeft) - eraseMargin)
         .coerceAtLeast(leftLimit)
     val eraseRight = max(safeRight, (eraseAlong.maxOrNull() ?: safeRight) + eraseMargin)
@@ -3851,27 +3836,26 @@ private fun matchingImageGlyphReference(
         widthPlausibleCandidates
     }
 
-    // 第二优先级：在优先候选中比较墨迹宽高和 OCR 字格宽高。
-    // 只在尺寸接近的一组候选中做轮廓多数投票，避免小字形仅因轮廓常见而被选中放大。
-    val sizeScores = preferredCandidates.map { candidate ->
+    // 第二优先级：先在同行候选中对完整轮廓投票，避免尺寸恰好接近的异形样本抢先胜出。
+    val shapeScores = glyphShapeConsensusScores(preferredCandidates)
+    val minimumShapeScore = shapeScores.minOfOrNull { it.second } ?: 0f
+    val consensusCandidates = shapeScores
+        .filter { it.second <= minimumShapeScore + 0.035f }
+        .map { it.first }
+        .ifEmpty { preferredCandidates }
+
+    // 第三优先级：只在多数轮廓样本中比较尺寸，优先使用无需缩放或缩放最少的真实像素。
+    val sizeScores = consensusCandidates.map { candidate ->
         candidate to imageGlyphSizeSimilarityScore(snapshot, candidate)
     }
     val minimumSizeScore = sizeScores.minOfOrNull { it.second } ?: 0f
     val sizeMatchedCandidates = sizeScores
         .filter { it.second <= minimumSizeScore + 0.08f }
         .map { it.first }
-        .ifEmpty { widthPlausibleCandidates }
+        .ifEmpty { consensusCandidates }
 
-    // 第二优先级：尺寸接近的候选中，优先选择轮廓最接近多数真实样本的字形。
-    val shapeScores = glyphShapeConsensusScores(sizeMatchedCandidates)
-    val minimumShapeScore = shapeScores.minOfOrNull { it.second } ?: 0f
-    val consensusCandidates = shapeScores
-        .filter { it.second <= minimumShapeScore + 0.035f }
-        .map { it.first }
-        .ifEmpty { sizeMatchedCandidates }
-
-    // 第三优先级：先选尺寸评分最低的样本；尺寸相同时才优先同行，再比较笔画和基线。
-    return consensusCandidates.minWithOrNull(
+    // 尺寸评分相同才再比较同行、笔画和基线。
+    return sizeMatchedCandidates.minWithOrNull(
         compareBy<TextGlyphReference> { imageGlyphSizeSimilarityScore(snapshot, it) }
             .thenBy { if (imageGlyphTargetGeometry(snapshot, it).sameVisualLine) 0 else 1 }
             .thenBy { imageGlyphReferenceScore(snapshot, it) }
@@ -3900,7 +3884,7 @@ private fun imageGlyphTargetGeometry(
         imageGlyphBaselineProjection(snapshot, reference) -
             snapshot.sourceLineBaselineProjectionPx
     )
-    val sameVisualLine = crossDistance <= max(3f, preferredHeight * 0.18f)
+    val sameVisualLine = crossDistance <= max(4f, preferredHeight * 0.38f)
     val visualBounds = imageGlyphVisibleBounds(reference)
     val visualWidth = visualBounds.width.coerceAtLeast(1f)
     val visualHeight = visualBounds.height.coerceAtLeast(1f)
@@ -3929,15 +3913,19 @@ private fun imageGlyphTargetGeometry(
     val naturalWidthScale = if (sameVisualLine) 1f else heightScale
     val naturalWidth = visualWidth * naturalWidthScale
     val maximumWidth = maximumImageGlyphInkWidth(snapshot)
-    val fittedWidth = if (maximumWidth.isFinite()) {
-        min(naturalWidth, maximumWidth)
-    } else {
+    val fittedWidth = if (sameVisualLine || !maximumWidth.isFinite()) {
         naturalWidth
+    } else {
+        min(naturalWidth, maximumWidth)
     }
     return ImageGlyphTargetGeometry(
         widthPx = fittedWidth.coerceAtLeast(1f),
-        heightPx = (preferredHeight + scaledDescender).coerceAtLeast(1f),
-        scale = heightScale,
+        heightPx = if (sameVisualLine) {
+            visualHeight
+        } else {
+            (preferredHeight + scaledDescender).coerceAtLeast(1f)
+        },
+        scale = if (sameVisualLine) 1f else heightScale,
         sameVisualLine = sameVisualLine,
     )
 }
@@ -4027,13 +4015,10 @@ private fun measureLocalGlyphMask(
         !minCross.isFinite() || !maxCross.isFinite()
     ) return null
     val advanceExtent = (maxAdvance - minAdvance + 1f).coerceAtLeast(0f)
-    val crossPixelExtent = (maxCross - minCross + 1f).coerceAtLeast(0f)
-    // 横排字高的目标来自独立保存的上/下边线投影，是两条边线之间的连续距离，
-    // 不能再把首尾像素中心跨度额外加 1px；字宽仍按实际像素列数统计。
-    val crossLineExtent = (maxCross - minCross).coerceAtLeast(0f)
+    val crossExtent = (maxCross - minCross + 1f).coerceAtLeast(0f)
     return LocalGlyphMaskMeasurement(
-        inkWidthPx = if (snapshot.isVertical) crossPixelExtent else advanceExtent,
-        inkHeightPx = if (snapshot.isVertical) advanceExtent else crossLineExtent,
+        inkWidthPx = if (snapshot.isVertical) crossExtent else advanceExtent,
+        inkHeightPx = if (snapshot.isVertical) advanceExtent else crossExtent,
         minCrossProjectionPx = minCross,
         maxCrossProjectionPx = maxCross,
     )
@@ -4090,10 +4075,32 @@ private fun drawImageGlyphReferenceMask(
     } else {
         targetBaselineProjection - sourceCenterCross
     }
-    val targetTopProjection = snapshot.sourceReferenceContext
-        ?.topEdgeProjectionPx
-        ?.takeIf { !snapshot.isVertical && it.isFinite() }
-        ?: (targetBaselineProjection - geometry.heightPx)
+    val sampleVisualBottom = if (snapshot.isVertical) {
+        0f
+    } else {
+        val bottomCenter = Offset(
+            reference.cropOffset.x + visualBounds.center.x,
+            reference.cropOffset.y + visualBounds.bottom,
+        )
+        bottomCenter.x * snapshot.sourceCrossAxis.x +
+            bottomCenter.y * snapshot.sourceCrossAxis.y -
+            imageGlyphBaselineProjection(snapshot, reference)
+    }
+    val descender = if (
+        snapshot.isVertical || !isTypographicDescender(reference.text)
+    ) {
+        0f
+    } else {
+        sampleVisualBottom * geometry.scale
+    }
+    val targetTopProjection = if (!snapshot.isVertical && geometry.sameVisualLine) {
+        targetBaselineProjection + descender - visualBounds.height
+    } else {
+        snapshot.sourceReferenceContext
+            ?.topEdgeProjectionPx
+            ?.takeIf { !snapshot.isVertical && it.isFinite() }
+            ?: (targetBaselineProjection - geometry.heightPx)
+    }
     val targetInkTopOffset = targetTopProjection - sourceCenterCross
     val patchCenterCross = centerX * snapshot.sourceCrossAxis.x +
         centerY * snapshot.sourceCrossAxis.y
@@ -4127,24 +4134,6 @@ private fun drawImageGlyphReferenceMask(
 
         val scaleX = geometry.widthPx / visualBounds.width.coerceAtLeast(1f)
         val scaleY = geometry.scale
-        val sampleVisualBottom = if (snapshot.isVertical) {
-            0f
-        } else {
-            val bottomCenter = Offset(
-                reference.cropOffset.x + visualBounds.center.x,
-                reference.cropOffset.y + visualBounds.bottom,
-            )
-            bottomCenter.x * snapshot.sourceCrossAxis.x +
-                bottomCenter.y * snapshot.sourceCrossAxis.y -
-                imageGlyphBaselineProjection(snapshot, reference)
-        }
-        val descender = if (
-            snapshot.isVertical || !isTypographicDescender(reference.text)
-        ) {
-            0f
-        } else {
-            sampleVisualBottom * geometry.scale
-        }
         val destinationInkLeft = targetInkLeftOffset
         val destinationInkTop = targetInkTopOffset
         val destinationInkBottom = targetInkBottomOffset + descender
@@ -4154,8 +4143,9 @@ private fun drawImageGlyphReferenceMask(
         val exactPixelCopy =
             abs(scaleX - 1f) <= 0.001f &&
             abs(scaleY - 1f) <= 0.001f &&
-            abs(snapshot.rendererRotationDegrees) <= 0.05f &&
-            abs(reference.angleDegrees) <= 0.05f
+            (geometry.sameVisualLine ||
+                (abs(snapshot.rendererRotationDegrees) <= 0.05f &&
+                    abs(reference.angleDegrees) <= 0.05f))
         canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
         var nativePixelCopyMismatchPixels: Int? = null
         if (exactPixelCopy) {
@@ -4211,7 +4201,12 @@ private fun drawImageGlyphReferenceMask(
             }
             canvas.save()
             canvas.translate(centerX, centerY)
-            canvas.rotate(snapshot.rendererRotationDegrees - reference.angleDegrees)
+            val rotationDelta = if (geometry.sameVisualLine) {
+                0f
+            } else {
+                snapshot.rendererRotationDegrees - reference.angleDegrees
+            }
+            canvas.rotate(rotationDelta)
             canvas.drawBitmap(sourceMask, sourceRect, destination, paint)
             canvas.restore()
         }
