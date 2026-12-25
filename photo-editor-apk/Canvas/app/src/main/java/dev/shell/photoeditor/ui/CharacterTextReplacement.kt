@@ -1062,7 +1062,6 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
 
     return try {
         Utils.bitmapToMat(source, rgba)
-        Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
 
         // 双尺度 RGB 局部背景：细尺度捕获窄笔画，宽尺度适应渐变、阴影和不均匀纸面。
         val shortSide = min(width, height)
