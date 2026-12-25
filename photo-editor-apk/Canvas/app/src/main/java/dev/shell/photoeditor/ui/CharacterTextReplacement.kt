@@ -1811,20 +1811,18 @@ private fun buildRowStyleEdgeCoverageProfile(
     }
     val meanEdge = rowStyle.meanEdgeCoverage.coerceIn(1f, 254f)
     val outsideExtent = max(1f, rowStyle.edgeBlurRadiusPx.coerceAtLeast(0f) + 1f)
-    val firstBin = -max(2, (outsideExtent * 2f).roundToInt())
+    val firstBin = -max(2, kotlin.math.ceil(outsideExtent * 2f).toInt())
     val lastBin = 0
     val coverage = FloatArray(lastBin - firstBin + 1) { index ->
         val distance = (firstBin + index) * 0.5f
         when {
             distance <= -outsideExtent -> 0f
-            distance < 0f -> {
-                val fraction = (distance + outsideExtent) / outsideExtent
+            distance < -0.5f -> {
+                val fraction = (distance + outsideExtent) /
+                    (outsideExtent - 0.5f).coerceAtLeast(0.5f)
                 meanEdge * fraction.coerceIn(0f, 1f)
             }
-            distance < 0.5f -> {
-                val fraction = distance / 0.5f
-                meanEdge + (255f - meanEdge) * fraction.coerceIn(0f, 1f)
-            }
+            distance <= 0f -> meanEdge
             else -> 255f
         }
     }
@@ -2058,7 +2056,13 @@ private fun createReplacementPixelLayer(
                     }
                 }
                 val distance = sqrt(nearestDistanceSquared)
-                val signedDistance = if (solidMask[index]) distance else -distance
+                // 轮廓像素到边界按半像素处理：实心侧 +0.5px，背景侧 -0.5px，
+                // 避免内外边界同时落在距离 0 并被当成同一种覆盖率。
+                val signedDistance = if (solidMask[index]) {
+                    distance + 0.5f
+                } else {
+                    -distance - 0.5f
+                }
                 if (sourcePixelCoverage != null) {
                     val sourceX = x - sourceCropOutputLeft
                     val sourceY = y - sourceCropOutputTop
@@ -3625,6 +3629,11 @@ internal fun renderTextReplacementPatch(
                     nativePixelCopyMismatchPixels = glyphMetrics?.nativePixelCopyMismatchPixels,
                 )
                 reportChecks += "$label：${audit.summary}"
+                if (!isOriginalGlyph && !isEmptyGlyph && audit.issues.isNotEmpty()) {
+                    throw IllegalStateException(
+                        "新字符未通过目标行统一样式与最终像素校验，已取消合成：${audit.issues.joinToString("；")}"
+                    )
+                }
                 audit.issues.forEach { reportIssues += "$label：$it" }
 
                 if (glyphMetrics?.renderMethod == "image-ocr-copy") {
