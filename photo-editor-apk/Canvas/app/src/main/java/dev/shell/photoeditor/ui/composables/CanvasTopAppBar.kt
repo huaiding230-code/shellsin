@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.TextFields
@@ -60,6 +61,7 @@ fun CanvasTopAppBar(
     hasHistory: Boolean,
     onShowHistory: () -> Unit,
     onExtractText: () -> Unit,
+    onModelManager: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     TopAppBar(
@@ -202,6 +204,22 @@ fun CanvasTopAppBar(
                                     leadingIcon = {
                                         Icon(
                                             imageVector = Icons.Outlined.SaveAs,
+                                            contentDescription = it,
+                                        )
+                                    },
+                                )
+                            }
+
+                            stringResource(R.string.model_management).let {
+                                DropdownMenuItem(
+                                    text = { Text(it) },
+                                    onClick = {
+                                        checked = false
+                                        onModelManager()
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.FolderOpen,
                                             contentDescription = it,
                                         )
                                     },
