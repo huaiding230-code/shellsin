@@ -4232,12 +4232,12 @@ private fun drawImageGlyphReferenceMask(
         val scaleX = geometry.widthPx / visualBounds.width.coerceAtLeast(1f)
         val scaleY = geometry.scale
         val destinationInkLeft = targetInkLeftOffset
-        val destinationInkTop = targetInkTopOffset
-        val destinationInkBottom = targetInkBottomOffset + descender
+        var destinationInkTop = targetInkTopOffset
+        var destinationInkBottom = targetInkBottomOffset + descender
         val sourceRect = android.graphics.Rect(sourceLeft, sourceTop, sourceRight, sourceBottom)
+        val targetBottomProjection = targetBottomForPatch + descender
 
-        // 只有缩放、角度和目标平移都与像素网格严格对齐时，才允许整数像素拷贝。
-        // 仅检查字号和角度而忽略半像素平移，会被 roundToInt 静默推移上下边线。
+        // 只有 1:1 缩放且平移落在整数像素网格时才直接复制；源样本自身角度不用于拉直字形。
         val destinationLeftExact =
             centerX + destinationInkLeft + sourceLeft - visualBounds.left
         val destinationTopExact =
@@ -4249,6 +4249,8 @@ private fun drawImageGlyphReferenceMask(
             abs(destinationTopExact - destinationTopExact.roundToInt()) <= 0.001f
         canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
         var nativePixelCopyMismatchPixels: Int? = null
+        var measurement: LocalGlyphMaskMeasurement? = null
+        var calibrationIterations = 0
         if (exactPixelCopy) {
             val destinationLeft = destinationLeftExact.roundToInt()
             val destinationTop = destinationTopExact.roundToInt()
@@ -4284,29 +4286,45 @@ private fun drawImageGlyphReferenceMask(
                 }
             }
             nativePixelCopyMismatchPixels = mismatches
+            measurement = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
+            calibrationIterations = 1
         } else {
-            val destination = RectF(
-                destinationInkLeft + (sourceLeft - visualBounds.left) * scaleX,
-                destinationInkTop + (sourceTop - visualBounds.top) * scaleY,
-                destinationInkLeft + (sourceRight - visualBounds.left) * scaleX,
-                destinationInkBottom + (sourceBottom - visualBounds.bottom) * scaleY,
-            )
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                 color = android.graphics.Color.WHITE
             }
-            canvas.save()
-            canvas.translate(centerX, centerY)
-            // OCR 检测框角度不代表字形自身的斜度；复制真实像素时保留样本原始倾斜。
-            canvas.drawBitmap(sourceMask, sourceRect, destination, paint)
-            canvas.restore()
+            // 对最终栅格化后的上下外沿进行反馈校准，分别修正顶部和底部映射。
+            // 测量结果与目标边界使用同一像素外沿坐标，最多 6 次；未收敛仍然拒绝合成。
+            for (iteration in 0 until 6) {
+                calibrationIterations = iteration + 1
+                canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
+                val destination = RectF(
+                    destinationInkLeft + (sourceLeft - visualBounds.left) * scaleX,
+                    destinationInkTop + (sourceTop - visualBounds.top) * scaleY,
+                    destinationInkLeft + (sourceRight - visualBounds.left) * scaleX,
+                    destinationInkBottom + (sourceBottom - visualBounds.bottom) * scaleY,
+                )
+                canvas.save()
+                canvas.translate(centerX, centerY)
+                // OCR 检测框角度不代表字形自身斜度；保留原图样本的真实倾斜。
+                canvas.drawBitmap(sourceMask, sourceRect, destination, paint)
+                canvas.restore()
+
+                measurement = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
+                    ?: break
+                val topError = targetTopForPatch - measurement!!.minCrossProjectionPx
+                val bottomError = targetBottomProjection - measurement!!.maxCrossProjectionPx
+                if (abs(topError) <= 0.001f && abs(bottomError) <= 0.001f) break
+                if (iteration < 5) {
+                    destinationInkTop += topError
+                    destinationInkBottom += bottomError
+                }
+            }
         }
 
-        val measurement = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
         val actualWidth = measurement?.inkWidthPx ?: 0f
         val actualHeight = measurement?.inkHeightPx ?: 0f
         val actualTop = measurement?.minCrossProjectionPx ?: 0f
         val actualBottom = measurement?.maxCrossProjectionPx ?: 0f
-        val targetBottomProjection = targetBottomForPatch + descender
         val targetBottomProjectionInSourceImage = targetBaselineProjection + descender
         val converged = measurement != null &&
             abs(actualWidth - geometry.widthPx) <= 1f &&
@@ -4332,7 +4350,7 @@ private fun drawImageGlyphReferenceMask(
             actualInkHeightPx = actualHeight,
             actualInkBottomProjectionPx = actualBottom,
             descenderExtentPx = descender,
-            calibrationIterations = 1,
+            calibrationIterations = calibrationIterations,
             calibrationConverged = converged,
             renderMethod = "image-ocr-copy",
             copiedReferenceText = reference.text,
