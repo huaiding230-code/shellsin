@@ -845,9 +845,12 @@ internal fun captureTextCharacterSnapshots(
             require(requestedReplacement.length == 1) {
                 "每个 OCR 字符格只能替换为一个字符"
             }
-            require(matchingImageGlyphReference(snapshot, requestedReplacement) != null) {
-                "原图 OCR 中没有找到与目标行样式相符的「$requestedReplacement」真实字形像素样本；" +
-                    "已在背景清理前停止，避免再用不匹配的矢量字形生成错误结果。"
+            require(
+                matchingImageGlyphReference(snapshot, requestedReplacement) != null ||
+                    LOCAL_VECTOR_GLYPHS[requestedReplacement.single()]?.pathData?.isNotEmpty() == true
+            ) {
+                "整张图片没有找到可用的「$requestedReplacement」真实像素样本，且本地矢量字形库也不支持该字符；" +
+                    "已在背景清理前停止，避免生成错误结果。"
             }
         }
         // 清理背景之前逐字段封存档案指纹，后续重绘逐项核对。
@@ -1483,10 +1486,10 @@ private fun analyzeCharacter(
             emptyList()
         } else {
             val lastIndex = sortedInkIndices.lastIndex
-            val percentileBandStart = (lastIndex * 0.69f)
+            val percentileBandStart = (lastIndex * 0.79f)
                 .roundToInt()
                 .coerceIn(0, lastIndex)
-            val percentileBandEndInclusive = (lastIndex * 0.71f)
+            val percentileBandEndInclusive = (lastIndex * 0.81f)
                 .roundToInt()
                 .coerceIn(percentileBandStart, lastIndex)
             sortedInkIndices.subList(
@@ -3097,7 +3100,7 @@ private val LOCAL_VECTOR_GLYPHS: Map<Char, LocalVectorGlyph> = mapOf(
     '4' to LocalVectorGlyph(0.68f, "M 0.70 1 L 0.70 0.04 L 0.08 0.66 L 0.92 0.66"),
     '5' to LocalVectorGlyph(0.64f, "M 0.86 0.04 L 0.18 0.04 L 0.14 0.46 C 0.36 0.34 0.80 0.37 0.88 0.62 C 0.98 0.94 0.39 1.10 0.10 0.86"),
     '6' to LocalVectorGlyph(0.66f, "M 0.80 0.08 C 0.46 -0.04 0.14 0.30 0.12 0.66 C 0.10 1.10 0.78 1.14 0.88 0.76 C 0.98 0.40 0.30 0.34 0.14 0.70"),
-    '7' to LocalVectorGlyph(0.66f, "M 0.08 0.04 L 0.92 0.04 L 0.38 1"),
+    '7' to LocalVectorGlyph(0.66f, "M 0.08 0.04 L 0.92 0.04 C 0.77 0.30 0.58 0.67 0.36 1"),
     '8' to LocalVectorGlyph(0.66f, "M 0.50 0.49 C 0.20 0.49 0.17 0.25 0.25 0.13 C 0.34 -0.02 0.68 -0.02 0.76 0.13 C 0.84 0.26 0.80 0.49 0.50 0.49 C 0.17 0.49 0.10 0.72 0.20 0.88 C 0.32 1.08 0.70 1.08 0.80 0.88 C 0.90 0.70 0.83 0.49 0.50 0.49"),
     '9' to LocalVectorGlyph(0.66f, "M 0.86 0.42 C 0.86 0.12 0.64 0.02 0.46 0.04 C 0.16 0.07 0.08 0.36 0.20 0.54 C 0.36 0.77 0.76 0.68 0.86 0.42 M 0.86 0.42 C 0.88 0.70 0.72 0.92 0.54 1"),
 
@@ -3299,6 +3302,74 @@ private fun maximumImageGlyphInkWidth(snapshot: TextCharacterSnapshot): Float {
     return (availableAdvance - 2f).coerceAtLeast(1f)
 }
 
+private fun normalizedGlyphShapeSignature(
+    reference: TextGlyphReference,
+): FloatArray? {
+    val expectedPixels = reference.cropWidthPx.toLong() * reference.cropHeightPx
+    if (expectedPixels <= 0L ||
+        expectedPixels > Int.MAX_VALUE ||
+        reference.inkMask.size.toLong() != expectedPixels
+    ) return null
+    val bounds = reference.inkBounds
+    if (bounds.width <= 0f || bounds.height <= 0f) return null
+
+    // 归一化到固定网格，只比较字形轮廓，不让字号、颜色和抗锯齿覆盖率左右选样。
+    val gridWidth = 16
+    val gridHeight = 24
+    val inkCounts = IntArray(gridWidth * gridHeight)
+    val pixelCounts = IntArray(gridWidth * gridHeight)
+    val left = bounds.left.toInt().coerceIn(0, reference.cropWidthPx - 1)
+    val top = bounds.top.toInt().coerceIn(0, reference.cropHeightPx - 1)
+    val right = bounds.right.roundToInt().coerceIn(left + 1, reference.cropWidthPx)
+    val bottom = bounds.bottom.roundToInt().coerceIn(top + 1, reference.cropHeightPx)
+
+    for (y in top until bottom) {
+        val gridY = (((y + 0.5f - bounds.top) / bounds.height) * gridHeight)
+            .toInt().coerceIn(0, gridHeight - 1)
+        for (x in left until right) {
+            val gridX = (((x + 0.5f - bounds.left) / bounds.width) * gridWidth)
+                .toInt().coerceIn(0, gridWidth - 1)
+            val bin = gridY * gridWidth + gridX
+            pixelCounts[bin]++
+            val sourceIndex = y * reference.cropWidthPx + x
+            if ((reference.inkMask[sourceIndex].toInt() and 0xFF) >= 128) {
+                inkCounts[bin]++
+            }
+        }
+    }
+    return FloatArray(inkCounts.size) { index ->
+        if (pixelCounts[index] > 0) {
+            inkCounts[index].toFloat() / pixelCounts[index]
+        } else {
+            0f
+        }
+    }
+}
+
+private fun glyphShapeDistance(first: FloatArray, second: FloatArray): Float {
+    if (first.size != second.size || first.isEmpty()) return 1f
+    var total = 0f
+    for (index in first.indices) total += abs(first[index] - second[index])
+    return total / first.size
+}
+
+private fun glyphShapeConsensusScores(
+    candidates: List<TextGlyphReference>,
+): List<Pair<TextGlyphReference, Float>> {
+    if (candidates.size <= 1) return candidates.map { it to 0f }
+    val signatures = candidates.mapNotNull { candidate ->
+        normalizedGlyphShapeSignature(candidate)?.let { candidate to it }
+    }
+    if (signatures.size <= 1) return candidates.map { it to 0f }
+    return signatures.map { (candidate, signature) ->
+        val peerSignatures = signatures.filter { it.first !== candidate }
+        val score = peerSignatures.map { glyphShapeDistance(signature, it.second) }
+            .average()
+            .toFloat()
+        candidate to score
+    }
+}
+
 private fun matchingImageGlyphReference(
     snapshot: TextCharacterSnapshot,
     replacement: String,
@@ -3310,8 +3381,8 @@ private fun matchingImageGlyphReference(
 
     // 数字样本宽度必须符合目标字格；避免 OCR 把“199”等多个数字误框为单个“9”后整块复制。
     val maximumDigitInkWidth = max(
-        snapshot.slotWidth * 1.15f,
-        (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize) * 0.82f,
+        snapshot.slotWidth * 1.30f,
+        (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize) * 0.98f,
     )
     val shapePlausibleCandidates = if (replacement.singleOrNull()?.isDigit() == true) {
         candidates.filter { it.inkWidthPx <= maximumDigitInkWidth }
@@ -3320,11 +3391,19 @@ private fun matchingImageGlyphReference(
     }
     if (shapePlausibleCandidates.isEmpty()) return null
 
-    // 有同行/同列的真实样本时必须优先使用；不能因为跨行样本的某个统计值更接近就换样本。
-    val sameVisualLineCandidates = shapePlausibleCandidates.filter {
+    // 多个候选同字符时，先选轮廓最接近全图多数样本的形状，避免把孤立的异形“7”当模板。
+    val shapeScores = glyphShapeConsensusScores(shapePlausibleCandidates)
+    val minimumShapeScore = shapeScores.minOfOrNull { it.second } ?: 0f
+    val consensusCandidates = shapeScores
+        .filter { it.second <= minimumShapeScore + 0.035f }
+        .map { it.first }
+        .ifEmpty { shapePlausibleCandidates }
+
+    // 多数轮廓一致的候选中，再优先同行样本，并按字号、笔画和基线选择最合适者。
+    val sameVisualLineCandidates = consensusCandidates.filter {
         imageGlyphTargetGeometry(snapshot, it).sameVisualLine
     }
-    return (sameVisualLineCandidates.ifEmpty { shapePlausibleCandidates })
+    return (sameVisualLineCandidates.ifEmpty { consensusCandidates })
         .minByOrNull { imageGlyphReferenceScore(snapshot, it) }
 }
 
@@ -3375,8 +3454,17 @@ private fun expectedReplacementGlyphWidthFromArchive(
     replacement: String,
 ): Float? {
     if (replacement.isBlank()) return 0f
-    val reference = matchingImageGlyphReference(snapshot, replacement) ?: return null
-    return imageGlyphTargetGeometry(snapshot, reference).widthPx
+    val reference = matchingImageGlyphReference(snapshot, replacement)
+    if (reference != null) {
+        return imageGlyphTargetGeometry(snapshot, reference).widthPx
+    }
+    // 全图没有同字符样本时，矢量回退宽度由整行字号比例推导，并受真实字格宽度限制。
+    val targetHeight = expectedReplacementGlyphHeightFromArchive(snapshot, replacement)
+        ?: snapshot.fontSize.coerceAtLeast(1f)
+    val inferredWidth = (targetHeight * snapshot.horizontalScale.coerceIn(0.20f, 1.60f))
+        .coerceAtLeast(1f)
+    val maximumWidth = maximumImageGlyphInkWidth(snapshot)
+    return if (maximumWidth.isFinite()) min(inferredWidth, maximumWidth) else inferredWidth
 }
 
 private fun expectedReplacementGlyphHeightFromArchive(
@@ -3384,8 +3472,15 @@ private fun expectedReplacementGlyphHeightFromArchive(
     replacement: String,
 ): Float? {
     if (replacement.isBlank()) return 0f
-    val reference = matchingImageGlyphReference(snapshot, replacement) ?: return null
-    return imageGlyphTargetGeometry(snapshot, reference).heightPx
+    val reference = matchingImageGlyphReference(snapshot, replacement)
+    if (reference != null) return imageGlyphTargetGeometry(snapshot, reference).heightPx
+    val context = snapshot.sourceReferenceContext
+    val top = context?.topEdgeProjectionPx?.takeIf { it.isFinite() }
+    return if (!snapshot.isVertical && top != null) {
+        abs(snapshot.sourceLineBaselineProjectionPx - top).coerceAtLeast(1f)
+    } else {
+        (context?.inkHeightPx ?: snapshot.fontSize).coerceAtLeast(1f)
+    }
 }
 
 private data class LocalGlyphMaskMeasurement(
@@ -3844,9 +3939,7 @@ private fun drawLocalVectorGlyphMask(
         ?: throw IllegalArgumentException("每个 OCR 字符框只能替换为一个字符")
     val glyph = LOCAL_VECTOR_GLYPHS[character]
         ?: throw IllegalArgumentException("当前空白字符处理不支持字符：$character")
-    require(glyph.pathData.isEmpty()) {
-        "普通字符必须使用原图 OCR 同字符像素样本，禁止调用本地矢量字形生成器"
-    }
+    // 全图没有可用的同字符 OCR 样本时，才使用本地矢量路径作为回退。
     val rowStyle = snapshot.sourceReferenceContext
     if (glyph.pathData.isEmpty()) {
         return drawLocalVectorGlyphCandidate(canvas, maskBitmap, snapshot, replacement, centerX, centerY, 1f, 1f)
@@ -4021,8 +4114,8 @@ internal fun renderTextReplacementPatch(
                     ) ?: throw IllegalStateException(
                         "已选中的 OCR 同字符样本无法生成像素遮罩；已停止合成，未回退到矢量生成。"
                     )
-                } else if (isEmptyGlyph) {
-                    // 空白字符只产生空遮罩；普通字符绝不调用本地手绘矢量生成器。
+                } else {
+                    // 先搜索整张图片的同字符 OCR 像素；确实没有合格样本时才回退到本地矢量绘制。
                     drawLocalVectorGlyphMask(
                         canvas = maskCanvas,
                         maskBitmap = maskBitmap,
@@ -4030,10 +4123,6 @@ internal fun renderTextReplacementPatch(
                         replacement = replacement,
                         centerX = centerX,
                         centerY = centerY,
-                    )
-                } else {
-                    throw IllegalStateException(
-                        "缺少可用的 OCR 同字符真实像素样本；已停止合成，未使用旧矢量生成算法。"
                     )
                 }
                 maskBitmap.getPixels(
