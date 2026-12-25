@@ -1477,7 +1477,7 @@ private fun analyzeCharacter(
             Rect(0f, 0f, width.toFloat(), height.toFloat())
         }
 
-        // 每个字符单独按与背景的对比度排序，只取第 80 百分位附近的窄区间，
+        // 每个字符单独按与背景的对比度排序，只取第 75 百分位附近的窄区间，
         // 避免大范围采样造成取色波动；最终颜色仍必须是样本中真实存在的 RGB。
         val sortedInkIndices = filteredInkMask.indices
             .filter { filteredInkMask[it] }
@@ -1486,10 +1486,10 @@ private fun analyzeCharacter(
             emptyList()
         } else {
             val lastIndex = sortedInkIndices.lastIndex
-            val percentileBandStart = (lastIndex * 0.79f)
+            val percentileBandStart = (lastIndex * 0.74f)
                 .roundToInt()
                 .coerceIn(0, lastIndex)
-            val percentileBandEndInclusive = (lastIndex * 0.81f)
+            val percentileBandEndInclusive = (lastIndex * 0.76f)
                 .roundToInt()
                 .coerceIn(percentileBandStart, lastIndex)
             sortedInkIndices.subList(
@@ -3239,6 +3239,15 @@ private fun imageGlyphReferenceScore(
     // 同行/跨行样本的轮廓宽高可不同；比较笔画时先按目标行字高折算。
     // 颜色、抗锯齿和模糊不参与字形样本评分，因为最终统一由目标行样式重绘。
     val scaleToRow = targetHeight / reference.inkHeightPx.coerceAtLeast(1f)
+    // 字形需要明显放大时，优先选择原始像素尺寸更接近目标行的样本，减少斜线锯齿。
+    val resamplingPenalty = abs(scaleToRow - 1f) * 1.4f +
+        max(0f, scaleToRow - 1f) * 0.8f
+    // OCR 样本的边缘质量也参与选样，因为最终直接复用的是该样本的真实边缘覆盖率。
+    val targetEdgeSoftness = context?.edgeSoftness ?: reference.edgeSoftness
+    val edgeSoftnessPenalty = abs(reference.edgeSoftness - targetEdgeSoftness) * 0.35f
+    val targetMeanEdgeCoverage = context?.meanEdgeCoverage ?: reference.meanEdgeCoverage
+    val edgeCoveragePenalty =
+        abs(reference.meanEdgeCoverage - targetMeanEdgeCoverage) / 255f * 0.35f
     val crossDistanceForWidth = abs(
         imageGlyphBaselineProjection(snapshot, reference) -
             snapshot.sourceLineBaselineProjectionPx
@@ -3278,7 +3287,9 @@ private fun imageGlyphReferenceScore(
     val nearbyGlyphPenalty =
         (advanceDistance / targetHeight).coerceIn(0f, 8f) * 0.035f
 
-    return heightError * 0.8f + strokeError * 2f + angleError * 0.35f +
+    return heightError * 0.8f + resamplingPenalty +
+        strokeError * 2f + angleError * 0.35f +
+        edgeSoftnessPenalty + edgeCoveragePenalty +
         widthOverflowPenalty + boldPenalty + lineDistancePenalty + nearbyGlyphPenalty +
         (1f - reference.confidence.coerceIn(0f, 1f)) * 0.05f
 }
@@ -3464,6 +3475,19 @@ private fun imageGlyphTargetGeometry(
     val visualWidth = visualBounds.width.coerceAtLeast(1f)
     val visualHeight = visualBounds.height.coerceAtLeast(1f)
     val heightScale = (preferredHeight / visualHeight).coerceAtLeast(0.01f)
+    // 实际墨迹底部可能低于共同基线；该下伸量会进入绘制位置，也必须计入最终字形高度。
+    val sampleVisualBottom = if (snapshot.isVertical) {
+        0f
+    } else {
+        val bottomCenter = Offset(
+            reference.cropOffset.x + visualBounds.center.x,
+            reference.cropOffset.y + visualBounds.bottom,
+        )
+        bottomCenter.x * snapshot.sourceCrossAxis.x +
+            bottomCenter.y * snapshot.sourceCrossAxis.y -
+            imageGlyphBaselineProjection(snapshot, reference)
+    }
+    val scaledDescender = sampleVisualBottom * heightScale
     // 尺寸统一按实心笔画和可见抗锯齿边缘的外轮廓计算，保证绘制与像素审计使用同一边界。
     // 跨行按原比例缩放；宽度超过本行字格时，只收窄横向尺寸，不侵入相邻字符。
     val naturalWidthScale = if (sameVisualLine) 1f else heightScale
@@ -3476,7 +3500,7 @@ private fun imageGlyphTargetGeometry(
     }
     return ImageGlyphTargetGeometry(
         widthPx = fittedWidth.coerceAtLeast(1f),
-        heightPx = visualHeight * heightScale,
+        heightPx = (visualHeight * heightScale + scaledDescender).coerceAtLeast(1f),
         scale = heightScale,
         sameVisualLine = sameVisualLine,
     )
@@ -3663,7 +3687,7 @@ private fun drawImageGlyphReferenceMask(
         )
 
         val scaleX = geometry.widthPx / visualBounds.width.coerceAtLeast(1f)
-        val scaleY = geometry.heightPx / visualBounds.height.coerceAtLeast(1f)
+        val scaleY = geometry.scale
         val sampleVisualBottom = if (snapshot.isVertical) {
             0f
         } else {
