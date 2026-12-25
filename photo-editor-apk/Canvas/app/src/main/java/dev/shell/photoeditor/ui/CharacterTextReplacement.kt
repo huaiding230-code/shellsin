@@ -1196,15 +1196,46 @@ private fun resolveImageGlyphSampleCell(
         rowRuns += ProjectionRun(runStart, crossCursor)
     }
     if (rowRuns.isEmpty()) return null
-    val targetRow = rowRuns.minByOrNull { run ->
-        when {
-            anchorAcross < run.start -> run.start - anchorAcross
-            anchorAcross >= run.end -> anchorAcross - run.end
-            else -> 0f
-        }
-    } ?: return null
     val rowHeight = (targetRow.end - targetRow.start).coerceAtLeast(0.25f)
+    val rowCenterAcross = targetRow.center
+    val labelCrossTolerance = max(8f, rowHeight * 1.5f)
 
+    // 同行候选仅提供字符身份和粗略中心锚点，不使用 OCR 框宽高或边缘。
+    // 所有边界均由下方原图像素扫描出的真实空白段决定。
+    data class RowAnchor(
+        val id: Int,
+        val text: String,
+        val centerAlong: Float,
+        val confidence: Float,
+    )
+    val rowAnchors = allCharacters.mapNotNull { candidate ->
+        if (candidate.quadrilateral.size != 4) return@mapNotNull null
+        val center = centerOf(candidate.quadrilateral)
+        val candidateAcross = across(center)
+        if (abs(candidateAcross - rowCenterAcross) > labelCrossTolerance) {
+            return@mapNotNull null
+        }
+        RowAnchor(
+            id = candidate.id,
+            text = candidate.text,
+            centerAlong = along(center),
+            confidence = candidate.confidence,
+        )
+    }.distinctBy { it.id }
+        .sortedBy { it.centerAlong }
+
+    val targetAnchor = rowAnchors.firstOrNull { it.id == target.id }
+        ?: RowAnchor(target.id, target.text, anchorAlong, target.confidence)
+    val orderedAnchors = (rowAnchors + targetAnchor)
+        .distinctBy { it.id }
+        .sortedBy { it.centerAlong }
+    val targetAnchorIndex = orderedAnchors.indexOfFirst { it.id == target.id }
+    val previousAnchor = orderedAnchors.getOrNull(targetAnchorIndex - 1)
+    val nextAnchor = orderedAnchors.getOrNull(targetAnchorIndex + 1)
+
+    // 沿文字方向逐个投影原图墨迹像素中心，保留 0.25px 精度。
+    // 不把整像素方格向两侧膨胀，否则倾斜字符相邻像素的投影范围会互相覆盖，
+    // 原本真实存在的窄空白会被错误合并。
     val occupied = BooleanArray(alongBinCount)
     for (index in rawInk.indices) {
         if (!rawInk[index]) continue
@@ -1213,43 +1244,42 @@ private fun resolveImageGlyphSampleCell(
             top + index / width + 0.5f,
         )
         val pointAcross = across(point)
-        // 选择与目标实际像素行相交的像素方格，而不是只取中心落入单个投影格的像素。
-        if (pointAcross + crossHalfExtent <= targetRow.start ||
-            pointAcross - crossHalfExtent >= targetRow.end
-        ) continue
-        markProjectedPixel(
-            occupied = occupied,
-            coordinate = along(point),
-            axisStart = alongStart,
-            halfExtent = alongHalfExtent,
-        )
+        if (pointAcross < targetRow.start || pointAcross >= targetRow.end) continue
+        val alongBin = kotlin.math.floor(
+            (along(point) - alongStart) * projectionScale
+        ).toInt()
+        if (alongBin in occupied.indices) occupied[alongBin] = true
     }
 
-    data class InkRun(val startIndex: Int, val endIndexExclusive: Int) {
-        val start: Float get() = alongStart + startIndex / projectionScale
-        val end: Float get() = alongStart + endIndexExclusive / projectionScale
-        val center: Float get() = (start + end) * 0.5f
+    data class BlankGap(val start: Float, val end: Float) {
         val width: Float get() = end - start
     }
-    val inkRuns = ArrayList<InkRun>()
-    var runCursor = 0
-    while (runCursor < alongBinCount) {
-        if (!occupied[runCursor]) {
-            runCursor++
-            continue
-        }
-        val runStart = runCursor
-        while (runCursor < alongBinCount && occupied[runCursor]) runCursor++
-        inkRuns += InkRun(runStart, runCursor)
-    }
-    if (inkRuns.isEmpty()) return null
 
-    val targetRunIndex = inkRuns.indices.minByOrNull { index ->
-        abs(inkRuns[index].center - anchorAlong)
-    } ?: return null
-    val targetRun = inkRuns[targetRunIndex]
-    val previousRun = inkRuns.getOrNull(targetRunIndex - 1)
-    val nextRun = inkRuns.getOrNull(targetRunIndex + 1)
+    fun blankGapsBetween(firstCenter: Float, secondCenter: Float): List<BlankGap> {
+        val low = kotlin.math.floor(
+            (min(firstCenter, secondCenter) - alongStart) * projectionScale
+        ).toInt().coerceIn(0, alongBinCount)
+        val high = kotlin.math.ceil(
+            (max(firstCenter, secondCenter) - alongStart) * projectionScale
+        ).toInt().coerceIn(low, alongBinCount)
+        val gaps = ArrayList<BlankGap>()
+        var cursor = low
+        while (cursor < high) {
+            if (occupied[cursor]) {
+                cursor++
+                continue
+            }
+            val gapStart = cursor
+            while (cursor < high && !occupied[cursor]) cursor++
+            if (cursor > gapStart) {
+                gaps += BlankGap(
+                    start = alongStart + gapStart / projectionScale,
+                    end = alongStart + cursor / projectionScale,
+                )
+            }
+        }
+        return gaps
+    }
 
     fun spacingClass(text: String): Int = when (text.singleOrNull()) {
         null -> 2
@@ -1260,40 +1290,23 @@ private fun resolveImageGlyphSampleCell(
         }
     }
     val targetSpacingClass = spacingClass(target.text)
-    val runLabels = arrayOfNulls<String>(inkRuns.size)
-    val runLabelConfidence = FloatArray(inkRuns.size) { -1f }
-    val rowCenterAcross = targetRow.center
-    val labelCrossTolerance = max(8f, rowHeight * 1.5f)
-    for (candidate in allCharacters) {
-        if (candidate.quadrilateral.size != 4) continue
-        val candidateCenter = centerOf(candidate.quadrilateral)
-        val candidateAlong = along(candidateCenter)
-        val candidateAcross = across(candidateCenter)
-        if (abs(candidateAcross - rowCenterAcross) > labelCrossTolerance) continue
-        val nearestRunIndex = inkRuns.indices.minByOrNull { index ->
-            abs(inkRuns[index].center - candidateAlong)
-        } ?: continue
-        val nearestRun = inkRuns[nearestRunIndex]
-        val anchorDistance = abs(nearestRun.center - candidateAlong)
-        if (anchorDistance > max(8f, max(rowHeight, nearestRun.width) * 1.5f)) continue
-        if (candidate.confidence >= runLabelConfidence[nearestRunIndex]) {
-            runLabels[nearestRunIndex] = candidate.text
-            runLabelConfidence[nearestRunIndex] = candidate.confidence
-        }
-    }
-
     val typicalAdvance = median(
-        inkRuns.zipWithNext().map { (first, second) -> second.center - first.center },
-        max(targetRun.width + 1f, rowHeight),
+        orderedAnchors.zipWithNext().map { (first, second) ->
+            second.centerAlong - first.centerAlong
+        }.filter { it >= 1f },
+        rowHeight.coerceAtLeast(1f),
     ).coerceAtLeast(1f)
-    val measuredGapWidths = inkRuns.zipWithNext().mapIndexedNotNull { index, (first, second) ->
-        val firstClass = runLabels[index]?.let(::spacingClass) ?: return@mapIndexedNotNull null
-        val secondClass = runLabels[index + 1]?.let(::spacingClass) ?: return@mapIndexedNotNull null
-        if (firstClass != targetSpacingClass || secondClass != targetSpacingClass) {
-            return@mapIndexedNotNull null
-        }
-        (second.start - first.end)
-            .takeIf { it.isFinite() && it >= 1f && it <= typicalAdvance }
+
+    // 先在同行相邻字符的真实像素区间内查找空白，再按目标字符类别投票。
+    // 数字-数字、字母-字母、符号-符号分别统计，绝不混用。
+    val measuredGapWidths = orderedAnchors.zipWithNext().mapNotNull { (first, second) ->
+        if (spacingClass(first.text) != targetSpacingClass ||
+            spacingClass(second.text) != targetSpacingClass
+        ) return@mapNotNull null
+        blankGapsBetween(first.centerAlong, second.centerAlong)
+            .maxByOrNull { it.width }
+            ?.width
+            ?.takeIf { it.isFinite() && it >= 1f && it <= max(typicalAdvance, rowHeight * 2f) }
     }
     val gapVoteCounts = measuredGapWidths
         .map { it.roundToInt() }
@@ -1310,17 +1323,39 @@ private fun resolveImageGlyphSampleCell(
         ?.toFloat()
         ?: 0f
 
-    // 字符位于整行首尾时，搜索区域边缘的连续空白也是真实像素分隔区；
-    // 不能因为缺少框外的相邻 OCR 字符而拒绝目标。
-    val leftSeparatorStart = previousRun?.end ?: alongStart.toFloat()
-    val rightSeparatorEnd = nextRun?.start ?: alongEnd.toFloat()
-    val leftGapWidth = targetRun.start - leftSeparatorStart
-    val rightGapWidth = rightSeparatorEnd - targetRun.end
-    if (leftGapWidth < 1f || rightGapWidth < 1f) return null
-    val leftGapInset = min(leftGapWidth * 0.5f, minimumBlankGap * 0.5f)
-    val rightGapInset = min(rightGapWidth * 0.5f, minimumBlankGap * 0.5f)
-    val minAdvance = targetRun.start - leftGapInset
-    val maxAdvance = targetRun.end + rightGapInset
+    // 左右边界直接取目标与相邻字符中心之间最大的真实空白段。
+    // 两侧同类字符的多数投票只决定向空白内部回收多少，不虚构边界或颜色。
+    val leftGap = previousAnchor?.let {
+        blankGapsBetween(it.centerAlong, targetAnchor.centerAlong).maxByOrNull { gap -> gap.width }
+    }
+    val rightGap = nextAnchor?.let {
+        blankGapsBetween(targetAnchor.centerAlong, it.centerAlong).maxByOrNull { gap -> gap.width }
+    }
+
+    val minAdvance = when {
+        leftGap != null && leftGap.width >= 1f ->
+            leftGap.end - min(leftGap.width * 0.5f, minimumBlankGap * 0.5f)
+        previousAnchor == null -> {
+            val anchorBin = ((targetAnchor.centerAlong - alongStart) * projectionScale)
+                .toInt().coerceIn(0, occupied.lastIndex)
+            val lastInk = (anchorBin downTo 0).firstOrNull { occupied[it] }
+            val lastInkEdge = lastInk?.let { alongStart + (it + 1) / projectionScale }
+            lastInkEdge ?: return null
+        }
+        else -> return null
+    }
+    val maxAdvance = when {
+        rightGap != null && rightGap.width >= 1f ->
+            rightGap.start + min(rightGap.width * 0.5f, minimumBlankGap * 0.5f)
+        nextAnchor == null -> {
+            val anchorBin = ((targetAnchor.centerAlong - alongStart) * projectionScale)
+                .toInt().coerceIn(0, occupied.lastIndex)
+            val firstInk = (anchorBin until occupied.size).firstOrNull { occupied[it] }
+            val firstInkEdge = firstInk?.let { alongStart + it / projectionScale }
+            firstInkEdge ?: return null
+        }
+        else -> return null
+    }
     if (maxAdvance <= minAdvance) return null
 
     fun pointAt(alongValue: Float, acrossValue: Float): Offset = Offset(
@@ -1336,12 +1371,8 @@ private fun resolveImageGlyphSampleCell(
         val point = Offset(left + sourceX + 0.5f, top + sourceY + 0.5f)
         val pointAcross = across(point)
         val pointAlong = along(point)
-        if (pointAcross + crossHalfExtent <= targetRow.start ||
-            pointAcross - crossHalfExtent >= targetRow.end
-        ) continue
-        if (pointAlong + alongHalfExtent <= targetRun.start ||
-            pointAlong - alongHalfExtent >= targetRun.end
-        ) continue
+        if (pointAcross < targetRow.start || pointAcross >= targetRow.end) continue
+        if (pointAlong < minAdvance || pointAlong >= maxAdvance) continue
         sourceInkPixelIndices += (top + sourceY) * source.width + (left + sourceX)
     }
     if (sourceInkPixelIndices.isEmpty()) return null
