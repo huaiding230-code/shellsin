@@ -3305,7 +3305,7 @@ private fun maximumImageGlyphInkWidth(snapshot: TextCharacterSnapshot): Float {
 private fun imageGlyphVisibleBounds(reference: TextGlyphReference): Rect {
     val pixelCount = reference.cropWidthPx.toLong() * reference.cropHeightPx
     if (pixelCount <= 0L ||
-        pixelCount > Int.MAX_VALUE ||
+        pixelCount > Int.MAX_VALUE.toLong() ||
         reference.inkMask.size.toLong() != pixelCount ||
         reference.edgeCoverage.size.toLong() != pixelCount
     ) return reference.inkBounds
