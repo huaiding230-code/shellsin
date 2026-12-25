@@ -958,6 +958,8 @@ private data class GlyphSampleCell(
     val minCross: Float,
     val maxCross: Float,
     val isVertical: Boolean,
+    // 首次像素分割确认的原图前景像素，后续统计直接复用，避免小数点被二次阈值漏掉。
+    val sourceInkPixelIndices: IntArray,
 ) {
     fun contains(globalX: Float, globalY: Float): Boolean {
         val along = globalX * advanceAxis.x + globalY * advanceAxis.y
@@ -1075,7 +1077,9 @@ private fun resolveImageGlyphSampleCell(
         sumY += top + index / width + 0.5
         pointCount++
     }
-    if (pointCount < 4) return null
+    // 允许单点/少量像素符号继续进入像素定位；无足够方向信息时使用水平默认轴，
+    // 不让小数点等真实符号仅因墨迹像素少于 4 个就被判定为不存在。
+    if (pointCount == 0) return null
     val meanX = sumX / pointCount
     val meanY = sumY / pointCount
     var covarianceXX = 0.0
@@ -1133,36 +1137,62 @@ private fun resolveImageGlyphSampleCell(
 
     val anchorAlong = along(anchor)
     val anchorAcross = across(anchor)
-    val crossOccupied = BooleanArray(crossCount)
 
-    // 将原图每个真实前景像素投影到行法线网格，不用旋转后逐格反采样。
-    // 这样不会因为 floor() 重复采样或跳过单像素笔画，误把字符内部当成空白分隔符。
+    // 使用四分之一像素投影，并把每个真实前景像素按其像素方格投影范围标记。
+    // 这样斜体/倾斜文本中的空白不会因整像素 floor 分箱而被相邻笔画合并。
+    val projectionScale = 4f
+    val crossBinCount = crossCount * projectionScale.toInt()
+    val alongBinCount = alongCount * projectionScale.toInt()
+    if (crossBinCount.toLong() * alongBinCount.toLong() > 16_000_000L) return null
+    val crossHalfExtent = pixelHalfExtentOnAxis(crossAxis)
+    val alongHalfExtent = pixelHalfExtentOnAxis(advanceAxis)
+
+    fun markProjectedPixel(
+        occupied: BooleanArray,
+        coordinate: Float,
+        axisStart: Int,
+        halfExtent: Float,
+    ) {
+        val firstBin = kotlin.math.floor(
+            (coordinate - halfExtent - axisStart) * projectionScale
+        ).toInt().coerceAtLeast(0)
+        val endBinExclusive = kotlin.math.ceil(
+            (coordinate + halfExtent - axisStart) * projectionScale
+        ).toInt().coerceAtMost(occupied.size)
+        for (bin in firstBin until endBinExclusive) {
+            occupied[bin] = true
+        }
+    }
+
+    val crossOccupied = BooleanArray(crossBinCount)
     for (index in rawInk.indices) {
         if (!rawInk[index]) continue
         val point = Offset(
             left + index % width + 0.5f,
             top + index / width + 0.5f,
         )
-        val crossIndex = kotlin.math.floor(across(point) - crossStart).toInt()
-        if (crossIndex in crossOccupied.indices) {
-            crossOccupied[crossIndex] = true
-        }
+        markProjectedPixel(
+            occupied = crossOccupied,
+            coordinate = across(point),
+            axisStart = crossStart,
+            halfExtent = crossHalfExtent,
+        )
     }
 
     data class ProjectionRun(val startIndex: Int, val endIndexExclusive: Int) {
-        val start: Float get() = crossStart + startIndex.toFloat()
-        val end: Float get() = crossStart + endIndexExclusive.toFloat()
+        val start: Float get() = crossStart + startIndex / projectionScale
+        val end: Float get() = crossStart + endIndexExclusive / projectionScale
         val center: Float get() = (start + end) * 0.5f
     }
     val rowRuns = ArrayList<ProjectionRun>()
     var crossCursor = 0
-    while (crossCursor < crossCount) {
+    while (crossCursor < crossBinCount) {
         if (!crossOccupied[crossCursor]) {
             crossCursor++
             continue
         }
         val runStart = crossCursor
-        while (crossCursor < crossCount && crossOccupied[crossCursor]) crossCursor++
+        while (crossCursor < crossBinCount && crossOccupied[crossCursor]) crossCursor++
         rowRuns += ProjectionRun(runStart, crossCursor)
     }
     if (rowRuns.isEmpty()) return null
@@ -1173,38 +1203,43 @@ private fun resolveImageGlyphSampleCell(
             else -> 0f
         }
     } ?: return null
-    val rowHeight = (targetRow.end - targetRow.start).coerceAtLeast(1f)
+    val rowHeight = (targetRow.end - targetRow.start).coerceAtLeast(0.25f)
 
-    val occupied = BooleanArray(alongCount)
+    val occupied = BooleanArray(alongBinCount)
     for (index in rawInk.indices) {
         if (!rawInk[index]) continue
         val point = Offset(
             left + index % width + 0.5f,
             top + index / width + 0.5f,
         )
-        val crossIndex = kotlin.math.floor(across(point) - crossStart).toInt()
-        if (crossIndex !in targetRow.startIndex until targetRow.endIndexExclusive) continue
-        val alongIndex = kotlin.math.floor(along(point) - alongStart).toInt()
-        if (alongIndex in occupied.indices) {
-            occupied[alongIndex] = true
-        }
+        val pointAcross = across(point)
+        // 选择与目标实际像素行相交的像素方格，而不是只取中心落入单个投影格的像素。
+        if (pointAcross + crossHalfExtent <= targetRow.start ||
+            pointAcross - crossHalfExtent >= targetRow.end
+        ) continue
+        markProjectedPixel(
+            occupied = occupied,
+            coordinate = along(point),
+            axisStart = alongStart,
+            halfExtent = alongHalfExtent,
+        )
     }
 
     data class InkRun(val startIndex: Int, val endIndexExclusive: Int) {
-        val start: Float get() = alongStart + startIndex.toFloat()
-        val end: Float get() = alongStart + endIndexExclusive.toFloat()
+        val start: Float get() = alongStart + startIndex / projectionScale
+        val end: Float get() = alongStart + endIndexExclusive / projectionScale
         val center: Float get() = (start + end) * 0.5f
         val width: Float get() = end - start
     }
     val inkRuns = ArrayList<InkRun>()
     var runCursor = 0
-    while (runCursor < alongCount) {
+    while (runCursor < alongBinCount) {
         if (!occupied[runCursor]) {
             runCursor++
             continue
         }
         val runStart = runCursor
-        while (runCursor < alongCount && occupied[runCursor]) runCursor++
+        while (runCursor < alongBinCount && occupied[runCursor]) runCursor++
         inkRuns += InkRun(runStart, runCursor)
     }
     if (inkRuns.isEmpty()) return null
@@ -1292,6 +1327,25 @@ private fun resolveImageGlyphSampleCell(
         advanceAxis.x * alongValue + crossAxis.x * acrossValue,
         advanceAxis.y * alongValue + crossAxis.y * acrossValue,
     )
+    // 保存已投影到目标字符格内的原图前景像素索引，统计阶段不再二次猜测墨迹。
+    val sourceInkPixelIndices = ArrayList<Int>()
+    for (index in rawInk.indices) {
+        if (!rawInk[index]) continue
+        val sourceX = index % width
+        val sourceY = index / width
+        val point = Offset(left + sourceX + 0.5f, top + sourceY + 0.5f)
+        val pointAcross = across(point)
+        val pointAlong = along(point)
+        if (pointAcross + crossHalfExtent <= targetRow.start ||
+            pointAcross - crossHalfExtent >= targetRow.end
+        ) continue
+        if (pointAlong + alongHalfExtent <= targetRun.start ||
+            pointAlong - alongHalfExtent >= targetRun.end
+        ) continue
+        sourceInkPixelIndices += (top + sourceY) * source.width + (left + sourceX)
+    }
+    if (sourceInkPixelIndices.isEmpty()) return null
+
     val padding = 2f
     val cropCorners = listOf(
         pointAt(minAdvance - padding, targetRow.start - padding),
@@ -1313,6 +1367,7 @@ private fun resolveImageGlyphSampleCell(
         minCross = targetRow.start,
         maxCross = targetRow.end,
         isVertical = abs(advanceAxis.y) > abs(advanceAxis.x),
+        sourceInkPixelIndices = sourceInkPixelIndices.toIntArray(),
     )
 }
 
@@ -1415,12 +1470,16 @@ private fun analyzeCharacter(
 
         val rawInkMask = BooleanArray(contrasts.size) { contrasts[it] >= threshold }
         val filteredInkMask = BooleanArray(rawInkMask.size)
-        for (index in rawInkMask.indices) {
-            if (!rawInkMask[index]) continue
-            val globalX = left + index % width + 0.5f
-            val globalY = top + index / width + 0.5f
-            if (glyphSampleCell.contains(globalX, globalY)) {
-                filteredInkMask[index] = true
+
+        // 只复用首次定位阶段从原图确认的真实墨迹像素。
+        // 特别是小数点等极小符号，不能因本地裁切角点背景采样差异而在第二次阈值计算中消失。
+        for (sourcePixelIndex in glyphSampleCell.sourceInkPixelIndices) {
+            val globalY = sourcePixelIndex / source.width
+            val globalX = sourcePixelIndex - globalY * source.width
+            if (globalX !in left until right || globalY !in top until bottom) continue
+            val localIndex = (globalY - top) * width + (globalX - left)
+            if (glyphSampleCell.contains(globalX + 0.5f, globalY + 0.5f)) {
+                filteredInkMask[localIndex] = true
             }
         }
 
