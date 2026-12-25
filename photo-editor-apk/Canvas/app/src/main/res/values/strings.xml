@@ -19,6 +19,7 @@
     <string name="share">Share</string>
     <string name="more">More…</string>
     <string name="history">History</string>
+    <string name="model_management">Model management</string>
 
     <!-- History -->
     <string name="history_original">Original image</string>
