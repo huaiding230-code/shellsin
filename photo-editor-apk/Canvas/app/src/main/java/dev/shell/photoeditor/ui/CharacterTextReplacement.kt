@@ -250,54 +250,100 @@ internal fun captureTextCharacterSnapshots(
         )
         fun crossProjection(point: Offset): Float =
             point.x * targetBaselineAxis.x + point.y * targetBaselineAxis.y
+        fun spacingClass(text: String): Int = when (text.singleOrNull()) {
+            null -> 2
+            else -> when {
+                text.single().isDigit() -> 0 // 数字
+                text.single().isLetter() -> 1 // 大小写字母
+                else -> 2 // 符号
+            }
+        }
+        val targetSpacingClass = spacingClass(replacements[characterIndex])
         // 只有小写 g/j/p/q/y 属于下伸字母；对应大写字符不能被误判为下伸字形。
         fun isDescender(stats: CharacterInkStats): Boolean =
             stats.character.text.singleOrNull()
                 ?.let { it.isLowerCase() && it in setOf('g', 'j', 'p', 'q', 'y') } == true
         fun isBaselineBearing(stats: CharacterInkStats): Boolean =
             stats.character.text.singleOrNull()?.let { it.isLetterOrDigit() && !isDescender(stats) } == true
+        fun inkTopCenter(stats: CharacterInkStats): Offset = Offset(
+            stats.bounds.left + stats.inkBounds.center.x,
+            stats.bounds.top + stats.inkBounds.top,
+        )
 
         val candidateLayoutStats = rowLayoutRegions.mapNotNull { statsById[it.id] }
         val targetInkCenter = inkCenter(target)
         val targetInkCenterCross = crossProjection(targetInkCenter)
         val targetInkBottomProjection = crossProjection(target.inkBottomCenter)
-        val targetIsDescender = isDescender(target)
-        // 基线由整行真正有基线的数字/字母共同确定，不再被当前目标框自己的偏移带跑。
-        // 仅在没有任何同行基线参照时，才回退到目标字符自己的墨迹底边。
-        val candidateBaselineProjections = candidateLayoutStats
-            .filter(::isBaselineBearing)
-            .map { crossProjection(it.inkBottomCenter) }
-        val baselineSeed = median(candidateBaselineProjections, targetInkBottomProjection)
+        val targetInkTopProjection = crossProjection(inkTopCenter(target))
+        val targetAlongProjectionForClass =
+            targetInkCenter.x * targetAdvanceAxis.x + targetInkCenter.y * targetAdvanceAxis.y
         val sameLineTolerance = max(3f, target.inkHeight * 0.22f)
+
+        // 先按目标字符类别找同行基线；数字只参考数字，字母只参考字母。
+        // 该初筛只用于排除其它行，最终上/下边线会再按左右最近的同类字符确定。
+        val typedBaselineCandidates = candidateLayoutStats.filter {
+            spacingClass(it.character.text) == targetSpacingClass && isBaselineBearing(it)
+        }
+        val allBaselineCandidates = candidateLayoutStats.filter(::isBaselineBearing)
+        val candidateBaselineProjections = (
+            typedBaselineCandidates.ifEmpty { allBaselineCandidates }
+            ).map { crossProjection(it.inkBottomCenter) }
+        val baselineSeed = median(candidateBaselineProjections, targetInkBottomProjection)
         val rowLayoutStats = candidateLayoutStats.filter { candidate ->
             if (character.isVertical) {
                 abs(crossProjection(inkCenter(candidate)) - targetInkCenterCross) <=
                     max(3f, target.inkHeight * 0.28f)
             } else {
-                !isDescender(candidate) &&
-                    abs(crossProjection(candidate.inkBottomCenter) - baselineSeed) <= sameLineTolerance
+                val bottomDelta = crossProjection(candidate.inkBottomCenter) - baselineSeed
+                if (isDescender(candidate)) {
+                    bottomDelta >= -sameLineTolerance &&
+                        bottomDelta <= max(3f, target.inkHeight * 0.35f)
+                } else {
+                    abs(bottomDelta) <= sameLineTolerance
+                }
             }
         }.ifEmpty {
-            // 参考不足时只回退到基线最接近的真实字形，不把其它行混进样式统计。
-            candidateLayoutStats.filter(::isBaselineBearing)
+            // 参考不足时只回退到同类、基线最接近的真实字形；不把其它行混进来。
+            (typedBaselineCandidates.ifEmpty { allBaselineCandidates })
                 .minByOrNull { abs(crossProjection(it.inkBottomCenter) - baselineSeed) }
                 ?.let(::listOf)
                 .orEmpty()
         }
         val rowCharacters = (rowLayoutStats + target).distinctBy { it.character.id }
+        val rowPositionStats = (
+            rowLayoutStats + candidateLayoutStats.filter { candidate ->
+                if (character.isVertical) {
+                    abs(crossProjection(inkCenter(candidate)) - targetInkCenterCross) <=
+                        max(3f, target.inkHeight * 0.28f)
+                } else {
+                    val bottomDelta = crossProjection(candidate.inkBottomCenter) - baselineSeed
+                    if (isDescender(candidate)) {
+                        bottomDelta >= -sameLineTolerance &&
+                            bottomDelta <= max(3f, target.inkHeight * 0.35f)
+                    } else {
+                        abs(bottomDelta) <= sameLineTolerance
+                    }
+                }
+            } + target
+            ).distinctBy { it.character.id }
+
         val neighbours = (
             neighboursById[character.id].orEmpty() +
                 sameRegionLayoutById[character.id].orEmpty()
             ).distinctBy { it.id }
             .mapNotNull { statsById[it.id] }
             .filter { candidate -> rowLayoutStats.any { it.character.id == candidate.character.id } }
-        val glyphReferences = rowCharacters.filter { reference ->
-            reference.character.text.any { it.isLetterOrDigit() }
+        val typedGlyphReferences = rowPositionStats.filter {
+            spacingClass(it.character.text) == targetSpacingClass
         }
-        val styleReferences = glyphReferences.ifEmpty { rowCharacters }
+        val fallbackGlyphReferences = rowPositionStats.filter(::isBaselineBearing)
+        val styleReferences = typedGlyphReferences.ifEmpty {
+            fallbackGlyphReferences.ifEmpty { rowPositionStats }
+        }
         val styleMetrics = styleReferences.ifEmpty { listOf(target) }
 
-        val referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
+        // 基础高度按目标类别取值；之后若左右同类字符都存在，会用两侧上下边线的中值修正。
+        var referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
         // 同行所有字符都参与颜色投票（数字、大小写字母、符号均包括），每个字符一票。
         // 每个字符的颜色已从其自身实心像素的中间明暗区提取，不取最深/最浅两端。
         val rowColorCandidates = rowCharacters.map { it.color.toArgb() and 0x00FFFFFF }
@@ -375,95 +421,116 @@ internal fun captureTextCharacterSnapshots(
         } else {
             Offset(-sin(radians), cos(radians))
         }
-        // 横向字符格按替换字符类别分别估算：数字、字母、符号不共用一个间距中位数。
-        // 只用当前行真实相邻字符对的中心距，避免把远处数字跨过字母合并统计。
-        val targetInkCenterForSlot = inkCenter(target)
-        val targetAlongProjection =
-            targetInkCenterForSlot.x * advanceAxis.x +
-                targetInkCenterForSlot.y * advanceAxis.y
-        fun spacingClass(text: String): Int = when (text.singleOrNull()?.let {
-            when {
-                it.isDigit() -> 0
-                it.isLetter() -> 1
-                else -> 2
-            }
-        } ?: 2) {
-            0 -> 0 // 数字
-            1 -> 1 // 大小写字母
-            else -> 2 // 符号
-        }
-        val targetSpacingClass = spacingClass(replacements[characterIndex])
-        val orderedRowEntries = rowCharacters.map { stats ->
-            val center = inkCenter(stats)
-            Triple(
-                stats,
-                center.x * advanceAxis.x + center.y * advanceAxis.y,
-                spacingClass(stats.character.text),
-            )
-        }.sortedBy { it.second }
-        val targetEntryIndex = orderedRowEntries.indexOfFirst {
-            it.first.character.id == target.character.id
-        }
-        val previousEntry = orderedRowEntries.getOrNull(targetEntryIndex - 1)
-        val nextEntry = orderedRowEntries.getOrNull(targetEntryIndex + 1)
-        val previousGap = previousEntry?.let { targetAlongProjection - it.second } ?: 0f
-        val nextGap = nextEntry?.let { it.second - targetAlongProjection } ?: 0f
-
-        // 统计同行中未被替换的相邻字符对；例如“数字→字母”与“字母→数字”分开保留。
-        val pairPitchSamples = orderedRowEntries.zipWithNext().mapNotNull { (first, second) ->
-            if (first.first.character.id == target.character.id ||
-                second.first.character.id == target.character.id
-            ) {
-                null
-            } else {
-                (first.third * 3 + second.third) to (second.second - first.second)
-            }
-        }.groupBy({ it.first }, { it.second })
-        fun pairPitch(firstClass: Int, secondClass: Int): Float? {
-            val samples = pairPitchSamples[firstClass * 3 + secondClass].orEmpty()
-            return samples.takeIf { it.isNotEmpty() }?.let { median(it, 0f) }
-        }
-        val previousPredictedCenter = previousEntry
-            ?.let { peer -> pairPitch(peer.third, targetSpacingClass)?.let { peer.second + it } }
-        val nextPredictedCenter = nextEntry
-            ?.let { peer -> pairPitch(targetSpacingClass, peer.third)?.let { peer.second - it } }
-
-        // 字格宽度的回退值也按目标字符类别统计，不把窄字母间距套到数字上。
-        val classCellWidths = rowCharacters
+        // 同类字符的上下边线与间距分别计算。空格没有 OCR 字符框，因此直接向左右寻找
+        // 最近的同类字符；左右都有时分别对上边线、下边线取中值，只有一侧时跟随该侧。
+        fun alongProjection(point: Offset): Float =
+            point.x * advanceAxis.x + point.y * advanceAxis.y
+        val targetAlongProjection = alongProjection(targetInkCenter)
+        val rowSameClassEntries = rowPositionStats
             .filter { spacingClass(it.character.text) == targetSpacingClass }
-            .map { if (character.isVertical) it.boxHeight else it.boxWidth }
-        val targetClassPitches = pairPitchSamples
-            .filterKeys { it / 3 == targetSpacingClass || it % 3 == targetSpacingClass }
-            .values.flatten()
-        val fallbackCellAdvance = median(
-            classCellWidths,
+            .map { stats -> stats to alongProjection(inkCenter(stats)) }
+            .sortedBy { it.second }
+        val previousClassEntry = rowSameClassEntries.lastOrNull {
+            it.first.character.id != target.character.id && it.second < targetAlongProjection - 0.5f
+        }
+        val nextClassEntry = rowSameClassEntries.firstOrNull {
+            it.first.character.id != target.character.id && it.second > targetAlongProjection + 0.5f
+        }
+        val previousGap = previousClassEntry?.let { targetAlongProjection - it.second } ?: 0f
+        val nextGap = nextClassEntry?.let { it.second - targetAlongProjection } ?: 0f
+
+        // 只统计同行同类别字符之间的中心距，不让字母的紧凑间距拉低数字间距。
+        val classPeerPositions = rowSameClassEntries
+            .filter { it.first.character.id != target.character.id }
+            .map { it.second }
+        val typicalClassCellAdvance = median(
+            styleMetrics.map { if (character.isVertical) it.boxHeight else it.boxWidth },
             if (character.isVertical) target.boxHeight else target.boxWidth,
         ).coerceAtLeast(1f)
-        val slotWidth = median(targetClassPitches, fallbackCellAdvance).coerceAtLeast(1f)
+        val classPitchSamples = classPeerPositions.zipWithNext { first, second ->
+            second - first
+        }.filter { pitch ->
+            pitch >= max(1f, referenceInkHeight * 0.42f) &&
+                pitch <= max(referenceInkHeight * 1.8f, typicalClassCellAdvance * 2.2f)
+        }
+        val sameClassPitch = classPitchSamples.takeIf { it.isNotEmpty() }
+            ?.let { median(it, typicalClassCellAdvance) }
+        val slotWidth = (sameClassPitch ?: typicalClassCellAdvance).coerceAtLeast(1f)
 
-        // 两侧都有同类配对证据时取两侧预测中心；只有一侧有可靠类别间距时用该侧，
-        // 没有同类证据则保留原始墨迹中心，不拿其它类别的间距强行推算。
+        // 目标原字占位在两个同类字符之间时，按两侧预测位置取中值；
+        // 只有左侧/右侧同类参照时，按该类别的典型字距延伸一个字符位置。
+        val previousPredictedCenter = previousClassEntry?.let { entry ->
+            sameClassPitch?.let { entry.second + it }
+        }
+        val nextPredictedCenter = nextClassEntry?.let { entry ->
+            sameClassPitch?.let { entry.second - it }
+        }
         val resolvedAlongProjection = when {
             previousPredictedCenter != null && nextPredictedCenter != null ->
                 (previousPredictedCenter + nextPredictedCenter) * 0.5f
             previousPredictedCenter != null -> previousPredictedCenter
             nextPredictedCenter != null -> nextPredictedCenter
+            previousClassEntry != null && nextClassEntry != null ->
+                (previousClassEntry.second + nextClassEntry.second) * 0.5f
             else -> targetAlongProjection
         }
 
+        // 字高、笔画和横向比例也只从目标类别的字符读取，避免数字与小写字母互相拉偏。
         fun renderCrossProjection(point: Offset): Float =
             point.x * baselineAxis.x + point.y * baselineAxis.y
         val targetInkBottomOnRenderAxis = renderCrossProjection(target.inkBottomCenter)
+        fun topProjection(stats: CharacterInkStats): Float =
+            renderCrossProjection(inkTopCenter(stats))
+        val targetInkTopOnRenderAxis = topProjection(target)
+        val peerInkCenters = styleReferences.asSequence()
+            .filter { it.character.id != target.character.id }
+            .map(::inkCenter)
+            .toList()
+        val classBaselinePeers = rowPositionStats.filter {
+            it.character.id != target.character.id &&
+                spacingClass(it.character.text) == targetSpacingClass &&
+                isBaselineBearing(it)
+        }
+        fun alongPosition(stats: CharacterInkStats): Float =
+            alongProjection(inkCenter(stats))
+        val leftBaselinePeer = classBaselinePeers
+            .filter { alongPosition(it) < targetAlongProjection - 0.5f }
+            .maxByOrNull(::alongPosition)
+        val rightBaselinePeer = classBaselinePeers
+            .filter { alongPosition(it) > targetAlongProjection + 0.5f }
+            .minByOrNull(::alongPosition)
+        val baselineAnchors = listOfNotNull(leftBaselinePeer, rightBaselinePeer)
+
+        // 左右均有同类字符时，上边线和下边线分别取中值；只有一侧时直接跟随该侧。
+        val baselineAnchorBottom = median(
+            baselineAnchors.map { renderCrossProjection(it.inkBottomCenter) },
+            median(
+                styleReferences.filter { it.character.id != target.character.id && isBaselineBearing(it) }
+                    .map { renderCrossProjection(it.inkBottomCenter) },
+                targetInkBottomOnRenderAxis,
+            ),
+        )
+        val baselineAnchorTop = median(
+            baselineAnchors.map(::topProjection),
+            targetInkTopOnRenderAxis,
+        )
+        if (!character.isVertical && baselineAnchors.isNotEmpty()) {
+            val measuredClassHeight = abs(baselineAnchorBottom - baselineAnchorTop)
+            if (measuredClassHeight > 1f) referenceInkHeight = measuredClassHeight
+        }
         val peerBaselineProjections = styleReferences.asSequence()
             .filter { it.character.id != target.character.id }
-            .filterNot(::isDescender)
+            .filter(::isBaselineBearing)
             .map { renderCrossProjection(it.inkBottomCenter) }
             .toList()
         val peerCrossCenters = peerInkCenters.map(::renderCrossProjection)
         val baselineProjection = if (character.isVertical) {
             median(peerCrossCenters, renderCrossProjection(targetInkCenter))
         } else {
-            median(peerBaselineProjections, targetInkBottomOnRenderAxis)
+            median(
+                baselineAnchors.map { renderCrossProjection(it.inkBottomCenter) },
+                median(peerBaselineProjections, targetInkBottomOnRenderAxis),
+            )
         }
         // 目标字格由同行左右邻字间距推导；横排上下位置直接落在同行共同基线上。
         val targetCenter = Offset(
@@ -502,12 +569,13 @@ internal fun captureTextCharacterSnapshots(
             val sampleInkBottomProjection =
                 reference.inkBottomCenter.x * sampleCrossAxis.x +
                     reference.inkBottomCenter.y * sampleCrossAxis.y
-            val sampleBaselineValues = sampleLineNeighbours.mapNotNull { neighbour ->
-                val value = neighbour.text.singleOrNull()?.lowercaseChar()
-                if (value != null && value in setOf('g', 'j', 'p', 'q', 'y')) {
-                    return@mapNotNull null
-                }
+            val sameClassSampleNeighbours = sampleLineNeighbours.filter {
+                spacingClass(it.text) == spacingClass(candidate.text)
+            }
+            val baselineSampleNeighbours = sameClassSampleNeighbours.ifEmpty { sampleLineNeighbours }
+            val sampleBaselineValues = baselineSampleNeighbours.mapNotNull { neighbour ->
                 val neighbourStats = statsById[neighbour.id] ?: return@mapNotNull null
+                if (!isBaselineBearing(neighbourStats)) return@mapNotNull null
                 neighbourStats.inkBottomCenter.x * sampleCrossAxis.x +
                     neighbourStats.inkBottomCenter.y * sampleCrossAxis.y
             }
