@@ -580,7 +580,7 @@ internal fun captureTextCharacterSnapshots(
             rendererTextSizePx = 0f,
             rendererTextScaleXPx = 1f,
             rendererStrokeWidthPx = 0f,
-            // 使用原目标字符采集的前景 RGB；禁止用同行样本颜色中位数覆盖。
+            // 使用整行统一计算的前景 RGB，所有替换字符共享同一个颜色。
             rendererColor = textColor.toArgb(),
             rendererAlpha = 255,
             rendererBaselinePx = 0f,
@@ -1817,13 +1817,12 @@ private fun buildRowStyleEdgeCoverageProfile(
         val distance = (firstBin + index) * 0.5f
         when {
             distance <= -outsideExtent -> 0f
-            distance < -0.5f -> {
-                val fraction = (distance + outsideExtent) /
-                    (outsideExtent - 0.5f).coerceAtLeast(0.5f)
+            distance < 0f -> {
+                val fraction = (distance + outsideExtent) / outsideExtent
                 meanEdge * fraction.coerceIn(0f, 1f)
             }
-            distance < 0f -> {
-                val fraction = (distance + 0.5f) / 0.5f
+            distance < 0.5f -> {
+                val fraction = distance / 0.5f
                 meanEdge + (255f - meanEdge) * fraction.coerceIn(0f, 1f)
             }
             else -> 255f
@@ -3055,8 +3054,7 @@ private fun drawImageGlyphReferenceMask(
         val scaleY = geometry.heightPx / reference.inkHeightPx.coerceAtLeast(1f)
         val descender = reference.bottomOffsetFromBaselinePx * geometry.scale
         val destinationInkLeft = targetInkLeftOffset
-        // 同行样本直接保留原图的真实底边坐标，不把目标 OCR 框或阈值误差带入新字。
-        // 跨行样本才按保存的同行基线偏移定位。
+        // 行基线由目标行统一确定；同一行、跨行样本都只保留字形相对基线的下伸量。
         val destinationInkBottom = targetInkBottomOffset + descender
         val sourceRect = android.graphics.Rect(sourceLeft, sourceTop, sourceRight, sourceBottom)
 
@@ -3140,20 +3138,20 @@ private fun drawImageGlyphReferenceMask(
         return LocalGlyphRenderMetrics(
             targetInkWidthPx = geometry.widthPx,
             targetInkHeightPx = geometry.heightPx,
-            strokeWidthPx = reference.strokeWidthPx * geometry.scale,
-            blurRadiusPx = reference.edgeBlurRadiusPx * geometry.scale,
+            strokeWidthPx = snapshot.sourceReferenceContext?.strokeWidthPx ?: reference.strokeWidthPx * geometry.scale,
+            blurRadiusPx = snapshot.sourceReferenceContext?.edgeBlurRadiusPx ?: reference.edgeBlurRadiusPx * geometry.scale,
             usedFontSizePx = geometry.heightPx,
             usedHorizontalScale = geometry.widthPx / geometry.heightPx.coerceAtLeast(1f),
             usedSlotWidthPx = snapshot.slotWidth,
             usedBaselineOffsetPx = snapshot.baselineOffset,
             pathBaselineAnchorPx = destinationInkBottom,
             usedRotationDegrees = snapshot.rendererRotationDegrees,
-            actualPaintStrokeWidthPx = reference.strokeWidthPx * geometry.scale,
+            actualPaintStrokeWidthPx = snapshot.sourceReferenceContext?.strokeWidthPx ?: reference.strokeWidthPx * geometry.scale,
             actualBlurFilterRadiusPx = 0f,
             actualInkWidthPx = actualWidth,
             actualInkHeightPx = actualHeight,
             actualInkBottomProjectionPx = actualBottom,
-            descenderExtentPx = if (geometry.sameVisualLine) 0f else descender,
+            descenderExtentPx = descender,
             calibrationIterations = 1,
             calibrationConverged = converged,
             renderMethod = "image-ocr-copy",
@@ -3433,6 +3431,34 @@ private fun drawLocalVectorGlyphMask(
     maskBitmap.setPixels(chosenPixels, 0, maskBitmap.width, 0, 0, maskBitmap.width, maskBitmap.height)
     return bestMetrics ?: throw IllegalStateException("没有选出目标字符的最佳绘制候选")
 }
+
+/**
+ * Measure the rendered glyph center along the row advance axis.
+ * A wrong destination that drifts into a distant cell is rejected before pixel compositing.
+ */
+private fun measureReplacementGlyphCenterOffset(
+    maskPixels: IntArray,
+    width: Int,
+    height: Int,
+    centerX: Float,
+    centerY: Float,
+    advanceAxis: Offset,
+): Float? {
+    var minAdvance = Float.POSITIVE_INFINITY
+    var maxAdvance = Float.NEGATIVE_INFINITY
+    for (index in maskPixels.indices) {
+        if (((maskPixels[index] ushr 24) and 0xFF) < 128) continue
+        val x = index % width + 0.5f
+        val y = index / width + 0.5f
+        val advance = x * advanceAxis.x + y * advanceAxis.y
+        minAdvance = min(minAdvance, advance)
+        maxAdvance = max(maxAdvance, advance)
+    }
+    if (!minAdvance.isFinite() || !maxAdvance.isFinite()) return null
+    val targetCenterAdvance = centerX * advanceAxis.x + centerY * advanceAxis.y
+    return (minAdvance + maxAdvance) * 0.5f - targetCenterAdvance
+}
+
 internal fun renderTextReplacementPatch(
     repaired: EraserPatch,
     snapshots: List<TextCharacterSnapshot>,
@@ -3526,6 +3552,26 @@ internal fun renderTextReplacementPatch(
                 // BlurMaskFilter 的内部最大 alpha 往往略低于 255；先归一化，
                 // 只保留边缘过渡，不允许它把整个字符的实心颜色一起压暗。
                 normalizeMaskAlpha(maskPixels)
+                if (!isEmptyGlyph) {
+                    val measuredCenterOffset = measureReplacementGlyphCenterOffset(
+                        maskPixels = maskPixels,
+                        width = output.width,
+                        height = output.height,
+                        centerX = centerX,
+                        centerY = centerY,
+                        advanceAxis = snapshot.sourceAdvanceAxis,
+                    ) ?: throw IllegalStateException("新字形没有实心像素，已中止合成")
+                    val maximumCenterError = max(1f, snapshot.slotWidth * 0.5f)
+                    if (abs(measuredCenterOffset) > maximumCenterError) {
+                        throw IllegalStateException(
+                            "新字形中心偏离目标字符格：实测 ${measuredCenterOffset}px，" +
+                                "允许范围 ±${maximumCenterError}px；已中止合成，防止覆盖其它位置"
+                        )
+                    }
+                    drawnGlyphMetrics = drawnGlyphMetrics?.copy(
+                        targetInkAnchorOffsetPx = measuredCenterOffset,
+                    )
+                }
             }
 
             val edgeProfile = if (isOriginalGlyph) {
