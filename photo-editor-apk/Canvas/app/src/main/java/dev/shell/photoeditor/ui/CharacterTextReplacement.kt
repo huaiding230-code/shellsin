@@ -1938,8 +1938,12 @@ private fun createReplacementPixelLayer(
     sourceCropOutputLeft: Int = 0,
     sourceCropOutputTop: Int = 0,
     useMaskCoverageAsAlpha: Boolean = false,
+    coverageMaskOutput: IntArray? = null,
 ): Bitmap {
     val pixelCount = outputWidth * outputHeight
+    require(coverageMaskOutput == null || coverageMaskOutput.size == pixelCount) {
+        "输出覆盖率审计遮罩尺寸不匹配"
+    }
     if (sourcePixelCoverage != null) {
         require(sourceCropWidth > 0 && sourceCropHeight > 0)
         require(sourcePixelCoverage.size == sourceCropWidth * sourceCropHeight)
@@ -2007,6 +2011,11 @@ private fun createReplacementPixelLayer(
                     profile.sample(signedDistance).toFloat()
                 }
             }
+            val normalizedCoverage = sourceCoverage.roundToInt().coerceIn(0, 255)
+            coverageMaskOutput?.set(
+                index,
+                (normalizedCoverage shl 24) or 0x00FFFFFF,
+            )
             val alpha = (sourceCoverage * alphaScale).roundToInt().coerceIn(0, 255)
             if (alpha > 0) outputPixels[index] = (alpha shl 24) or color
         }
@@ -2939,18 +2948,20 @@ private fun drawImageGlyphReferenceMask(
         !snapshot.isVertical &&
         snapshot.originalText.singleOrNull()?.isDigit() == true &&
         replacement.singleOrNull()?.isDigit() == true
-    // 目标字符格中心由两侧邻字中心的中点确定；只有一侧邻字时用整行 pitch 外推。
-    // 字形自身按墨迹中心放入字符格，不因原字符是窄“1”或宽“8”而发生横向偏移。
-    val targetSlotCenterOffset = when {
-        snapshot.isVertical -> 0f
-        snapshot.sourcePreviousNeighborGapPx > 0f &&
-            snapshot.sourceNextNeighborGapPx > 0f ->
-            (snapshot.sourceNextNeighborGapPx - snapshot.sourcePreviousNeighborGapPx) / 2f
-        snapshot.sourcePreviousNeighborGapPx > 0f ->
-            snapshot.slotWidth - snapshot.sourcePreviousNeighborGapPx
-        snapshot.sourceNextNeighborGapPx > 0f ->
-            snapshot.sourceNextNeighborGapPx - snapshot.slotWidth
-        else -> 0f
+    // 目标 OCR 四边形中心是该字符的初始字符格中心。
+    // 只有左右两侧都检测到紧邻字符（间距都接近一个 pitch）时，才用两邻字中点校正。
+    // 只有单侧邻字，或任一侧间距跨越多个字符格时，不允许用远距离间距外推。
+    val pitch = snapshot.slotWidth.coerceAtLeast(1f)
+    val hasImmediatePrevious =
+        snapshot.sourcePreviousNeighborGapPx in (pitch * 0.5f)..(pitch * 1.5f)
+    val hasImmediateNext =
+        snapshot.sourceNextNeighborGapPx in (pitch * 0.5f)..(pitch * 1.5f)
+    val targetSlotCenterOffset = if (
+        !snapshot.isVertical && hasImmediatePrevious && hasImmediateNext
+    ) {
+        (snapshot.sourceNextNeighborGapPx - snapshot.sourcePreviousNeighborGapPx) / 2f
+    } else {
+        0f
     }
     val targetInkLeftOffset = if (snapshot.isVertical) {
         -geometry.widthPx / 2f
@@ -3484,6 +3495,9 @@ internal fun renderTextReplacementPatch(
             }
 
             val edgeProfile = buildSourceEdgeCoverageProfile(snapshot)
+            // 新字只从样本取得轮廓形状；边缘覆盖率统一使用目标原字/整行的边缘配置。
+            // 独立保留最终生成的覆盖率遮罩，供像素审计检查真正输出的边缘，而不是检查输入样本边缘。
+            val auditCoverageMask = if (isOriginalGlyph) null else IntArray(output.width * output.height)
             val pixelLayer = createReplacementPixelLayer(
                 outputWidth = output.width,
                 outputHeight = output.height,
@@ -3501,13 +3515,14 @@ internal fun renderTextReplacementPatch(
                 sourceCropHeight = snapshot.cropHeightPx,
                 sourceCropOutputLeft = snapshot.cropOffset.x - repaired.offset.x,
                 sourceCropOutputTop = snapshot.cropOffset.y - repaired.offset.y,
-                useMaskCoverageAsAlpha = !isOriginalGlyph,
+                useMaskCoverageAsAlpha = false,
+                coverageMaskOutput = auditCoverageMask,
             )
             try {
                 val glyphMetrics = drawnGlyphMetrics
                 val audit = auditReplacementPixelLayer(
                     pixelLayer = pixelLayer,
-                    maskPixels = maskPixels,
+                    maskPixels = auditCoverageMask ?: maskPixels,
                     snapshot = snapshot,
                     isOriginalGlyph = isOriginalGlyph,
                     patchOffset = repaired.offset,
@@ -3531,21 +3546,12 @@ internal fun renderTextReplacementPatch(
                         glyphMetrics?.descenderExtentPx
                     },
                     expectEmptyGlyph = isEmptyGlyph,
-                    expectedStyleStrokeWidthPx = if (glyphMetrics?.renderMethod == "image-ocr-copy") {
-                        glyphMetrics.strokeWidthPx
-                    } else {
-                        snapshot.sourceReferenceContext?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx
-                    },
-                    expectedStyleBlurRadiusPx = if (glyphMetrics?.renderMethod == "image-ocr-copy") {
-                        glyphMetrics.blurRadiusPx
-                    } else {
-                        snapshot.sourceReferenceContext?.edgeBlurRadiusPx ?: snapshot.sourceEdgeBlurRadiusPx
-                    },
-                    expectedStyleMeanEdgeCoverage = if (glyphMetrics?.renderMethod == "image-ocr-copy") {
-                        matchingImageGlyphReference(snapshot, replacement)?.meanEdgeCoverage
-                    } else {
-                        snapshot.sourceReferenceContext?.meanEdgeCoverage
-                    },
+                    expectedStyleStrokeWidthPx =
+                        snapshot.sourceReferenceContext?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx,
+                    expectedStyleBlurRadiusPx =
+                        snapshot.sourceReferenceContext?.edgeBlurRadiusPx ?: snapshot.sourceEdgeBlurRadiusPx,
+                    expectedStyleMeanEdgeCoverage =
+                        snapshot.sourceReferenceContext?.meanEdgeCoverage ?: snapshot.sourceMeanEdgeCoverage,
                     nativePixelCopyMismatchPixels = glyphMetrics?.nativePixelCopyMismatchPixels,
                 )
                 reportChecks += "$label：${audit.summary}"
@@ -3562,7 +3568,7 @@ internal fun renderTextReplacementPatch(
                         )
                     }
                     reportChecks += "$label：全图匹配候选 ${snapshot.sourceImageGlyphReferences.size} 个；选中「${glyphMetrics.copiedReferenceText}」实际墨迹范围 ${copiedInkBounds}；墨迹宽高 ${copiedReference?.inkWidthPx}×${copiedReference?.inkHeightPx}px；笔画 ${copiedReference?.strokeWidthPx}px；边缘扩散 ${copiedReference?.edgeBlurRadiusPx}px；抗锯齿柔和度 ${copiedReference?.edgeSoftness}；颜色 ${copiedReference?.color?.let { colorHex(it.toArgb()) }}；角度 ${copiedReference?.angleDegrees}°；下伸量 ${copiedReference?.bottomOffsetFromBaselinePx}px；选择评分 ${glyphMetrics.referenceSelectionScore}；目标尺寸 ${glyphMetrics.targetInkWidthPx}×${glyphMetrics.targetInkHeightPx}px；缩放比例 ${if (copiedReference != null && copiedReference.inkHeightPx > 0f) glyphMetrics.targetInkHeightPx / copiedReference.inkHeightPx else 0f}。同一行/列按真实像素尺寸复制，跨行才缩放。"
-                    reportChecks += "$label：横向位置按字符格中心计算（两侧邻字中心取中点，单侧按同行中心距 pitch 外推）；新字墨迹中心相对目标字符格 ${glyphMetrics.targetInkAnchorOffsetPx}px；目标底边原图投影 ${glyphMetrics.targetInkBottomProjectionPx}px。"
+                    reportChecks += "$label：横向位置以目标 OCR 字符格中心为基准；仅在左右两侧均检测到紧邻字符时用两邻字中点校正，否则不进行单侧远距离外推；新字墨迹中心相对字符格 ${glyphMetrics.targetInkAnchorOffsetPx}px；目标底边原图投影 ${glyphMetrics.targetInkBottomProjectionPx}px。新字边缘覆盖使用目标行统一配置。"
                 } else if (!isOriginalGlyph && !isEmptyGlyph) {
                     reportChecks += "$label：整张图片 OCR 中没有找到目标字符「$replacement」的可用样本（候选 ${snapshot.sourceImageGlyphReferences.size} 个）；使用本地矢量生成，并以整行样式作为目标。"
                 }
