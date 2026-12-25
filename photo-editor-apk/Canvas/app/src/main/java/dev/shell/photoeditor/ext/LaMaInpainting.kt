@@ -5,6 +5,8 @@
 
 package dev.shell.photoeditor.ext
 
+import dev.shell.photoeditor.models.ModelStorage
+
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
@@ -45,12 +47,7 @@ class LaMaInpaintingEngine private constructor(
 
         suspend fun create(context: Context): LaMaInpaintingEngine {
             val appContext = context.applicationContext
-            val externalFiles = appContext.getExternalFilesDir(null)
-                ?: error("External app storage is unavailable")
-            val modelDirectory = File(externalFiles, "models")
-            check(modelDirectory.exists() || modelDirectory.mkdirs()) {
-                "Unable to access the model folder: ${modelDirectory.absolutePath}"
-            }
+            val modelDirectory = ModelStorage.directory(appContext)
             val modelFile = File(modelDirectory, "lama_fp16w.onnx")
             require(modelFile.isFile && modelFile.length() == MODEL_SIZE) {
                 "LaMa model is missing or incomplete: ${modelFile.absolutePath}"
