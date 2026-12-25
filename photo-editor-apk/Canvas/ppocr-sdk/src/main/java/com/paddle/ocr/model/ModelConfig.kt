@@ -32,7 +32,7 @@ data class ModelConfig(
             } catch (e: OCRError.ConfigParseFailed) {
                 throw e
             } catch (t: Throwable) {
-                throw OCRError.ConfigParseFailed(assetPath, t)
+                throw OCRError.ConfigParseFailed(configPath, t)
             }
             val charListWithSpace = characterDict.toMutableList().apply {
                 if (lastOrNull() != " ") add(" ")
