@@ -202,8 +202,9 @@ internal fun captureTextCharacterSnapshots(
             // 选中字保留少量背景边距；作为同字符模板的候选要扩大搜索窗，
             // 用像素连通域找回被 OCR 框截掉的上下笔画，而不是照抄不完整框。
             val cropPadding = when {
+                // 新字形样本只留 1px 抗锯齿余量，禁止把 OCR 框外相邻数字带入同一个样本。
                 character.id in imageGlyphCandidateIds ->
-                    max(4, (character.bounds.height * 0.30f).roundToInt())
+                    max(1, (character.bounds.height * 0.05f).roundToInt())
                 character.id in selectedCharacterIds ->
                     max(2, (character.bounds.height * 0.10f).roundToInt())
                 else -> 0
@@ -1380,23 +1381,23 @@ private fun analyzeCharacter(
                     bottom = componentBottom + 1,
                 )
             }
-            val mainComponent = components.maxByOrNull { it.pixels.size }
+            // 样本只允许使用原 OCR 字符框内的像素；扩展出的 1px 仅供保留边缘，
+            // 不参与把相邻数字的连通域拼进当前字符。
+            val coreLeft = padding.toFloat()
+            val coreTop = padding.toFloat()
+            val coreRight = (padding + bounds.width).toFloat()
+            val coreBottom = (padding + bounds.height).toFloat()
+            fun belongsToCharacterBox(component: InkComponent): Boolean {
+                val centerX = (component.left + component.right) * 0.5f
+                val centerY = (component.top + component.bottom) * 0.5f
+                return centerX >= coreLeft && centerX < coreRight &&
+                    centerY >= coreTop && centerY < coreBottom
+            }
+            val inCharacterBox = components.filter(::belongsToCharacterBox)
+            // 只把字符框内面积最大的连通域作为主数字，防止把相邻数字碎片拼成“97/199”。
+            val mainComponent = inCharacterBox.maxByOrNull { it.pixels.size }
             if (mainComponent != null) {
-                // 数字应是单一连通字形。只保留主笔画及 2px 内紧邻的断开部分，
-                // 排除 OCR 框里误带进来的下一个数字碎片。
-                components.forEach { component ->
-                    val gapX = max(
-                        0,
-                        max(mainComponent.left - component.right, component.left - mainComponent.right),
-                    )
-                    val gapY = max(
-                        0,
-                        max(mainComponent.top - component.bottom, component.top - mainComponent.bottom),
-                    )
-                    if (component === mainComponent || hypot(gapX.toFloat(), gapY.toFloat()) <= 2.1f) {
-                        component.pixels.forEach { filteredInkMask[it] = true }
-                    }
-                }
+                mainComponent.pixels.forEach { filteredInkMask[it] = true }
             }
         } else {
             rawInkMask.copyInto(filteredInkMask)
@@ -3200,7 +3201,7 @@ private fun imageGlyphReferenceScore(
     val naturalWidthScale = if (sameVisualLineForWidth) 1f else scaleToRow
     val maximumTargetWidth = maximumImageGlyphInkWidth(snapshot)
     val naturalTargetWidth = reference.inkWidthPx * naturalWidthScale
-    val widthOverflowPenalty = if (!sameVisualLineForWidth && maximumTargetWidth.isFinite()) {
+    val widthOverflowPenalty = if (maximumTargetWidth.isFinite()) {
         (max(0f, naturalTargetWidth - maximumTargetWidth) /
             maximumTargetWidth.coerceAtLeast(1f)) * 1.5f
     } else {
@@ -3266,8 +3267,8 @@ private fun matchingImageGlyphReference(
 
     // 数字样本宽度必须符合目标字格；避免 OCR 把“199”等多个数字误框为单个“9”后整块复制。
     val maximumDigitInkWidth = max(
-        snapshot.slotWidth * 1.60f,
-        (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize) * 1.20f,
+        snapshot.slotWidth * 1.15f,
+        (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize) * 0.82f,
     )
     val shapePlausibleCandidates = if (replacement.singleOrNull()?.isDigit() == true) {
         candidates.filter { it.inkWidthPx <= maximumDigitInkWidth }
@@ -3314,7 +3315,7 @@ private fun imageGlyphTargetGeometry(
     val naturalWidthScale = if (sameVisualLine) 1f else heightScale
     val naturalWidth = reference.inkWidthPx * naturalWidthScale
     val maximumWidth = maximumImageGlyphInkWidth(snapshot)
-    val fittedWidth = if (!sameVisualLine && maximumWidth.isFinite()) {
+    val fittedWidth = if (maximumWidth.isFinite()) {
         min(naturalWidth, maximumWidth)
     } else {
         naturalWidth
