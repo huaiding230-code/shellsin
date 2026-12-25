@@ -3200,7 +3200,7 @@ private fun imageGlyphReferenceScore(
     val naturalWidthScale = if (sameVisualLineForWidth) 1f else scaleToRow
     val maximumTargetWidth = maximumImageGlyphInkWidth(snapshot)
     val naturalTargetWidth = reference.inkWidthPx * naturalWidthScale
-    val widthOverflowPenalty = if (maximumTargetWidth.isFinite()) {
+    val widthOverflowPenalty = if (!sameVisualLineForWidth && maximumTargetWidth.isFinite()) {
         (max(0f, naturalTargetWidth - maximumTargetWidth) /
             maximumTargetWidth.coerceAtLeast(1f)) * 1.5f
     } else {
@@ -3314,7 +3314,7 @@ private fun imageGlyphTargetGeometry(
     val naturalWidthScale = if (sameVisualLine) 1f else heightScale
     val naturalWidth = reference.inkWidthPx * naturalWidthScale
     val maximumWidth = maximumImageGlyphInkWidth(snapshot)
-    val fittedWidth = if (maximumWidth.isFinite()) {
+    val fittedWidth = if (!sameVisualLine && maximumWidth.isFinite()) {
         min(naturalWidth, maximumWidth)
     } else {
         naturalWidth
