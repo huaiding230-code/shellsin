@@ -1621,8 +1621,9 @@ private fun resolveImageGlyphSampleCell(
         val gaps = blankGapsBetween(firstCenter, secondCenter)
             .filter { it.width >= 1f }
         if (gaps.isEmpty()) return null
-        // 在当前字与相邻字之间优先使用最窄的实际空白段，不把多空格合并成大字距。
-        return gaps.minByOrNull { it.width }
+        // 选择相邻字符中心之间最宽的连续真实空白段；窄段可能是字形内部断笔形成的假间隙。
+        // 与前面的间隔宽度投票使用同一规则，避免从笔画中间裁切样本。
+        return gaps.maxByOrNull { it.width }
     }
 
     // 边界不取两个字符中心的中点，而是直接落在真实空白带靠当前字符一侧的边缘。
@@ -3369,10 +3370,10 @@ private fun auditReplacementPixelLayer(
     if (!isOriginalGlyph && !snapshot.isVertical && expectedGlyphTopOffsetPx != null &&
         abs(topEdgeDelta) > 0.001f
     ) {
-        issues += "实际字形顶部没有对齐同行同类别字符的上边线：目标投影 ${expectedGlyphTopProjection}px，像素实测 ${minCross}px，偏差 ${topEdgeDelta}px。"
+        issues += "实际字形顶部没有对齐同行同类别字符的上边线：目标投影 ${expectedGlyphTopProjection}px，像素外沿实测 ${actualTopEdgeProjection}px，偏差 ${topEdgeDelta}px。"
     }
     if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 0.001f) {
-        issues += "实际字形底部没有对齐同行同类别字符的下边线（已计入该字形下伸笔画）：目标投影 ${expectedGlyphBottomProjection}px，像素实测 ${maxCross}px，偏差 ${baselineDelta}px。"
+        issues += "实际字形底部没有对齐同行同类别字符的下边线（已计入该字形下伸笔画）：目标投影 ${expectedGlyphBottomProjection}px，像素外沿实测 ${actualBottomEdgeProjection}px，偏差 ${baselineDelta}px。"
     }
     if (nativePixelCopyMismatchPixels != null && nativePixelCopyMismatchPixels > 0) {
         issues += "同行原始字形逐像素复制不一致：${nativePixelCopyMismatchPixels} 个 alpha 像素与源样本不同。"
@@ -4244,7 +4245,6 @@ private fun drawImageGlyphReferenceMask(
         val exactPixelCopy =
             abs(scaleX - 1f) <= 0.001f &&
             abs(scaleY - 1f) <= 0.001f &&
-            abs(snapshot.rendererRotationDegrees - reference.angleDegrees) <= 0.05f &&
             abs(destinationLeftExact - destinationLeftExact.roundToInt()) <= 0.001f &&
             abs(destinationTopExact - destinationTopExact.roundToInt()) <= 0.001f
         canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
@@ -4296,9 +4296,7 @@ private fun drawImageGlyphReferenceMask(
             }
             canvas.save()
             canvas.translate(centerX, centerY)
-            // 同行也不能忽略角度差；否则复制的像素不会落在目标行的真实上下边线方向。
-            val rotationDelta = snapshot.rendererRotationDegrees - reference.angleDegrees
-            canvas.rotate(rotationDelta)
+            // OCR 检测框角度不代表字形自身的斜度；复制真实像素时保留样本原始倾斜。
             canvas.drawBitmap(sourceMask, sourceRect, destination, paint)
             canvas.restore()
         }
