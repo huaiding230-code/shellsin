@@ -54,6 +54,16 @@ class ModelManagerActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onDestroy() {
+        super.onDestroy()
+
+        // 独立从桌面进入模型管理并退出时结束进程；
+        // 从编辑器内部打开时保留编辑器所在进程。
+        if (isFinishing && isTaskRoot && !isChangingConfigurations) {
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+    }
 }
 
 @Composable
