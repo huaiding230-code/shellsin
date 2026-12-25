@@ -38,7 +38,6 @@ class LaMaInpaintingEngine private constructor(
 ) : AutoCloseable {
 
     companion object {
-        private const val MODEL_ASSET = "models/inpaint/lama_fp16w.onnx"
         private const val MODEL_SIZE = 102_527_873L
         private const val MAX_INPUT_SIDE = 1536
         private const val MAX_PATCH_PIXELS = 10_000_000L
@@ -46,18 +45,15 @@ class LaMaInpaintingEngine private constructor(
 
         suspend fun create(context: Context): LaMaInpaintingEngine {
             val appContext = context.applicationContext
-            val modelFile = File(appContext.codeCacheDir, "lama_fp16w.onnx")
-            if (!modelFile.isFile || modelFile.length() != MODEL_SIZE) {
-                val temporary = File(appContext.codeCacheDir, "lama_fp16w.onnx.part")
-                temporary.delete()
-                appContext.assets.open(MODEL_ASSET).buffered().use { input ->
-                    temporary.outputStream().buffered().use { output -> input.copyTo(output) }
-                }
-                require(temporary.isFile && temporary.length() == MODEL_SIZE) {
-                    "The bundled LaMa model is incomplete"
-                }
-                if (modelFile.exists()) modelFile.delete()
-                check(temporary.renameTo(modelFile)) { "Unable to prepare the LaMa model" }
+            val externalFiles = appContext.getExternalFilesDir(null)
+                ?: error("External app storage is unavailable")
+            val modelDirectory = File(externalFiles, "models")
+            check(modelDirectory.exists() || modelDirectory.mkdirs()) {
+                "Unable to access the model folder: ${modelDirectory.absolutePath}"
+            }
+            val modelFile = File(modelDirectory, "lama_fp16w.onnx")
+            require(modelFile.isFile && modelFile.length() == MODEL_SIZE) {
+                "LaMa model is missing or incomplete. Place lama_fp16w.onnx in: ${modelDirectory.absolutePath}"
             }
 
             val environment = OrtEnvironment.getEnvironment()

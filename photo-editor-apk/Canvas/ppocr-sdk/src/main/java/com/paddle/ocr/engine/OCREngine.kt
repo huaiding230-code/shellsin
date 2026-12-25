@@ -31,19 +31,19 @@ class OCREngine(
     context: Context,
     private val config: PaddleOCRConfig,
     engineConfig: EngineConfig,
-    detModelAsset: String = "models/det/inference.onnx",
-    recModelAsset: String = "models/rec/inference.onnx",
-    recConfigAsset: String = "models/rec/inference.yml",
+    detModelPath: String,
+    recModelPath: String,
+    recConfigPath: String,
 ) {
-    private val ortManager = ORTSessionManager(context, engineConfig)
+    private val ortManager = ORTSessionManager(engineConfig)
     private val detectionEngine: DetectionEngine
     private val recognitionEngine: RecognitionEngine
     val coldLoadTimeMs: Long get() = ortManager.coldLoadTimeMs
 
     init {
         val configured = try {
-            ortManager.loadModels(detModelAsset, recModelAsset)
-            val recModelConfig = ModelConfig.parse(context, recConfigAsset)
+            ortManager.loadModels(detModelPath, recModelPath)
+            val recModelConfig = ModelConfig.parse(recConfigPath)
             recModelConfig
         } catch (t: Throwable) {
             ortManager.release()

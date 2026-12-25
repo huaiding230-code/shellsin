@@ -337,7 +337,7 @@ fun CanvasApp(
                     )
                 }
 
-                replacementStage = "下载并加载 GaRNet 模型"
+                replacementStage = "加载 GaRNet 模型"
                 engine = withContext(Dispatchers.IO) {
                     GaRNetInpaintingEngine.create(context)
                 }

@@ -14,21 +14,21 @@
 
 package com.paddle.ocr.model
 
-import android.content.Context
 import com.paddle.ocr.util.YamlUtils
+import java.io.File
 
 data class ModelConfig(
     val characterList: List<String>,
 ) {
     companion object {
-        fun parse(context: Context, assetPath: String): ModelConfig {
+        fun parse(configPath: String): ModelConfig {
             val content = try {
-                context.assets.open(assetPath).bufferedReader().use { it.readText() }
+                File(configPath).bufferedReader().use { it.readText() }
             } catch (t: Throwable) {
-                throw OCRError.ConfigParseFailed(assetPath, t)
+                throw OCRError.ConfigParseFailed(configPath, t)
             }
             val characterDict = try {
-                extractCharacterDict(content, assetPath)
+                extractCharacterDict(content, configPath)
             } catch (e: OCRError.ConfigParseFailed) {
                 throw e
             } catch (t: Throwable) {

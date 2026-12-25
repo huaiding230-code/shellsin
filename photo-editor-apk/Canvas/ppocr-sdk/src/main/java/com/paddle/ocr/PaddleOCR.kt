@@ -22,6 +22,7 @@ import com.paddle.ocr.model.OCRRunResult
 import com.paddle.ocr.model.OCRError
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class PaddleOCR private constructor(
     private val engine: OCREngine,
@@ -31,13 +32,8 @@ class PaddleOCR private constructor(
 
     companion object {
 
-        suspend fun create(context: Context): PaddleOCR {
-            val appContext = context.applicationContext
-            return withContext(Dispatchers.IO) {
-                val engine = OCREngine(appContext, PaddleOCRConfig(), EngineConfig())
-                PaddleOCR(engine)
-            }
-        }
+        suspend fun create(context: Context): PaddleOCR =
+            create(context, PaddleOCRConfig(), EngineConfig())
 
         suspend fun create(
             context: Context,
@@ -45,8 +41,18 @@ class PaddleOCR private constructor(
             engineConfig: EngineConfig = EngineConfig(),
         ): PaddleOCR {
             val appContext = context.applicationContext
+            val externalFiles = appContext.getExternalFilesDir(null)
+                ?: error("External app storage is unavailable")
+            val modelDirectory = File(externalFiles, "models")
             return withContext(Dispatchers.IO) {
-                val engine = OCREngine(appContext, config, engineConfig)
+                val engine = OCREngine(
+                    appContext,
+                    config,
+                    engineConfig,
+                    detModelPath = File(modelDirectory, "ocr_det.onnx").absolutePath,
+                    recModelPath = File(modelDirectory, "ocr_rec.onnx").absolutePath,
+                    recConfigPath = File(modelDirectory, "ocr_rec.yml").absolutePath,
+                )
                 PaddleOCR(engine)
             }
         }
@@ -55,17 +61,17 @@ class PaddleOCR private constructor(
             context: Context,
             config: PaddleOCRConfig,
             engineConfig: EngineConfig,
-            detModelAssetPath: String,
-            recModelAssetPath: String,
-            recConfigAssetPath: String,
+            detModelPath: String,
+            recModelPath: String,
+            recConfigPath: String,
         ): PaddleOCR {
             val appContext = context.applicationContext
             return withContext(Dispatchers.IO) {
                 val engine = OCREngine(
                     appContext, config, engineConfig,
-                    detModelAsset = detModelAssetPath,
-                    recModelAsset = recModelAssetPath,
-                    recConfigAsset = recConfigAssetPath,
+                    detModelPath = detModelPath,
+                    recModelPath = recModelPath,
+                    recConfigPath = recConfigPath,
                 )
                 PaddleOCR(engine)
             }

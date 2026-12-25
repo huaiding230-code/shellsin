@@ -33,7 +33,7 @@ import kotlin.math.roundToInt
 /**
  * Dedicated scene-text removal engine for OCR character replacement.
  *
- * The 512x512 ONNX model is packaged in the APK and copied to private app storage.
+ * The 512x512 ONNX model is read directly from the app's external models folder.
  * Runtime network access is not required. Manual brush erasing remains on LaMa.
  */
 class GaRNetInpaintingEngine private constructor(
@@ -47,7 +47,7 @@ class GaRNetInpaintingEngine private constructor(
         private const val CONTEXT_MARGIN = 160
         private const val MAX_PATCH_PIXELS = 16_000_000L
 
-        private const val MODEL_ASSET = "models/garnet/garnet_512.onnx"
+        private const val MODEL_FILE_NAME = "garnet_512.onnx"
         private const val MODEL_SHA256 =
             "1718dcacb8c3f406c57f617a531f0cbaeeccd7083b7dfabc7df4fd6d077601d0"
 
@@ -78,40 +78,19 @@ class GaRNetInpaintingEngine private constructor(
         }
 
         private fun prepareModel(context: Context): File {
-            val modelDirectory = File(context.noBackupFilesDir, "models/garnet")
+            val externalFiles = context.getExternalFilesDir(null)
+                ?: error("External app storage is unavailable")
+            val modelDirectory = File(externalFiles, "models")
             check(modelDirectory.exists() || modelDirectory.mkdirs()) {
-                "Unable to create the GaRNet model directory"
+                "Unable to access the model folder: ${modelDirectory.absolutePath}"
             }
 
-            val modelFile = File(modelDirectory, "garnet_512.onnx")
-            if (modelFile.isFile &&
-                modelFile.length() >= MODEL_MIN_BYTES &&
-                sha256(modelFile) == MODEL_SHA256
-            ) {
-                return modelFile
+            val modelFile = File(modelDirectory, MODEL_FILE_NAME)
+            require(modelFile.isFile && modelFile.length() >= MODEL_MIN_BYTES) {
+                "GaRNet model is missing. Place ${MODEL_FILE_NAME} in: ${modelDirectory.absolutePath}"
             }
-
-            val temporary = File(modelDirectory, "garnet_512.onnx.part")
-            temporary.delete()
-
-            // The model is bundled in the APK. Copy it locally once so ONNX Runtime
-            // can open a filesystem path; no network request is made on the device.
-            context.assets.open(MODEL_ASSET).buffered().use { input ->
-                temporary.outputStream().buffered().use { output ->
-                    input.copyTo(output, 256 * 1024)
-                }
-            }
-
-            require(temporary.isFile && temporary.length() >= MODEL_MIN_BYTES) {
-                "The bundled GaRNet model is incomplete"
-            }
-            require(sha256(temporary) == MODEL_SHA256) {
-                "The bundled GaRNet model checksum mismatch"
-            }
-
-            if (modelFile.exists()) modelFile.delete()
-            check(temporary.renameTo(modelFile)) {
-                "Unable to install the bundled GaRNet model"
+            require(sha256(modelFile) == MODEL_SHA256) {
+                "GaRNet model checksum mismatch: ${modelFile.absolutePath}"
             }
             return modelFile
         }

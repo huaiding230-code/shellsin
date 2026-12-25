@@ -17,13 +17,12 @@ package com.paddle.ocr.engine
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
-import android.content.Context
 import com.paddle.ocr.EngineConfig
 import com.paddle.ocr.model.OCRError
+import java.io.File
 import java.nio.FloatBuffer
 
 class ORTSessionManager(
-    private val context: Context,
     private val config: EngineConfig,
 ) {
     private var env: OrtEnvironment? = null
@@ -34,7 +33,7 @@ class ORTSessionManager(
     var coldLoadTimeMs: Long = 0
         private set
 
-    fun loadModels(detAssetPath: String, recAssetPath: String) {
+    fun loadModels(detModelPath: String, recModelPath: String) {
         val loadStart = System.currentTimeMillis()
         env = OrtEnvironment.getEnvironment()
         val opts = OrtSession.SessionOptions().apply {
@@ -43,15 +42,15 @@ class ORTSessionManager(
         }
         try {
             val ortEnv = env ?: throw OCRError.ModelLoadFailed("OCR", Exception("Environment not initialized"))
-            val detBytes = readModelAsset(detAssetPath)
-            val recBytes = readModelAsset(recAssetPath)
+            val detFile = requireModelFile(detModelPath)
+            val recFile = requireModelFile(recModelPath)
             try {
-                detSession = ortEnv.createSession(detBytes, opts)
+                detSession = ortEnv.createSession(detFile.absolutePath, opts)
             } catch (t: Throwable) {
                 throw OCRError.ModelLoadFailed("detection", t)
             }
             try {
-                recSession = ortEnv.createSession(recBytes, opts)
+                recSession = ortEnv.createSession(recFile.absolutePath, opts)
             } catch (t: Throwable) {
                 detSession?.close()
                 detSession = null
@@ -104,12 +103,12 @@ class ORTSessionManager(
         }
     }
 
-    private fun readModelAsset(assetPath: String): ByteArray {
-        return try {
-            context.assets.open(assetPath).use { it.readBytes() }
-        } catch (t: Throwable) {
-            throw OCRError.ModelNotFound(assetPath, t)
+    private fun requireModelFile(path: String): File {
+        val file = File(path)
+        if (!file.isFile || file.length() <= 0L) {
+            throw OCRError.ModelNotFound(path)
         }
+        return file
     }
 
     private fun runSession(

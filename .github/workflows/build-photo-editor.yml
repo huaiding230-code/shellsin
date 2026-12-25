@@ -106,21 +106,52 @@ jobs:
       - name: Install Android 17 SDK
         run: sdkmanager --channel=1 "platforms;android-37.0" "build-tools;37.0.0"
 
-      - name: Bundle verified GaRNet model
+      - name: Download and verify standalone models
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          MODEL_DIR="photo-editor-apk/Canvas/app/src/main/assets/models/garnet"
+          MODEL_DIR="$RUNNER_TEMP/photo-editor-models"
           mkdir -p "$MODEL_DIR"
+
+          curl --fail --location --retry 3 \
+            "https://huggingface.co/AUXOUT-TEAM/agit-lama-inpainting/resolve/main/lama_fp16w.onnx?download=true" \
+            --output "$MODEL_DIR/lama_fp16w.onnx"
+          printf '%s  %s\n' \
+            "3000bc2ada170e1a4dc5b1926c9a7cefc3bf66892069cbf7e2a2736cb3ccf84a" \
+            "$MODEL_DIR/lama_fp16w.onnx" | sha256sum --check
+          test "$(stat -c '%s' "$MODEL_DIR/lama_fp16w.onnx")" -eq 102527873
+
+          curl --fail --location --retry 3 \
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx" \
+            --output "$MODEL_DIR/ocr_det.onnx"
+          printf '%s  %s\n' \
+            "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e" \
+            "$MODEL_DIR/ocr_det.onnx" | sha256sum --check
+          test "$(stat -c '%s' "$MODEL_DIR/ocr_det.onnx")" -gt 5000000
+
+          curl --fail --location --retry 3 \
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.onnx" \
+            --output "$MODEL_DIR/ocr_rec.onnx"
+          printf '%s  %s\n' \
+            "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634" \
+            "$MODEL_DIR/ocr_rec.onnx" | sha256sum --check
+          test "$(stat -c '%s' "$MODEL_DIR/ocr_rec.onnx")" -gt 10000000
+
+          curl --fail --location --retry 3 \
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.yml" \
+            --output "$MODEL_DIR/ocr_rec.yml"
+          printf '%s  %s\n' \
+            "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1" \
+            "$MODEL_DIR/ocr_rec.yml" | sha256sum --check
+
           gh release download garnet-onnx-v1 \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "garnet_512.onnx" \
-            --dir "$RUNNER_TEMP"
+            --dir "$MODEL_DIR"
           printf '%s  %s\n' \
             "1718dcacb8c3f406c57f617a531f0cbaeeccd7083b7dfabc7df4fd6d077601d0" \
-            "$RUNNER_TEMP/garnet_512.onnx" | sha256sum --check
-          cp "$RUNNER_TEMP/garnet_512.onnx" "$MODEL_DIR/garnet_512.onnx"
+            "$MODEL_DIR/garnet_512.onnx" | sha256sum --check
           test "$(stat -c '%s' "$MODEL_DIR/garnet_512.onnx")" -gt 20000000
 
       - name: Build signed release APK
@@ -172,17 +203,52 @@ jobs:
           printf '%s\n' "$NATIVE_LINE" | grep -Fq "armeabi-v7a"
           ! printf '%s\n' "$NATIVE_LINE" | grep -Eq 'x86_64|x86'
 
-          unzip -l "$APK" | grep -F "assets/models/det/inference.onnx"
-          unzip -l "$APK" | grep -F "assets/models/rec/inference.onnx"
-          unzip -l "$APK" | grep -F "assets/models/rec/inference.yml"
-          unzip -l "$APK" | grep -F "assets/models/inpaint/lama_fp16w.onnx"
-          unzip -l "$APK" | grep -F "assets/models/garnet/garnet_512.onnx"
-          unzip -l "$APK" | grep -F "assets/licenses/LaMa-APACHE-2.0.txt"
+          if unzip -l "$APK" | grep -Eq 'assets/models/.*\.(onnx|yml)
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
           name: photo-editor-apk-ppocrv6-signed-release
           path: photo-editor-apk/Canvas/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
+; then
+            echo "Model weights must not be packaged inside the APK"
+            exit 1
+          fi
+          echo "APK size: $(stat -c '%s' "$APK") bytes (model weights excluded)"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: photo-editor-apk-ppocrv6-signed-release
+          path: photo-editor-apk/Canvas/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload OCR model files
+        uses: actions/upload-artifact@v7
+        with:
+          name: photo-editor-model-ocr
+          path: |
+            ${{ runner.temp }}/photo-editor-models/ocr_det.onnx
+            ${{ runner.temp }}/photo-editor-models/ocr_rec.onnx
+            ${{ runner.temp }}/photo-editor-models/ocr_rec.yml
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload LaMa model
+        uses: actions/upload-artifact@v7
+        with:
+          name: photo-editor-model-lama
+          path: ${{ runner.temp }}/photo-editor-models/lama_fp16w.onnx
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload GaRNet model
+        uses: actions/upload-artifact@v7
+        with:
+          name: photo-editor-model-garnet
+          path: ${{ runner.temp }}/photo-editor-models/garnet_512.onnx
           if-no-files-found: error
           retention-days: 14

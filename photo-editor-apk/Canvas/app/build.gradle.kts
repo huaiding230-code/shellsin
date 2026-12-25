@@ -1,6 +1,5 @@
 import java.io.File
 import java.net.URL
-import java.security.MessageDigest
 
 /*
  * SPDX-FileCopyrightText: The LineageOS Project
@@ -92,72 +91,35 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
 
-val downloadLaMaInpaintingModel = tasks.register("downloadLaMaInpaintingModel") {
-    val modelFile = layout.projectDirectory.file("src/main/assets/models/inpaint/lama_fp16w.onnx").asFile
+val downloadLaMaLicense = tasks.register("downloadLaMaLicense") {
     val licenseFile = layout.projectDirectory.file("src/main/assets/licenses/LaMa-APACHE-2.0.txt").asFile
-    outputs.files(modelFile, licenseFile)
-    outputs.upToDateWhen { false }
+    outputs.file(licenseFile)
+    outputs.upToDateWhen { licenseFile.isFile && licenseFile.length() >= 5000L }
 
     doLast {
-        val expectedSize = 102_527_873L
-        val expectedSha256 = "3000bc2ada170e1a4dc5b1926c9a7cefc3bf66892069cbf7e2a2736cb3ccf84a"
-
-        fun sha256(file: File): String {
-            val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().buffered().use { input ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    digest.update(buffer, 0, count)
-                }
-            }
-            return digest.digest().joinToString("") { "%02x".format(it) }
-        }
-
-        fun download(url: String, target: File, minimumBytes: Long) {
-            target.parentFile.mkdirs()
-            val temporary = File(target.parentFile, target.name + ".part")
-            temporary.delete()
-            val connection = URL(url).openConnection().apply {
-                connectTimeout = 30_000
-                readTimeout = 300_000
-                setRequestProperty("User-Agent", "Canvas-LaMa-Inpainting")
-            }
-            connection.getInputStream().buffered().use { input ->
-                temporary.outputStream().buffered().use { output -> input.copyTo(output) }
-            }
-            require(temporary.isFile && temporary.length() >= minimumBytes) {
-                "Downloaded file is missing or incomplete: ${target.name}"
-            }
-            if (target.exists()) target.delete()
-            check(temporary.renameTo(target)) {
-                "Unable to place downloaded file: ${target.name}"
-            }
-        }
-
-        if (!modelFile.isFile || modelFile.length() != expectedSize || sha256(modelFile) != expectedSha256) {
-            download(
-                "https://huggingface.co/AUXOUT-TEAM/agit-lama-inpainting/resolve/main/lama_fp16w.onnx?download=true",
-                modelFile,
-                expectedSize,
-            )
-            val actual = sha256(modelFile)
-            require(actual == expectedSha256) {
-                "LaMa model SHA-256 mismatch: $actual"
-            }
-        }
-
         if (!licenseFile.isFile || licenseFile.length() < 5000L) {
-            download(
-                "https://huggingface.co/AUXOUT-TEAM/agit-lama-inpainting/resolve/main/LICENSE?download=true",
-                licenseFile,
-                5000L,
-            )
+            licenseFile.parentFile.mkdirs()
+            val temporary = File(licenseFile.parentFile, licenseFile.name + ".part")
+            temporary.delete()
+            URL("https://huggingface.co/AUXOUT-TEAM/agit-lama-inpainting/resolve/main/LICENSE?download=true")
+                .openConnection().apply {
+                    connectTimeout = 30_000
+                    readTimeout = 300_000
+                    setRequestProperty("User-Agent", "Canvas-LaMa-License")
+                }.getInputStream().buffered().use { input ->
+                    temporary.outputStream().buffered().use { output -> input.copyTo(output) }
+                }
+            require(temporary.isFile && temporary.length() >= 5000L) {
+                "Downloaded LaMa license is missing or incomplete"
+            }
+            licenseFile.delete()
+            check(temporary.renameTo(licenseFile)) {
+                "Unable to place the LaMa license file"
+            }
         }
     }
 }
 
 tasks.named("preBuild").configure {
-    dependsOn(downloadLaMaInpaintingModel)
+    dependsOn(downloadLaMaLicense)
 }
