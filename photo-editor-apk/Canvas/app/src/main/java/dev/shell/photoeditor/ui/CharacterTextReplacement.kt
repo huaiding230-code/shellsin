@@ -3207,6 +3207,11 @@ private data class ImageGlyphTargetGeometry(
     val sameVisualLine: Boolean,
 )
 
+private fun isTypographicDescender(text: String): Boolean =
+    text.singleOrNull()?.let {
+        it.isLowerCase() && it in setOf('g', 'j', 'p', 'q', 'y')
+    } == true
+
 private fun imageGlyphBaselineProjection(
     snapshot: TextCharacterSnapshot,
     reference: TextGlyphReference,
@@ -3522,7 +3527,13 @@ private fun imageGlyphTargetGeometry(
             bottomCenter.y * snapshot.sourceCrossAxis.y -
             imageGlyphBaselineProjection(snapshot, reference)
     }
-    val scaledDescender = sampleVisualBottom * heightScale
+    // 普通数字、大写字母和符号的下边线必须落在目标行共同基线上；
+    // 只有真正的小写下伸字母才保留样本下伸量，避免把样本自身的基线误差带到新行。
+    val scaledDescender = if (isTypographicDescender(reference.text)) {
+        sampleVisualBottom * heightScale
+    } else {
+        0f
+    }
     // 尺寸统一按实心笔画和可见抗锯齿边缘的外轮廓计算，保证绘制与像素审计使用同一边界。
     // 跨行按原比例缩放；宽度超过本行字格时，只收窄横向尺寸，不侵入相邻字符。
     val naturalWidthScale = if (sameVisualLine) 1f else heightScale
@@ -3535,7 +3546,7 @@ private fun imageGlyphTargetGeometry(
     }
     return ImageGlyphTargetGeometry(
         widthPx = fittedWidth.coerceAtLeast(1f),
-        heightPx = (visualHeight * heightScale + scaledDescender).coerceAtLeast(1f),
+        heightPx = (preferredHeight + scaledDescender).coerceAtLeast(1f),
         scale = heightScale,
         sameVisualLine = sameVisualLine,
     )
@@ -3734,7 +3745,13 @@ private fun drawImageGlyphReferenceMask(
                 bottomCenter.y * snapshot.sourceCrossAxis.y -
                 imageGlyphBaselineProjection(snapshot, reference)
         }
-        val descender = if (snapshot.isVertical) 0f else sampleVisualBottom * geometry.scale
+        val descender = if (
+            snapshot.isVertical || !isTypographicDescender(reference.text)
+        ) {
+            0f
+        } else {
+            sampleVisualBottom * geometry.scale
+        }
         val destinationInkLeft = targetInkLeftOffset
         val destinationInkTop = targetInkTopOffset
         val destinationInkBottom = targetInkBottomOffset + descender
