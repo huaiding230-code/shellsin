@@ -1339,7 +1339,7 @@ private fun analyzeCharacter(
 
         val rawInkMask = BooleanArray(contrasts.size) { contrasts[it] >= threshold }
         val filteredInkMask = BooleanArray(contrasts.size)
-        if (character.text.singleOrNull()?.isDigit() == true) {
+        if (isolateSingleGlyph || character.text.singleOrNull()?.isDigit() == true) {
             data class InkComponent(
                 val pixels: IntArray,
                 val left: Int,
