@@ -298,8 +298,8 @@ internal fun captureTextCharacterSnapshots(
         // 原字符“1”本身很窄，不能直接用它的笔画宽度限制替换字符。
         // 参考相邻字符的字形宽度，同时用目标字符格和相邻间距防止新字符互相覆盖。
         val targetPosition = targetCenter.x * advanceAxis.x + targetCenter.y * advanceAxis.y
-        val layoutNeighbours = layoutNeighboursById[character.id].orEmpty()
-        val orderedPositions = (layoutNeighbours + character)
+        val layoutRegions = layoutNeighboursById[character.id].orEmpty()
+        val orderedPositions = (layoutRegions + character)
             .distinctBy { it.id }
             .map { region ->
                 val center = centerOf(region.quadrilateral)
