@@ -1487,15 +1487,19 @@ private fun resolveImageGlyphSampleCell(
             ?.width
             ?.takeIf { it >= 1f }
     }
-    val typicalBlankGap = median(
-        measuredGapWidths,
-        max(1f, typicalAdvance * 0.12f),
-    )
+    // 连续字符之间的正常空白通常是同行较小的字间隙；宽空白可能包含多个空格，
+    // 不能用它扩大单字范围。只取同行实际测得的最小有效空白作为边缘余量上限。
+    val minimumBlankGap = measuredGapWidths
+        .filter { it >= 1f }
+        .minOrNull()
+        ?: max(1f, typicalAdvance * 0.12f)
+
     fun selectActualBlankGap(firstCenter: Float, secondCenter: Float): BlankGap? {
         val gaps = blankGapsBetween(firstCenter, secondCenter)
             .filter { it.width >= 1f }
         if (gaps.isEmpty()) return null
-        return gaps.minByOrNull { abs(it.width - typicalBlankGap) }
+        // 在当前字与相邻字之间优先使用最窄的实际空白段，不把多空格合并成大字距。
+        return gaps.minByOrNull { it.width }
     }
 
     // 边界不取两个字符中心的中点，而是直接落在真实空白带靠当前字符一侧的边缘。
@@ -1515,13 +1519,17 @@ private fun resolveImageGlyphSampleCell(
         }
         ?.let { alongStart + it + 1f }
 
-    val minAdvance = leftGap?.end
+    // 边界只向空白区内移动“最小正常字间隙”的一半。
+    // 若相邻字符隔着多个空格，当前字符范围仍只扩到最小字间隙，不吞掉整段空白。
+    val leftGapInset = leftGap?.let { min(it.width * 0.5f, minimumBlankGap * 0.5f) } ?: 0f
+    val rightGapInset = rightGap?.let { min(it.width * 0.5f, minimumBlankGap * 0.5f) } ?: 0f
+    val minAdvance = leftGap?.end?.minus(leftGapInset)
         ?: if (previousCenter == null) {
             firstOccupiedBeforeCenter ?: (targetCenterAlong - fallbackHalfAdvance)
         } else {
             targetProjectedBounds.minOrNull() ?: (targetCenterAlong - fallbackHalfAdvance)
         }
-    val maxAdvance = rightGap?.start
+    val maxAdvance = rightGap?.start?.plus(rightGapInset)
         ?: if (nextCenter == null) {
             lastOccupiedAfterCenter ?: (targetCenterAlong + fallbackHalfAdvance)
         } else {
