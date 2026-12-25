@@ -1267,6 +1267,8 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         ).coerceAtLeast(2f)
         val horizontalAngles = ArrayList<Float>()
         val verticalAngles = ArrayList<Float>()
+        val horizontalSupportByLabel = IntArray(labelCount)
+        val verticalSupportByLabel = IntArray(labelCount)
         val byX = components.sortedBy { it.centerX }
         for (i in byX.indices) {
             val first = byX[i]
@@ -1278,7 +1280,11 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 if (dx > componentScale * 4.5f) break
                 if (abs(dy) > max(componentScale * 0.85f, dx * 0.55f)) continue
                 val angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                if (abs(angle) <= 38f) horizontalAngles += angle
+                if (abs(angle) <= 38f) {
+                    horizontalAngles += angle
+                    horizontalSupportByLabel[first.label]++
+                    horizontalSupportByLabel[second.label]++
+                }
             }
         }
         val byY = components.sortedBy { it.centerY }
@@ -1292,7 +1298,11 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 if (dy > componentScale * 4.5f) break
                 if (abs(dx) > max(componentScale * 0.85f, dy * 0.55f)) continue
                 val angle = Math.toDegrees(atan2(dx.toDouble(), dy.toDouble())).toFloat()
-                if (abs(angle) <= 38f) verticalAngles += angle
+                if (abs(angle) <= 38f) {
+                    verticalAngles += angle
+                    verticalSupportByLabel[first.label]++
+                    verticalSupportByLabel[second.label]++
+                }
             }
         }
 
@@ -1308,84 +1318,169 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             return median(inliers, peak * 2f)
         }
 
-        val horizontalDirectionSupport = horizontalAngles.size
-        val verticalDirectionSupport = verticalAngles.size
-        val vertical = verticalDirectionSupport > horizontalDirectionSupport * 1.15f
-        val directionAngle = if (vertical) {
-            Math.toRadians(dominantAngle(verticalAngles).toDouble())
-        } else {
-            Math.toRadians(dominantAngle(horizontalAngles).toDouble())
-        }
-        val advanceAxis = if (vertical) {
-            Offset(kotlin.math.sin(directionAngle).toFloat(), kotlin.math.cos(directionAngle).toFloat())
-        } else {
-            Offset(kotlin.math.cos(directionAngle).toFloat(), kotlin.math.sin(directionAngle).toFloat())
-        }
-        val crossAxis = Offset(-advanceAxis.y, advanceAxis.x)
+        data class DirectionMode(
+            val components: List<PixelTextComponent>,
+            val isVertical: Boolean,
+            val angleDegrees: Float,
+        )
+        val horizontalAngle = dominantAngle(horizontalAngles)
+        val verticalAngle = dominantAngle(verticalAngles)
+        val horizontalDominance = horizontalAngles.size
+        val verticalDominance = verticalAngles.size
+        val hasTwoOrientations =
+            horizontalDominance >= 4 &&
+                verticalDominance >= 4 &&
+                min(horizontalDominance, verticalDominance) >=
+                max(horizontalDominance, verticalDominance) * 0.60f
 
-        fun along(x: Float, y: Float): Float = x * advanceAxis.x + y * advanceAxis.y
-        fun across(x: Float, y: Float): Float = x * crossAxis.x + y * crossAxis.y
-        fun componentCrossBounds(component: PixelTextComponent): Pair<Float, Float> {
-            val corners = arrayOf(
-                Offset(component.left.toFloat(), component.top.toFloat()),
-                Offset((component.left + component.width).toFloat(), component.top.toFloat()),
-                Offset((component.left + component.width).toFloat(), (component.top + component.height).toFloat()),
-                Offset(component.left.toFloat(), (component.top + component.height).toFloat()),
+        val orientationModes = if (hasTwoOrientations) {
+            val horizontalComponents = ArrayList<PixelTextComponent>()
+            val verticalComponents = ArrayList<PixelTextComponent>()
+            val undecidedComponents = ArrayList<PixelTextComponent>()
+            components.forEach { component ->
+                val horizontalSupport = horizontalSupportByLabel[component.label]
+                val verticalSupport = verticalSupportByLabel[component.label]
+                when {
+                    horizontalSupport > verticalSupport && horizontalSupport > 0 ->
+                        horizontalComponents += component
+                    verticalSupport > horizontalSupport && verticalSupport > 0 ->
+                        verticalComponents += component
+                    else -> undecidedComponents += component
+                }
+            }
+
+            // 小数点、标点和断开的笔画可能没有自己的方向邻居；
+            // 它们归入空间上最近的已确认文字方向，而不是丢弃或按 OCR 框定位。
+            undecidedComponents.forEach { component ->
+                fun nearestDistance(peers: List<PixelTextComponent>): Float =
+                    peers.minOfOrNull { peer ->
+                        hypot(peer.centerX - component.centerX, peer.centerY - component.centerY)
+                    } ?: Float.POSITIVE_INFINITY
+                val horizontalDistance = nearestDistance(horizontalComponents)
+                val verticalDistance = nearestDistance(verticalComponents)
+                when {
+                    horizontalDistance <= componentScale * 4f &&
+                        horizontalDistance <= verticalDistance -> horizontalComponents += component
+                    verticalDistance <= componentScale * 4f -> verticalComponents += component
+                    horizontalDominance >= verticalDominance -> horizontalComponents += component
+                    else -> verticalComponents += component
+                }
+            }
+
+            if (horizontalComponents.size >= 2 && verticalComponents.size >= 2) {
+                listOf(
+                    DirectionMode(horizontalComponents, false, horizontalAngle),
+                    DirectionMode(verticalComponents, true, verticalAngle),
+                )
+            } else {
+                listOf(
+                    DirectionMode(
+                        components,
+                        isVertical = verticalDominance > horizontalDominance * 1.15f,
+                        angleDegrees = if (verticalDominance > horizontalDominance * 1.15f) {
+                            verticalAngle
+                        } else {
+                            horizontalAngle
+                        },
+                    )
+                )
+            }
+        } else {
+            val useVertical = verticalDominance > horizontalDominance * 1.15f
+            listOf(
+                DirectionMode(
+                    components = components,
+                    isVertical = useVertical,
+                    angleDegrees = if (useVertical) verticalAngle else horizontalAngle,
+                )
             )
-            return corners.minOf { across(it.x, it.y) } to corners.maxOf { across(it.x, it.y) }
         }
 
-        val projectedComponents = components.map { component ->
-            val bounds = componentCrossBounds(component)
-            component.copy(minCross = bounds.first, maxCross = bounds.second)
-        }.sortedBy { (it.minCross + it.maxCross) * 0.5f }
-
-        // 以真实墨迹组件的投影范围聚合成行；相邻行之间的空白不会被当作字符。
-        val typicalCrossSpan = median(
-            projectedComponents.map { (it.maxCross - it.minCross).coerceAtLeast(1f) },
-            componentScale,
-        ).coerceAtLeast(2f)
-        // 允许同一字形中相互分离的点画与主体进入同一行带；更远的行仍由独立空白分开。
-        val lineJoinGap = max(2f, typicalCrossSpan * 0.36f)
+        // 每个方向独立建立行/列带，允许一张图片同时包含横排和竖排文字。
         data class PixelLineDraft(
             val components: MutableList<PixelTextComponent>,
             var minCross: Float,
             var maxCross: Float,
+            val advanceAxis: Offset,
+            val crossAxis: Offset,
+            val isVertical: Boolean,
         )
         val lineDrafts = ArrayList<PixelLineDraft>()
-        for (component in projectedComponents) {
-            val match = lineDrafts.mapNotNull { line ->
-                val gap = when {
-                    component.minCross > line.maxCross -> component.minCross - line.maxCross
-                    line.minCross > component.maxCross -> line.minCross - component.maxCross
-                    else -> 0f
-                }
-                if (gap <= lineJoinGap) {
-                    line to abs(
-                        (component.minCross + component.maxCross) * 0.5f -
-                            (line.minCross + line.maxCross) * 0.5f
-                    )
-                } else null
-            }.minByOrNull { it.second }?.first
 
-            if (match == null) {
-                lineDrafts += PixelLineDraft(
-                    components = mutableListOf(component),
-                    minCross = component.minCross,
-                    maxCross = component.maxCross,
-                )
+        fun appendDirectionLines(mode: DirectionMode) {
+            val radians = Math.toRadians(mode.angleDegrees.toDouble())
+            val advanceAxis = if (mode.isVertical) {
+                Offset(kotlin.math.sin(radians).toFloat(), kotlin.math.cos(radians).toFloat())
             } else {
-                match.components += component
-                match.minCross = min(match.minCross, component.minCross)
-                match.maxCross = max(match.maxCross, component.maxCross)
+                Offset(kotlin.math.cos(radians).toFloat(), kotlin.math.sin(radians).toFloat())
             }
+            val crossAxis = Offset(-advanceAxis.y, advanceAxis.x)
+            fun across(x: Float, y: Float): Float = x * crossAxis.x + y * crossAxis.y
+
+            fun componentCrossBounds(component: PixelTextComponent): Pair<Float, Float> {
+                val corners = arrayOf(
+                    Offset(component.left.toFloat(), component.top.toFloat()),
+                    Offset((component.left + component.width).toFloat(), component.top.toFloat()),
+                    Offset(
+                        (component.left + component.width).toFloat(),
+                        (component.top + component.height).toFloat(),
+                    ),
+                    Offset(component.left.toFloat(), (component.top + component.height).toFloat()),
+                )
+                return corners.minOf { across(it.x, it.y) } to
+                    corners.maxOf { across(it.x, it.y) }
+            }
+
+            val projectedComponents = mode.components.map { component ->
+                val bounds = componentCrossBounds(component)
+                component.copy(minCross = bounds.first, maxCross = bounds.second)
+            }.sortedBy { (it.minCross + it.maxCross) * 0.5f }
+
+            val typicalCrossSpan = median(
+                projectedComponents.map { (it.maxCross - it.minCross).coerceAtLeast(1f) },
+                componentScale,
+            ).coerceAtLeast(2f)
+            // 同一字形中分离的点画可进入同一行带，但不会把相邻文字行的大片空白吞掉。
+            val lineJoinGap = max(2f, typicalCrossSpan * 0.36f)
+            val modeLines = ArrayList<PixelLineDraft>()
+            for (component in projectedComponents) {
+                val match = modeLines.mapNotNull { line ->
+                    val gap = when {
+                        component.minCross > line.maxCross -> component.minCross - line.maxCross
+                        line.minCross > component.maxCross -> line.minCross - component.maxCross
+                        else -> 0f
+                    }
+                    if (gap <= lineJoinGap) {
+                        line to abs(
+                            (component.minCross + component.maxCross) * 0.5f -
+                                (line.minCross + line.maxCross) * 0.5f
+                        )
+                    } else null
+                }.minByOrNull { it.second }?.first
+
+                if (match == null) {
+                    modeLines += PixelLineDraft(
+                        components = mutableListOf(component),
+                        minCross = component.minCross,
+                        maxCross = component.maxCross,
+                        advanceAxis = advanceAxis,
+                        crossAxis = crossAxis,
+                        isVertical = mode.isVertical,
+                    )
+                } else {
+                    match.components += component
+                    match.minCross = min(match.minCross, component.minCross)
+                    match.maxCross = max(match.maxCross, component.maxCross)
+                }
+            }
+            lineDrafts += modeLines
         }
 
+        orientationModes.forEach(::appendDirectionLines)
         val usableLines = lineDrafts
             .filter { line ->
                 line.components.size >= 2 || line.components.sumOf { it.area } >= 8
             }
-            .sortedBy { (it.minCross + it.maxCross) * 0.5f }
         if (usableLines.isEmpty()) return emptyList()
 
         val lineByLabel = IntArray(labelCount) { -1 }
@@ -1409,6 +1504,9 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         val projectionScale = 4f
         val result = ArrayList<ScannedImageGlyph>()
         usableLines.forEachIndexed { lineId, line ->
+            val advanceAxis = line.advanceAxis
+            val crossAxis = line.crossAxis
+            val vertical = line.isVertical
             val indices = linePixels[lineId].toIntArray()
             if (indices.isEmpty()) return@forEachIndexed
 
