@@ -191,8 +191,8 @@ jobs:
           cp "$MODEL_DIR/garnet_512.onnx" "$TEST_ASSETS/models/"
           cp photo-editor-apk/Canvas/testdata/regression/images/receipt_monospace.png \
             "$TEST_ASSETS/regression/receipt_monospace.png"
-          cp photo-editor-apk/Canvas/testdata/regression/images/user_receipt_5618.jpg \
-            "$TEST_ASSETS/regression/user_receipt_5618.jpg"
+          cp photo-editor-apk/Canvas/testdata/regression/images/user_receipt_5618.png \
+            "$TEST_ASSETS/regression/user_receipt_5618.png"
 
       - name: Enable Android emulator KVM access
         run: |

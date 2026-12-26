@@ -443,7 +443,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
         PythonReferenceReplacement.prepareRuntime(appContext)
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
-        val sourceBitmap = testContext.assets.open("regression/user_receipt_5618.jpg").use { input ->
+        val sourceBitmap = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
             BitmapFactory.decodeStream(input)
                 ?: error("Could not decode original user receipt")
         }
