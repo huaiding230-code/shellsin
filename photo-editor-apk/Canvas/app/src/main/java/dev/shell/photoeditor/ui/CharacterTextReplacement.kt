@@ -1773,8 +1773,10 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             val indices = linePixels[lineId].toIntArray()
             if (indices.isEmpty()) return@forEachIndexed
 
-            val lineMinCross = line.minCross - 0.5f
-            val lineMaxCross = line.maxCross + 0.5f
+            // 投影后的像素外沿随方向变化；45° 时半像素方格投影大于 0.5px。
+            val lineCrossPadding = pixelHalfExtentOnAxis(crossAxis)
+            val lineMinCross = line.minCross - lineCrossPadding
+            val lineMaxCross = line.maxCross + lineCrossPadding
             var minimumAlong = Float.POSITIVE_INFINITY
             var maximumAlong = Float.NEGATIVE_INFINITY
             for (index in indices) {
@@ -2598,7 +2600,11 @@ private fun analyzeCharacter(
             }
         }
         val edgeCoverage = ByteArray(contrasts.size) { index ->
-            if (!inkSupport[index] || (inkMask[index].toInt() and 0xFF) >= 128 ||
+            val globalX = left + index % width + 0.5f
+            val globalY = top + index / width + 0.5f
+            if (!inkSupport[index] ||
+                !glyphSampleCell.contains(globalX, globalY) ||
+                (inkMask[index].toInt() and 0xFF) >= 128 ||
                 colorVectorLengthSquared <= 1f
             ) {
                 0
