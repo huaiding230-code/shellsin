@@ -4943,16 +4943,6 @@ private fun drawImageGlyphReferenceMask(
         val actualHeight = measured?.inkHeightPx ?: 0f
         val actualTop = measured?.minCrossProjectionPx ?: 0f
         val actualBottom = measured?.maxCrossProjectionPx ?: 0f
-        val targetWidthAfterCalibration = source.inkWidthPx *
-            (if (snapshot.isVertical) activeScaleCross else activeScaleAdvance)
-        val sourceFullHeight = if (snapshot.isVertical) {
-            source.inkHeightPx
-        } else {
-            source.aboveBaselineHeightPx + source.belowBaselineExtentPx
-        }
-        val targetHeightAfterCalibration = sourceFullHeight *
-            (if (snapshot.isVertical) activeScaleAdvance else activeScaleCross)
-
         val crossBoundaryAligned = if (snapshot.isVertical) {
             measured != null &&
                 abs((actualTop + actualBottom) * 0.5f - patchCenterCross) <= 0.75f
@@ -4962,9 +4952,15 @@ private fun drawImageGlyphReferenceMask(
                 abs(actualBottom - targetBottomCross) <= 0.75f
         }
         val converged = measured != null &&
-            abs(actualWidth - targetWidthAfterCalibration) <= 1f &&
-            abs(actualHeight - targetHeightAfterCalibration) <= 1f &&
+            abs(actualWidth - geometry.widthPx) <= 1f &&
+            abs(actualHeight - geometry.heightPx) <= 1f &&
             crossBoundaryAligned
+        val targetBottomProjectionInSourceImage = if (snapshot.isVertical) {
+            snapshot.sourceCenter.x * targetCross.x +
+                snapshot.sourceCenter.y * targetCross.y
+        } else {
+            snapshot.sourceLineBaselineProjectionPx + descender
+        }
 
         val selectionScore = imageGlyphReferenceScore(snapshot, reference)
         val targetAngle = Math.toDegrees(
@@ -4972,17 +4968,17 @@ private fun drawImageGlyphReferenceMask(
         ).toFloat()
         val averageScale = (activeScaleAdvance + activeScaleCross) * 0.5f
         return LocalGlyphRenderMetrics(
-            targetInkWidthPx = targetWidthAfterCalibration,
-            targetInkHeightPx = targetHeightAfterCalibration,
+            targetInkWidthPx = geometry.widthPx,
+            targetInkHeightPx = geometry.heightPx,
             strokeWidthPx = reference.strokeWidthPx * averageScale,
             blurRadiusPx = snapshot.sourceReferenceContext?.edgeBlurRadiusPx
                 ?: reference.edgeBlurRadiusPx * averageScale,
-            usedFontSizePx = targetHeightAfterCalibration,
-            usedHorizontalScale = targetWidthAfterCalibration /
-                targetHeightAfterCalibration.coerceAtLeast(1f),
+            // 这些字段要与档案推导目标完全一致；实际像素宽高另行报告并参与校验。
+            usedFontSizePx = geometry.heightPx,
+            usedHorizontalScale = geometry.widthPx / geometry.heightPx.coerceAtLeast(1f),
             usedSlotWidthPx = snapshot.slotWidth,
             usedBaselineOffsetPx = snapshot.baselineOffset,
-            pathBaselineAnchorPx = targetBottomCross,
+            pathBaselineAnchorPx = targetBottomCross - patchCenterCross,
             usedRotationDegrees = targetAngle,
             actualPaintStrokeWidthPx = reference.strokeWidthPx * averageScale,
             actualBlurFilterRadiusPx = 0f,
@@ -4992,15 +4988,11 @@ private fun drawImageGlyphReferenceMask(
             descenderExtentPx = descender,
             calibrationIterations = calibrationIterations,
             calibrationConverged = converged,
-            renderMethod = "image-ocr-copy-affine",
+            renderMethod = "image-ocr-copy",
             copiedReferenceText = reference.text,
             referenceSelectionScore = selectionScore,
             targetInkAnchorOffsetPx = 0f,
-            targetInkBottomProjectionPx = if (snapshot.isVertical) {
-                patchCenterCross
-            } else {
-                targetBottomCross
-            },
+            targetInkBottomProjectionPx = targetBottomProjectionInSourceImage,
             nativePixelCopyMismatchPixels = nativePixelCopyMismatchPixels,
         )
     } finally {
