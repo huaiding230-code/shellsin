@@ -2566,7 +2566,11 @@ private fun splitMergedPixelGlyphByDensity(
                 if (segmentInk < minimumInkPerSegment) continue
 
                 val width = (endBin - startBin) / projectionScale
-                val widthPenalty = abs(kotlin.math.ln(width / expectedWidth.coerceAtLeast(0.5f))) * 0.12f
+                // 字符宽度允许有明显差异，但对过宽/过窄段增加二次惩罚，
+                // 避免为了追逐一个浅谷把首字切得过宽、把窄字符挤成碎片。
+                val relativeWidthError =
+                    (width - expectedWidth) / expectedWidth.coerceAtLeast(0.5f)
+                val widthPenalty = 0.40f * relativeWidthError * relativeWidthError
                 val cutPenalty = if (segmentCount == 1) {
                     0f
                 } else {
