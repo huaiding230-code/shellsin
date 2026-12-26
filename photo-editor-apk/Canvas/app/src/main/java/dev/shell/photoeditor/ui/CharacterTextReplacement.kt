@@ -239,24 +239,25 @@ private fun voteExactRowInkColor(
     var componentCount = 0
     candidates.forEach { candidate ->
         val width = candidate.stats.bounds.width
-        val luminanceByIndex = candidate.indices.map { index ->
+        val luminanceByPixel: List<Pair<Int, Float>> = candidate.indices.mapNotNull { index ->
             val x = candidate.stats.bounds.left + index % width
             val y = candidate.stats.bounds.top + index / width
             val pixel = source.getPixel(x, y)
+            if (((pixel ushr 24) and 0xFF) == 0) return@mapNotNull null
             val red = (pixel ushr 16) and 0xFF
             val green = (pixel ushr 8) and 0xFF
             val blue = pixel and 0xFF
-            Triple(pixel, 0.299f * red + 0.587f * green + 0.114f * blue)
-        }.filter { ((it.first ushr 24) and 0xFF) > 0 }
-        if (luminanceByIndex.isEmpty()) return@forEach
-        val sortedLuminance = luminanceByIndex.map { it.second }.sorted()
+            pixel to (0.299f * red + 0.587f * green + 0.114f * blue)
+        }
+        if (luminanceByPixel.isEmpty()) return@forEach
+        val sortedLuminance = luminanceByPixel.map { it.second }.sorted()
         val position = (sortedLuminance.size - 1) * 0.30f
         val low = kotlin.math.floor(position).toInt()
         val high = kotlin.math.ceil(position).toInt()
         val threshold = sortedLuminance[low] +
             (sortedLuminance[high] - sortedLuminance[low]) * (position - low)
         var componentDarkPixels = 0
-        luminanceByIndex.forEach pixelVote@{ (pixel, luminance) ->
+        luminanceByPixel.forEach pixelVote@{ (pixel, luminance) ->
             if (luminance > threshold) return@pixelVote
             val rgb = pixel and 0x00FFFFFF
             votes[rgb] = (votes[rgb] ?: 0) + 1
