@@ -81,6 +81,19 @@ timeout 10s adb pull /sdcard/Android/data/dev.shell.photoeditor.dev/files/receip
   "$OUT/" 2>/dev/null || true
 timeout 10s adb pull /sdcard/Android/data/dev.shell.photoeditor.dev/files/receipt-pipeline-failure.txt \
   "$OUT/" 2>/dev/null || true
+for file in \
+  receipt-additional-digit-cases.txt \
+  receipt-scan-3-to-7.png \
+  receipt-scan-4-to-9.png \
+  synthetic-digit-matrix-report.txt \
+  synthetic-scan-3-to-7.png \
+  synthetic-scan-4-to-9.png \
+  synthetic-scan-5-to-0.png \
+  synthetic-3-to-7.png \
+  synthetic-4-to-9.png \
+  synthetic-5-to-0.png; do
+  timeout 10s adb pull "/sdcard/Android/data/dev.shell.photoeditor.dev/files/$file" "$OUT/" 2>/dev/null || true
+done
 
 set +e
 timeout 10s adb devices -l > "$OUT/adb-devices-after-test.txt" 2>&1

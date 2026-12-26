@@ -37,6 +37,141 @@ import java.io.File
  */
 @RunWith(AndroidJUnit4::class)
 class ReceiptReplacementPipelineInstrumentedTest {
+    private fun createSyntheticDigitReceipt(): Pair<Bitmap, List<OcrCharacterRegion>> {
+        val bitmap = Bitmap.createBitmap(220, 108, Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(android.graphics.Color.WHITE)
+        val font = mapOf(
+            '0' to listOf("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+            '1' to listOf("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+            '2' to listOf("01110", "10001", "00001", "00010", "00100", "01000", "11111"),
+            '3' to listOf("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
+            '4' to listOf("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+            '5' to listOf("11111", "10000", "10000", "11110", "00001", "00001", "11110"),
+            '6' to listOf("01110", "10000", "10000", "11110", "10001", "10001", "01110"),
+            '7' to listOf("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+            '8' to listOf("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+            '9' to listOf("01110", "10001", "10001", "01111", "00001", "00001", "01110"),
+        )
+        val labels = ArrayList<OcrCharacterRegion>()
+        fun drawRow(text: String, top: Int, scale: Int, firstId: Int, regionId: Int) {
+            val gap = 3 * scale
+            var left = 20
+            text.forEachIndexed { index, character ->
+                val rows = checkNotNull(font[character])
+                rows.forEachIndexed { y, row ->
+                    row.forEachIndexed { x, bit ->
+                        if (bit == '1') {
+                            for (dy in 0 until scale) {
+                                for (dx in 0 until scale) {
+                                    bitmap.setPixel(
+                                        left + x * scale + dx,
+                                        top + y * scale + dy,
+                                        android.graphics.Color.BLACK,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                val width = 5 * scale
+                val height = 7 * scale
+                labels += OcrCharacterRegion(
+                    id = firstId + index,
+                    text = character.toString(),
+                    quadrilateral = listOf(
+                        androidx.compose.ui.geometry.Offset(left.toFloat(), top.toFloat()),
+                        androidx.compose.ui.geometry.Offset((left + width).toFloat(), top.toFloat()),
+                        androidx.compose.ui.geometry.Offset((left + width).toFloat(), (top + height).toFloat()),
+                        androidx.compose.ui.geometry.Offset(left.toFloat(), (top + height).toFloat()),
+                    ),
+                    confidence = 1f,
+                    isVertical = false,
+                    regionId = regionId,
+                )
+                left += width + gap
+            }
+        }
+        // Main row contains three independent same-row replacement pairs.
+        drawRow("37495068", top = 16, scale = 2, firstId = 3001, regionId = 1)
+        // Smaller duplicates on another row must never become replacement samples.
+        drawRow("790", top = 66, scale = 1, firstId = 4001, regionId = 2)
+        return bitmap to labels
+    }
+
+    private fun saveDigitScanOverlay(
+        source: Bitmap,
+        scan: dev.shell.photoeditor.ui.PythonReferencePixelScan,
+        targetId: Int,
+        replacement: String,
+        output: File,
+    ) {
+        val targetEntry = scan.labelsByGlyphIndex.entries.firstOrNull { it.value.id == targetId }
+            ?: return
+        val targetLineId = scan.glyphs[targetEntry.key].lineId
+        val overlay = source.copy(Bitmap.Config.ARGB_8888, true)
+        val canvas = android.graphics.Canvas(overlay)
+        scan.labelsByGlyphIndex.forEach { (index, label) ->
+            val glyph = scan.glyphs[index]
+            val box = glyph.cell.cropBounds
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = if (label.id == targetId) 3f else 1.4f
+                color = when {
+                    label.id == targetId -> android.graphics.Color.RED
+                    label.text == replacement && glyph.lineId == targetLineId -> android.graphics.Color.GREEN
+                    glyph.lineId == targetLineId -> android.graphics.Color.BLUE
+                    label.text == replacement -> android.graphics.Color.MAGENTA
+                    else -> android.graphics.Color.GRAY
+                }
+            }
+            canvas.drawRect(
+                box.left.toFloat(), box.top.toFloat(), box.right.toFloat(), box.bottom.toFloat(), paint,
+            )
+            paint.style = android.graphics.Paint.Style.FILL
+            paint.textSize = 8f
+            canvas.drawText(
+                label.text + "#" + label.id + "/L" + glyph.lineId,
+                box.left.toFloat(),
+                (box.top - 1).coerceAtLeast(8).toFloat(),
+                paint,
+            )
+        }
+        output.parentFile?.mkdirs()
+        output.outputStream().buffered().use {
+            check(overlay.compress(Bitmap.CompressFormat.PNG, 100, it))
+        }
+        overlay.recycle()
+    }
+
+    private fun saveSyntheticReplacement(
+        source: Bitmap,
+        patch: dev.shell.photoeditor.ui.PythonReferenceReplacementResult,
+        file: File,
+    ) {
+        val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        val patchBitmap = patch.bitmap.asAndroidBitmap()
+        try {
+            val canvas = android.graphics.Canvas(output)
+            canvas.drawBitmap(source, 0f, 0f, null)
+            canvas.drawBitmap(
+                patchBitmap,
+                patch.offset.x.toFloat(),
+                patch.offset.y.toFloat(),
+                android.graphics.Paint().apply {
+                    isFilterBitmap = false
+                    isAntiAlias = false
+                },
+            )
+            file.parentFile?.mkdirs()
+            file.outputStream().buffered().use {
+                check(output.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+        } finally {
+            patchBitmap.recycle()
+            output.recycle()
+        }
+    }
+
     @Test
     fun pythonReferenceScannerKeepsExactEightConnectedComponentPixels() {
         val bitmap = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888)
@@ -195,6 +330,102 @@ class ReceiptReplacementPipelineInstrumentedTest {
         }
     }
 
+
+    @Test
+    fun syntheticReceiptReplacesThreeDifferentDigitPairsOnAndroid() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        PythonReferenceReplacement.prepareRuntime(context)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
+
+        val (source, labels) = createSyntheticDigitReceipt()
+        val outputDirectory = checkNotNull(context.getExternalFilesDir(null))
+        val report = StringBuilder()
+        try {
+            val scanDiagnostics = mutableListOf<String>()
+            val targetIds = setOf(3001, 3003, 3005)
+            val scan = scanPythonReferenceGlyphs(
+                source = source,
+                ocrCharacters = labels,
+                diagnostics = scanDiagnostics,
+                diagnosticOcrIds = targetIds,
+            )
+            assertEquals("All synthetic digits must map to original pixels", labels.size, scan.labelsByGlyphIndex.size)
+            listOf(
+                Triple(3001, "3", "7"),
+                Triple(3003, "4", "9"),
+                Triple(3005, "5", "0"),
+            ).forEach { (targetId, original, replacement) ->
+                val target = labels.first { it.id == targetId }
+                val sameRowSample = labels.first {
+                    it.regionId == target.regionId && it.text == replacement
+                }
+                val smallOtherRowSample = labels.first {
+                    it.regionId != target.regionId && it.text == replacement
+                }
+                val targetIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == targetId }.key
+                val sampleIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == sameRowSample.id }.key
+                val otherRowIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == smallOtherRowSample.id }.key
+                assertEquals("Same-row same-height digit pair should share one visual line", scan.glyphs[targetIndex].lineId, scan.glyphs[sampleIndex].lineId)
+                assertTrue("Smaller duplicate on another row must remain a separate visual line", scan.glyphs[targetIndex].lineId != scan.glyphs[otherRowIndex].lineId)
+
+                val capture = captureTextCharacterSnapshots(
+                    image = source.asImageBitmap(),
+                    characters = listOf(target),
+                    referenceCharacters = labels,
+                    replacements = listOf(replacement),
+                )
+                assertEquals("Expected exactly one captured glyph for $original->$replacement", 1, capture.snapshots.size)
+                assertEquals("The 79-field archive must remain complete", 79, capture.snapshots.single().rendererReadbackFieldHashes.size)
+                val patch = PythonReferenceReplacement.replace(
+                    context = context,
+                    source = source,
+                    selectedCharacters = listOf(target),
+                    referenceCharacters = labels,
+                    replacements = listOf(replacement),
+                )
+                val pythonReport = patch.reports.joinToString("\n")
+                assertTrue("Python pixel audit failed for $original->$replacement: $pythonReport",
+                    pythonReport.contains("\\\"pass\\\": true") || pythonReport.contains("\\\"pass\\\":true"))
+                assertTrue("No pixels changed for $original->$replacement", patch.changedPixels > 0)
+
+                val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+                val patchBitmap = patch.bitmap.asAndroidBitmap()
+                try {
+                    val canvas = android.graphics.Canvas(output)
+                    canvas.drawBitmap(source, 0f, 0f, null)
+                    canvas.drawBitmap(patchBitmap, patch.offset.x.toFloat(), patch.offset.y.toFloat(),
+                        android.graphics.Paint().apply { isFilterBitmap = false; isAntiAlias = false })
+                    val sampleBox = sameRowSample.quadrilateral
+                    val left = sampleBox.minOf { it.x }.toInt()
+                    val top = sampleBox.minOf { it.y }.toInt()
+                    val right = sampleBox.maxOf { it.x }.toInt()
+                    val bottom = sampleBox.maxOf { it.y }.toInt()
+                    for (y in top until bottom) for (x in left until right) {
+                        assertEquals("Same-row source digit $replacement changed during $original->$replacement",
+                            source.getPixel(x, y), output.getPixel(x, y))
+                    }
+                    val file = File(outputDirectory, "synthetic-$original-to-$replacement.png")
+                    file.outputStream().buffered().use { check(output.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                } finally {
+                    patchBitmap.recycle()
+                    output.recycle()
+                }
+                saveDigitScanOverlay(
+                    source, scan, targetId, replacement,
+                    File(outputDirectory, "synthetic-scan-$original-to-$replacement.png"),
+                )
+                report.appendLine("CASE $original->$replacement PASS; changedPixels=${patch.changedPixels}; sampleUnchanged=0; archive=79/79")
+                report.append(capture.diagnostics.joinToString("\n")).appendLine()
+                report.append(pythonReport).appendLine()
+            }
+            report.insert(0, scanDiagnostics.joinToString("\n") + "\n")
+            File(outputDirectory, "synthetic-digit-matrix-report.txt").writeText(report.toString())
+        } finally {
+            source.recycle()
+        }
+    }
+
+
     @Test
     fun replacesFiveWithSixThroughTheProductionAndroidPipeline() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -327,8 +558,70 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     pythonPatch.reports.single().contains("\"pass\":true"),
             )
 
+            // Re-run the two digit pairs which failed on the user's 974x1615 receipt.
+            // Preserve strict same-row/same-height/top-edge rules; capture the exact rejection evidence.
+            val extraCases = listOf(
+                Triple(1021, "3", "7"),
+                Triple(835, "4", "9"),
+            )
+            val extraOutput = StringBuilder()
+            val visualScanDiagnostics = mutableListOf<String>()
+            val visualScan = scanPythonReferenceGlyphs(
+                source = sourceBitmap,
+                ocrCharacters = allCharacters,
+                diagnostics = visualScanDiagnostics,
+                diagnosticOcrIds = extraCases.mapTo(mutableSetOf()) { it.first } + selectedTarget.id,
+            )
+            extraCases.forEach { (targetId, original, replacement) ->
+                val target = allCharacters.firstOrNull { it.id == targetId && it.text == original }
+                if (target == null) {
+                    extraOutput.appendLine("CASE $original->$replacement: OCR target id=$targetId not found.")
+                } else {
+                    saveDigitScanOverlay(
+                        sourceBitmap,
+                        visualScan,
+                        targetId,
+                        replacement,
+                        File(checkNotNull(appContext.getExternalFilesDir(null)), "receipt-scan-$original-to-$replacement.png"),
+                    )
+                    try {
+                        val extraCapture = captureTextCharacterSnapshots(
+                            image = sourceBitmap.asImageBitmap(),
+                            characters = listOf(target),
+                            referenceCharacters = allCharacters,
+                            replacements = listOf(replacement),
+                        )
+                        extraOutput.appendLine("CASE $original->$replacement: capture PASS; archive=${extraCapture.snapshots.single().rendererReadbackFieldHashes.size}/79")
+                        extraOutput.appendLine(extraCapture.diagnostics.joinToString("\n"))
+                        val extraPatch = PythonReferenceReplacement.replace(
+                            context = appContext,
+                            source = sourceBitmap,
+                            selectedCharacters = listOf(target),
+                            referenceCharacters = allCharacters,
+                            replacements = listOf(replacement),
+                        )
+                        extraOutput.appendLine("CASE $original->$replacement: replacement PASS; changedPixels=${extraPatch.changedPixels}")
+                        extraOutput.appendLine(extraPatch.reports.joinToString("\n"))
+                        extraPatch.bitmap.asAndroidBitmap().recycle()
+                    } catch (failure: TextReplacementCaptureException) {
+                        extraOutput.appendLine("CASE $original->$replacement: capture BLOCKED by strict sample validation.")
+                        extraOutput.appendLine(failure.message ?: failure.javaClass.name)
+                        extraOutput.appendLine(failure.diagnostics.joinToString("\n"))
+                        assertTrue(
+                            "Candidate filter details are missing for $original->$replacement",
+                            failure.diagnostics.any { it.contains("样本候选逐级过滤") },
+                        )
+                    }
+                }
+            }
+            extraOutput.insert(0, visualScanDiagnostics.joinToString("\n") + "\n")
+            File(checkNotNull(appContext.getExternalFilesDir(null)), "receipt-additional-digit-cases.txt")
+                .writeText(extraOutput.toString())
+
             val reportText = buildString {
                 appendLine("Engine: bundled Python reference via Chaquopy")
+                appendLine("Additional digit cases: " + extraCases.joinToString { "${it.second}->${it.third}" })
+                appendLine(extraOutput.toString())
                 appendLine("OCR row: " + selectedLine.regions.joinToString(" ") { it.text })
                 appendLine("Target: 5 -> 6")
                 appendLine("OCR total: ${ocrResult.totalTimeMs} ms")

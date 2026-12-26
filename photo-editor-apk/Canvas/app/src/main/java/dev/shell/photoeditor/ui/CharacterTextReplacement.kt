@@ -590,19 +590,60 @@ private fun captureTextCharacterSnapshotsImpl(
             1,
             (targetCell.cropBounds.height * 0.08f).roundToInt(),
         )
-        val candidates = allCharacters.filter { candidate ->
-            if (candidate.id in selectedCharacterIds || candidate.text != replacement) {
-                false
-            } else {
-                val candidateCell = pixelCellsById[candidate.id] ?: return@filter false
-                val sameLine = lineIdByCharacterId[candidate.id] == targetLineId
-                val sameDigitGeometry = !digitToDigit ||
-                    (abs(candidateCell.cropBounds.height - targetCell.cropBounds.height) <= heightTolerance &&
-                        abs(candidateCell.cropBounds.top - targetCell.cropBounds.top) <= 1)
-                sameLine && sameDigitGeometry
-            }
+        val replacementTextCandidates = allCharacters.filter { candidate ->
+            candidate.id !in selectedCharacterIds && candidate.text == replacement
         }
-        diagnostics += "Python 同行样本筛选：目标「${target.text}」→「$replacement」；同一行/列候选=${candidates.size}；数字同高容差=${heightTolerance}px；顶边差≤1px。"
+        val sameDirectionCandidates = replacementTextCandidates.filter {
+            it.isVertical == target.isVertical
+        }
+        val sameLineCandidates = sameDirectionCandidates.filter {
+            lineIdByCharacterId[it.id] == targetLineId
+        }
+        val sameHeightCandidates = if (digitToDigit) {
+            sameLineCandidates.filter { candidate ->
+                val cell = pixelCellsById[candidate.id] ?: return@filter false
+                abs(cell.cropBounds.height - targetCell.cropBounds.height) <= heightTolerance
+            }
+        } else {
+            sameLineCandidates
+        }
+        val candidates = sameHeightCandidates.filter { candidate ->
+            val cell = pixelCellsById[candidate.id] ?: return@filter false
+            !digitToDigit || abs(cell.cropBounds.top - targetCell.cropBounds.top) <= 1
+        }
+        val targetLinePreview = pixelCharactersByLineId[targetLineId].orEmpty()
+            .sortedBy { it.quadrilateral.minOf { point -> point.x } }
+            .take(120)
+            .joinToString(" ") { it.text + "#" + it.id }
+        val rejectedCandidatePreview = replacementTextCandidates
+            .sortedWith(compareBy<OcrCharacterRegion> { lineIdByCharacterId[it.id] ?: Int.MAX_VALUE }
+                .thenBy { it.quadrilateral.minOf { point -> point.x } })
+            .take(40)
+            .joinToString(" | ") { candidate ->
+                val cell = pixelCellsById[candidate.id]
+                val candidateLine = lineIdByCharacterId[candidate.id]
+                val heightDelta = cell?.let { it.cropBounds.height - targetCell.cropBounds.height }
+                val topDelta = cell?.let { it.cropBounds.top - targetCell.cropBounds.top }
+                candidate.text + "#" + candidate.id +
+                    "@L" + (candidateLine?.toString() ?: "?") +
+                    "[" + (cell?.cropBounds?.left?.toString() ?: "?") + "," +
+                    (cell?.cropBounds?.top?.toString() ?: "?") + "," +
+                    (cell?.cropBounds?.width?.toString() ?: "?") + "," +
+                    (cell?.cropBounds?.height?.toString() ?: "?") + "]" +
+                    "Δh=" + (heightDelta?.toString() ?: "?") +
+                    " Δtop=" + (topDelta?.toString() ?: "?") +
+                    " vertical=" + candidate.isVertical
+            }
+        diagnostics += "样本候选逐级过滤：目标「${target.text}」#${target.id}→「$replacement」；" +
+            "目标像素格=L${targetLineId ?: "?"} bbox=(${targetCell.cropBounds.left},${targetCell.cropBounds.top}," +
+            "${targetCell.cropBounds.width},${targetCell.cropBounds.height})；" +
+            "全图同字候选=${replacementTextCandidates.size}；同方向=${sameDirectionCandidates.size}；" +
+            "同行=${sameLineCandidates.size}；同高=${sameHeightCandidates.size}；" +
+            "顶边合格=${candidates.size}；同高容差=${heightTolerance}px；顶边容差=1px。"
+        diagnostics += "目标视觉行OCR序列：L${targetLineId ?: "?"}：$targetLinePreview"
+        diagnostics += "全图替换字候选明细（最多40个；bbox为原图真实像素格）：$rejectedCandidatePreview" +
+            if (replacementTextCandidates.size > 40) " ……（其余省略）" else ""
+        diagnostics += "Python 同行样本筛选：目标「${target.text}」→「$replacement」；严格合格候选=${candidates.size}；数字同高容差=${heightTolerance}px；顶边差≤1px。"
         target.id to candidates
     }.toMap()
     val missingDigitSamples = selectedPixelCharacters.mapIndexedNotNull { index, target ->

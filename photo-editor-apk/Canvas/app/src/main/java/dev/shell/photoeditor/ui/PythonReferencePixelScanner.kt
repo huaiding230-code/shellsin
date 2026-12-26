@@ -723,6 +723,39 @@ internal fun scanPythonReferenceGlyphs(
             draft.matchedLabel?.let { labelsByGlyphIndex[index] = it }
         }
         val rowCount = lines.size
+        // Selected-anchor audit: expose how the pixel scanner grouped the target's
+        // actual source component and which OCR-labelled pixels share that visual row.
+        diagnosticOcrIds.forEach { targetOcrId ->
+            val targetDraft = drafts.firstOrNull { it.matchedLabel?.id == targetOcrId }
+            if (targetDraft == null) {
+                diagnostics += "视觉扫描目标未绑定像素行：OCR id=$targetOcrId；请结合锚点关联阶段检查未命中/歧义。"
+            } else {
+                val targetLabel = checkNotNull(targetDraft.matchedLabel)
+                val line = lines.firstOrNull { it.id == targetDraft.lineId }
+                val rowDrafts = drafts.filter { it.lineId == targetDraft.lineId }
+                    .sortedBy { it.inkStart }
+                val labelledMembers = rowDrafts.mapNotNull { draft ->
+                    draft.matchedLabel?.let { label ->
+                        label.text + "#" + label.id + "@(" +
+                            draft.component.left + "," + draft.component.top + "," +
+                            draft.component.width + "," + draft.component.height + ")"
+                    }
+                }
+                val rowPreview = labelledMembers.take(100).joinToString(" ")
+                diagnostics += "视觉扫描目标行：目标=" + targetLabel.text + "#" + targetLabel.id +
+                    "；像素行ID=" + targetDraft.lineId +
+                    "；组件bbox=(" + targetDraft.component.left + "," +
+                    targetDraft.component.top + "," + targetDraft.component.width + "," +
+                    targetDraft.component.height + ")" +
+                    "；行基线投影=" + (line?.baseline?.toString() ?: "不可用") +
+                    "；行角度=" + (line?.angle?.let { (it * 180f / Math.PI.toFloat()).toString() } ?: "不可用") +
+                    "°；同行真实像素组件=" + rowDrafts.size +
+                    "；其中OCR已贴标签=" + labelledMembers.size +
+                    "；未贴标签组件=" + (rowDrafts.size - labelledMembers.size) + "。"
+                diagnostics += "视觉扫描同行OCR/像素字素序列：$rowPreview" +
+                    if (labelledMembers.size > 100) " ……（仅显示前100个）" else ""
+            }
+        }
         TextReplacementStageTrace.record(
             diagnostics,
             TextReplacementStage.ORIENTATION_AND_LINES,

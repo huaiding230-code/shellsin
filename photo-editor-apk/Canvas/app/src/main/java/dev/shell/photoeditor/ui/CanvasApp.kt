@@ -418,15 +418,12 @@ fun CanvasApp(
                     appendLine("前景提取：cv2.adaptiveThreshold；blockSize=25；C=11；THRESH_BINARY_INV")
                     appendLine("字符定位：8 邻域 connectedComponentsWithStats；OCR 中心只作像素锚点")
                     appendLine("背景修复与重绘：Python Telea + 原始样本 alpha 覆盖率")
-                    appendLine("Python 像素补丁：变化像素=\${pythonReplacement.changedPixels}；" +
-                        "范围=\${pythonReplacement.bitmap.width}×\${pythonReplacement.bitmap.height}；" +
-                        "偏移=\${pythonReplacement.offset}")
+                    appendLine("Python 像素补丁：变化像素=${pythonReplacement.changedPixels}；" +
+                        "范围=${pythonReplacement.bitmap.width}×${pythonReplacement.bitmap.height}；" +
+                        "偏移=${pythonReplacement.offset}")
                     pythonReplacement.reports.forEach(::appendLine)
                     appendLine("最终像素审计：Python 参考函数已完成边界外像素与样本完整性检查；未通过会直接抛错。")
                 }
-                captureDiagnosticsForLog = (
-                    captureResult.diagnostics + pythonReportText.lines()
-                ).joinToString("\n")
                 val reportText = pythonReportText
 
                 val debugLogText = buildString {
