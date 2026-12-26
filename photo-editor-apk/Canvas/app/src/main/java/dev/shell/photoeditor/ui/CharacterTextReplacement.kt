@@ -1323,18 +1323,36 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
 
         // 方向候选只使用有一定面积的主体组件；小数点、标点仍保留在 components，
         // 但不让单像素噪点参与方向估计。
-        val directionComponents = components.filter {
+        val initialDirectionComponents = components.filter {
             it.area >= 2 && max(it.width, it.height) >= 2
         }
-        val bodyScaleSamples = directionComponents
+        val bodyScaleSamples = initialDirectionComponents
             .filter { it.area >= 4 && max(it.width, it.height) >= 3 }
             .map { max(it.width, it.height).toFloat() }
         val componentScale = median(
             bodyScaleSamples.ifEmpty {
-                directionComponents.map { max(it.width, it.height).toFloat() }
+                initialDirectionComponents.map { max(it.width, it.height).toFloat() }
             },
             6f,
         ).coerceAtLeast(2f)
+
+        // 长度远超主体字号、厚度又极小的连通组件更像分隔线/边框，而非字符笔画。
+        // 仅排除极端长细装饰线；大字号字符、宽字形和粘连文字仍保留。
+        val decorativeLineLabels = initialDirectionComponents
+            .filter { component ->
+                val major = max(component.width, component.height).toFloat()
+                val minor = min(component.width, component.height).toFloat()
+                val aspectRatio = major / minor.coerceAtLeast(1f)
+                major >= componentScale * 8f &&
+                    minor <= max(2f, componentScale * 0.16f) &&
+                    aspectRatio >= 8f &&
+                    component.area >= major * 0.55f
+            }
+            .mapTo(mutableSetOf()) { it.label }
+        val textComponents = components.filter { it.label !in decorativeLineLabels }
+        val directionComponents = initialDirectionComponents.filter {
+            it.label !in decorativeLineLabels
+        }
 
         // 允许任意倾斜角度，而不是只在“横向 ±38° / 纵向 ±38°”之间二选一。
         // 同时把两张相互独立的文字方向分开处理，例如横排正文旁边的竖排注释。
@@ -1514,7 +1532,9 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         // 极小组件（例如单像素点）不能参加方向投票，但若紧邻真实文字，
         // 仍可能是低分辨率小数点或标点；只在近邻范围内保留，远处孤立噪点丢弃。
         val directionalLabels = directionComponentIndex.keys
-        components.filter { it.label !in directionalLabels }.forEach { component ->
+        textComponents.filter {
+            it.label !in directionalLabels && it.label !in decorativeLineLabels
+        }.forEach { component ->
             val nearestMode = modeComponentLists.indices.mapNotNull { modeIndex ->
                 val nearest = modeComponentLists[modeIndex].minOfOrNull { peer ->
                     hypot(peer.centerX - component.centerX, peer.centerY - component.centerY)
@@ -1535,7 +1555,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             } else {
                 val axis = directionAxis(angle)
                 DirectionMode(
-                    components = if (modeComponents.isEmpty()) components else modeComponents,
+                    components = if (modeComponents.isEmpty()) textComponents else modeComponents,
                     advanceAxis = axis,
                     isVertical = abs(axis.y) > abs(axis.x),
                 )
@@ -1544,7 +1564,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             val axis = directionAxis(selectedDirectionAngles.first())
             listOf(
                 DirectionMode(
-                    components = components,
+                    components = textComponents,
                     advanceAxis = axis,
                     isVertical = abs(axis.y) > abs(axis.x),
                 )
