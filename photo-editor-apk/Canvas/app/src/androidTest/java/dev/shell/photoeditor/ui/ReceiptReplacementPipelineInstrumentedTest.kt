@@ -477,8 +477,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     selectedCharacters = listOf(target),
                     referenceCharacters = labels,
                     replacements = listOf(replacement),
-approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
-                    crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                        approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                        crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                 )
                 val pythonReport = patch.reports.joinToString("\n")
                 assertTrue("Python pixel audit failed for $original->$replacement: $pythonReport",
@@ -531,11 +531,10 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
     }
 
 
-    // Manual-only regression entry point. It is deliberately not annotated with @Test
-    // because the source photo is private and must never be uploaded to public CI.
+    @Test
     fun realUserReceiptReplacesMultipleDigitPairsThroughProductionAndroidPipeline() = runBlocking {
         val testContext = InstrumentationRegistry.getInstrumentation().context
-        check(testContext.assets.list("regression").orEmpty().contains("user_receipt_5618.png")) {
+        check(testContext.assets.list("regression").orEmpty().contains("user_receipt_5618.webp")) {
             "Private regression asset missing: regression/user_receipt_5618.png"
         }
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -594,6 +593,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 val targetY: Float,
                 val donorX: Float,
                 val donorY: Float,
+                val expectCrossRow: Boolean = false,
+                val expectCompatible: Boolean = true,
             )
 
             // Coordinates are anchors only. The production pixel scanner still
@@ -606,9 +607,15 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 DigitCase("7", "8", 623.5f, 297.5f, 638.5f, 297.5f),
                 DigitCase("2", "9", 606.5f, 172f, 619.5f, 172f),
                 DigitCase("5", "6", 721f, 1538f, 737.5f, 1538f),
+                // Same-size real donors exist, but only in other visual rows.
+                DigitCase("3", "9", 746f, 1331.5f, 212f, 1067.5f, expectCrossRow = true),
+                DigitCase("0", "8", 668f, 1062.5f, 645f, 1257f, expectCrossRow = true),
+                // This 7 is too short for the target 3 and must be rejected without resizing.
+                DigitCase("3", "7", 766f, 1494f, 223f, 1067.5f, expectCrossRow = true, expectCompatible = false),
             )
 
-            cases.forEach { digitCase ->
+            var expectedRejectedCases = 0
+            cases.forEach caseLoop@ { digitCase ->
                 val caseName = digitCase.from + "->" + digitCase.to
                 report.appendLine("")
                 report.appendLine("CASE " + caseName)
@@ -654,28 +661,56 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     val targetBox = targetGlyph.cell.cropBounds
                     val donorBox = donorGlyph.cell.cropBounds
                     val heightTolerance = maxOf(1, (targetBox.height * 0.08f).roundToInt())
-                    assertTrue(
-                        "Different pixel-derived visual rows: target=" + targetGlyph.lineId +
-                            " donor=" + donorGlyph.lineId,
-                        targetGlyph.lineId == donorGlyph.lineId,
-                    )
-                    assertTrue(
-                        "Donor height mismatch: target=" + targetBox.height +
-                            " donor=" + donorBox.height + " tolerance=" + heightTolerance,
-                        kotlin.math.abs(targetBox.height - donorBox.height) <= heightTolerance,
-                    )
-                    assertTrue(
-                        "Donor top edge mismatch: target=" + targetBox.top +
-                            " donor=" + donorBox.top,
-                        kotlin.math.abs(targetBox.top - donorBox.top) <= 1,
-                    )
+                    if (digitCase.expectCrossRow) {
+                        assertTrue(
+                            "Expected a different pixel-derived donor row",
+                            targetGlyph.lineId != donorGlyph.lineId,
+                        )
+                    } else {
+                        assertEquals(
+                            "Same-row donor should share target pixel row",
+                            targetGlyph.lineId,
+                            donorGlyph.lineId,
+                        )
+                        assertTrue(
+                            "Same-row donor top edge mismatch",
+                            kotlin.math.abs(targetBox.top - donorBox.top) <= 1,
+                        )
+                    }
+                    val heightMatches = kotlin.math.abs(targetBox.height - donorBox.height) <= heightTolerance
+                    if (digitCase.expectCompatible) {
+                        assertTrue(
+                            "Donor height mismatch: target=" + targetBox.height +
+                                " donor=" + donorBox.height + " tolerance=" + heightTolerance,
+                            heightMatches,
+                        )
+                    } else {
+                        assertTrue(
+                            "The 7 donor must be rejected because its native height is incompatible",
+                            !heightMatches,
+                        )
+                    }
 
-                    val capture = captureTextCharacterSnapshots(
-                        image = sourceBitmap.asImageBitmap(),
-                        characters = listOf(target),
-                        referenceCharacters = allCharacters,
-                        replacements = listOf(digitCase.to),
-                    )
+                    val capture = try {
+                        captureTextCharacterSnapshots(
+                            image = sourceBitmap.asImageBitmap(),
+                            characters = listOf(target),
+                            referenceCharacters = allCharacters,
+                            replacements = listOf(digitCase.to),
+                        )
+                    } catch (failure: TextReplacementCaptureException) {
+                        if (!digitCase.expectCompatible &&
+                            failure.message.orEmpty().contains("未找到可安全复制的真实数字样本")
+                        ) {
+                            report.appendLine(
+                                "EXPECTED_REJECTION " + caseName +
+                                    "; no same-direction same-height native 7 glyph; no resize or vector fallback"
+                            )
+                            expectedRejectedCases++
+                            return@caseLoop
+                        }
+                        throw failure
+                    }
                     assertEquals("Unexpected captured snapshot count", 1, capture.snapshots.size)
                     assertEquals(
                         "Original character archive must stay complete",
@@ -791,14 +826,21 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             }
 
             report.insert(0,
-                "Android original-photo test: " + successfulCases + "/" + cases.size + " passed\n" +
+                "Android original-photo test: " + successfulCases + "/" +
+                    cases.count { it.expectCompatible } + " replacements passed; " +
+                    "expected safe rejections=" + expectedRejectedCases + "\n" +
                     "Failures: " + failedCases.joinToString(" | ") + "\n\n")
             File(outputDirectory, "receipt-real-multidigit-report.txt").writeText(report.toString())
             android.util.Log.i("ReceiptMultiDigit", report.toString())
             assertEquals(
-                "Real receipt cases failed: " + failedCases.joinToString(" | "),
-                cases.size,
+                "Real receipt replacements failed: " + failedCases.joinToString(" | "),
+                cases.count { it.expectCompatible },
                 successfulCases,
+            )
+            assertEquals(
+                "Expected the incompatible 3->7 donor to be safely rejected",
+                1,
+                expectedRejectedCases,
             )
         } catch (failure: Throwable) {
             File(outputDirectory, "receipt-real-multidigit-failure.txt")
