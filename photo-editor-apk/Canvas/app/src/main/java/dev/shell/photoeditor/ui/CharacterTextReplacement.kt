@@ -157,18 +157,33 @@ internal data class TextReplacementRenderReport(
         append("/")
         append(expectedArchiveFields)
         append(" 项")
+        append('\n')
+        val passed = issues.isEmpty() && verifiedArchiveFields == expectedArchiveFields &&
+            characterCount > 0
+        append("验收结论：")
+        append(if (passed) "PASS" else "FAIL")
+        append("（档案完整、最终像素审计通过、绘制校准收敛才算通过）")
         checks.forEach {
             append('\n')
             append("- ")
             append(it)
         }
         append('\n')
-        if (issues.isEmpty()) {
-            append("结果：未发现档案、绘制参数或像素恢复异常。")
+        if (passed) {
+            append("结果：档案字段完整，所有非空新字形通过最终像素审计，实际绘制校准收敛。")
         } else {
+            val totalProblems = issues.size +
+                if (verifiedArchiveFields != expectedArchiveFields) 1 else 0
             append("发现 ")
-            append(issues.size)
-            append(" 项异常：")
+            append(totalProblems)
+            append(" 项未通过条件：")
+            if (verifiedArchiveFields != expectedArchiveFields) {
+                append('\n')
+                append("档案回读字段不完整：")
+                append(verifiedArchiveFields)
+                append("/")
+                append(expectedArchiveFields)
+            }
             issues.forEachIndexed { index, issue ->
                 append('\n')
                 append(index + 1)
@@ -6021,6 +6036,7 @@ internal fun renderTextReplacementPatch(
     repaired: EraserPatch,
     snapshots: List<TextCharacterSnapshot>,
     replacements: List<String>,
+    captureDiagnostics: List<String> = emptyList(),
 ): TextReplacementRenderResult {
     require(snapshots.isNotEmpty() && snapshots.size == replacements.size) {
         "Replacement character count does not match the selection"
@@ -6031,7 +6047,7 @@ internal fun renderTextReplacementPatch(
         ?: throw IllegalStateException("Could not create replacement patch")
     val canvas = AndroidCanvas(output)
     val renderedSnapshots = mutableListOf<TextCharacterSnapshot>()
-    val reportChecks = mutableListOf<String>()
+    val reportChecks = captureDiagnostics.toMutableList()
     val reportIssues = mutableListOf<String>()
     var verifiedArchiveFields = 0
 
