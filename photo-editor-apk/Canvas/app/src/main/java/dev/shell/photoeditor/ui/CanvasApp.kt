@@ -441,15 +441,19 @@ fun CanvasApp(
                     }
                 }
 
+                var backgroundRepairMethod = "未执行"
                 val cleanBackground = if (teleaAssessment.useTelea) {
                     replacementStage = "像素掩码 Telea 局部背景修复"
                     try {
                         withContext(Dispatchers.Default) {
                             LocalMaskedTeleaInpainting.erase(sourceImage, replacementPlan)
+                        }.also {
+                            backgroundRepairMethod = "局部掩码 Telea（半径 2px）"
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
+                        backgroundRepairMethod = "GaRNet（Telea 局部修复失败后回退）"
                         completeCaptureDiagnostics +=
                             "Telea 局部修复异常，保留原始失败并回退 GaRNet：" +
                                 failure.javaClass.name + ": " +
@@ -459,9 +463,26 @@ fun CanvasApp(
                         repairWithGaRNet()
                     }
                 } else {
+                    backgroundRepairMethod = "GaRNet（局部背景复杂或 Telea 不可用）"
                     repairWithGaRNet()
                 }
+                val repairedWidth = cleanBackground.bitmap.width
+                val repairedHeight = cleanBackground.bitmap.height
+                val backgroundRepairPassed = repairedWidth > 0 && repairedHeight > 0 &&
+                    cleanBackground.offset.x >= 0 && cleanBackground.offset.y >= 0 &&
+                    cleanBackground.offset.x + repairedWidth <= sourceImage.width &&
+                    cleanBackground.offset.y + repairedHeight <= sourceImage.height
+                TextReplacementStageTrace.record(
+                    completeCaptureDiagnostics,
+                    TextReplacementStage.BACKGROUND_REPAIR,
+                    if (backgroundRepairPassed) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
+                    "原图 ${sourceImage.width}×${sourceImage.height}px；目标数=${replacementPlan.size}",
+                    "${backgroundRepairMethod}；修复块=${repairedWidth}×${repairedHeight}px；偏移=${cleanBackground.offset}",
+                )
                 captureDiagnosticsForLog = completeCaptureDiagnostics.joinToString("\n")
+                check(backgroundRepairPassed) {
+                    "第8阶段局部背景修复未生成有效且位于原图范围内的修复块；停止绘制。"
+                }
 
                 replacementStage = "绘制替换数字"
                 // 第二步：根据清理前保存的字符档案，绘制替换文字并记录最终实际使用的参数。
@@ -523,6 +544,12 @@ fun CanvasApp(
             } catch (failure: Throwable) {
                 (failure as? TextReplacementCaptureException)?.let { captureFailure ->
                     captureDiagnosticsForLog = captureFailure.diagnostics.joinToString("\n")
+                }
+                (failure as? TextReplacementStageException)?.let { stageFailure ->
+                    captureDiagnosticsForLog = (
+                        captureDiagnosticsForLog.lineSequence().toList() +
+                            stageFailure.stageDiagnostics
+                    ).distinct().joinToString("\n")
                 }
                 val failureMessage =
                     "$replacementStage：${failure.message ?: failure.javaClass.simpleName}"
