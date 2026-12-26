@@ -387,15 +387,14 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         "$name failed the complete Python pixel audit: $report",
                         report.contains("\"pass\": true") || report.contains("\"pass\":true"),
                     )
+                    val targetChangedPixels = report
+                        .substringAfter("\"target_region_changed_pixels\":", "")
+                        .trim()
+                        .takeWhile { it.isDigit() }
+                        .toIntOrNull() ?: 0
                     assertTrue(
-                        "$name changed no pixels in its target",
-                        target.quadrilateral.any { point ->
-                            (point.y.toInt() until point.y.toInt() + 1).any { y ->
-                                (point.x.toInt() until point.x.toInt() + 1).any { x ->
-                                    output.getPixel(x, y) != source.getPixel(x, y)
-                                }
-                            }
-                        } || report.contains("\"target_region_changed_pixels\": "),
+                        "$name did not change target pixels: $report",
+                        targetChangedPixels > 0,
                     )
                     val left = donor.quadrilateral.minOf { it.x }.toInt()
                     val top = donor.quadrilateral.minOf { it.y }.toInt()
