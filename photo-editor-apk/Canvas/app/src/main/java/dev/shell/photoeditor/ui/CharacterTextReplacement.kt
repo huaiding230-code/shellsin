@@ -1224,8 +1224,6 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         val labelCount = stats.rows()
         if (labelCount <= 1) return emptyList()
 
-        val maxComponentDimension = max(20, (shortSide * 0.35f).roundToInt())
-        val maxComponentArea = max(128, (pixelCount * 0.02f).roundToInt())
         val components = ArrayList<PixelTextComponent>(labelCount - 1)
         // connectedComponentsWithStats 的统计矩阵是 CV_32S，必须用 IntArray 读取。
         val statValues = IntArray(5)
@@ -1237,10 +1235,14 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             val componentHeight = statValues[Imgproc.CC_STAT_HEIGHT]
             val area = statValues[Imgproc.CC_STAT_AREA]
             if (componentWidth <= 0 || componentHeight <= 0 || area <= 0) continue
-            if (componentWidth > maxComponentDimension ||
-                componentHeight > maxComponentDimension ||
-                area > maxComponentArea
-            ) continue
+
+            // 不用固定最大字宽/面积直接删除组件：大字号字符、连笔和粘连字符
+            // 可能形成较大的真实前景组件。只排除几乎覆盖整张图片的背景连通区域。
+            val coversWholeImage =
+                componentWidth >= (width * 0.96f) &&
+                componentHeight >= (height * 0.96f) &&
+                area >= (pixelCount * 0.35f)
+            if (coversWholeImage) continue
 
             val center = centroids.get(label, 0) ?: continue
             if (center.size < 2) continue
@@ -1259,158 +1261,208 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         }
         if (components.isEmpty()) return emptyList()
 
-        // 主尺度只由非极小组件估计；小数点和标点仍保留，避免被噪点数量拉低整图尺度。
+        // 方向候选只使用有一定面积的主体组件；小数点、标点仍保留在 components，
+        // 但不让单像素噪点参与方向估计。
+        val directionComponents = components.filter {
+            it.area >= 2 && max(it.width, it.height) >= 2
+        }
         val componentScale = median(
-            components
-                .filter { max(it.width, it.height) >= 3 && it.area >= 3 }
-                .map { max(it.width, it.height).toFloat() },
+            directionComponents.map { max(it.width, it.height).toFloat() },
             6f,
         ).coerceAtLeast(2f)
 
-        // 字号可能在同一张图中变化；方向邻接按每一对组件的局部尺寸计算，
-        // 不再让大字号标题或小字号正文受同一个全局距离阈值限制。
-        fun localPairScale(first: PixelTextComponent, second: PixelTextComponent): Float {
+        // 允许任意倾斜角度，而不是只在“横向 ±38° / 纵向 ±38°”之间二选一。
+        // 同时把两张相互独立的文字方向分开处理，例如横排正文旁边的竖排注释。
+        data class NeighborPair(
+            val firstLabel: Int,
+            val secondLabel: Int,
+            val angleDegrees: Float,
+            val scale: Float,
+        )
+        val pairByLabels = LinkedHashMap<Long, NeighborPair>()
+
+        fun addDirectionPair(first: PixelTextComponent, second: PixelTextComponent) {
+            if (first.label == second.label) return
             val firstScale = max(first.width, first.height).toFloat().coerceAtLeast(2f)
             val secondScale = max(second.width, second.height).toFloat().coerceAtLeast(2f)
             val sizeRatio = max(firstScale, secondScale) / min(firstScale, secondScale)
-            // 极小标点与主体字形的尺度差太大时，不用它们估计方向；
-            // 这些组件仍会在后续文字行归组时重新并入最近的方向。
-            if (sizeRatio > 3.5f) return 0f
-            return sqrt(firstScale * secondScale).coerceAtLeast(2f)
+            if (sizeRatio > 3.5f) return
+
+            val pairScale = sqrt(firstScale * secondScale).coerceAtLeast(2f)
+            val dx = second.centerX - first.centerX
+            val dy = second.centerY - first.centerY
+            val distance = hypot(dx, dy)
+            if (distance < pairScale * 0.45f || distance > pairScale * 4.5f) return
+
+            // 文字行方向按 180° 轴向归一化，正反方向视为同一方向。
+            val rawAngle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+            val angle = ((rawAngle % 180f) + 180f) % 180f
+            val lowLabel = min(first.label, second.label)
+            val highLabel = max(first.label, second.label)
+            val key = (lowLabel.toLong() shl 32) or (highLabel.toLong() and 0xFFFFFFFFL)
+            pairByLabels.putIfAbsent(
+                key,
+                NeighborPair(lowLabel, highLabel, angle, pairScale),
+            )
         }
 
-        val horizontalAngles = ArrayList<Float>()
-        val verticalAngles = ArrayList<Float>()
-        val horizontalSupportByLabel = IntArray(labelCount)
-        val verticalSupportByLabel = IntArray(labelCount)
-        val byX = components.sortedBy { it.centerX }
+        // 从横向、纵向两个空间排序中收集局部邻居，再用标签对去重。
+        // 不用固定的全局距离门槛，以免不同字号互相挤掉邻接关系。
+        val byX = directionComponents.sortedWith(compareBy<PixelTextComponent> { it.centerX }
+            .thenBy { it.centerY })
         for (i in byX.indices) {
             val first = byX[i]
-            // 扩大邻接候选窗口，避免附近纹理碎点挤掉真正的相邻字符。
             for (j in i + 1 until min(byX.size, i + 25)) {
-                val second = byX[j]
-                val pairScale = localPairScale(first, second)
-                if (pairScale <= 0f) continue
-                val dx = second.centerX - first.centerX
-                val dy = second.centerY - first.centerY
-                if (dx < pairScale * 0.45f) continue
-                if (dx > pairScale * 4.5f) continue
-                if (abs(dy) > max(pairScale * 0.85f, dx * 0.55f)) continue
-                val angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                if (abs(angle) <= 38f) {
-                    horizontalAngles += angle
-                    horizontalSupportByLabel[first.label]++
-                    horizontalSupportByLabel[second.label]++
-                }
+                addDirectionPair(first, byX[j])
             }
         }
-        val byY = components.sortedBy { it.centerY }
+        val byY = directionComponents.sortedWith(compareBy<PixelTextComponent> { it.centerY }
+            .thenBy { it.centerX })
         for (i in byY.indices) {
             val first = byY[i]
             for (j in i + 1 until min(byY.size, i + 25)) {
-                val second = byY[j]
-                val pairScale = localPairScale(first, second)
-                if (pairScale <= 0f) continue
-                val dy = second.centerY - first.centerY
-                val dx = second.centerX - first.centerX
-                if (dy < pairScale * 0.45f) continue
-                if (dy > pairScale * 4.5f) continue
-                if (abs(dx) > max(pairScale * 0.85f, dy * 0.55f)) continue
-                val angle = Math.toDegrees(atan2(dx.toDouble(), dy.toDouble())).toFloat()
-                if (abs(angle) <= 38f) {
-                    verticalAngles += angle
-                    verticalSupportByLabel[first.label]++
-                    verticalSupportByLabel[second.label]++
-                }
+                addDirectionPair(first, byY[j])
             }
         }
+        val directionPairs = pairByLabels.values.toList()
 
-        // 方向角使用 2° 模态投票，再对主峰附近样本取中位数，降低照片纹理离群组件的影响。
-        fun dominantAngle(samples: List<Float>): Float {
-            if (samples.isEmpty()) return 0f
-            val bins = samples.groupingBy { (it / 2f).roundToInt() }.eachCount()
-            val peak = bins.entries.maxWithOrNull(
-                compareBy<Map.Entry<Int, Int>> { it.value }
-                    .thenBy { -abs(it.key) },
-            )?.key ?: return 0f
-            val inliers = samples.filter { abs(it - peak * 2f) <= 3.5f }
-            return median(inliers, peak * 2f)
+        fun axialAngleDistance(first: Float, second: Float): Float {
+            val difference = abs(first - second) % 180f
+            return min(difference, 180f - difference)
         }
 
         data class DirectionMode(
             val components: List<PixelTextComponent>,
+            val advanceAxis: Offset,
             val isVertical: Boolean,
-            val angleDegrees: Float,
         )
-        val horizontalAngle = dominantAngle(horizontalAngles)
-        val verticalAngle = dominantAngle(verticalAngles)
-        val horizontalDominance = horizontalAngles.size
-        val verticalDominance = verticalAngles.size
-        val hasTwoOrientations =
-            horizontalDominance >= 4 &&
-                verticalDominance >= 4 &&
-                min(horizontalDominance, verticalDominance) >=
-                max(horizontalDominance, verticalDominance) * 0.60f
 
-        val orientationModes = if (hasTwoOrientations) {
-            val horizontalComponents = ArrayList<PixelTextComponent>()
-            val verticalComponents = ArrayList<PixelTextComponent>()
-            val undecidedComponents = ArrayList<PixelTextComponent>()
-            components.forEach { component ->
-                val horizontalSupport = horizontalSupportByLabel[component.label]
-                val verticalSupport = verticalSupportByLabel[component.label]
-                when {
-                    horizontalSupport > verticalSupport && horizontalSupport > 0 ->
-                        horizontalComponents += component
-                    verticalSupport > horizontalSupport && verticalSupport > 0 ->
-                        verticalComponents += component
-                    else -> undecidedComponents += component
-                }
+        // 用 5° 方向直方图找峰值，再对峰值附近的实际邻接角取轴向平均。
+        // 方向峰至少需要 4 条邻接证据；低票数纹理方向不会单独形成文字行。
+        val directionHistogram = IntArray(36)
+        directionPairs.forEach { pair ->
+            val bin = (pair.angleDegrees / 5f).roundToInt().coerceIn(0, 35)
+            directionHistogram[bin]++
+        }
+
+        fun directionPeakScore(bin: Int): Int {
+            var score = 0
+            for (offset in -1..1) {
+                score += directionHistogram[(bin + offset + 36) % 36]
             }
+            return score
+        }
 
-            // 小数点、标点和断开的笔画可能没有自己的方向邻居；
-            // 它们归入空间上最近的已确认文字方向，而不是丢弃或按 OCR 框定位。
-            undecidedComponents.forEach { component ->
-                fun nearestDistance(peers: List<PixelTextComponent>): Float =
-                    peers.minOfOrNull { peer ->
-                        hypot(peer.centerX - component.centerX, peer.centerY - component.centerY)
-                    } ?: Float.POSITIVE_INFINITY
-                val horizontalDistance = nearestDistance(horizontalComponents)
-                val verticalDistance = nearestDistance(verticalComponents)
-                when {
-                    horizontalDistance <= componentScale * 4f &&
-                        horizontalDistance <= verticalDistance -> horizontalComponents += component
-                    verticalDistance <= componentScale * 4f -> verticalComponents += component
-                    horizontalDominance >= verticalDominance -> horizontalComponents += component
-                    else -> verticalComponents += component
+        fun directionAxis(angleDegrees: Float): Offset {
+            val normalized = if (angleDegrees > 90f) angleDegrees - 180f else angleDegrees
+            val radians = Math.toRadians(normalized.toDouble())
+            return Offset(cos(radians).toFloat(), sin(radians).toFloat())
+        }
+
+        val selectedDirectionAngles = mutableListOf<Float>()
+        repeat(3) {
+            val peak = (0 until 36)
+                .filter { bin ->
+                    selectedDirectionAngles.all { selected ->
+                        axialAngleDistance(bin * 5f, selected) >= 25f
+                    }
                 }
+                .maxByOrNull(::directionPeakScore)
+                ?: return@repeat
+            val peakCenter = peak * 5f
+            val inliers = directionPairs.filter {
+                axialAngleDistance(it.angleDegrees, peakCenter) <= 12f
             }
-
-            if (horizontalComponents.size >= 2 && verticalComponents.size >= 2) {
-                listOf(
-                    DirectionMode(horizontalComponents, false, horizontalAngle),
-                    DirectionMode(verticalComponents, true, verticalAngle),
-                )
+            val minimumSupport = if (selectedDirectionAngles.isEmpty()) {
+                4
             } else {
-                listOf(
-                    DirectionMode(
-                        components,
-                        isVertical = verticalDominance > horizontalDominance * 1.15f,
-                        angleDegrees = if (verticalDominance > horizontalDominance * 1.15f) {
-                            verticalAngle
-                        } else {
-                            horizontalAngle
-                        },
-                    )
+                max(4, (directionPairs.count {
+                    axialAngleDistance(it.angleDegrees, selectedDirectionAngles.first()) <= 12f
+                } * 0.35f).roundToInt())
+            }
+            if (inliers.size < minimumSupport) return@repeat
+
+            // 轴向角平均使用双角度，避免 1° 与 179° 被错误平均成 90°。
+            val doubleAngles = inliers.map {
+                Math.toRadians(it.angleDegrees.toDouble() * 2.0)
+            }
+            val meanCos = doubleAngles.map(::cos).average()
+            val meanSin = doubleAngles.map(::sin).average()
+            val angle = (
+                Math.toDegrees(atan2(meanSin, meanCos)) * 0.5
+            ).let { value -> if (value < 0.0) (value + 180.0).toFloat() else value.toFloat() }
+
+            if (selectedDirectionAngles.none { axialAngleDistance(it, angle) < 25f }) {
+                selectedDirectionAngles += angle
+            }
+        }
+
+        // 没有足够邻接证据时，不猜方向，按水平默认轴继续扫描；之后仍要求 OCR 标签
+        // 能唯一落到像素字符格，否则停止替换，不会回退使用 OCR 框画字符。
+        if (selectedDirectionAngles.isEmpty()) selectedDirectionAngles += 0f
+
+        val supportsByLabel = Array(directionComponents.size) { IntArray(selectedDirectionAngles.size) }
+        val directionComponentIndex = directionComponents.withIndex().associate { it.value.label to it.index }
+        directionPairs.forEach { pair ->
+            selectedDirectionAngles.forEachIndexed { modeIndex, angle ->
+                if (axialAngleDistance(pair.angleDegrees, angle) <= 12f) {
+                    directionComponentIndex[pair.firstLabel]?.let { supportsByLabel[it][modeIndex]++ }
+                    directionComponentIndex[pair.secondLabel]?.let { supportsByLabel[it][modeIndex]++ }
+                }
+            }
+        }
+
+        val modeComponentLists = Array(selectedDirectionAngles.size) { mutableListOf<PixelTextComponent>() }
+        val undecidedComponents = mutableListOf<PixelTextComponent>()
+        directionComponents.forEachIndexed { index, component ->
+            val scores = supportsByLabel[index]
+            val highest = scores.maxOrNull() ?: 0
+            val bestModes = scores.indices.filter { scores[it] == highest && highest > 0 }
+            if (bestModes.size == 1) {
+                modeComponentLists[bestModes.single()] += component
+            } else {
+                undecidedComponents += component
+            }
+        }
+
+        // 标点/小数点等没有方向邻居的组件，按像素距离并入最近的已确认文字方向。
+        undecidedComponents.forEach { component ->
+            val nearestMode = modeComponentLists.indices.mapNotNull { modeIndex ->
+                val peers = modeComponentLists[modeIndex]
+                val nearest = peers.minOfOrNull { peer ->
+                    hypot(peer.centerX - component.centerX, peer.centerY - component.centerY)
+                } ?: return@mapNotNull null
+                modeIndex to nearest
+            }.minByOrNull { it.second }
+            if (nearestMode != null && nearestMode.second <= componentScale * 5f) {
+                modeComponentLists[nearestMode.first] += component
+            } else {
+                val fallback = selectedDirectionAngles.indices.maxByOrNull { modeIndex ->
+                    modeComponentLists[modeIndex].size
+                } ?: 0
+                modeComponentLists[fallback] += component
+            }
+        }
+
+        val orientationModes = selectedDirectionAngles.mapIndexedNotNull { index, angle ->
+            val modeComponents = modeComponentLists[index]
+            if (modeComponents.size < 2 && modeComponentLists.size > 1) {
+                null
+            } else {
+                val axis = directionAxis(angle)
+                DirectionMode(
+                    components = if (modeComponents.isEmpty()) components else modeComponents,
+                    advanceAxis = axis,
+                    isVertical = abs(axis.y) > abs(axis.x),
                 )
             }
-        } else {
-            val useVertical = verticalDominance > horizontalDominance * 1.15f
+        }.ifEmpty {
+            val axis = directionAxis(selectedDirectionAngles.first())
             listOf(
                 DirectionMode(
                     components = components,
-                    isVertical = useVertical,
-                    angleDegrees = if (useVertical) verticalAngle else horizontalAngle,
+                    advanceAxis = axis,
+                    isVertical = abs(axis.y) > abs(axis.x),
                 )
             )
         }
@@ -1427,12 +1479,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         val lineDrafts = ArrayList<PixelLineDraft>()
 
         fun appendDirectionLines(mode: DirectionMode) {
-            val radians = Math.toRadians(mode.angleDegrees.toDouble())
-            val advanceAxis = if (mode.isVertical) {
-                Offset(kotlin.math.sin(radians).toFloat(), kotlin.math.cos(radians).toFloat())
-            } else {
-                Offset(kotlin.math.cos(radians).toFloat(), kotlin.math.sin(radians).toFloat())
-            }
+            val advanceAxis = mode.advanceAxis
             val crossAxis = Offset(-advanceAxis.y, advanceAxis.x)
             fun across(x: Float, y: Float): Float = x * crossAxis.x + y * crossAxis.y
 
