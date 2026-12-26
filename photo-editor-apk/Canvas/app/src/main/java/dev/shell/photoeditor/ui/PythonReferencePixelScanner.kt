@@ -16,6 +16,7 @@ import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Kotlin port of receipt_local_glyph_replacement.py's source-pixel scanner.
@@ -726,7 +727,7 @@ internal fun scanPythonReferenceGlyphs(
             diagnostics,
             TextReplacementStage.ORIENTATION_AND_LINES,
             if (rowCount > 0) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
-            "连通域真实 bbox 与 OCR 四边形方向；不使用投影切字",
+            "真实像素字素 bbox 与 OCR 四边形方向；仅使用原始像素",
             "方向/基线分组=$rowCount",
             "按同方向、真实基线距离 4px 分组；字符边界保持 CC 原始 bbox",
         )
@@ -742,7 +743,7 @@ internal fun scanPythonReferenceGlyphs(
             TextReplacementStage.OCR_ASSOCIATION,
             if (labelsByGlyphIndex.isNotEmpty()) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
             "OCR 四边形中心只作像素锚点；自适应半径 8–18px；粘连组件按原始像素测地拆分",
-            "唯一 OCR/连通域关联=${labelsByGlyphIndex.size}/${validLabels.size}",
+            "唯一 OCR/像素字素关联=${labelsByGlyphIndex.size}/${validLabels.size}",
             "未命中=${missingLabels.size}；歧义/重复=${ambiguousLabels.size}",
         )
         diagnostics += "真实像素扫描汇总：连通域=$componentCount；字素格=${glyphs.size}；OCR 关联=${labelsByGlyphIndex.size}；行/列=$rowCount；粘连组件测地拆分=$touchingComponentsSplit；断开小笔画归并=${absorbedSatellites.size}；无 OCR 框裁切、无合成墨迹像素。"
