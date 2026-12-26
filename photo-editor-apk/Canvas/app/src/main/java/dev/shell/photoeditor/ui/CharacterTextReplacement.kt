@@ -1604,7 +1604,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             val projectedComponents = mode.components.map { component ->
                 val bounds = componentCrossBounds(component)
                 component.copy(minCross = bounds.first, maxCross = bounds.second)
-            }.sortedBy { (it.minCross + it.maxCross) * 0.5f }
+            }.sortedBy { it.minCross }
 
             val bodyCrossSpans = projectedComponents
                 .filter { it.area >= 4 && max(it.width, it.height) >= 3 }
@@ -1619,23 +1619,23 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             // 同一字形中分离的点画可进入同一行带，但不会把相邻文字行的大片空白吞掉。
             val lineJoinGap = max(2f, typicalCrossSpan * 0.36f)
             val modeLines = ArrayList<PixelLineDraft>()
+            val activeLines = ArrayList<PixelLineDraft>()
             for (component in projectedComponents) {
-                val match = modeLines.mapNotNull { line ->
-                    val gap = when {
-                        component.minCross > line.maxCross -> component.minCross - line.maxCross
-                        line.minCross > component.maxCross -> line.minCross - component.maxCross
-                        else -> 0f
-                    }
-                    if (gap <= lineJoinGap) {
-                        line to abs(
-                            (component.minCross + component.maxCross) * 0.5f -
-                                (line.minCross + line.maxCross) * 0.5f
-                        )
-                    } else null
-                }.minByOrNull { it.second }?.first
+                // 组件按 minCross 升序处理；已经完全落在当前组件之前的行不可能再相交，
+                // 因此从活动集合移除，避免每个组件重复扫描整张图片已建立的所有文字行。
+                activeLines.removeAll { line ->
+                    line.maxCross < component.minCross - lineJoinGap
+                }
+
+                val match = activeLines.minByOrNull { line ->
+                    abs(
+                        (component.minCross + component.maxCross) * 0.5f -
+                            (line.minCross + line.maxCross) * 0.5f
+                    )
+                }
 
                 if (match == null) {
-                    modeLines += PixelLineDraft(
+                    val line = PixelLineDraft(
                         components = mutableListOf(component),
                         minCross = component.minCross,
                         maxCross = component.maxCross,
@@ -1643,6 +1643,8 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                         crossAxis = crossAxis,
                         isVertical = mode.isVertical,
                     )
+                    modeLines += line
+                    activeLines += line
                 } else {
                     match.components += component
                     match.minCross = min(match.minCross, component.minCross)
