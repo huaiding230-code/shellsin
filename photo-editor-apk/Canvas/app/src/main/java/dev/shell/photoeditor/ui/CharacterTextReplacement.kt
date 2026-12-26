@@ -1849,29 +1849,53 @@ private fun scanWholeImageForGlyphs(
         val components = ArrayList<PixelTextComponent>(labelCount - 1)
         // connectedComponentsWithStats 的统计矩阵是 CV_32S，必须用 IntArray 读取。
         val statValues = IntArray(5)
+        var unreadableStatsRows = 0
+        var invalidStatsRows = 0
+        var excludedGlobalBackgroundComponents = 0
+        var fallbackComponentCenters = 0
         for (label in 1 until labelCount) {
-            if (stats.get(label, 0, statValues) <= 0) continue
+            if (stats.get(label, 0, statValues) <= 0) {
+                unreadableStatsRows++
+                continue
+            }
             val left = statValues[Imgproc.CC_STAT_LEFT]
             val top = statValues[Imgproc.CC_STAT_TOP]
             val componentWidth = statValues[Imgproc.CC_STAT_WIDTH]
             val componentHeight = statValues[Imgproc.CC_STAT_HEIGHT]
             val area = statValues[Imgproc.CC_STAT_AREA]
-            if (componentWidth <= 0 || componentHeight <= 0 || area <= 0) continue
+            if (componentWidth <= 0 || componentHeight <= 0 || area <= 0) {
+                invalidStatsRows++
+                continue
+            }
 
-            // 不用固定最大字宽/面积直接删除组件：大字号字符、连笔和粘连字符
-            // 可能形成较大的真实前景组件。只排除几乎覆盖整张图片的背景连通区域。
+            // 该稀疏整幅背景/页面边框保护只适用于全图扫描。
+            // 局部 ROI 已经是围绕目标截取的有效搜索区域，不能再把覆盖 ROI 的真实文字行当背景删掉。
             val componentDensity = area.toFloat() /
                 (componentWidth.toLong() * componentHeight).coerceAtLeast(1L)
-            // 页面边框可能只有很少像素，却在连通分析中包住整张图片；
-            // 不能再要求它占全图 35% 面积才排除。
             val coversWholeImage =
                 componentWidth >= (width * 0.90f) &&
                 componentHeight >= (height * 0.90f) &&
                 componentDensity < 0.12f
-            if (coversWholeImage) continue
+            if (coversWholeImage && foregroundMaskOverride == null) {
+                excludedGlobalBackgroundComponents++
+                continue
+            }
 
-            val center = centroids.get(label, 0) ?: continue
-            if (center.size < 2) continue
+            // 个别 OpenCV 构建可能无法读取某个组件的浮点质心。
+            // 使用真实组件包围盒中心作为方向/行分组的定位后备值；字符轮廓和边界仍只取原始前景像素。
+            val center = centroids.get(label, 0)
+            val centerX = center?.getOrNull(0)?.toFloat()?.takeIf { it.isFinite() }
+            val centerY = center?.getOrNull(1)?.toFloat()?.takeIf { it.isFinite() }
+            val componentCenterX: Float
+            val componentCenterY: Float
+            if (centerX != null && centerY != null) {
+                componentCenterX = centerX
+                componentCenterY = centerY
+            } else {
+                fallbackComponentCenters++
+                componentCenterX = left + componentWidth * 0.5f
+                componentCenterY = top + componentHeight * 0.5f
+            }
             components += PixelTextComponent(
                 label = label,
                 left = left,
@@ -1879,14 +1903,19 @@ private fun scanWholeImageForGlyphs(
                 width = componentWidth,
                 height = componentHeight,
                 area = area,
-                centerX = center[0].toFloat(),
-                centerY = center[1].toFloat(),
+                centerX = componentCenterX,
+                centerY = componentCenterY,
                 minCross = 0f,
                 maxCross = 0f,
             )
         }
+        diagnostics += "组件元数据：有效 ${components.size}；统计读取失败 ${unreadableStatsRows}；统计值无效 ${invalidStatsRows}；全图背景组件排除 ${excludedGlobalBackgroundComponents}；包围盒中心回退 ${fallbackComponentCenters}。"
         if (components.isEmpty()) {
-            diagnostics += "背景/透明像素过滤后没有可用前景组件。"
+            diagnostics += if (foregroundMaskOverride != null) {
+                "局部掩码已有前景连通标签，但组件统计均无效；保留组件元数据计数用于诊断。"
+            } else {
+                "全图背景/透明像素过滤后没有可用前景组件。"
+            }
             return emptyList()
         }
 
