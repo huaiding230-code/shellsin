@@ -48,14 +48,14 @@ class ReceiptReplacementPipelineInstrumentedTest {
         )
         modelNames.forEach { name ->
             testContext.assets.open("models/$name").use { input ->
-                File(modelDirectory, name).outputStream().buffered().use(input::copyTo)
+                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
             }
         }
 
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
         val inputFile = File(testContext.cacheDir, "receipt_monospace.png")
         testContext.assets.open("regression/receipt_monospace.png").use { input ->
-            inputFile.outputStream().buffered().use(input::copyTo)
+            inputFile.outputStream().buffered().use { output -> input.copyTo(output) }
         }
         val sourceBitmap = BitmapFactory.decodeFile(inputFile.absolutePath)
             ?: error("Could not decode receipt regression fixture")
