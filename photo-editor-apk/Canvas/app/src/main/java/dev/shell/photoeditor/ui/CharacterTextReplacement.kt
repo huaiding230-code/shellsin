@@ -295,6 +295,18 @@ internal fun captureTextCharacterSnapshots(
                 ?.let { it.isLowerCase() && it in setOf('g', 'j', 'p', 'q', 'y') } == true
         fun isBaselineBearing(stats: CharacterInkStats): Boolean =
             stats.character.text.singleOrNull()?.let { it.isLetterOrDigit() && !isDescender(stats) } == true
+        // 字距统计仍按数字/字母/符号三类；字形高度和上边线另区分数字、大写、小写。
+        // 小写 g/j/p/q/y 仍归入小写组，上下伸展由独立的下伸量处理。
+        fun baselineMetricClass(text: String): Int {
+            val character = text.singleOrNull() ?: return -1
+            return when {
+                character.isDigit() -> 0
+                character.isUpperCase() -> 1
+                character.isLowerCase() -> 2
+                else -> 3
+            }
+        }
+        val targetBaselineMetricClass = baselineMetricClass(target.character.text)
         // 上/下边界都按最终会被复制的可见遮罩计算：实心核心或 alpha 覆盖率达到 128。
         // 不能只看实心 inkMask，否则会漏掉参与最终绘制的抗锯齿边缘像素。
         fun visibleInkBoundaryCenter(stats: CharacterInkStats, top: Boolean): Offset {
@@ -432,7 +444,7 @@ internal fun captureTextCharacterSnapshots(
             .mapNotNull { statsById[it.id] }
             .filter { candidate -> rowLayoutStats.any { it.character.id == candidate.character.id } }
         val typedGlyphReferences = rowPositionStats.filter {
-            spacingClass(it.character.text) == targetSpacingClass
+            baselineMetricClass(it.character.text) == targetBaselineMetricClass
         }
         val fallbackGlyphReferences = rowPositionStats.filter(::isBaselineBearing)
         val styleReferences = typedGlyphReferences.ifEmpty {
@@ -583,10 +595,18 @@ internal fun captureTextCharacterSnapshots(
             .filter { it.character.id != target.character.id }
             .map(::inkCenter)
             .toList()
-        val classBaselinePeers = rowPositionStats.filter {
+        val sameMetricBaselinePeers = rowPositionStats.filter {
             it.character.id != target.character.id &&
-                spacingClass(it.character.text) == targetSpacingClass &&
+                baselineMetricClass(it.character.text) == targetBaselineMetricClass &&
                 isBaselineBearing(it)
+        }
+        val classBaselinePeers = sameMetricBaselinePeers.ifEmpty {
+            // 当前大小写/数字类没有邻居时，才退回同一字距大类的可用基线字符。
+            rowPositionStats.filter {
+                it.character.id != target.character.id &&
+                    spacingClass(it.character.text) == targetSpacingClass &&
+                    isBaselineBearing(it)
+            }
         }
         fun alongPosition(stats: CharacterInkStats): Float =
             alongProjection(inkCenter(stats))
