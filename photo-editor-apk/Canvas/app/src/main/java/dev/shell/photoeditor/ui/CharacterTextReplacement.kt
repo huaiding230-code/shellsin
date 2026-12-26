@@ -4301,10 +4301,12 @@ private fun imageGlyphReferenceScore(
     val context = snapshot.sourceReferenceContext
     val targetHeight = (context?.inkHeightPx ?: snapshot.fontSize).coerceAtLeast(1f)
     val targetStroke = (context?.strokeWidthPx ?: snapshot.referenceStrokeWidthPx).coerceAtLeast(0.5f)
-    val heightError = abs(reference.inkHeightPx - targetHeight) / targetHeight
-    // 同行/跨行样本的轮廓宽高可不同；比较笔画时先按目标行字高折算。
+    val projected = projectImageGlyph(reference)
+    val sourceCapHeight = projected.aboveBaselineHeightPx.coerceAtLeast(1f)
+    val heightError = abs(sourceCapHeight - targetHeight) / targetHeight
+    // 下伸笔画单独记录，比较选样高度时只比较共同基线以上的主体字高。
     // 颜色、抗锯齿和模糊不参与字形样本评分，因为最终统一由目标行样式重绘。
-    val scaleToRow = targetHeight / reference.inkHeightPx.coerceAtLeast(1f)
+    val scaleToRow = targetHeight / sourceCapHeight
     // 字形需要明显放大时，优先选择原始像素尺寸更接近目标行的样本，减少斜线锯齿。
     val resamplingPenalty = abs(scaleToRow - 1f) * 1.4f +
         max(0f, scaleToRow - 1f) * 0.8f
@@ -4321,7 +4323,7 @@ private fun imageGlyphReferenceScore(
     val sameVisualLineForWidth = crossDistanceForWidth <= max(3f, targetHeight * 0.18f)
     val naturalWidthScale = if (sameVisualLineForWidth) 1f else scaleToRow
     val maximumTargetWidth = maximumImageGlyphInkWidth(snapshot)
-    val naturalTargetWidth = projectImageGlyph(reference).inkWidthPx * naturalWidthScale
+    val naturalTargetWidth = projected.inkWidthPx * naturalWidthScale
     val widthOverflowPenalty = if (maximumTargetWidth.isFinite()) {
         (max(0f, naturalTargetWidth - maximumTargetWidth) /
             maximumTargetWidth.coerceAtLeast(1f)) * 1.5f
@@ -4333,13 +4335,12 @@ private fun imageGlyphReferenceScore(
 
     // 同图取样时先选同一视觉行/列的真实字形，优先保留当前文字的透视、字号和基线。
     // 只把位置作为次级评分：若同一行没有合适样本，仍允许从整张图片其它位置取样。
-    val sampleCenter = projectImageGlyph(reference).center
+    val sampleCenter = projected.center
     val deltaX = sampleCenter.x - snapshot.sourceCenter.x
     val deltaY = sampleCenter.y - snapshot.sourceCenter.y
-    val crossDistance = abs(
-        imageGlyphBaselineProjection(snapshot, reference) -
-            snapshot.sourceLineBaselineProjectionPx
-    )
+    val sampleBaselineProjection = projected.baselineAnchor.x * snapshot.sourceCrossAxis.x +
+        projected.baselineAnchor.y * snapshot.sourceCrossAxis.y
+    val crossDistance = abs(sampleBaselineProjection - snapshot.sourceLineBaselineProjectionPx)
     val advanceDistance = abs(
         deltaX * snapshot.sourceAdvanceAxis.x + deltaY * snapshot.sourceAdvanceAxis.y
     )
@@ -4495,13 +4496,14 @@ private fun imageGlyphSizeSimilarityScore(
     val targetInkHeight = (context?.inkHeightPx ?: snapshot.sourceInkHeightPx).coerceAtLeast(1f)
     val targetCellWidth = (context?.cellWidthPx ?: snapshot.slotWidth).coerceAtLeast(1f)
     val targetCellHeight = (context?.cellHeightPx ?: snapshot.fontSize).coerceAtLeast(1f)
+    val projected = projectImageGlyph(reference)
 
     fun relativeDifference(first: Float, second: Float): Float =
         abs(first - second) / max(max(first, second), 1f)
 
-    // 先比较 OCR 保存的实心墨迹宽高与字格宽高；不让轮廓多数投票先排除尺寸更合适的原图样本。
-    val inkWidthError = relativeDifference(reference.inkWidthPx, targetInkWidth)
-    val inkHeightError = relativeDifference(reference.inkHeightPx, targetInkHeight)
+    // 比较方向投影后的真实墨迹宽度与基线以上主体高度，不用旋转包围框夸大字高。
+    val inkWidthError = relativeDifference(projected.inkWidthPx, targetInkWidth)
+    val inkHeightError = relativeDifference(projected.aboveBaselineHeightPx, targetInkHeight)
     val cellWidthError = relativeDifference(reference.cellWidthPx, targetCellWidth)
     val cellHeightError = relativeDifference(reference.cellHeightPx, targetCellHeight)
     return inkHeightError * 0.35f +
