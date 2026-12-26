@@ -1188,6 +1188,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         val fineRow = ByteArray(rowBytes)
         val broadRow = ByteArray(rowBytes)
         val veryWideRow = ByteArray(rowBytes)
+        val sourceRow = ByteArray(rowBytes)
         // 每个原图像素保留完整 16 位 RGB 对比距离；不因节省内存而降低扫描精度。
         val contrastByPixel = ShortArray(pixelCount)
         val contrastHistogram = IntArray(443)
@@ -1195,9 +1196,21 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             check(deltaFine.get(y, 0, fineRow) > 0)
             check(deltaBroad.get(y, 0, broadRow) > 0)
             check(deltaVeryWide.get(y, 0, veryWideRow) > 0)
+            if (channels >= 4) check(rgba.get(y, 0, sourceRow) > 0)
             val rowOffset = y * width
             for (x in 0 until width) {
                 val offset = x * channels
+                val sourceAlpha = if (channels >= 4) {
+                    sourceRow[offset + 3].toInt() and 0xFF
+                } else {
+                    255
+                }
+                if (sourceAlpha < 8) {
+                    // 透明像素可能保留任意隐藏 RGB；不可见颜色不能成为前景候选。
+                    contrastByPixel[rowOffset + x] = 0
+                    contrastHistogram[0]++
+                    continue
+                }
                 val fineRed = fineRow[offset].toInt() and 0xFF
                 val fineGreen = fineRow[offset + 1].toInt() and 0xFF
                 val fineBlue = fineRow[offset + 2].toInt() and 0xFF
@@ -1217,7 +1230,9 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                     (veryWideRed * veryWideRed + veryWideGreen * veryWideGreen +
                         veryWideBlue * veryWideBlue).toFloat()
                 ).roundToInt()
-                val contrast = max(max(fineDistance, broadDistance), veryWideDistance)
+                val rawContrast = max(max(fineDistance, broadDistance), veryWideDistance)
+                val contrast = (rawContrast * sourceAlpha / 255f)
+                    .roundToInt()
                     .coerceIn(0, 442)
                 contrastByPixel[rowOffset + x] = contrast.toShort()
                 contrastHistogram[contrast]++
