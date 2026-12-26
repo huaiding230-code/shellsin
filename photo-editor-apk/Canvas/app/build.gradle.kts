@@ -6,6 +6,18 @@ import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.TaskAction
 
+
+/*
+ * SPDX-FileCopyrightText: The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
+    id("com.chaquo.python")
+}
+
 abstract class PrepareChaquopyLibcxxTask : DefaultTask() {
     @get:InputDirectory
     abstract val requirementsDir: DirectoryProperty
@@ -30,16 +42,6 @@ abstract class PrepareChaquopyLibcxxTask : DefaultTask() {
     }
 }
 
-/*
- * SPDX-FileCopyrightText: The LineageOS Project
- * SPDX-License-Identifier: Apache-2.0
- */
-
-plugins {
-    alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.compose)
-    id("com.chaquo.python")
-}
 
 val releaseStorePath = providers.gradleProperty("release.storeFile").orNull
 val releaseStorePassword = providers.gradleProperty("release.storePassword").orNull
