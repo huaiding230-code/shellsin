@@ -4938,8 +4938,10 @@ private fun drawImageGlyphReferenceMask(
             // M_local(p) = M_global(p + cropOffset)。
             // 缺少这一步会把 (700,1500) 一带的小票字形整体平移到补丁画布之外，
             // 导致绘制结果为空，随后误报“新字形没有实心像素”。
-            val localTx = tx + a * originX + b * originY
-            val localTy = ty + c * originX + d * originY
+            val localTx = mappedOriginAdvance * targetAdvance.x +
+                mappedOriginCross * targetCross.x
+            val localTy = mappedOriginAdvance * targetAdvance.y +
+                mappedOriginCross * targetCross.y
 
             return Matrix().apply {
                 setValues(
