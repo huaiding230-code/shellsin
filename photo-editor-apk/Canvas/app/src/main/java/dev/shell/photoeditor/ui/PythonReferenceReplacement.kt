@@ -131,6 +131,7 @@ internal object PythonReferenceReplacement {
         referenceCharacters: List<OcrCharacterRegion>,
         replacements: List<String>,
         approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
+        crossRowImageGlyphSampleIdsByTargetId: Map<Int, List<Int>> = emptyMap(),
     ): PythonReferencePatch {
         require(!source.isRecycled && selectedCharacters.isNotEmpty()) {
             "PYTHON_REFERENCE_INVALID_SOURCE"
@@ -167,6 +168,8 @@ internal object PythonReferenceReplacement {
                     selectedIds,
                     approvedSampleIds,
                 )
+                val allowCrossRowDonor = crossRowImageGlyphSampleIdsByTargetId[target.id]
+                    ?.contains(sample.id) == true
                 val targetAnchor = center(target)
                 val sampleAnchor = center(sample)
                 val result = module.callAttr(
@@ -179,6 +182,7 @@ internal object PythonReferenceReplacement {
                     25,
                     11,
                     2.0,
+                    allowCrossRowDonor,
                 )
                 val outputBytes = result.callAttr("__getitem__", "output_png")
                     .toJava(ByteArray::class.java)
@@ -198,7 +202,7 @@ internal object PythonReferenceReplacement {
                     ?.joinToString(",")
                     ?: "非数字OCR同行候选"
                 reports += "替换 ${target.text}->${replacement}；目标锚点=(${targetAnchor.x},${targetAnchor.y})；" +
-                    "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=$approvedSampleSummary；Python报告=$reportJson"
+                    "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=$approvedSampleSummary；跨行供体=$allowCrossRowDonor；Python报告=$reportJson"
             }
 
             val sourcePixels = IntArray(source.width * source.height)
