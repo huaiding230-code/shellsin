@@ -1619,6 +1619,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 .toInt() + 2).coerceAtLeast(1)
             if (binCount > max(width, height) * 8) return@forEachIndexed
             val occupied = BooleanArray(binCount)
+            val columnInkCounts = IntArray(binCount)
             val pixelBins = IntArray(indices.size) { -1 }
             for (position in indices.indices) {
                 val index = indices[position]
@@ -1629,13 +1630,15 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 val bin = kotlin.math.floor((along(x, y) - axisOrigin) * projectionScale).toInt()
                 if (bin in occupied.indices) {
                     occupied[bin] = true
+                    columnInkCounts[bin]++
                     pixelBins[position] = bin
                 }
             }
 
-            // 只合并小于半像素的投影断裂，真正的字符空白仍保留为分隔符。
             data class PixelRun(val firstBin: Int, val endBin: Int)
-            val runs = ArrayList<PixelRun>()
+
+            // 先按真实留白建立字符段；最多合并 0.5 像素的投影断裂，不吞掉可见间隔。
+            val blankSeparatedRuns = ArrayList<PixelRun>()
             var cursor = 0
             while (cursor < occupied.size) {
                 if (!occupied[cursor]) {
@@ -1653,9 +1656,93 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                     while (cursor < occupied.size && occupied[cursor]) cursor++
                     endBin = cursor
                 }
-                runs += PixelRun(startBin, endBin)
+                blankSeparatedRuns += PixelRun(startBin, endBin)
             }
-            if (runs.isEmpty()) return@forEachIndexed
+            if (blankSeparatedRuns.isEmpty()) return@forEachIndexed
+
+            val typicalCrossSpan = (lineMaxCross - lineMinCross).coerceAtLeast(1f)
+            val typicalAdvance = median(
+                blankSeparatedRuns.map { (it.endBin - it.firstBin) / projectionScale }
+                    .filter { it >= typicalCrossSpan * 0.28f },
+                typicalCrossSpan * 0.82f,
+            ).coerceIn(1.5f, typicalCrossSpan * 2.5f)
+            val minimumCutSeparation = max(2, (typicalAdvance * 0.42f * projectionScale).roundToInt())
+            val valleySearchRadius = max(
+                minimumCutSeparation * 2,
+                (typicalAdvance * 0.72f * projectionScale).roundToInt(),
+            )
+
+            fun smoothedColumnInk(bin: Int): Float {
+                val left = columnInkCounts.getOrElse(bin - 1) { 0 }
+                val center = columnInkCounts.getOrElse(bin) { 0 }
+                val right = columnInkCounts.getOrElse(bin + 1) { 0 }
+                return (left + center * 2f + right) * 0.25f
+            }
+
+            // 若两个字符粘连导致投影没有完全断开，再寻找“低墨迹谷”。
+            // 只在两侧都有明显笔画峰值、谷底低于两侧较弱峰值的 18% 时切分；
+            // 不满足条件就保留原段，宁可报无法唯一匹配，也不凭字数平均切开字形。
+            val runs = ArrayList<PixelRun>()
+            blankSeparatedRuns.forEach { run ->
+                val runWidthPx = (run.endBin - run.firstBin) / projectionScale
+                if (runWidthPx < typicalAdvance * 1.55f) {
+                    runs += run
+                    return@forEach
+                }
+
+                data class ValleyCandidate(
+                    val bin: Int,
+                    val ratio: Float,
+                )
+                val candidates = ArrayList<ValleyCandidate>()
+                val firstCandidate = run.firstBin + minimumCutSeparation
+                val lastCandidate = run.endBin - minimumCutSeparation - 1
+                for (bin in firstCandidate..lastCandidate) {
+                    val valley = smoothedColumnInk(bin)
+                    val leftStart = max(run.firstBin, bin - valleySearchRadius)
+                    val rightEnd = min(run.endBin, bin + valleySearchRadius + 1)
+                    var leftPeak = 0f
+                    var rightPeak = 0f
+                    for (sample in leftStart until bin - minimumCutSeparation / 2) {
+                        leftPeak = max(leftPeak, smoothedColumnInk(sample))
+                    }
+                    for (sample in bin + minimumCutSeparation / 2 + 1 until rightEnd) {
+                        rightPeak = max(rightPeak, smoothedColumnInk(sample))
+                    }
+                    val weakerPeak = min(leftPeak, rightPeak)
+                    if (weakerPeak < 2f) continue
+                    val ratio = valley / weakerPeak.coerceAtLeast(1f)
+                    if (ratio <= 0.18f) candidates += ValleyCandidate(bin, ratio)
+                }
+
+                val maximumCuts = (
+                    runWidthPx / (typicalAdvance * 0.78f)
+                ).toInt().coerceAtLeast(1).coerceAtMost(8)
+                val selectedCuts = ArrayList<Int>()
+                candidates.sortedBy { it.ratio }.forEach { candidate ->
+                    if (selectedCuts.size >= maximumCuts) return@forEach
+                    if (selectedCuts.all {
+                        abs(candidate.bin - it) >= minimumCutSeparation
+                    }) {
+                        selectedCuts += candidate.bin
+                    }
+                }
+                val orderedCuts = selectedCuts.sorted()
+                if (orderedCuts.isEmpty()) {
+                    runs += run
+                } else {
+                    var segmentStart = run.firstBin
+                    orderedCuts.forEach { cut ->
+                        if (cut + 1 - segmentStart >= minimumCutSeparation) {
+                            runs += PixelRun(segmentStart, cut + 1)
+                            segmentStart = cut + 1
+                        }
+                    }
+                    if (run.endBin - segmentStart > 0) {
+                        runs += PixelRun(segmentStart, run.endBin)
+                    }
+                }
+            }
 
             val halfAdvanceExtent = pixelHalfExtentOnAxis(advanceAxis)
             runs.forEach { run ->
