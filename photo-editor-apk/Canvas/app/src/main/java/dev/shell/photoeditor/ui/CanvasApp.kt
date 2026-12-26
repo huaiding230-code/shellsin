@@ -58,7 +58,26 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
+
+private fun saveTextReplacementDebugLog(context: android.content.Context, contents: String): File? {
+    return runCatching {
+        val directory = File(context.filesDir, "text-replacement-logs")
+        check(directory.isDirectory || directory.mkdirs()) {
+            "无法创建文字替换诊断日志目录"
+        }
+        val logFile = File(
+            directory,
+            "text_replacement_${System.currentTimeMillis()}.txt",
+        )
+        logFile.writeText(contents, Charsets.UTF_8)
+        check(logFile.isFile && logFile.length() > 0L) {
+            "文字替换诊断日志写入后为空"
+        }
+        logFile
+    }.getOrNull()
+}
 
 internal data class OcrCharacterRegion(
     val id: Int,
@@ -272,6 +291,7 @@ fun CanvasApp(
     var textReplacementError by remember { mutableStateOf(false) }
     var textReplacementErrorMessage by remember { mutableStateOf("") }
     var textReplacementReport by remember { mutableStateOf("") }
+    var textReplacementDebugLog by remember { mutableStateOf("") }
     var textReplacementReportVisible by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
 
@@ -369,7 +389,7 @@ fun CanvasApp(
             var replacementStage = "读取字符信息"
             try {
                 // 在清理背景之前，先采集原字符的像素、位置、颜色、字形和重绘参数。
-                val replacementPlan = withContext(Dispatchers.Default) {
+                val captureResult = withContext(Dispatchers.Default) {
                     captureTextCharacterSnapshots(
                         image = sourceImage,
                         characters = selectedCharacters,
@@ -377,6 +397,7 @@ fun CanvasApp(
                         replacements = replacements,
                     )
                 }
+                val replacementPlan = captureResult.snapshots
 
                 replacementStage = "加载 GaRNet 模型"
                 engine = withContext(Dispatchers.IO) {
@@ -400,10 +421,40 @@ fun CanvasApp(
                         repaired = cleanBackground,
                         snapshots = replacementPlan,
                         replacements = replacements,
+                        captureDiagnostics = captureResult.diagnostics,
                     )
                 }
 
-                textReplacementReport = renderedReplacement.report.toDisplayText()
+                val reportText = renderedReplacement.report.toDisplayText()
+                val debugLogText = buildString {
+                    appendLine("Photo Editor 字符替换诊断日志")
+                    appendLine("时间戳：${System.currentTimeMillis()}")
+                    appendLine("源图尺寸：${sourceImage.width}×${sourceImage.height}")
+                    appendLine("选中字符：${selectedCharacters.joinToString { it.text }}")
+                    appendLine("替换字符：${replacements.joinToString(separator = "")}")
+                    appendLine("阶段：扫描、字素关联、GaRNet 背景清理、像素重绘与审计")
+                    appendLine()
+                    appendLine(reportText)
+                }
+                val savedLog = withContext(Dispatchers.IO) {
+                    saveTextReplacementDebugLog(context, debugLogText)
+                }
+                textReplacementDebugLog = buildString {
+                    append(debugLogText)
+                    appendLine()
+                    appendLine(
+                        savedLog?.let { "持久化日志：${it.absolutePath}" }
+                            ?: "持久化日志写入失败；以上诊断仍可复制。",
+                    )
+                }
+                textReplacementReport = buildString {
+                    append(reportText)
+                    appendLine()
+                    append(
+                        savedLog?.let { "诊断日志已保存：${it.absolutePath}" }
+                            ?: "诊断日志文件未能保存；请复制本窗口的诊断日志。",
+                    )
+                }
                 textReplacementReportVisible = true
                 editViewModel.addAction(
                     Action.Drawing.TextReplacement(
@@ -418,7 +469,42 @@ fun CanvasApp(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                textReplacementErrorMessage = "$replacementStage：${failure.message ?: failure.javaClass.simpleName}"
+                val failureMessage =
+                    "$replacementStage：${failure.message ?: failure.javaClass.simpleName}"
+                val failureLogText = buildString {
+                    appendLine("Photo Editor 字符替换失败诊断日志")
+                    appendLine("时间戳：${System.currentTimeMillis()}")
+                    appendLine("源图尺寸：${sourceImage.width}×${sourceImage.height}")
+                    appendLine("选中字符：${selectedCharacters.joinToString { it.text }}")
+                    appendLine("替换字符：${replacements.joinToString(separator = "")}")
+                    appendLine("失败阶段：$replacementStage")
+                    appendLine("异常类型：${failure.javaClass.name}")
+                    appendLine("异常详情：$failureMessage")
+                    generateSequence(failure.cause) { it.cause }.forEachIndexed { index, cause ->
+                        appendLine("Cause ${index + 1}：${cause.javaClass.name}: ${cause.message}")
+                    }
+                    appendLine()
+                    append(textReplacementDebugLog)
+                }
+                val failureLogFile = withContext(Dispatchers.IO) {
+                    saveTextReplacementDebugLog(context, failureLogText)
+                }
+                textReplacementDebugLog = buildString {
+                    append(failureLogText)
+                    appendLine()
+                    append(
+                        failureLogFile?.let { "持久化日志：${it.absolutePath}" }
+                            ?: "持久化日志写入失败；以上错误详情仍可复制。",
+                    )
+                }
+                textReplacementErrorMessage = buildString {
+                    append(failureMessage)
+                    appendLine()
+                    append(
+                        failureLogFile?.let { "诊断日志已保存：${it.absolutePath}" }
+                            ?: "诊断日志未能保存；可复制错误详情。",
+                    )
+                }
                 textReplacementError = true
             } finally {
                 runCatching { engine?.close() }
@@ -521,10 +607,14 @@ fun CanvasApp(
                     confirmButton = {
                         TextButton(
                             onClick = {
-                                clipboardManager.setText(AnnotatedString(textReplacementReport))
+                                clipboardManager.setText(
+                                    AnnotatedString(
+                                        textReplacementDebugLog.ifBlank { textReplacementReport }
+                                    )
+                                )
                             },
                         ) {
-                            Text("复制全部报告")
+                            Text("复制诊断日志")
                         }
                     },
                     dismissButton = {
@@ -550,6 +640,15 @@ fun CanvasApp(
                     confirmButton = {
                         TextButton(onClick = { textReplacementError = false }) {
                             Text(stringResource(R.string.close))
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString(textReplacementDebugLog))
+                            },
+                        ) {
+                            Text("复制诊断日志")
                         }
                     },
                 )
