@@ -1491,8 +1491,8 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             val components: MutableList<PixelTextComponent>,
             var minCross: Float,
             var maxCross: Float,
-            val advanceAxis: Offset,
-            val crossAxis: Offset,
+            var advanceAxis: Offset,
+            var crossAxis: Offset,
             val isVertical: Boolean,
         )
         val lineDrafts = ArrayList<PixelLineDraft>()
@@ -1556,6 +1556,81 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                     match.components += component
                     match.minCross = min(match.minCross, component.minCross)
                     match.maxCross = max(match.maxCross, component.maxCross)
+                }
+            }
+
+            // 不同文字行可能有轻微透视或拍摄倾斜差异；每条行带再用组件中心 PCA
+            // 做一次局部方向拟合。只接受与全图方向峰相差不超过 15° 的稳定修正。
+            modeLines.forEach { line ->
+                val centers = line.components.map {
+                    Offset(it.centerX, it.centerY)
+                }
+                if (centers.size >= 3) {
+                    val meanX = centers.map { it.x }.average().toFloat()
+                    val meanY = centers.map { it.y }.average().toFloat()
+                    var covarianceXX = 0f
+                    var covarianceYY = 0f
+                    var covarianceXY = 0f
+                    centers.forEach { point ->
+                        val dx = point.x - meanX
+                        val dy = point.y - meanY
+                        covarianceXX += dx * dx
+                        covarianceYY += dy * dy
+                        covarianceXY += dx * dy
+                    }
+                    val eigenDifference = hypot(
+                        covarianceXX - covarianceYY,
+                        2f * covarianceXY,
+                    )
+                    val majorVariance = (covarianceXX + covarianceYY + eigenDifference) * 0.5f
+                    val minorVariance = (covarianceXX + covarianceYY - eigenDifference) * 0.5f
+                    if (majorVariance > max(1f, minorVariance) * 1.35f) {
+                        val angle = 0.5 * atan2(
+                            (2f * covarianceXY).toDouble(),
+                            (covarianceXX - covarianceYY).toDouble(),
+                        )
+                        var fittedAxis = Offset(cos(angle).toFloat(), sin(angle).toFloat())
+                        if (fittedAxis.x * advanceAxis.x + fittedAxis.y * advanceAxis.y < 0f) {
+                            fittedAxis = Offset(-fittedAxis.x, -fittedAxis.y)
+                        }
+                        val alignment = (
+                            fittedAxis.x * advanceAxis.x + fittedAxis.y * advanceAxis.y
+                        ).coerceIn(-1f, 1f)
+                        val deviation = Math.toDegrees(kotlin.math.acos(alignment.toDouble()))
+                        if (deviation <= 15.0) {
+                            line.advanceAxis = fittedAxis
+                            line.crossAxis = Offset(-fittedAxis.y, fittedAxis.x)
+
+                            var refinedMinCross = Float.POSITIVE_INFINITY
+                            var refinedMaxCross = Float.NEGATIVE_INFINITY
+                            line.components.indices.forEach { index ->
+                                val component = line.components[index]
+                                val corners = arrayOf(
+                                    Offset(component.left.toFloat(), component.top.toFloat()),
+                                    Offset((component.left + component.width).toFloat(), component.top.toFloat()),
+                                    Offset(
+                                        (component.left + component.width).toFloat(),
+                                        (component.top + component.height).toFloat(),
+                                    ),
+                                    Offset(component.left.toFloat(), (component.top + component.height).toFloat()),
+                                )
+                                val minimum = corners.minOf {
+                                    it.x * line.crossAxis.x + it.y * line.crossAxis.y
+                                }
+                                val maximum = corners.maxOf {
+                                    it.x * line.crossAxis.x + it.y * line.crossAxis.y
+                                }
+                                line.components[index] = component.copy(
+                                    minCross = minimum,
+                                    maxCross = maximum,
+                                )
+                                refinedMinCross = min(refinedMinCross, minimum)
+                                refinedMaxCross = max(refinedMaxCross, maximum)
+                            }
+                            line.minCross = refinedMinCross
+                            line.maxCross = refinedMaxCross
+                        }
+                    }
                 }
             }
             lineDrafts += modeLines
