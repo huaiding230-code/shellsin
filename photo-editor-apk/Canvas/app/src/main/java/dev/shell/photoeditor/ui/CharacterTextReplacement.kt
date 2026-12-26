@@ -608,9 +608,30 @@ private fun captureTextCharacterSnapshotsImpl(
         } else {
             sameLineCandidates
         }
-        val candidates = sameHeightCandidates.filter { candidate ->
+        val sameLinePixelCandidates = sameHeightCandidates.filter { candidate ->
             val cell = pixelCellsById[candidate.id] ?: return@filter false
             !digitToDigit || abs(cell.cropBounds.top - targetCell.cropBounds.top) <= 1
+        }
+        // Same-row glyphs remain the first choice. If that row does not contain
+        // a usable replacement, allow an original glyph from another visual row
+        // only when its direction and pixel height still match. Its source pixels
+        // are placed at the target anchor; no OCR box crop or font rendering is used.
+        val crossLineSameHeightCandidates = if (
+            digitToDigit && sameLinePixelCandidates.isEmpty()
+        ) {
+            sameDirectionCandidates.filter { candidate ->
+                lineIdByCharacterId[candidate.id] != targetLineId &&
+                    pixelCellsById[candidate.id]?.let { cell ->
+                        abs(cell.cropBounds.height - targetCell.cropBounds.height) <= heightTolerance
+                    } == true
+            }
+        } else {
+            emptyList()
+        }
+        val candidates = if (sameLinePixelCandidates.isNotEmpty()) {
+            sameLinePixelCandidates
+        } else {
+            crossLineSameHeightCandidates
         }
         val targetLinePreview = pixelCharactersByLineId[targetLineId].orEmpty()
             .sortedBy { it.quadrilateral.minOf { point -> point.x } }
@@ -639,8 +660,9 @@ private fun captureTextCharacterSnapshotsImpl(
             "目标像素格=L${targetLineId ?: "?"} bbox=(${targetCell.cropBounds.left},${targetCell.cropBounds.top}," +
             "${targetCell.cropBounds.width},${targetCell.cropBounds.height})；" +
             "全图同字候选=${replacementTextCandidates.size}；同方向=${sameDirectionCandidates.size}；" +
-            "同行=${sameLineCandidates.size}；同高=${sameHeightCandidates.size}；" +
-            "顶边合格=${candidates.size}；同高容差=${heightTolerance}px；顶边容差=1px。"
+            "同行=${sameLineCandidates.size}；同行同高=${sameHeightCandidates.size}；" +
+            "同行顶边合格=${sameLinePixelCandidates.size}；跨行同方向同高回退=${crossLineSameHeightCandidates.size}；" +
+            "最终合格=${candidates.size}；同高容差=${heightTolerance}px；同行顶边容差=1px。"
         diagnostics += "目标视觉行OCR序列：L${targetLineId ?: "?"}：$targetLinePreview"
         diagnostics += "全图替换字候选明细（最多40个；bbox为原图真实像素格）：$rejectedCandidatePreview" +
             if (replacementTextCandidates.size > 40) " ……（其余省略）" else ""
@@ -658,9 +680,9 @@ private fun captureTextCharacterSnapshotsImpl(
     }
     if (missingDigitSamples.isNotEmpty()) {
         throw TextReplacementCaptureException(
-            message = "Python 参考算法未找到同一行、同字高且顶边差不超过 1px 的真实数字样本：" +
+            message = "未找到可安全复制的真实数字样本：先查找同行字形；同行无合格样本时，仅允许从全图复制同方向、同字高的原始像素字形：" +
                 missingDigitSamples.joinToString { "「" + it.text + "」#" + it.id } +
-                "；已停止，不改用跨行小字或矢量字体。",
+                "；未找到符合尺寸条件的真实字形，已停止，不缩放、不使用矢量字体。",
             diagnostics = diagnostics.toList(),
         )
     }
