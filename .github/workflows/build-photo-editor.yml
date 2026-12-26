@@ -222,16 +222,27 @@ jobs:
 
       - name: Collect Android emulator diagnostics
         if: always()
+        timeout-minutes: 2
         run: |
           set +e
           OUT="$RUNNER_TEMP/photo-editor-e2e-output"
           mkdir -p "$OUT"
           date -Is > "$OUT/diagnostic-timestamp.txt"
-          adb devices -l > "$OUT/adb-devices.txt" 2>&1
+
+          timeout 10s adb devices -l > "$OUT/adb-devices.txt" 2>&1
+          echo "$?" > "$OUT/adb-devices-exit-code.txt"
+
           ps -ef | grep -E '[e]mulator|[q]emu' > "$OUT/emulator-processes.txt" 2>&1
           ls -l /dev/kvm > "$OUT/kvm-device.txt" 2>&1
-          cp "$RUNNER_TEMP/photo-editor-adb-recovery.log" "$OUT/" 2>/dev/null
-          adb -s emulator-5554 logcat -d -t 8000 -v threadtime > "$OUT/emulator-logcat.txt" 2>&1
+
+          if [ -s "$RUNNER_TEMP/photo-editor-adb-recovery.log" ]; then
+            cp "$RUNNER_TEMP/photo-editor-adb-recovery.log" "$OUT/"
+          else
+            echo "ADB recovery log was not created." > "$OUT/adb-recovery-missing.txt"
+          fi
+
+          timeout 20s adb -s emulator-5554 logcat -d -t 8000 -v threadtime > "$OUT/emulator-logcat.txt" 2>&1
+          echo "$?" > "$OUT/emulator-logcat-exit-code.txt"
           true
 
       - name: Upload Android end-to-end test results
