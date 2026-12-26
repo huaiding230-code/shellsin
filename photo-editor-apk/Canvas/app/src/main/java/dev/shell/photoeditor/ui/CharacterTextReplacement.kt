@@ -1964,18 +1964,22 @@ private fun associateOcrLabelsWithPixelGlyphs(
     ocrCharacters: List<OcrCharacterRegion>,
     selectedIds: Set<Int>,
 ): Map<Int, OcrCharacterRegion> {
-    val available = glyphs.indices.toMutableSet()
-    val assignments = LinkedHashMap<Int, OcrCharacterRegion>()
-    val orderedOcr = ocrCharacters
-        .filter { it.quadrilateral.size == 4 && it.text.isNotEmpty() }
-        .sortedWith(
-            compareBy<OcrCharacterRegion> { if (it.id in selectedIds) 0 else 1 }
-                .thenByDescending { it.confidence },
-        )
+    data class LabelCandidate(
+        val ocr: OcrCharacterRegion,
+        val glyphIndex: Int,
+        val distance: Float,
+        val tolerance: Float,
+        val selected: Boolean,
+    )
 
-    for (ocr in orderedOcr) {
+    // 这里只用 OCR 四边形中心给已经由像素扫描找到的字符贴语义标签；
+    // OCR 的宽高、旋转框边线和尺寸不参与像素格的生成或修正。
+    val orderedOcr = ocrCharacters
+        .filter { it.quadrilateral.size == 4 && it.text.singleOrNull() != null }
+        .distinctBy { it.id }
+    val candidatesByOcr = orderedOcr.mapNotNull { ocr ->
         val anchor = centerOf(ocr.quadrilateral)
-        val match = available.mapNotNull { index ->
+        val candidates = glyphs.indices.mapNotNull { index ->
             val cell = glyphs[index].cell
             val distance = ocrAnchorDistanceToPixelCell(anchor, cell)
             val tolerance = max(
@@ -1985,11 +1989,44 @@ private fun associateOcrLabelsWithPixelGlyphs(
                     (cell.maxAdvance - cell.minAdvance) * 0.85f,
                 ),
             )
-            if (distance <= tolerance) index to distance else null
-        }.minByOrNull { it.second } ?: continue
+            if (distance <= tolerance) {
+                LabelCandidate(
+                    ocr = ocr,
+                    glyphIndex = index,
+                    distance = distance,
+                    tolerance = tolerance,
+                    selected = ocr.id in selectedIds,
+                )
+            } else {
+                null
+            }
+        }.sortedBy { it.distance }
 
-        assignments[match.first] = ocr
-        available.remove(match.first)
+        val nearest = candidates.firstOrNull() ?: return@mapNotNull null
+        // 两个像素格几乎同样接近 OCR 锚点时不猜；选中字符会在上游触发安全停止。
+        val second = candidates.getOrNull(1)
+        if (second != null && second.distance - nearest.distance < 0.75f) {
+            return@mapNotNull null
+        }
+        nearest
+    }.sortedWith(
+        compareByDescending<LabelCandidate> { it.selected }
+            .thenBy { it.distance }
+            .thenByDescending { it.ocr.confidence }
+    )
+
+    val availableGlyphs = glyphs.indices.toMutableSet()
+    val assignedOcrIds = mutableSetOf<Int>()
+    val assignments = LinkedHashMap<Int, OcrCharacterRegion>()
+
+    // 先给有唯一近邻、像素距离最短的标签分配位置，避免仅因 OCR 置信度
+    // 较高就让一个不够贴合的标签抢占另一个更准确的字符格。
+    for (candidate in candidatesByOcr) {
+        if (candidate.ocr.id in assignedOcrIds) continue
+        if (candidate.glyphIndex !in availableGlyphs) continue
+        assignments[candidate.glyphIndex] = candidate.ocr
+        assignedOcrIds += candidate.ocr.id
+        availableGlyphs.remove(candidate.glyphIndex)
     }
     return assignments
 }
