@@ -100,6 +100,8 @@ internal object PythonReferenceReplacement {
      */
     fun prepareRuntime(context: Context) {
         ensurePythonStarted(context)
+        // Import cv2 now so Chaquopy's libc++_shared is loaded before OpenCV AAR JNI.
+        Python.getInstance().getModule("cv2")
     }
 
     private fun encodePng(bitmap: Bitmap): ByteArray =
@@ -129,7 +131,7 @@ internal object PythonReferenceReplacement {
         val reports = ArrayList<String>(selectedCharacters.size)
 
         try {
-            ensurePythonStarted(context)
+            prepareRuntime(context)
             val module = Python.getInstance().getModule("receipt_local_glyph_replacement")
             selectedCharacters.forEachIndexed { index, target ->
                 val replacement = replacements[index]
