@@ -1,0 +1,169 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package dev.shell.photoeditor.ui
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.paddle.ocr.EngineConfig
+import com.paddle.ocr.PaddleOCR
+import com.paddle.ocr.PaddleOCRConfig
+import com.paddle.ocr.util.OpenCVUtils
+import dev.shell.photoeditor.ext.GaRNetInpaintingEngine
+import dev.shell.photoeditor.ext.LocalMaskedTeleaInpainting
+import dev.shell.photoeditor.models.ModelStorage
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+
+/**
+ * Runs the same OCR -> pixel capture -> Telea/GaRNet -> render -> pixel-audit
+ * production functions used by CanvasApp on a real Android emulator.
+ *
+ * The image and model files are supplied by the CI job as androidTest assets;
+ * no private user image is committed to the repository.
+ */
+@RunWith(AndroidJUnit4::class)
+class ReceiptReplacementPipelineInstrumentedTest {
+    @Test
+    fun replacesFiveWithSixThroughTheProductionAndroidPipeline() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        val testContext = instrumentation.context
+        val modelDirectory = ModelStorage.directory(appContext)
+        val modelNames = listOf(
+            "ocr_det.onnx",
+            "ocr_rec.onnx",
+            "ocr_rec.yml",
+            "garnet_512.onnx",
+        )
+        modelNames.forEach { name ->
+            testContext.assets.open("models/$name").use { input ->
+                File(modelDirectory, name).outputStream().buffered().use(input::copyTo)
+            }
+        }
+
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+        val inputFile = File(testContext.cacheDir, "receipt_monospace.png")
+        testContext.assets.open("regression/receipt_monospace.png").use { input ->
+            inputFile.outputStream().buffered().use(input::copyTo)
+        }
+        val sourceBitmap = BitmapFactory.decodeFile(inputFile.absolutePath)
+            ?: error("Could not decode receipt regression fixture")
+        require(sourceBitmap.width > 0 && sourceBitmap.height > 0)
+
+        var recognizer: PaddleOCR? = null
+        var garnet: GaRNetInpaintingEngine? = null
+        try {
+            recognizer = PaddleOCR.create(
+                appContext,
+                PaddleOCRConfig(
+                    detLimitSideLen = 64,
+                    detLimitType = "min",
+                    detMaxSideLimit = 4000,
+                    recBatchSize = 1,
+                ),
+                EngineConfig(numThreads = 2),
+                File(modelDirectory, "ocr_det.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.yml").absolutePath,
+            )
+            val ocrResult = recognizer.recognize(sourceBitmap)
+            val ocrRegions = buildOcrTextRegions(ocrResult.results)
+            val candidateLine = groupOcrTextRegions(ocrRegions).firstOrNull { line ->
+                line.regions.flatMap { it.characters }.any { it.text == "5" } &&
+                    line.regions.flatMap { it.characters }.any { it.text == "6" }
+            }
+            assertNotNull(
+                "PaddleOCR did not find a text line containing both 5 and 6. OCR=" +
+                    ocrRegions.joinToString(" | ") { it.text },
+                candidateLine,
+            )
+            val lineCharacters = candidateLine!!.regions
+                .flatMap { it.characters }
+                .sortedBy { it.bounds.left }
+            val target = lineCharacters.firstOrNull { it.text == "5" }
+            assertNotNull("The selected OCR line has no 5 character box", target)
+            assertTrue(
+                "The same OCR line has no independent 6 glyph sample",
+                lineCharacters.any { it.text == "6" && it.id != target!!.id },
+            )
+
+            val allCharacters = ocrRegions.flatMap { it.characters }
+            val sourceImage = sourceBitmap.asImageBitmap()
+            val capture = captureTextCharacterSnapshots(
+                image = sourceImage,
+                characters = listOf(target!!),
+                referenceCharacters = allCharacters,
+                replacements = listOf("6"),
+            )
+            assertEquals(1, capture.snapshots.size)
+
+            val assessment = LocalMaskedTeleaInpainting.assess(
+                sourceImage,
+                capture.snapshots,
+            )
+            val repaired = if (assessment.useTelea) {
+                LocalMaskedTeleaInpainting.erase(sourceImage, capture.snapshots)
+            } else {
+                garnet = GaRNetInpaintingEngine.create(appContext)
+                garnet!!.eraseRectangles(
+                    image = sourceImage,
+                    rectangles = capture.snapshots.map { it.bounds },
+                )
+            }
+
+            val rendered = renderTextReplacementPatch(
+                repaired = repaired,
+                snapshots = capture.snapshots,
+                replacements = listOf("6"),
+                captureDiagnostics = capture.diagnostics + assessment.diagnostics,
+            )
+            val verdict = rendered.report.toDisplayText()
+            val outputDirectory = checkNotNull(appContext.getExternalFilesDir(null))
+            File(outputDirectory, "receipt-pipeline-report.txt").writeText(
+                buildString {
+                    appendLine("OCR row: " + candidateLine.regions.joinToString(" ") { it.text })
+                    appendLine("Target: 5 -> 6")
+                    appendLine("OCR total: ${ocrResult.totalTimeMs} ms")
+                    appendLine("Background path: " + if (assessment.useTelea) "Telea" else "GaRNet")
+                    appendLine("Assessment:")
+                    assessment.diagnostics.forEach(::appendLine)
+                    appendLine("Capture:")
+                    capture.diagnostics.forEach(::appendLine)
+                    appendLine("Render:")
+                    appendLine(verdict)
+                },
+            )
+            val outputBitmap = rendered.bitmap.asAndroidBitmap()
+            File(outputDirectory, "receipt-pipeline-output.png").outputStream().buffered().use {
+                check(outputBitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+
+            assertTrue("Production render reported issues:\n$verdict", rendered.report.issues.isEmpty())
+            assertEquals(
+                "Original character archive was not fully verified:\n$verdict",
+                rendered.report.expectedArchiveFields,
+                rendered.report.verifiedArchiveFields,
+            )
+            assertTrue(
+                "No final pixel-audit PASS was recorded:\n$verdict",
+                rendered.report.checks.any {
+                    it.contains("[阶段 10/10 PASS]") || it.contains("第10阶段") && it.contains("PASS")
+                },
+            )
+        } finally {
+            runCatching { recognizer?.release() }
+            runCatching { garnet?.close() }
+            sourceBitmap.recycle()
+        }
+    }
+}
