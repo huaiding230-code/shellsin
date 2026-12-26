@@ -7147,12 +7147,6 @@ internal fun renderTextReplacementPatch(
                     if (pixelAuditPassed) "PASS：全部像素审计项目通过" else "FAIL：" + audit.issues.joinToString("；"),
                     audit.summary,
                 )
-                if (!isOriginalGlyph && !isEmptyGlyph && !pixelAuditPassed) {
-                    throw TextReplacementStageException(
-                        "第10阶段最终像素验收失败，已取消合成：${audit.issues.joinToString("；")}",
-                        reportChecks.toList(),
-                    )
-                }
                 audit.issues.forEach { reportIssues += "$label：$it" }
 
                 if (glyphMetrics?.renderMethod == "image-ocr-copy") {
@@ -7177,6 +7171,14 @@ internal fun renderTextReplacementPatch(
                 }
                 if (glyphMetrics?.renderMethod != "image-ocr-copy" && glyphMetrics != null && glyphMetrics.candidateAttempts > 1) {
                     reportChecks += "$label：矢量生成尝试 ${glyphMetrics.candidateAttempts} 组参数；选中第 ${glyphMetrics.selectedCandidate} 组；综合评分 ${glyphMetrics.candidateScore}；笔画倍率 ${glyphMetrics.selectedStrokeMultiplier}；边缘倍率 ${glyphMetrics.selectedBlurMultiplier}。" 
+                }
+                // 先完整记录所选样本、基线、角度和校准结果，再决定是否拦截。
+                // 审计失败时也必须能从日志还原第7/9阶段究竟选了哪个真实字形。
+                if (!isOriginalGlyph && !isEmptyGlyph && !pixelAuditPassed) {
+                    throw TextReplacementStageException(
+                        "第10阶段最终像素验收失败，已取消合成：${audit.issues.joinToString("；")}",
+                        reportChecks.toList(),
+                    )
                 }
                 val actualMetrics = glyphMetrics
                 val renderedSnapshot = snapshot.copy(
