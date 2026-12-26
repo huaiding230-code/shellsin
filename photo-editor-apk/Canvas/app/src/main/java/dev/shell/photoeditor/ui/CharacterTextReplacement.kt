@@ -4212,10 +4212,11 @@ private fun projectImageGlyph(reference: TextGlyphReference): ProjectedImageGlyp
 
     // 下伸量只由真正的下伸字母保留；数字、普通字母及符号统一落到共同基线。
     val descenderOffset = if (
+        !reference.isVertical &&
         isTypographicDescender(reference.text) &&
         reference.bottomOffsetFromBaselinePx.isFinite()
     ) {
-        reference.bottomOffsetFromBaselinePx
+        reference.bottomOffsetFromBaselinePx.coerceAtLeast(0f)
     } else {
         0f
     }
@@ -4239,10 +4240,14 @@ private fun projectImageGlyph(reference: TextGlyphReference): ProjectedImageGlyp
         advanceHalfExtent = advanceHalfExtent,
         crossHalfExtent = crossHalfExtent,
         center = pointAt(centerAdvance, (minimumCross + maximumCross) * 0.5f),
-        baselineAnchor = pointAt(centerAdvance, baselineCross),
+        baselineAnchor = if (reference.isVertical) {
+            pointAt(centerAdvance, (minimumCross + maximumCross) * 0.5f)
+        } else {
+            pointAt(centerAdvance, baselineCross)
+        },
         inkWidthPx = if (reference.isVertical) crossExtent else advanceExtent,
         inkHeightPx = if (reference.isVertical) advanceExtent else aboveBaseline,
-        aboveBaselineHeightPx = aboveBaseline,
+        aboveBaselineHeightPx = if (reference.isVertical) advanceExtent else aboveBaseline,
         belowBaselineExtentPx = belowBaseline,
     )
 }
