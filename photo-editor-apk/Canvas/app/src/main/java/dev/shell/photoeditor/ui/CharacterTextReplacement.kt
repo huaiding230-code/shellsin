@@ -6486,7 +6486,9 @@ private fun drawImageGlyphReferenceMask(
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                 color = android.graphics.Color.WHITE
             }
-            for (iteration in 0 until 6) {
+            // 最终像素审计的上下边线要求为 0.001px；绘制校准不能再提前使用
+            // 0.55/0.75px 的宽松条件退出，否则会把残余偏差留给最终审计。
+            for (iteration in 0 until 12) {
                 calibrationIterations = iteration + 1
                 drawCurrentTransform(paint)
                 val measured = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
@@ -6506,13 +6508,13 @@ private fun drawImageGlyphReferenceMask(
                 } else {
                     targetTopCross - measured.minCrossProjectionPx
                 }
-                if (abs(sizeError) <= 0.55f &&
-                    abs(crossError) <= 0.55f &&
-                    abs(oppositeEdgeError) <= 0.75f
+                if (abs(sizeError) <= 0.001f &&
+                    abs(crossError) <= 0.001f &&
+                    abs(oppositeEdgeError) <= 0.001f
                 ) {
                     break
                 }
-                if (iteration == 5) break
+                if (iteration == 11) break
 
                 // 两轴按相同比例微调，避免校准改变字符宽高比；再单独平移基线/中心。
                 if (measured.inkHeightPx > 0.5f) {
@@ -6535,8 +6537,8 @@ private fun drawImageGlyphReferenceMask(
                 abs((actualTop + actualBottom) * 0.5f - patchCenterCross) <= 0.75f
         } else {
             measured != null &&
-                abs(actualTop - targetTopCross) <= 0.75f &&
-                abs(actualBottom - targetBottomCross) <= 0.75f
+                abs(actualTop - targetTopCross) <= 0.001f &&
+                abs(actualBottom - targetBottomCross) <= 0.001f
         }
         val converged = measured != null &&
             abs(actualWidth - geometry.widthPx) <= 1f &&
