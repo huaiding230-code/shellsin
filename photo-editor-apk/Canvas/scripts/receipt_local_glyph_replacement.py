@@ -1,404 +1,293 @@
 #!/usr/bin/env python3
-"""Reference implementation for the 974x1615 receipt's Total Paid 5 -> 6 edit.
+"""Pixel-grounded same-row digit replacement reference for receipt photos.
 
-The coordinates are search anchors only. Component boundaries, masks, colors,
-and edge coverage are recomputed from the source pixels. The uploaded receipt
-is deliberately not stored in this public repository.
+The OCR anchor locates a candidate connected component only. All foreground
+pixels, glyph dimensions, color, edge coverage, and geometry come from the
+original image. No font rendering and no glyph resizing are performed.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-from collections import Counter
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 
-def component_near(mask, anchor, radius):
+def find_component(mask: np.ndarray, anchor: tuple[float, float], radius: float = 8.0):
     count, labels, stats, centers = cv2.connectedComponentsWithStats(mask, 8)
     ax, ay = anchor
     candidates = []
     for label in range(1, count):
-        x, y, w, h, area = map(int, stats[label])
+        x, y, width, height, area = map(int, stats[label])
+        if area < 3 or width < 2 or height < 3:
+            continue
         cx, cy = map(float, centers[label])
         distance = float(np.hypot(cx - ax, cy - ay))
-        if distance <= radius and area >= 3 and w >= 2 and h >= 3:
-            candidates.append((distance, label, (x, y, w, h, area), (cx, cy)))
+        if distance <= radius:
+            candidates.append((distance, label, (x, y, width, height, area), (cx, cy)))
     candidates.sort(key=lambda item: item[0])
     if not candidates:
-        raise RuntimeError(
-            "ANCHOR_COMPONENT_NOT_FOUND: anchor={}, radius={}, components={}".format(
-                anchor, radius, count - 1
-            )
-        )
+        raise RuntimeError(f"ANCHOR_COMPONENT_NOT_FOUND anchor={anchor} radius={radius}")
     if len(candidates) > 1 and candidates[1][0] - candidates[0][0] < 0.25:
-        raise RuntimeError("ANCHOR_COMPONENT_AMBIGUOUS: {}".format(candidates[:2]))
+        raise RuntimeError(f"ANCHOR_COMPONENT_AMBIGUOUS anchor={anchor}: {candidates[:2]}")
     return labels, candidates[0]
 
 
-def vote_exact_row_color(image, labels, stats, target_box, x_range, target_label):
-    """Choose same-row majority color from real glyph pixels; never synthesize RGB."""
-    _, target_y, _, target_height, _ = map(int, target_box)
-    glyph_cores = []
+def exact_color_medoid(pixels: np.ndarray) -> tuple[tuple[int, int, int], int]:
+    """Return a real BGR color from the crop, never an averaged RGB color."""
+    if pixels.size == 0:
+        raise RuntimeError("EMPTY_GLYPH_COLOR_PIXELS")
+    luminance = cv2.cvtColor(pixels.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).ravel()
+    darkest = pixels[luminance <= np.percentile(luminance, 30)]
+    colors, counts = np.unique(darkest.reshape(-1, 3), axis=0, return_counts=True)
+    delta = colors[:, None, :].astype(np.int32) - colors[None, :, :].astype(np.int32)
+    squared_distance = np.sum(delta * delta, axis=2)
+    medoid = int(np.argmin(squared_distance @ counts.astype(np.int64)))
+    return tuple(map(int, colors[medoid])), int(len(darkest))
 
-    def luminance(pixels):
-        return cv2.cvtColor(
-            pixels.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY
-        ).ravel()
 
-    def darkest_core(pixels, percentile=30):
-        values = luminance(pixels)
-        ordered = np.sort(values.astype(np.float32))
-        position = (len(ordered) - 1) * (percentile / 100.0)
-        low = int(np.floor(position))
-        high = int(np.ceil(position))
-        threshold = ordered[low] + (ordered[high] - ordered[low]) * (position - low)
-        return pixels[values <= threshold]
-
-    # Vote once per neighboring glyph, not once per noisy photo pixel.
-    # The selected color must still be an existing BGR value from the source.
+def choose_same_row_color(
+    source: np.ndarray,
+    labels: np.ndarray,
+    stats: np.ndarray,
+    target_label: int,
+    target_box: tuple[int, int, int, int, int],
+):
+    tx, ty, tw, th, _ = target_box
+    glyph_colors: list[tuple[tuple[int, int, int], int]] = []
     for label in range(1, len(stats)):
         if label == target_label:
             continue
-        x, y, w, h, _ = map(int, stats[label])
-        if not (x_range[0] <= x < x_range[1]) or min(w, h) < 3 or max(w, h) < 8:
+        x, y, width, height, _ = map(int, stats[label])
+        if min(width, height) < 3 or max(width, height) < 8:
             continue
-
-        local_labels = labels[y:y + h, x:x + w]
-        local_y, local_x = np.where(local_labels == label)
-        if not len(local_x):
+        if abs(y - ty) > 2 or abs(height - th) > 2:
             continue
-        ys = local_y + y
-        xs = local_x + x
-        # A neighbor contributes only when its true pixel bbox shares the row:
-        # same top edge (within 2 px) and near-identical digit height.
-        if abs(y - target_y) > 2 or abs(h - target_height) > 2:
+        if not (tx - 12 * th <= x < tx + 12 * th):
             continue
-
-        pixels = image[ys, xs]
-        dark = darkest_core(pixels, 30)
-        if not len(dark):
+        local_mask = labels[y:y + height, x:x + width] == label
+        if not np.any(local_mask):
             continue
+        color, dark_pixels = exact_color_medoid(source[y:y + height, x:x + width][local_mask])
+        glyph_colors.append((color, dark_pixels))
 
-        unique_colors, frequencies = np.unique(
-            dark.reshape(-1, 3), axis=0, return_counts=True
-        )
-        differences = (
-            unique_colors[:, None, :].astype(np.int32) -
-            unique_colors[None, :, :].astype(np.int32)
-        )
-        distances_squared = np.sum(differences * differences, axis=2)
-        medoid_costs = distances_squared @ frequencies.astype(np.int64)
-        medoid_index = int(np.argmin(medoid_costs))
-        glyph_cores.append((
-            tuple(map(int, unique_colors[medoid_index])),
-            int(len(dark)),
-            int(frequencies[medoid_index]),
-        ))
+    if not glyph_colors:
+        x, y, width, height, _ = target_box
+        local_mask = labels[y:y + height, x:x + width] == target_label
+        color, votes = exact_color_medoid(source[y:y + height, x:x + width][local_mask])
+        return color, {"glyphs": 0, "method": "target_exact_source_color", "votes": votes}
 
-    target_x, target_y, target_w, target_h, _ = map(
-        int, stats[target_label]
-    )
-    target_labels = labels[
-        target_y:target_y + target_h,
-        target_x:target_x + target_w,
-    ]
-    target_local_y, target_local_x = np.where(target_labels == target_label)
-    target_pixels = image[
-        target_local_y + target_y,
-        target_local_x + target_x,
-    ]
-    if not len(target_pixels):
-        raise RuntimeError("ROW_COLOR_VOTE_EMPTY: target has no source ink pixels")
-
-    if glyph_cores:
-        colors = np.asarray([entry[0] for entry in glyph_cores], dtype=np.int32)
-        dark_counts = np.asarray([entry[1] for entry in glyph_cores], dtype=np.int64)
-        differences = colors[:, None, :] - colors[None, :, :]
-        distances_squared = np.sum(differences * differences, axis=2)
-
-        # Match the Kotlin reference: radius 14 in RGB space, majority by
-        # independent glyph count, then by the amount of dark-core evidence.
-        clusters = [
-            np.flatnonzero(distances_squared[index] <= 14 * 14).tolist()
-            for index in range(len(glyph_cores))
-        ]
-        winning_cluster = max(
-            clusters,
-            key=lambda members: (
-                len(members),
-                int(dark_counts[members].sum()) if members else 0,
-            ),
-        )
-        required_support = len(glyph_cores) // 2 + 1
+    colors = np.asarray([entry[0] for entry in glyph_colors], dtype=np.int32)
+    evidence = np.asarray([entry[1] for entry in glyph_colors], dtype=np.int64)
+    delta = colors[:, None, :] - colors[None, :, :]
+    squared_distance = np.sum(delta * delta, axis=2)
+    clusters = [np.flatnonzero(squared_distance[index] <= 14 * 14).tolist()
+                for index in range(len(glyph_colors))]
+    winning = max(clusters, key=lambda members: (len(members), int(evidence[members].sum())))
+    required = len(glyph_colors) // 2 + 1
+    if len(winning) >= required:
+        selected = min(winning, key=lambda index: int(squared_distance[index, winning].sum()))
+        method = "same_row_majority_cluster_actual_color_medoid"
+        votes = len(winning)
+        color = tuple(map(int, colors[selected]))
     else:
-        winning_cluster = []
-        required_support = 1
-        distances_squared = np.empty((0, 0), dtype=np.int32)
-
-    if glyph_cores and len(winning_cluster) >= required_support:
-        selected_index = min(
-            winning_cluster,
-            key=lambda candidate: int(
-                distances_squared[candidate, winning_cluster].sum()
-            ),
-        )
-        selected_color = glyph_cores[selected_index][0]
-        method = "same-row glyph majority cluster medoid; actual source pixel"
-        color_votes = len(winning_cluster)
-    else:
-        # No majority among neighboring glyphs: use the target's own darkest
-        # real pixel mode as a same-row fallback, never a channel average.
-        dark_target = darkest_core(target_pixels, 30)
-        colors, frequencies = np.unique(
-            dark_target.reshape(-1, 3), axis=0, return_counts=True
-        )
-        selected_index = int(np.argmax(frequencies))
-        selected_color = tuple(map(int, colors[selected_index]))
-        method = "target glyph exact-color fallback; actual source pixel"
-        color_votes = int(frequencies[selected_index])
-
-    return selected_color, {
-        "components": len(glyph_cores),
-        "dark_pixels": int(sum(entry[1] for entry in glyph_cores)),
-        "unique_actual_colors": len({entry[0] for entry in glyph_cores}),
-        "exact_color_votes": color_votes,
-        "majority_cluster_glyphs": len(winning_cluster),
-        "majority_required_glyphs": required_support,
-        "per_glyph_actual_bgr": [list(entry[0]) for entry in glyph_cores],
-        "chosen_actual_bgr": list(selected_color),
-        "method": method + "; RGB channels are never averaged",
+        x, y, width, height, _ = target_box
+        local_mask = labels[y:y + height, x:x + width] == target_label
+        color, votes = exact_color_medoid(source[y:y + height, x:x + width][local_mask])
+        method = "target_exact_source_color_fallback"
+    return color, {
+        "glyphs": len(glyph_colors),
+        "cluster_votes": len(winning),
+        "required_majority": required,
+        "method": method,
+        "chosen_bgr": list(color),
+        "all_candidates_are_source_colors": True,
     }
 
-def recover_sample_alpha(image, labels, sample_label, sample_box, radius):
-    x, y, w, h, _ = sample_box
-    height, width = image.shape[:2]
-    left, top = max(0, x - 1), max(0, y - 1)
-    right, bottom = min(width, x + w + 1), min(height, y + h + 1)
-    crop = image[top:bottom, left:right].copy()
-    core = (labels[top:bottom, left:right] == sample_label).astype(np.uint8) * 255
-    support = cv2.dilate(core, np.ones((3, 3), np.uint8), iterations=1)
-    background = cv2.inpaint(crop, support, radius, cv2.INPAINT_TELEA)
 
-    ink_pixels = crop[core > 0]
-    ink_luma = cv2.cvtColor(
-        ink_pixels.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY
-    ).ravel()
-    darkest = ink_pixels[ink_luma <= np.percentile(ink_luma, 25)]
+def recover_source_alpha(
+    source: np.ndarray,
+    labels: np.ndarray,
+    label: int,
+    box: tuple[int, int, int, int, int],
+    inpaint_radius: float,
+):
+    image_height, image_width = source.shape[:2]
+    x, y, width, height, _ = box
+    left, top = max(0, x - 1), max(0, y - 1)
+    right, bottom = min(image_width, x + width + 1), min(image_height, y + height + 1)
+    crop = source[top:bottom, left:right].copy()
+    core = (labels[top:bottom, left:right] == label).astype(np.uint8) * 255
+    support = cv2.dilate(core, np.ones((3, 3), np.uint8), iterations=1)
+    background = cv2.inpaint(crop, support, inpaint_radius, cv2.INPAINT_TELEA)
+
+    ink = crop[core > 0]
+    luminance = cv2.cvtColor(ink.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).ravel()
+    darkest = ink[luminance <= np.percentile(luminance, 25)]
     if not len(darkest):
-        raise RuntimeError("SAMPLE_FOREGROUND_COLOR_EMPTY")
+        raise RuntimeError("SOURCE_GLYPH_FOREGROUND_EMPTY")
     foreground = np.median(darkest.astype(np.float32), axis=0)
 
-    # I = alpha*F + (1-alpha)*B. Project (B-I) onto the measured (B-F).
-    observed = crop.astype(np.float32)
+    # I = alpha*F + (1-alpha)*B. The projection estimates alpha from real
+    # source pixels and the locally inpainted background; it does not invent
+    # new glyph geometry or RGB output colors.
     bg = background.astype(np.float32)
+    observed = crop.astype(np.float32)
     vector = bg - foreground.reshape(1, 1, 3)
-    denom = np.sum(vector * vector, axis=2)
-    numer = np.sum((bg - observed) * vector, axis=2)
+    denominator = np.sum(vector * vector, axis=2)
+    numerator = np.sum((bg - observed) * vector, axis=2)
     alpha = np.zeros(core.shape, dtype=np.float32)
-    valid = (support > 0) & (denom > 25)
-    alpha[valid] = np.clip(numer[valid] / denom[valid], 0, 1)
+    valid = (support > 0) & (denominator > 25)
+    alpha[valid] = np.clip(numerator[valid] / denominator[valid], 0, 1)
     alpha[support == 0] = 0
     alpha_u8 = np.rint(alpha * 255).astype(np.uint8)
-
     return alpha_u8, {
-        "bbox_xywh": [x, y, w, h],
+        "source_bbox_xywh": [x, y, width, height],
         "core_pixels": int(np.count_nonzero(core)),
         "support_pixels": int(np.count_nonzero(support)),
         "nonzero_alpha_pixels": int(np.count_nonzero(alpha_u8)),
-        "foreground_bgr_for_alpha_recovery": np.rint(foreground).astype(int).tolist(),
-        "alpha_mean_nonzero": (
-            float(alpha_u8[alpha_u8 > 0].mean())
-            if np.any(alpha_u8 > 0) else 0.0
-        ),
-        "alpha_crop_xyxy": [left, top, right, bottom],
+        "foreground_estimate_bgr_for_alpha_only": np.rint(foreground).astype(int).tolist(),
+        "crop_xyxy": [left, top, right, bottom],
     }
 
 
-def replace_receipt_character(
-    source,
-    target_anchor=(721.0, 1538.0),
-    sample_anchor=(737.5, 1538.0),
-    threshold_block=25,
-    threshold_c=11,
-    anchor_radius=8.0,
-    inpaint_radius=2.0,
+def replace_one(
+    source: np.ndarray,
+    target_anchor: tuple[float, float],
+    donor_anchor: tuple[float, float],
+    block_size: int = 25,
+    threshold_c: int = 11,
+    anchor_radius: float = 8.0,
+    inpaint_radius: float = 2.0,
 ):
-    if threshold_block < 3 or threshold_block % 2 == 0:
-        raise ValueError("THRESHOLD_BLOCK_MUST_BE_ODD_AND_GE_3")
+    if block_size < 3 or block_size % 2 == 0:
+        raise ValueError("ADAPTIVE_THRESHOLD_BLOCK_SIZE_MUST_BE_ODD_AND_GE_3")
+    height, width = source.shape[:2]
     gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
     binary = cv2.adaptiveThreshold(
         gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY_INV, threshold_block, threshold_c,
+        cv2.THRESH_BINARY_INV, block_size, threshold_c,
     )
-    component_labels, target_match = component_near(binary, target_anchor, anchor_radius)
-    _, sample_match = component_near(binary, sample_anchor, anchor_radius)
+    _, target_match = find_component(binary, target_anchor, anchor_radius)
+    _, donor_match = find_component(binary, donor_anchor, anchor_radius)
     _, target_label, target_box, target_center = target_match
-    _, sample_label, sample_box, sample_center = sample_match
-    if target_label == sample_label:
-        raise RuntimeError("TARGET_AND_SAMPLE_ARE_SAME_CONNECTED_COMPONENT")
+    _, donor_label, donor_box, donor_center = donor_match
+    if target_label == donor_label:
+        raise RuntimeError("TARGET_AND_DONOR_ARE_SAME_CONNECTED_COMPONENT")
+
     tx, ty, tw, th, target_area = target_box
-    sx, sy, sw, sh, sample_area = sample_box
+    dx, dy, dw, dh, donor_area = donor_box
+    if abs(th - dh) > max(1, round(th * 0.08)):
+        raise RuntimeError(f"DONOR_HEIGHT_MISMATCH target={th}px donor={dh}px")
+    if abs(ty - dy) > 1:
+        raise RuntimeError(f"DONOR_TOP_EDGE_MISMATCH target={ty}px donor={dy}px")
 
-    if abs(th - sh) > max(1, round(th * 0.08)):
-        raise RuntimeError(
-            "SAMPLE_HEIGHT_MISMATCH: target={}px sample={}px; no implicit resize".format(th, sh)
-        )
-    if abs(ty - sy) > 1:
-        raise RuntimeError(
-            "SAMPLE_BASELINE_MISMATCH: target_top={} sample_top={}".format(ty, sy)
-        )
-
-    count, all_labels, all_stats, _ = cv2.connectedComponentsWithStats(binary, 8)
-    row_color, color_diag = vote_exact_row_color(
-        source,
-        all_labels,
-        all_stats,
-        target_box,
-        (max(0, tx - 12 * th), min(source.shape[1], tx + 12 * th)),
-        target_label,
+    _, all_labels, all_stats, _ = cv2.connectedComponentsWithStats(binary, 8)
+    donor_alpha, donor_alpha_report = recover_source_alpha(
+        source, all_labels, donor_label, donor_box, inpaint_radius
     )
-    alpha, sample_diag = recover_sample_alpha(
-        source, all_labels, sample_label, sample_box, inpaint_radius
-    )
+    alpha_height, alpha_width = donor_alpha.shape
 
-    # Align the native sample alpha at the target's pixel-cell origin.
-    # Never resize or clip the original glyph; reject any overlap with a
-    # different connected component before painting.
-    alpha_h, alpha_w = alpha.shape
-    dx0, dy0 = tx - 1, ty - 1
-    if dx0 < 0 or dy0 < 0 or dx0 + alpha_w > source.shape[1] or dy0 + alpha_h > source.shape[0]:
-        raise RuntimeError("DESTINATION_SUPPORT_OUT_OF_BOUNDS")
-    destination_labels = all_labels[dy0:dy0 + alpha_h, dx0:dx0 + alpha_w]
-    overlap = (alpha > 0) & (destination_labels > 0) & (destination_labels != target_label)
+    # Keep native donor pixels; never resize. Expand the target patch only as
+    # needed for a wider native donor edge, and reject any overlap with another
+    # connected glyph before painting.
+    patch_left, patch_top = max(0, tx - 1), max(0, ty - 1)
+    patch_right = min(width, max(tx + tw + 1, patch_left + alpha_width))
+    patch_bottom = min(height, max(ty + th + 1, patch_top + alpha_height))
+    if patch_right - patch_left < alpha_width or patch_bottom - patch_top < alpha_height:
+        raise RuntimeError("NATIVE_DONOR_DOES_NOT_FIT_EXPANDED_TARGET_PATCH")
+
+    donor_destination_labels = all_labels[
+        patch_top:patch_top + alpha_height,
+        patch_left:patch_left + alpha_width,
+    ]
+    overlap = (donor_alpha > 0) & (donor_destination_labels > 0) & (donor_destination_labels != target_label)
     overlap_count = int(np.count_nonzero(overlap))
     if overlap_count:
-        raise RuntimeError(
-            "SAMPLE_ALPHA_OVERLAPS_NEIGHBOR_GLYPH_PIXELS: count={}".format(overlap_count)
-        )
+        raise RuntimeError(f"DONOR_ALPHA_OVERLAPS_NEIGHBOR_GLYPH_PIXELS count={overlap_count}")
 
-    # Remove only the old character's component plus a one-pixel edge support.
-    target_component = (all_labels == target_label).astype(np.uint8) * 255
-    target_support_full = cv2.dilate(
-        target_component, np.ones((3, 3), np.uint8), iterations=1
+    target_core = (all_labels[patch_top:patch_bottom, patch_left:patch_right] == target_label).astype(np.uint8) * 255
+    target_support = cv2.dilate(target_core, np.ones((3, 3), np.uint8), iterations=1)
+    repair_crop = source[patch_top:patch_bottom, patch_left:patch_right].copy()
+    repaired = cv2.inpaint(repair_crop, target_support, inpaint_radius, cv2.INPAINT_TELEA)
+
+    row_color, color_report = choose_same_row_color(
+        source, all_labels, all_stats, target_label, target_box
     )
-    height, width = source.shape[:2]
-    tx0, ty0 = max(0, tx - 1), max(0, ty - 1)
-    tx1, ty1 = min(width, tx + tw + 1), min(height, ty + th + 1)
-    repair_crop = source[ty0:ty1, tx0:tx1].copy()
-    repair_mask = target_support_full[ty0:ty1, tx0:tx1]
-    repaired = cv2.inpaint(
-        repair_crop, repair_mask, inpaint_radius, cv2.INPAINT_TELEA
-    )
-
-    # Keep the sample's native width and height; no resizing or squeezing.
-
     output = source.copy()
-    target_view = output[ty0:ty1, tx0:tx1]
-    target_view[repair_mask > 0] = repaired[repair_mask > 0]
-    destination = output[dy0:dy0 + alpha_h, dx0:dx0 + alpha_w]
-    a = alpha.astype(np.float32)[:, :, None] / 255.0
+    target_roi = output[patch_top:patch_bottom, patch_left:patch_right]
+    target_roi[target_support > 0] = repaired[target_support > 0]
+
+    destination = output[patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width]
+    alpha_float = donor_alpha.astype(np.float32)[:, :, None] / 255.0
     foreground = np.asarray(row_color, dtype=np.float32).reshape(1, 1, 3)
     composite = np.rint(
-        a * foreground + (1.0 - a) * destination.astype(np.float32)
+        alpha_float * foreground + (1.0 - alpha_float) * destination.astype(np.float32)
     ).clip(0, 255).astype(np.uint8)
-    destination[alpha > 0] = composite[alpha > 0]
+    destination[donor_alpha > 0] = composite[donor_alpha > 0]
 
     changed = np.any(output != source, axis=2)
-    changed_y, changed_x = np.where(changed)
     allowed = np.zeros((height, width), dtype=bool)
-    allowed[ty0:ty1, tx0:tx1] |= repair_mask > 0
-    allowed[dy0:dy0 + alpha_h, dx0:dx0 + alpha_w] |= alpha > 0
-    collateral = int(np.count_nonzero(changed & ~allowed))
-    source_sample_changes = int(np.count_nonzero(
+    allowed[patch_top:patch_bottom, patch_left:patch_right] |= target_support > 0
+    allowed[patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width] |= donor_alpha > 0
+    outside_allowed = int(np.count_nonzero(changed & ~allowed))
+    sx, sy, sw, sh, _ = donor_box
+    donor_changed = int(np.count_nonzero(
         np.any(output[sy:sy + sh, sx:sx + sw] != source[sy:sy + sh, sx:sx + sw], axis=2)
     ))
-    target_region_changes = int(np.count_nonzero(changed[ty0:ty1, tx0:tx1]))
+    target_changed = int(np.count_nonzero(
+        changed[patch_top:patch_bottom, patch_left:patch_right]
+    ))
 
     report = {
         "image_size": [width, height],
         "segmentation": {
             "method": "adaptive_gaussian_inverse",
-            "block_size": threshold_block,
+            "block_size": block_size,
             "C": threshold_c,
-            "connected_components": count - 1,
+            "connectivity": 8,
+            "connected_components": int(len(all_stats) - 1),
         },
-        "target_5": {
+        "target": {
+            "anchor_xy": list(target_anchor),
+            "anchor_distance_px": float(target_match[0]),
             "bbox_xywh": [tx, ty, tw, th],
             "ink_pixels": target_area,
-            "center": list(target_center),
+            "center_xy": list(target_center),
         },
-        "sample_6": {
-            "bbox_xywh": [sx, sy, sw, sh],
-            "ink_pixels": sample_area,
-            "center": list(sample_center),
+        "donor": {
+            "anchor_xy": list(donor_anchor),
+            "anchor_distance_px": float(donor_match[0]),
+            "bbox_xywh": [dx, dy, dw, dh],
+            "ink_pixels": donor_area,
+            "top_delta_px": dy - ty,
+            "height_delta_px": dh - th,
+            "native_size_preserved": True,
         },
-        "native_size_delta": [sw - tw, sh - th],
-        "row_color_vote": color_diag,
-        "sample_alpha_recovery": sample_diag,
-        "background_repair": {
+        "donor_alpha_recovery": donor_alpha_report,
+        "target_background_repair": {
             "method": "Telea",
             "radius_px": inpaint_radius,
-            "target_ink_pixels": int(np.count_nonzero(target_component)),
-            "target_mask_plus_1px": int(np.count_nonzero(repair_mask)),
+            "target_mask_pixels": int(np.count_nonzero(target_support)),
+            "patch_xyxy": [patch_left, patch_top, patch_right, patch_bottom],
         },
-        "final_audit": {
+        "row_color_vote": color_report,
+        "final_pixel_audit": {
             "changed_pixels": int(np.count_nonzero(changed)),
-            "changed_bbox_xyxy": (
-                [int(changed_x.min()), int(changed_y.min()),
-                 int(changed_x.max() + 1), int(changed_y.max() + 1)]
-                if len(changed_x) else None
-            ),
-            "changes_outside_allowed_masks": collateral,
-            "sample_source_changed_pixels": source_sample_changes,
+            "target_region_changed_pixels": target_changed,
+            "outside_allowed_mask_pixels": outside_allowed,
+            "donor_source_changed_pixels": donor_changed,
             "donor_alpha_overlap_neighbor_pixels": overlap_count,
-            "target_region_changed_pixels": target_region_changes,
-            "sample_native_size_preserved": True,
-            "pass": collateral == 0 and source_sample_changes == 0 and
-                    overlap_count == 0 and target_region_changes > 0,
-            "human_visual_review_still_required": True,
+            "pass": outside_allowed == 0 and donor_changed == 0 and overlap_count == 0 and target_changed > 0,
+            "visual_review_required": True,
         },
     }
-    if not report["final_audit"]["pass"]:
-        raise RuntimeError("FINAL_PIXEL_AUDIT_FAILED: " + json.dumps(report["final_audit"]))
+    if not report["final_pixel_audit"]["pass"]:
+        raise RuntimeError("FINAL_PIXEL_AUDIT_FAILED: " + json.dumps(report["final_pixel_audit"]))
     return output, report
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", required=True, help="Original user-provided receipt image")
-    parser.add_argument("--output", required=True, help="Output PNG path")
-    parser.add_argument("--report", help="Optional JSON diagnostics path")
-    parser.add_argument("--target-anchor", nargs=2, type=float, default=(721.0, 1538.0))
-    parser.add_argument("--sample-anchor", nargs=2, type=float, default=(737.5, 1538.0))
-    parser.add_argument("--block-size", type=int, default=25)
-    parser.add_argument("--C", type=int, default=11)
-    parser.add_argument("--inpaint-radius", type=float, default=2.0)
-    args = parser.parse_args()
-
-    image = cv2.imread(args.input, cv2.IMREAD_COLOR)
-    if image is None:
-        raise SystemExit("INPUT_READ_FAILED: " + args.input)
-    result, report = replace_receipt_character(
-        image,
-        tuple(args.target_anchor),
-        tuple(args.sample_anchor),
-        args.block_size,
-        args.C,
-        8.0,
-        args.inpaint_radius,
-    )
-    if not cv2.imwrite(args.output, result):
-        raise SystemExit("OUTPUT_WRITE_FAILED: " + args.output)
-    report["input_sha256"] = hashlib.sha256(Path(args.input).read_bytes()).hexdigest()
-    report["output_path"] = args.output
-    rendered = json.dumps(report, ensure_ascii=False, indent=2)
-    if args.report:
-        Path(args.report).write_text(rendered + "\n", encoding="utf-8")
-    print(rendered)
 
 
 def replace_from_bytes(
@@ -411,16 +300,16 @@ def replace_from_bytes(
     threshold_c=11,
     inpaint_radius=2.0,
 ):
-    """Android/Chaquopy entry point using the exact reference implementation."""
+    """Android/Chaquopy entry point: OCR coordinates are anchors, not glyph masks."""
     encoded = np.frombuffer(bytes(encoded_image), dtype=np.uint8)
     source = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
     if source is None:
         raise RuntimeError("INPUT_DECODE_FAILED")
-    output, report = replace_receipt_character(
-        source,
+    output, report = replace_one(
+        source=source,
         target_anchor=(float(target_x), float(target_y)),
-        sample_anchor=(float(sample_x), float(sample_y)),
-        threshold_block=int(threshold_block),
+        donor_anchor=(float(sample_x), float(sample_y)),
+        block_size=int(threshold_block),
         threshold_c=int(threshold_c),
         anchor_radius=8.0,
         inpaint_radius=float(inpaint_radius),
@@ -432,6 +321,38 @@ def replace_from_bytes(
         "output_png": output_png.tobytes(),
         "report_json": json.dumps(report, ensure_ascii=False),
     }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--report", required=True)
+    parser.add_argument("--target-anchor", nargs=2, type=float, required=True)
+    parser.add_argument("--donor-anchor", nargs=2, type=float, required=True)
+    parser.add_argument("--block-size", type=int, default=25)
+    parser.add_argument("--C", type=int, default=11)
+    parser.add_argument("--inpaint-radius", type=float, default=2.0)
+    args = parser.parse_args()
+
+    raw = Path(args.input).read_bytes()
+    source = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if source is None:
+        raise SystemExit("INPUT_DECODE_FAILED")
+    output, report = replace_one(
+        source,
+        tuple(args.target_anchor),
+        tuple(args.donor_anchor),
+        args.block_size,
+        args.C,
+        8.0,
+        args.inpaint_radius,
+    )
+    if not cv2.imwrite(args.output, output):
+        raise SystemExit("OUTPUT_WRITE_FAILED")
+    report["input_sha256"] = hashlib.sha256(raw).hexdigest()
+    report["output_sha256"] = hashlib.sha256(Path(args.output).read_bytes()).hexdigest()
+    Path(args.report).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
