@@ -10,6 +10,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntOffset
 import dev.shell.photoeditor.models.TextCharacterSnapshot
+import kotlinx.coroutines.CancellationException
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -92,12 +93,24 @@ internal object LocalMaskedTeleaInpainting {
         snapshot: TextCharacterSnapshot,
         ink: InkBounds,
     ): android.graphics.Rect {
+        val horizontal = !snapshot.isVertical
         val alongPadding = max(
             2,
             (max(snapshot.slotWidth, ink.width.toFloat()) * 0.5f).roundToInt() + 2,
         )
-        val crossPadding = max(2, (snapshot.sourceCellHeightPx * 0.08f).roundToInt())
-        val horizontal = !snapshot.isVertical
+        val cellCrossSpan = if (horizontal) {
+            snapshot.sourceCellHeightPx
+        } else {
+            snapshot.sourceCellWidthPx
+        }
+        val safeCellCrossSpan = cellCrossSpan.takeIf { it.isFinite() && it > 0f }
+            ?: if (horizontal) ink.height.toFloat() else ink.width.toFloat()
+        val inkCrossSpan = if (horizontal) ink.height.toFloat() else ink.width.toFloat()
+        val crossPadding = max(
+            2,
+            ((safeCellCrossSpan - inkCrossSpan).coerceAtLeast(0f) * 0.5f)
+                .roundToInt() + 2,
+        )
         val inkLeft = snapshot.cropOffset.x + ink.left
         val inkTop = snapshot.cropOffset.y + ink.top
         val inkRight = snapshot.cropOffset.x + ink.right
@@ -244,10 +257,13 @@ internal object LocalMaskedTeleaInpainting {
                     "；前景占比=" + String.format(java.util.Locale.ROOT, "%.3f", foregroundRatio) +
                     "；背景灰度标准差=" + String.format(java.util.Locale.ROOT, "%.2f", backgroundStdDev) +
                     "；判断=" + if (accepted) "Telea 可用" else "背景复杂，使用 GaRNet"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (failure: Throwable) {
                 allSimple = false
                 diagnostics += "目标 #" + (index + 1) + " 背景判断异常：" +
-                    failure.javaClass.name + ": " + failure.message
+                    failure.javaClass.name + ": " + failure.message +
+                    "\\n" + failure.stackTraceToString()
             } finally {
                 crop?.takeIf { it !== source && !it.isRecycled }?.recycle()
                 rgba.release()

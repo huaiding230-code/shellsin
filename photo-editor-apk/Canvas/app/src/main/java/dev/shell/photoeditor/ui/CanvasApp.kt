@@ -409,6 +409,8 @@ fun CanvasApp(
                     withContext(Dispatchers.Default) {
                         LocalMaskedTeleaInpainting.assess(sourceImage, replacementPlan)
                     }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (failure: Throwable) {
                     TeleaBackgroundAssessment(
                         useTelea = false,
@@ -444,6 +446,8 @@ fun CanvasApp(
                         withContext(Dispatchers.Default) {
                             LocalMaskedTeleaInpainting.erase(sourceImage, replacementPlan)
                         }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
                     } catch (failure: Throwable) {
                         completeCaptureDiagnostics +=
                             "Telea 局部修复异常，保留原始失败并回退 GaRNet：" +
