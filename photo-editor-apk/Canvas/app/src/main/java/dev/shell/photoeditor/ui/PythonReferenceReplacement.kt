@@ -93,6 +93,15 @@ internal object PythonReferenceReplacement {
         }
     }
 
+    /**
+     * Load Chaquopy's libc++ runtime before any OpenCV AAR native library is loaded.
+     * The OpenCV AAR bundles an older libc++_shared.so which lacks symbols required
+     * by the Chaquopy cv2 wheel if it wins the process-wide SONAME load.
+     */
+    fun prepareRuntime(context: Context) {
+        ensurePythonStarted(context)
+    }
+
     private fun encodePng(bitmap: Bitmap): ByteArray =
         ByteArrayOutputStream().use { output ->
             check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {

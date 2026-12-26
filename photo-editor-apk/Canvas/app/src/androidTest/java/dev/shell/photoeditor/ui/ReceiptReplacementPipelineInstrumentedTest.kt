@@ -69,6 +69,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     regionId = 0,
                 )
 
+            // Match production startup order: prepare Chaquopy before OpenCV's JNI library.
+            PythonReferenceReplacement.prepareRuntime(
+                InstrumentationRegistry.getInstrumentation().targetContext,
+            )
             val diagnostics = mutableListOf<String>()
             val scan = scanPythonReferenceGlyphs(
                 source = bitmap,
@@ -109,9 +113,11 @@ class ReceiptReplacementPipelineInstrumentedTest {
     @Test
     fun bundledPythonReferenceRunsOpenCvPixelReplacementOnAndroid() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        if (!Python.isStarted()) {
-            Python.start(AndroidPlatform(context))
-        }
+        PythonReferenceReplacement.prepareRuntime(context)
+        assertTrue("Chaquopy Python runtime failed to start", Python.isStarted())
+
+        // Loading OpenCV after Chaquopy verifies the shared C++ runtime order.
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
 
         val source = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888)
         try {
@@ -204,6 +210,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
             }
         }
 
+        // This is the same order as CanvasApp.extractText: Chaquopy before OpenCV.
+        PythonReferenceReplacement.prepareRuntime(appContext)
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
         val sourceBitmap = testContext.assets.open("regression/receipt_monospace.png").use { input ->
             BitmapFactory.decodeStream(input)
