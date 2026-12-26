@@ -66,6 +66,7 @@ private data class CharacterInkStats(
     val sourceAlphaMax: Int, // 原字符裁剪区域最大 alpha。
     val inkBounds: Rect,
     val color: Color,
+    val inkWidth: Float,
     val inkHeight: Float,
     val density: Float,
     val inkPixelCount: Int,
@@ -470,7 +471,7 @@ internal fun captureTextCharacterSnapshots(
         )
         val referenceStrokeWidth = median(styleMetrics.map { it.strokeWidthPx }, target.strokeWidthPx)
         val referenceInkWidth = median(
-            styleMetrics.map { it.inkBounds.width },
+            styleMetrics.map { it.inkWidth },
             target.inkBounds.width,
         ).coerceAtLeast(1f)
         val normalizedReferenceWidths = styleReferences.mapNotNull { reference ->
@@ -481,7 +482,7 @@ internal fun captureTextCharacterSnapshots(
                 ?.div(0.66f)
                 ?: return@mapNotNull null
             if (sourceGlyphWidthFactor <= 0f) return@mapNotNull null
-            (reference.inkBounds.width / reference.inkHeight.coerceAtLeast(1f)) /
+            (reference.inkWidth / reference.inkHeight.coerceAtLeast(1f)) /
                 sourceGlyphWidthFactor
         }
         val fallbackHorizontalScale = if (styleReferences.isEmpty()) {
@@ -686,8 +687,8 @@ internal fun captureTextCharacterSnapshots(
                 inkMask = reference.inkMask.copyOf(),
                 edgeCoverage = reference.edgeCoverage.copyOf(),
                 inkBounds = reference.inkBounds,
-                inkWidthPx = reference.inkBounds.width,
-                inkHeightPx = reference.inkBounds.height,
+                inkWidthPx = reference.inkWidth,
+                inkHeightPx = reference.inkHeight,
                 inkDensity = reference.density,
                 strokeWidthPx = reference.strokeWidthPx,
                 edgeBlurRadiusPx = reference.edgeBlurRadiusPx,
@@ -828,7 +829,7 @@ internal fun captureTextCharacterSnapshots(
             sourceInkBounds = target.inkBounds,
             inkBounds = target.inkBounds,
             sourceInkCentroid = target.inkCentroid,
-            sourceInkWidthPx = target.inkBounds.width,
+            sourceInkWidthPx = target.inkWidth,
             sourceInkHeightPx = target.inkBounds.height,
             sourceInkPixelCount = target.inkPixelCount,
             sourceEdgePixelCount = target.edgePixelCount,
@@ -2388,8 +2389,42 @@ private fun analyzeCharacter(
             ))
         } ?: Color.Black
 
-        val inkWidth = inkBounds.width.coerceAtLeast(1f)
-        val inkHeight = inkBounds.height.coerceAtLeast(1f)
+        // 用文字的真实前进轴/横截轴测量墨迹尺寸；斜排文字不会因轴对齐包围框变高。
+        var minimumAdvanceInk = Float.POSITIVE_INFINITY
+        var maximumAdvanceInk = Float.NEGATIVE_INFINITY
+        var minimumCrossInk = Float.POSITIVE_INFINITY
+        var maximumCrossInk = Float.NEGATIVE_INFINITY
+        for (index in filteredInkMask.indices) {
+            if (!filteredInkMask[index]) continue
+            val globalX = left + index % width + 0.5f
+            val globalY = top + index / width + 0.5f
+            val along = globalX * glyphSampleCell.advanceAxis.x +
+                globalY * glyphSampleCell.advanceAxis.y
+            val across = globalX * glyphSampleCell.crossAxis.x +
+                globalY * glyphSampleCell.crossAxis.y
+            minimumAdvanceInk = min(minimumAdvanceInk, along)
+            maximumAdvanceInk = max(maximumAdvanceInk, along)
+            minimumCrossInk = min(minimumCrossInk, across)
+            maximumCrossInk = max(maximumCrossInk, across)
+        }
+        val advanceInkExtent = if (
+            minimumAdvanceInk.isFinite() && maximumAdvanceInk.isFinite()
+        ) {
+            maximumAdvanceInk - minimumAdvanceInk +
+                2f * pixelHalfExtentOnAxis(glyphSampleCell.advanceAxis)
+        } else {
+            inkBounds.width
+        }.coerceAtLeast(1f)
+        val crossInkExtent = if (
+            minimumCrossInk.isFinite() && maximumCrossInk.isFinite()
+        ) {
+            maximumCrossInk - minimumCrossInk +
+                2f * pixelHalfExtentOnAxis(glyphSampleCell.crossAxis)
+        } else {
+            inkBounds.height
+        }.coerceAtLeast(1f)
+        val inkWidth = if (glyphSampleCell.isVertical) crossInkExtent else advanceInkExtent
+        val inkHeight = if (glyphSampleCell.isVertical) advanceInkExtent else crossInkExtent
         val inkPixelCount = inkPixels.size
         val density = inkPixelCount.toFloat() / (inkWidth * inkHeight).coerceAtLeast(1f)
         val inkMask = ByteArray(contrasts.size) { index ->
@@ -2562,6 +2597,7 @@ private fun analyzeCharacter(
             sourceAlphaMax = sourceAlphaMax,
             inkBounds = inkBounds,
             color = color,
+            inkWidth = inkWidth,
             inkHeight = inkHeight,
             density = density,
             inkPixelCount = inkPixelCount,
