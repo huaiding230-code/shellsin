@@ -217,6 +217,12 @@ internal data class TextReplacementCaptureResult(
     val diagnostics: List<String>,
 )
 
+internal class TextReplacementCaptureException(
+    message: String,
+    val diagnostics: List<String>,
+    cause: Throwable? = null,
+) : IllegalArgumentException(message, cause)
+
 /**
  * 先从整张原图像素发现文字行、字符格和真实字形，再把 OCR 标签关联到像素字符。
  * OCR 仅提供用户选中的目标文字和字符类别，不决定行、边界、尺寸、方向或间距。
@@ -238,9 +244,22 @@ internal fun captureTextCharacterSnapshots(
 
     // 第一步完全独立扫描整张原图；此时不把任何 OCR 坐标传给像素分析器。
     val scanDiagnostics = mutableListOf<String>()
-    val initiallyScannedGlyphs = scanWholeImageForGlyphs(source, scanDiagnostics)
-    require(initiallyScannedGlyphs.isNotEmpty()) {
-        "整张原图像素扫描没有找到可用的文字字符区域；已停止替换，没有使用 OCR 框生成字符边界。"
+    val initiallyScannedGlyphs = try {
+        scanWholeImageForGlyphs(source, scanDiagnostics)
+    } catch (failure: Throwable) {
+        scanDiagnostics += "扫描终止异常：${failure.javaClass.simpleName}: ${failure.message ?: "无异常详情"}。"
+        throw TextReplacementCaptureException(
+            message = "整图像素扫描异常，已停止替换；${failure.message ?: failure.javaClass.simpleName}",
+            diagnostics = scanDiagnostics.toList(),
+            cause = failure,
+        )
+    }
+    if (initiallyScannedGlyphs.isEmpty()) {
+        scanDiagnostics += "最终扫描结果：0 个字符像素格。已在字符分割前停止，没有使用 OCR 框补造字符边界。"
+        throw TextReplacementCaptureException(
+            message = "整张原图像素扫描没有找到可用的文字字符区域；已停止替换，没有使用 OCR 框生成字符边界。",
+            diagnostics = scanDiagnostics.toList(),
+        )
     }
 
     // 第二步把 OCR 字素标签关联到真实像素段；多个字素粘在同一段时，
@@ -1722,23 +1741,73 @@ private fun scanWholeImageForGlyphs(
         }
 
         diagnostics += "方向主峰：${selectedDirectionAngles.joinToString { "${it.formatDiagnostic(1)}°" }.ifBlank { "无（水平保守回退）" }}。"
-        val orientationModes = selectedDirectionAngles.mapIndexedNotNull { index, angle ->
-            val modeComponents = modeComponentLists[index]
-            if (modeComponents.size < 2 && modeComponentLists.size > 1) {
-                null
-            } else {
-                val axis = directionAxis(angle)
-                DirectionMode(
-                    components = if (modeComponents.isEmpty()) textComponents else modeComponents,
-                    advanceAxis = axis,
-                    isVertical = abs(axis.y) > abs(axis.x),
-                )
-            }
+
+        // 方向相邻关系可能来自表格列对齐，不代表真实竖排文字。
+        // 用每个连通字形包围框在候选 advance/cross 轴上的延展比例作独立校验。
+        fun modeGlyphElongation(component: PixelTextComponent, axis: Offset): Float {
+            val cross = Offset(-axis.y, axis.x)
+            val corners = arrayOf(
+                Offset(component.left.toFloat(), component.top.toFloat()),
+                Offset((component.left + component.width).toFloat(), component.top.toFloat()),
+                Offset(
+                    (component.left + component.width).toFloat(),
+                    (component.top + component.height).toFloat(),
+                ),
+                Offset(component.left.toFloat(), (component.top + component.height).toFloat()),
+            )
+            val advanceSpan = corners.maxOf { it.x * axis.x + it.y * axis.y } -
+                corners.minOf { it.x * axis.x + it.y * axis.y }
+            val crossSpan = corners.maxOf { it.x * cross.x + it.y * cross.y } -
+                corners.minOf { it.x * cross.x + it.y * cross.y }
+            return advanceSpan / crossSpan.coerceAtLeast(1f)
+        }
+
+        val modeElongation = selectedDirectionAngles.mapIndexed { index, angle ->
+            val axis = directionAxis(angle)
+            val samples = modeComponentLists[index]
+                .filter { it.area >= 4 && max(it.width, it.height) >= 3 }
+                .map { modeGlyphElongation(it, axis) }
+                .filter { it.isFinite() && it > 0f }
+            median(samples, 0f)
+        }
+        val minimumModeElongation = 0.62f
+        val geometricallyValidModes = selectedDirectionAngles.indices.filter { index ->
+            modeComponentLists[index].size >= 2 &&
+                modeElongation[index] >= minimumModeElongation
+        }
+        val primaryValidMode = geometricallyValidModes.maxByOrNull { index ->
+            modeComponentLists[index].size * modeElongation[index]
+        } ?: selectedDirectionAngles.indices.maxByOrNull { modeIndex ->
+            modeComponentLists[modeIndex].size
+        } ?: 0
+        val rejectedModeComponents = selectedDirectionAngles.indices
+            .filter { it !in geometricallyValidModes || modeComponentLists[it].size < 2 }
+            .flatMap { modeComponentLists[it] }
+        val acceptedModeIndices = geometricallyValidModes.ifEmpty { listOf(primaryValidMode) }
+        val effectiveModeLists = acceptedModeIndices.map { modeComponentLists[it].toMutableList() }
+        val primaryAcceptedIndex = acceptedModeIndices.indexOf(primaryValidMode)
+            .takeIf { it >= 0 } ?: 0
+        effectiveModeLists[primaryAcceptedIndex].addAll(
+            rejectedModeComponents.filter { rejected ->
+                effectiveModeLists.none { accepted -> accepted.any { it.label == rejected.label } }
+            },
+        )
+        diagnostics += "方向几何复核：候选 ${selectedDirectionAngles.mapIndexed { i, angle -> "${angle.formatDiagnostic(1)}°=${modeComponentLists[i].size} 组件、形状延展比 ${modeElongation[i].formatDiagnostic(2)}" }.joinToString("；")}；保留 ${acceptedModeIndices.size} 个真实阅读方向；将 ${rejectedModeComponents.size} 个列对齐/弱方向组件合并回主方向。"
+
+        val orientationModes = acceptedModeIndices.mapIndexed { acceptedIndex, modeIndex ->
+            val angle = selectedDirectionAngles[modeIndex]
+            val axis = directionAxis(angle)
+            DirectionMode(
+                components = effectiveModeLists[acceptedIndex],
+                advanceAxis = axis,
+                isVertical = abs(axis.y) > abs(axis.x),
+            )
         }.ifEmpty {
-            val axis = directionAxis(selectedDirectionAngles.first())
+            val axis = directionAxis(selectedDirectionAngles[primaryValidMode])
             listOf(
                 DirectionMode(
-                    components = textComponents,
+                    components = (modeComponentLists[primaryValidMode] + rejectedModeComponents)
+                        .distinctBy { it.label },
                     advanceAxis = axis,
                     isVertical = abs(axis.y) > abs(axis.x),
                 )
@@ -1940,7 +2009,6 @@ private fun scanWholeImageForGlyphs(
                     )
                 }
             }
-            lineDrafts += modeLines
             lineDrafts += markOnlyLines
 
             // 不同文字行可能有轻微透视或拍摄倾斜差异；每条行带再用主体组件中心 PCA
@@ -2044,8 +2112,11 @@ private fun scanWholeImageForGlyphs(
             .filter { line ->
                 line.components.size >= 2 || line.components.sumOf { it.area } >= 8
             }
-        diagnostics += "文字行/列：候选带 ${lineDrafts.size} 个，有效带 ${usableLines.size} 个；方向模式 ${orientationModes.size} 组。"
-        if (usableLines.isEmpty()) return emptyList()
+        diagnostics += "文字行/列：候选带 ${lineDrafts.size} 个，有效带 ${usableLines.size} 个；方向模式 ${orientationModes.size} 组；候选组件 ${lineDrafts.sumOf { it.components.size }} 个。"
+        if (usableLines.isEmpty()) {
+            diagnostics += "行分组失败：没有任何方向带满足最少字符/像素面积条件。"
+            return emptyList()
+        }
 
         val lineByLabel = IntArray(labelCount) { -1 }
         usableLines.forEachIndexed { lineId, line ->
@@ -2067,6 +2138,13 @@ private fun scanWholeImageForGlyphs(
 
         val projectionScale = 4f
         val result = ArrayList<ScannedImageGlyph>()
+        var emptyPixelLines = 0
+        var emptyProjectionLines = 0
+        var oversizedProjectionLines = 0
+        var emptyRunLines = 0
+        var projectedLinePixelCount = 0L
+        var occupiedProjectionBinCount = 0L
+        var blankRunCount = 0
         usableLines.forEachIndexed { lineId, line ->
             val advanceAxis = line.advanceAxis
             val crossAxis = line.crossAxis
@@ -2076,7 +2154,11 @@ private fun scanWholeImageForGlyphs(
             fun across(x: Float, y: Float): Float =
                 x * crossAxis.x + y * crossAxis.y
             val indices = linePixels[lineId].toIntArray()
-            if (indices.isEmpty()) return@forEachIndexed
+            if (indices.isEmpty()) {
+                emptyPixelLines++
+                return@forEachIndexed
+            }
+            projectedLinePixelCount += indices.size
 
             // 投影后的像素外沿随方向变化；45° 时半像素方格投影大于 0.5px。
             val lineCrossPadding = pixelHalfExtentOnAxis(crossAxis)
@@ -2093,7 +2175,10 @@ private fun scanWholeImageForGlyphs(
                 minimumAlong = min(minimumAlong, value)
                 maximumAlong = max(maximumAlong, value)
             }
-            if (!minimumAlong.isFinite() || !maximumAlong.isFinite()) return@forEachIndexed
+            if (!minimumAlong.isFinite() || !maximumAlong.isFinite()) {
+                emptyProjectionLines++
+                return@forEachIndexed
+            }
 
             // 每个像素是一个有面积的方格，不是 0.25px 的单点。
             // 投影到前进轴后，它会覆盖 pixelHalfExtentOnAxis 个像素长度。
@@ -2107,7 +2192,11 @@ private fun scanWholeImageForGlyphs(
             val binCount = (
                 kotlin.math.ceil((maximumAlongEdge - axisOrigin) * projectionScale).toInt() + 1
             ).coerceAtLeast(1)
-            if (binCount > max(width, height) * 8) return@forEachIndexed
+            if (binCount > max(width, height) * 8) {
+                oversizedProjectionLines++
+                diagnostics += "行 ${lineId} 投影范围异常：${binCount} 个 bin，超过安全上限 ${max(width, height) * 8}；行组件 ${line.components.size} 个。"
+                return@forEachIndexed
+            }
             val occupied = BooleanArray(binCount)
             val columnInkCounts = IntArray(binCount)
             // pixelBins 保存真实像素中心所在 bin；用于分段结束后回收原始像素。
@@ -2160,7 +2249,12 @@ private fun scanWholeImageForGlyphs(
                 }
                 blankSeparatedRuns += PixelRun(startBin, endBin)
             }
-            if (blankSeparatedRuns.isEmpty()) return@forEachIndexed
+            if (blankSeparatedRuns.isEmpty()) {
+                emptyRunLines++
+                return@forEachIndexed
+            }
+            blankRunCount += blankSeparatedRuns.size
+            occupiedProjectionBinCount += occupied.count { it }.toLong()
 
             val typicalCrossSpan = (lineMaxCross - lineMinCross).coerceAtLeast(1f)
             val separatedAdvanceWidths = blankSeparatedRuns
@@ -2344,6 +2438,7 @@ private fun scanWholeImageForGlyphs(
                 )
             }
         }
+        diagnostics += "字符投影汇总：参与投影 ${usableLines.size} 行；有墨迹像素 ${projectedLinePixelCount}；占用 bin ${occupiedProjectionBinCount}；独立留白段 ${blankRunCount}；无像素行 ${emptyPixelLines}；无有效投影行 ${emptyProjectionLines}；超限行 ${oversizedProjectionLines}；无留白段行 ${emptyRunLines}。"
         val sortedResult = result.sortedWith(
             compareBy<ScannedImageGlyph> { it.lineId }.thenBy { it.inkStart }
         )
