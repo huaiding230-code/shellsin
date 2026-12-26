@@ -1348,7 +1348,6 @@ private fun scanTargetRoiWithAdaptiveGaussianMask(
         "LOCAL_ADAPTIVE_ROI_TOO_SMALL: " + width + "x" + height
     }
     var sourceRoi: Bitmap? = null
-    var binaryBitmap: Bitmap? = null
     val rgba = Mat()
     val gray = Mat()
     val foreground = Mat()
@@ -1389,21 +1388,10 @@ private fun scanTargetRoiWithAdaptiveGaussianMask(
             return emptyList()
         }
 
-        val binaryPixels = IntArray(width * height) { index ->
-            if ((foregroundBytes[index].toInt() and 0xFF) > 0) {
-                android.graphics.Color.BLACK
-            } else {
-                android.graphics.Color.WHITE
-            }
-        }
-        val thresholdBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        binaryBitmap = thresholdBitmap
-        thresholdBitmap.setPixels(binaryPixels, 0, width, 0, 0, width, height)
-        diagnostics += "局部几何分割：在原尺寸二值前景上执行连通组件、阅读方向、行列投影与真实空白段分析。"
-        return scanWholeImageForGlyphs(thresholdBitmap, diagnostics)
+        diagnostics += "局部几何分割：直接使用 Adaptive Gaussian 原始掩码，在原尺寸前景像素上执行连通组件、阅读方向、行列投影与真实空白段分析；不重新扫描黑白预览图。"
+        return scanWholeImageForGlyphs(roiBitmap, diagnostics, foregroundBytes)
     } finally {
         sourceRoi?.takeIf { !it.isRecycled }?.recycle()
-        binaryBitmap?.takeIf { !it.isRecycled }?.recycle()
         rgba.release()
         gray.release()
         foreground.release()
@@ -1598,6 +1586,7 @@ private fun needsTargetLocalPixelScan(
 private fun scanWholeImageForGlyphs(
     source: Bitmap,
     diagnostics: MutableList<String>,
+    foregroundMaskOverride: ByteArray? = null,
 ): List<ScannedImageGlyph> {
     val width = source.width
     val height = source.height
@@ -1630,6 +1619,7 @@ private fun scanWholeImageForGlyphs(
     val centroids = Mat()
 
     return try {
+        if (foregroundMaskOverride == null) {
         Utils.bitmapToMat(source, rgba)
 
         // 双尺度 RGB 局部背景：细尺度捕获窄笔画，宽尺度适应渐变、阴影和不均匀纸面。
@@ -1824,6 +1814,20 @@ private fun scanWholeImageForGlyphs(
         // 生成单通道二值掩码供连通组件分析；原图与颜色对比数据不被改写。
         binaryMask.create(height, width, CvType.CV_8UC1)
         binaryMask.put(0, 0, foregroundPixels)
+        } else {
+            require(foregroundMaskOverride.size == pixelCount) {
+                "FOREGROUND_MASK_SIZE_MISMATCH: expected " + pixelCount +
+                    " bytes, got " + foregroundMaskOverride.size
+            }
+            val foregroundCount = foregroundMaskOverride.count {
+                (it.toInt() and 0xFF) > 0
+            }
+            diagnostics += "前景分割：直接使用局部 Adaptive Gaussian 原始掩码；前景像素 " +
+                foregroundCount + "/" + pixelCount + "（" +
+                (foregroundCount * 100f / pixelCount.toFloat()).formatDiagnostic(2) + "%）；未进行二次 RGB 阈值化。"
+            binaryMask.create(height, width, CvType.CV_8UC1)
+            binaryMask.put(0, 0, foregroundMaskOverride)
+        }
         deltaFine.release()
         deltaBroad.release()
         deltaVeryWide.release()
