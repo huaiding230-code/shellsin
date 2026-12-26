@@ -1326,8 +1326,13 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         val directionComponents = components.filter {
             it.area >= 2 && max(it.width, it.height) >= 2
         }
+        val bodyScaleSamples = directionComponents
+            .filter { it.area >= 4 && max(it.width, it.height) >= 3 }
+            .map { max(it.width, it.height).toFloat() }
         val componentScale = median(
-            directionComponents.map { max(it.width, it.height).toFloat() },
+            bodyScaleSamples.ifEmpty {
+                directionComponents.map { max(it.width, it.height).toFloat() }
+            },
             6f,
         ).coerceAtLeast(2f)
 
@@ -1581,8 +1586,14 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 component.copy(minCross = bounds.first, maxCross = bounds.second)
             }.sortedBy { (it.minCross + it.maxCross) * 0.5f }
 
+            val bodyCrossSpans = projectedComponents
+                .filter { it.area >= 4 && max(it.width, it.height) >= 3 }
+                .map { (it.maxCross - it.minCross).coerceAtLeast(1f) }
+            // 背景碎点数量可能远超文字组件；行宽度以主体笔画统计，避免噪点把行间合并距离压成 1–2px。
             val typicalCrossSpan = median(
-                projectedComponents.map { (it.maxCross - it.minCross).coerceAtLeast(1f) },
+                bodyCrossSpans.ifEmpty {
+                    projectedComponents.map { (it.maxCross - it.minCross).coerceAtLeast(1f) }
+                },
                 componentScale,
             ).coerceAtLeast(2f)
             // 同一字形中分离的点画可进入同一行带，但不会把相邻文字行的大片空白吞掉。
