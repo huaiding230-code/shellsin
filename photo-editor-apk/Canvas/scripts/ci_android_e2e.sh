@@ -73,8 +73,18 @@ with open(output_path, "w", encoding="utf-8") as handle:
 PY
 
 cd "$GITHUB_WORKSPACE"
-# Discover the exact debug package and archive its complete external-files
-# directory. This avoids silently losing visual overlays when a package path changes.
+# Pull test images and the report from public shared storage. Instrumentation APK
+# cleanup can uninstall the app and remove /Android/data/<package>/files, so
+# MediaStore is the durable hand-off for test artefacts.
+SHARED_PICTURES="/sdcard/Pictures/PhotoEditorE2E"
+SHARED_DOWNLOADS="/sdcard/Download/PhotoEditorE2E"
+mkdir -p "$OUT/shared-media/Pictures" "$OUT/shared-media/Downloads"
+timeout 15s adb shell ls -la "$SHARED_PICTURES" > "$OUT/shared-media-pictures-list.txt" 2>&1 || true
+timeout 30s adb pull "$SHARED_PICTURES/." "$OUT/shared-media/Pictures/" > "$OUT/shared-media-pictures-pull.txt" 2>&1 || true
+timeout 15s adb shell ls -la "$SHARED_DOWNLOADS" > "$OUT/shared-media-downloads-list.txt" 2>&1 || true
+timeout 30s adb pull "$SHARED_DOWNLOADS/." "$OUT/shared-media/Downloads/" > "$OUT/shared-media-downloads-pull.txt" 2>&1 || true
+
+# Keep the app-specific directory pull as an optional fallback.
 APP_PACKAGE="$(adb shell pm list packages 2>/dev/null | tr -d '\r' | sed -n 's/^package://p' | grep '^dev.shell.photoeditor' | sort | tail -n 1 || true)"
 printf '%s\n' "${APP_PACKAGE:-not-found}" > "$OUT/app-package.txt"
 if [[ -n "$APP_PACKAGE" ]]; then

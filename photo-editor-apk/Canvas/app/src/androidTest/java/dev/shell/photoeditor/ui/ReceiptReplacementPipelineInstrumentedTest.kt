@@ -5,6 +5,10 @@
 package dev.shell.photoeditor.ui
 
 import android.graphics.Bitmap
+import android.content.ContentValues
+import android.content.Context
+import android.os.Environment
+import android.provider.MediaStore
 import android.graphics.BitmapFactory
 import java.io.ByteArrayOutputStream
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -98,12 +102,87 @@ class ReceiptReplacementPipelineInstrumentedTest {
         return bitmap to labels
     }
 
+    private fun persistBitmapToSharedPictures(
+        context: Context,
+        displayName: String,
+        bitmap: Bitmap,
+    ) {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                Environment.DIRECTORY_PICTURES + "/PhotoEditorE2E",
+            )
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = checkNotNull(
+            resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values),
+        ) { "Could not create shared test image: $displayName" }
+        try {
+            checkNotNull(resolver.openOutputStream(uri, "w")) {
+                "Could not open shared test image: $displayName"
+            }.use { output ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                    "Could not encode shared test image: $displayName"
+                }
+            }
+            val published = resolver.update(
+                uri,
+                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                null,
+                null,
+            )
+            check(published == 1) { "Could not publish shared test image: $displayName" }
+        } catch (failure: Throwable) {
+            resolver.delete(uri, null, null)
+            throw failure
+        }
+    }
+
+    private fun persistTextToSharedDownloads(
+        context: Context,
+        displayName: String,
+        content: String,
+    ) {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS + "/PhotoEditorE2E",
+            )
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = checkNotNull(
+            resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values),
+        ) { "Could not create shared test report: $displayName" }
+        try {
+            checkNotNull(resolver.openOutputStream(uri, "w")) {
+                "Could not open shared test report: $displayName"
+            }.bufferedWriter(Charsets.UTF_8).use { it.write(content) }
+            val published = resolver.update(
+                uri,
+                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                null,
+                null,
+            )
+            check(published == 1) { "Could not publish shared test report: $displayName" }
+        } catch (failure: Throwable) {
+            resolver.delete(uri, null, null)
+            throw failure
+        }
+    }
+
     private fun saveDigitScanOverlay(
         source: Bitmap,
         scan: dev.shell.photoeditor.ui.PythonReferencePixelScan,
         targetId: Int,
         replacement: String,
         output: File,
+        sharedMediaContext: Context? = null,
     ) {
         val targetEntry = scan.labelsByGlyphIndex.entries.firstOrNull { it.value.id == targetId }
             ?: return
@@ -139,6 +218,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
         output.parentFile?.mkdirs()
         output.outputStream().buffered().use {
             check(overlay.compress(Bitmap.CompressFormat.PNG, 100, it))
+        }
+        sharedMediaContext?.let { context ->
+            persistBitmapToSharedPictures(context, output.name, overlay)
         }
         overlay.recycle()
     }
@@ -612,9 +694,12 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 // Same-size real donors exist, but only in other visual rows.
                 DigitCase("3", "9", 746f, 1331.5f, 212f, 1067.5f, expectCrossRow = true),
                 DigitCase("0", "8", 668f, 1062.5f, 645f, 1257f, expectCrossRow = true),
-                // The 7 glyph is compatible by raw ink height; edit-cell padding must not reject it.
-                DigitCase("3", "7", 766f, 1494f, 223f, 1067.5f, expectCrossRow = true),
-                DigitCase("1", "7", 794f, 1450.5f, 223f, 1067.5f, expectCrossRow = true),
+                // The available native 7 glyphs in this receipt are shorter than these targets.
+                // The production rule must reject them rather than resize or use a vector font.
+                DigitCase("3", "7", 766f, 1494f, 223f, 1067.5f,
+                    expectCrossRow = true, expectCompatible = false),
+                DigitCase("1", "7", 794f, 1450.5f, 223f, 1067.5f,
+                    expectCrossRow = true, expectCompatible = false),
             )
 
             var expectedRejectedCases = 0
@@ -687,6 +772,26 @@ class ReceiptReplacementPipelineInstrumentedTest {
                             kotlin.math.abs(targetBox.top - donorBox.top) <= 1,
                         )
                     }
+                    val nativeDonorSummary = scan.labelsByGlyphIndex
+                        .mapNotNull { (glyphIndex, label) ->
+                            if (label.text != digitCase.to || label.id == target.id) {
+                                null
+                            } else {
+                                val glyph = scan.glyphs[glyphIndex]
+                                val ink = glyph.cell.sourceInkBounds(sourceBitmap.width, sourceBitmap.height)
+                                ink?.let {
+                                    label.id.toString() + "@L" + glyph.lineId +
+                                        "[" + it.left + "," + it.top + "," + it.width + "," + it.height + "]"
+                                }
+                            }
+                        }
+                        .sorted()
+                        .joinToString(" | ")
+                    report.appendLine(
+                        "NATIVE_DONOR_GLYPHS=" + digitCase.to + "; targetRawInk=" +
+                            targetInkBox.width + "x" + targetInkBox.height +
+                            "; tolerance=" + heightTolerance + "; candidates=" + nativeDonorSummary,
+                    )
                     val heightMatches = kotlin.math.abs(targetInkBox.height - donorInkBox.height) <= heightTolerance
                     if (digitCase.expectCompatible) {
                         assertTrue(
@@ -714,7 +819,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         ) {
                             report.appendLine(
                                 "EXPECTED_REJECTION " + caseName +
-                                    "; no same-direction same-height native 7 glyph; no resize or vector fallback"
+                                    "; targetRawInk=" + targetInkBox.width + "x" + targetInkBox.height +
+                                    "; selectedDonorRawInk=" + donorInkBox.width + "x" + donorInkBox.height +
+                                    "; availableNativeDonors=" + nativeDonorSummary +
+                                    "; no same-direction same-height glyph; no resize or vector fallback"
                             )
                             expectedRejectedCases++
                             return@caseLoop
@@ -799,10 +907,14 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                             }
                         }
 
-                        File(outputDirectory, "receipt-real-" + digitCase.from +
-                            "-to-" + digitCase.to + ".png").outputStream().buffered().use {
+                        val outputName = "receipt-real-" + digitCase.from +
+                            "-to-" + digitCase.to + ".png"
+                        File(outputDirectory, outputName).outputStream().buffered().use {
                             check(output.compress(Bitmap.CompressFormat.PNG, 100, it))
                         }
+                        // MediaStore survives instrumentation APK uninstall; CI pulls these
+                        // shared images after connectedDebugAndroidTest completes.
+                        persistBitmapToSharedPictures(appContext, outputName, output)
                         saveDigitScanOverlay(
                             sourceBitmap,
                             scan,
@@ -810,6 +922,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                             digitCase.to,
                             File(outputDirectory, "receipt-real-scan-" + digitCase.from +
                                 "-to-" + digitCase.to + ".png"),
+                            sharedMediaContext = appContext,
                         )
                         report.appendLine(
                             "PASS; pixelRow=" + targetGlyph.lineId +
@@ -842,6 +955,11 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     "; distinct target pixel rows=" + testedPixelRows.size + "\n" +
                     "Failures: " + failedCases.joinToString(" | ") + "\n\n")
             File(outputDirectory, "receipt-real-multidigit-report.txt").writeText(report.toString())
+            persistTextToSharedDownloads(
+                appContext,
+                "receipt-real-multidigit-report.txt",
+                report.toString(),
+            )
             android.util.Log.i("ReceiptMultiDigit", report.toString())
             assertEquals(
                 "Real receipt replacements failed: " + failedCases.joinToString(" | "),
