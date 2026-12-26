@@ -218,37 +218,77 @@ private fun exactInkColorMode(
  * component contributes its darkest 30% of real source pixels; the winner is
  * an exact RGB value already present in the source bitmap.
  */
+
 private fun voteExactRowInkColor(
     source: Bitmap,
     target: CharacterInkStats,
     rowGlyphCells: List<GlyphSampleCell>,
 ): ExactRowInkColorVote {
-    data class ComponentPixels(
-        val indices: IntArray,
-        val left: Int,
-        val top: Int,
-        val right: Int,
-        val bottom: Int,
-        val minAdvance: Float,
-        val centerCross: Float,
-    )
+    data class GlyphCoreColor(val actualArgb: Int, val darkPixels: Int)
 
-    // Scanner indices are global source-image pixels. Do not rebuild masks or run
-    // full glyph analysis for unlabelled cells that are used only for color voting.
-    fun componentPixels(sourceIndices: IntArray): ComponentPixels? {
-        val indices = sourceIndices
-            .filter { it >= 0 && it.toLong() < source.width.toLong() * source.height }
-            .toIntArray()
-        if (indices.isEmpty()) return null
+    fun distanceSquared(first: Int, second: Int): Int {
+        val red = ((first ushr 16) and 0xFF) - ((second ushr 16) and 0xFF)
+        val green = ((first ushr 8) and 0xFF) - ((second ushr 8) and 0xFF)
+        val blue = (first and 0xFF) - (second and 0xFF)
+        return red * red + green * green + blue * blue
+    }
+    fun luminance(argb: Int): Float {
+        val red = (argb ushr 16) and 0xFF
+        val green = (argb ushr 8) and 0xFF
+        val blue = argb and 0xFF
+        return 0.299f * red + 0.587f * green + 0.114f * blue
+    }
+    fun actualMedoid(colors: List<Int>): Int? = colors.minByOrNull { candidate ->
+        colors.sumOf { other -> distanceSquared(candidate, other).toLong() }
+    }
+
+    val targetIndices = target.inkMask.indices.asSequence()
+        .filter { (target.inkMask[it].toInt() and 0xFF) >= 128 }
+        .map { localIndex ->
+            val x = target.bounds.left + localIndex % target.bounds.width
+            val y = target.bounds.top + localIndex / target.bounds.width
+            y * source.width + x
+        }
+        .toHashSet()
+    if (targetIndices.isEmpty()) {
+        return ExactRowInkColorVote(target.color.toArgb(), 0, 0, 0, 0)
+    }
+
+    var targetMinAdvance = Float.POSITIVE_INFINITY
+    var targetCrossSum = 0.0
+    targetIndices.forEach { index ->
+        val x = index % source.width + 0.5f
+        val y = index / source.width + 0.5f
+        targetMinAdvance = min(
+            targetMinAdvance,
+            x * target.advanceAxis.x + y * target.advanceAxis.y,
+        )
+        targetCrossSum += (x * target.crossAxis.x + y * target.crossAxis.y).toDouble()
+    }
+    val targetCrossCenter = (targetCrossSum / targetIndices.size).toFloat()
+    val targetCrossSpan = (
+        if (target.isVertical) target.inkWidth else target.inkHeight
+    ).coerceAtLeast(1f)
+    val minimumAdvance = targetMinAdvance - 12f * targetCrossSpan
+    val maximumAdvance = targetMinAdvance + 12f * targetCrossSpan
+
+    val glyphCores = ArrayList<GlyphCoreColor>()
+    var totalDarkPixels = 0
+    rowGlyphCells.forEach { cell ->
+        val indices = cell.sourceInkPixelIndices.filter {
+            it >= 0 && it.toLong() < source.width.toLong() * source.height
+        }
+        if (indices.isEmpty() || indices.any { it in targetIndices }) return@forEach
+
         var left = source.width
         var top = source.height
         var right = -1
         var bottom = -1
         var minAdvance = Float.POSITIVE_INFINITY
         var crossSum = 0.0
-        indices.forEach { globalIndex ->
-            val x = globalIndex % source.width
-            val y = globalIndex / source.width
+        indices.forEach { index ->
+            val x = index % source.width
+            val y = index / source.width
             left = min(left, x)
             top = min(top, y)
             right = max(right, x + 1)
@@ -259,109 +299,76 @@ private fun voteExactRowInkColor(
                 minAdvance,
                 centerX * target.advanceAxis.x + centerY * target.advanceAxis.y,
             )
-            crossSum += (
-                centerX * target.crossAxis.x + centerY * target.crossAxis.y
-            ).toDouble()
+            crossSum += (centerX * target.crossAxis.x + centerY * target.crossAxis.y).toDouble()
         }
-        return ComponentPixels(
-            indices = indices,
-            left = left,
-            top = top,
-            right = right,
-            bottom = bottom,
-            minAdvance = minAdvance,
-            centerCross = (crossSum / indices.size).toFloat(),
-        )
-    }
+        val componentWidth = right - left
+        val componentHeight = bottom - top
+        val centerCross = (crossSum / indices.size).toFloat()
+        if (max(componentWidth, componentHeight) < 8 ||
+            min(componentWidth, componentHeight) < 3 ||
+            minAdvance < minimumAdvance ||
+            minAdvance >= maximumAdvance ||
+            abs(centerCross - targetCrossCenter) > 4f
+        ) return@forEach
 
-    val targetIndices = target.inkMask.indices.asSequence()
-        .filter { (target.inkMask[it].toInt() and 0xFF) >= 128 }
-        .map { localIndex ->
-            val x = target.bounds.left + localIndex % target.bounds.width
-            val y = target.bounds.top + localIndex / target.bounds.width
-            y * source.width + x
+        val colors = indices.mapNotNull { index ->
+            val pixel = source.getPixel(index % source.width, index / source.width)
+            if (((pixel ushr 24) and 0xFF) == 0) null else pixel
         }
-        .toList()
-        .toIntArray()
-    val targetPixels = componentPixels(targetIndices)
-        ?: return ExactRowInkColorVote(target.color.toArgb(), 0, 0, 0, 0)
-    val targetCrossSpan = (
-        if (target.isVertical) target.inkWidth else target.inkHeight
-    ).coerceAtLeast(1f)
-    val minimumAdvance = targetPixels.minAdvance - 12f * targetCrossSpan
-    val maximumAdvance = targetPixels.minAdvance + 12f * targetCrossSpan
-    val targetCrossCenter = targetPixels.centerCross
-
-    val candidates = rowGlyphCells.mapNotNull { cell ->
-        componentPixels(cell.sourceInkPixelIndices)
-    }.sortedBy { it.minAdvance }.filter { candidate ->
-        val componentWidth = candidate.right - candidate.left
-        val componentHeight = candidate.bottom - candidate.top
-        max(componentWidth, componentHeight) >= 8 &&
-            min(componentWidth, componentHeight) >= 3 &&
-            candidate.minAdvance >= minimumAdvance &&
-            candidate.minAdvance < maximumAdvance &&
-            abs(candidate.centerCross - targetCrossCenter) <= 4f
-    }
-
-    val votes = LinkedHashMap<Int, Int>()
-    var darkPixelCount = 0
-    var componentCount = 0
-    candidates.forEach { candidate ->
-        val luminanceByPixel: List<Pair<Int, Float>> = candidate.indices.asSequence()
-            .mapNotNull { globalIndex ->
-                val pixel = source.getPixel(
-                    globalIndex % source.width,
-                    globalIndex / source.width,
-                )
-                if (((pixel ushr 24) and 0xFF) == 0) return@mapNotNull null
-                val red = (pixel ushr 16) and 0xFF
-                val green = (pixel ushr 8) and 0xFF
-                val blue = pixel and 0xFF
-                pixel to (0.299f * red + 0.587f * green + 0.114f * blue)
-            }
-            .toList()
-        if (luminanceByPixel.isEmpty()) return@forEach
-        val sortedLuminance = luminanceByPixel.map { it.second }.sorted()
+        if (colors.isEmpty()) return@forEach
+        val sortedLuminance = colors.map(::luminance).sorted()
         val position = (sortedLuminance.size - 1) * 0.30f
         val low = kotlin.math.floor(position).toInt()
         val high = kotlin.math.ceil(position).toInt()
         val threshold = sortedLuminance[low] +
             (sortedLuminance[high] - sortedLuminance[low]) * (position - low)
-        var componentDarkPixels = 0
-        luminanceByPixel.forEach pixelVote@{ (pixel, luminance) ->
-            if (luminance > threshold) return@pixelVote
-            val rgb = pixel and 0x00FFFFFF
-            votes[rgb] = (votes[rgb] ?: 0) + 1
-            componentDarkPixels++
-        }
-        if (componentDarkPixels > 0) {
-            componentCount++
-            darkPixelCount += componentDarkPixels
-        }
+        val darkestCore = colors.filter { luminance(it) <= threshold }
+        val representative = actualMedoid(darkestCore) ?: return@forEach
+        glyphCores += GlyphCoreColor(representative, darkestCore.size)
+        totalDarkPixels += darkestCore.size
     }
 
-    if (votes.isEmpty()) {
-        return ExactRowInkColorVote(target.color.toArgb(), componentCount, darkPixelCount, 0, 0)
+    if (glyphCores.isEmpty()) {
+        val fallback = exactInkColorMode(source, target)?.argb ?: target.color.toArgb()
+        return ExactRowInkColorVote(fallback, 0, 0, 0, 0)
     }
-    var winningColor = votes.keys.first()
-    var winningVotes = votes.getValue(winningColor)
-    votes.forEach { (color, count) ->
-        if (count > winningVotes) {
-            winningColor = color
-            winningVotes = count
+
+    // Photo texture makes exact RGB modes sparse. Vote by one real-pixel medoid
+    // per neighboring glyph, then choose an actual source color from the majority
+    // cluster. RGB channels are never averaged into a synthetic color.
+    val clusterRadiusSquared = 14 * 14
+    val clusters = glyphCores.indices.map { center ->
+        glyphCores.indices.filter { candidate ->
+            distanceSquared(
+                glyphCores[center].actualArgb,
+                glyphCores[candidate].actualArgb,
+            ) <= clusterRadiusSquared
         }
     }
+    val winningCluster = clusters.maxWithOrNull(
+        compareBy<List<Int>> { it.size }
+            .thenBy { members -> members.sumOf { glyphCores[it].darkPixels } },
+    ).orEmpty()
+    val requiredSupport = glyphCores.size / 2 + 1
+    val selectedPixel = if (winningCluster.size >= requiredSupport) {
+        winningCluster.minByOrNull { candidate ->
+            winningCluster.sumOf { other ->
+                distanceSquared(
+                    glyphCores[candidate].actualArgb,
+                    glyphCores[other].actualArgb,
+                ).toLong()
+            }
+        }?.let { glyphCores[it].actualArgb }
+    } else {
+        exactInkColorMode(source, target)?.argb
+    } ?: target.color.toArgb()
+
     return ExactRowInkColorVote(
-        argb = android.graphics.Color.rgb(
-            (winningColor ushr 16) and 0xFF,
-            (winningColor ushr 8) and 0xFF,
-            winningColor and 0xFF,
-        ),
-        components = componentCount,
-        darkPixels = darkPixelCount,
-        uniqueColors = votes.size,
-        votes = winningVotes,
+        argb = selectedPixel,
+        components = glyphCores.size,
+        darkPixels = totalDarkPixels,
+        uniqueColors = glyphCores.map { it.actualArgb }.distinct().size,
+        votes = if (winningCluster.size >= requiredSupport) winningCluster.size else 0,
     )
 }
 
@@ -847,14 +854,18 @@ private fun captureTextCharacterSnapshotsImpl(
         val exactRowColorVote = voteExactRowInkColor(source, target, pixelRowGlyphCells)
         val textColor = Color(exactRowColorVote.argb)
         val targetInkMode = exactInkColorMode(source, target)
-        val rowVoteShare = if (exactRowColorVote.darkPixels > 0) {
-            exactRowColorVote.votes * 100f / exactRowColorVote.darkPixels
+        val rowVoteShare = if (exactRowColorVote.components > 0) {
+            exactRowColorVote.votes * 100f / exactRowColorVote.components
         } else {
             0f
         }
-        diagnostics += "同行真实像素颜色投票：${exactRowColorVote.components} 个有效字符组件；" +
-            "深色墨迹像素 ${exactRowColorVote.darkPixels} 个；真实RGB候选 ${exactRowColorVote.uniqueColors} 种；" +
-            "最终选取原图中实际存在的颜色 ${colorHex(exactRowColorVote.argb)}；最高票=${exactRowColorVote.votes}/${exactRowColorVote.darkPixels}（${rowVoteShare.formatDiagnostic(2)}%）。"
+        diagnostics += "同行深色笔画颜色聚类：" + exactRowColorVote.components +
+            " 个有效字符组件；核心墨迹像素 " + exactRowColorVote.darkPixels +
+            " 个；代表色种类 " + exactRowColorVote.uniqueColors +
+            " 种；最终选取原图中实际存在的颜色 " + colorHex(exactRowColorVote.argb) +
+            "；颜色一致性支持 " + exactRowColorVote.votes + "/" +
+            exactRowColorVote.components + " 个组件（" +
+            rowVoteShare.formatDiagnostic(2) + "%）。"
         diagnostics += if (targetInkMode != null) {
             "被替换原字实心墨迹最深30%真实RGB众数：${colorHex(targetInkMode.argb)}；票数=${targetInkMode.votes}/${targetInkMode.sampledPixels}。"
         } else {

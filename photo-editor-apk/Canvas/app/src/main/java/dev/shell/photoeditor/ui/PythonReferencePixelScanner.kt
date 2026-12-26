@@ -67,6 +67,177 @@ private data class PythonReferenceGlyphDraft(
     var lineId: Int = -1,
 )
 
+private data class PythonReferenceAnchorMatch(
+    val component: PythonReferenceComponent,
+    val distance: Float,
+    val seedPixel: Int,
+)
+
+private data class PythonReferenceQueueNode(
+    val cost: Int,
+    val owner: Int,
+    val localIndex: Int,
+)
+
+private fun pythonNearestInkPixel(
+    component: PythonReferenceComponent,
+    anchor: Offset,
+    imageWidth: Int,
+    radius: Float,
+): Pair<Float, Int>? {
+    val leftGap = max(0f, component.left - anchor.x)
+    val rightGap = max(0f, anchor.x - (component.left + component.width))
+    val topGap = max(0f, component.top - anchor.y)
+    val bottomGap = max(0f, anchor.y - (component.top + component.height))
+    if (hypot(max(leftGap, rightGap), max(topGap, bottomGap)) > radius) return null
+
+    var nearestDistance = Float.POSITIVE_INFINITY
+    var nearestPixel = -1
+    component.sourceIndices.forEach { index ->
+        val x = index % imageWidth + 0.5f
+        val y = index / imageWidth + 0.5f
+        val distance = hypot(x - anchor.x, y - anchor.y)
+        if (distance < nearestDistance) {
+            nearestDistance = distance
+            nearestPixel = index
+        }
+    }
+    return if (nearestDistance <= radius) nearestDistance to nearestPixel else null
+}
+
+private fun pythonComponentFromPixels(
+    label: Int,
+    sourceIndices: IntArray,
+    imageWidth: Int,
+): PythonReferenceComponent? {
+    if (sourceIndices.size < 3) return null
+    var left = imageWidth
+    var top = Int.MAX_VALUE
+    var right = -1
+    var bottom = -1
+    var centerX = 0.0
+    var centerY = 0.0
+    sourceIndices.forEach { index ->
+        val x = index % imageWidth
+        val y = index / imageWidth
+        left = min(left, x)
+        top = min(top, y)
+        right = max(right, x + 1)
+        bottom = max(bottom, y + 1)
+        centerX += x + 0.5
+        centerY += y + 0.5
+    }
+    val componentWidth = right - left
+    val componentHeight = bottom - top
+    if (componentWidth < 2 || componentHeight < 3) return null
+    return PythonReferenceComponent(
+        label = label,
+        left = left,
+        top = top,
+        width = componentWidth,
+        height = componentHeight,
+        area = sourceIndices.size,
+        centerX = (centerX / sourceIndices.size).toFloat(),
+        centerY = (centerY / sourceIndices.size).toFloat(),
+        sourceIndices = sourceIndices,
+    )
+}
+
+/**
+ * Split a touching component only when multiple independent OCR anchors resolve
+ * to distinct source pixels in that component. Every output pixel is original ink.
+ */
+private fun pythonSplitConnectedComponentByAnchors(
+    component: PythonReferenceComponent,
+    anchors: List<OcrCharacterRegion>,
+    imageWidth: Int,
+): List<Pair<OcrCharacterRegion, PythonReferenceComponent>>? {
+    if (anchors.size < 2) return null
+    val seeds = anchors.map { anchorLabel ->
+        val anchor = pythonAnchorCenter(anchorLabel.quadrilateral)
+        val labelHeight = (
+            anchorLabel.quadrilateral.maxOf { it.y } -
+                anchorLabel.quadrilateral.minOf { it.y }
+        ).coerceAtLeast(1f)
+        val radius = max(8f, min(18f, labelHeight * 0.45f))
+        pythonNearestInkPixel(component, anchor, imageWidth, radius)?.second ?: return null
+    }
+    if (seeds.distinct().size != seeds.size) return null
+    for (first in anchors.indices) {
+        for (second in first + 1 until anchors.size) {
+            val a = pythonAnchorCenter(anchors[first].quadrilateral)
+            val b = pythonAnchorCenter(anchors[second].quadrilateral)
+            if (hypot(a.x - b.x, a.y - b.y) < 3f) return null
+        }
+    }
+
+    val localIndexByGlobal = HashMap<Int, Int>(component.sourceIndices.size * 2)
+    component.sourceIndices.forEachIndexed { localIndex, globalIndex ->
+        localIndexByGlobal[globalIndex] = localIndex
+    }
+    val distances = IntArray(component.sourceIndices.size) { Int.MAX_VALUE }
+    val owners = IntArray(component.sourceIndices.size) { -1 }
+    val queue = java.util.PriorityQueue<PythonReferenceQueueNode>(
+        compareBy<PythonReferenceQueueNode> { it.cost }
+            .thenBy { it.owner }
+            .thenBy { it.localIndex },
+    )
+    seeds.forEachIndexed { owner, globalSeed ->
+        val localSeed = localIndexByGlobal[globalSeed] ?: return null
+        distances[localSeed] = 0
+        owners[localSeed] = owner
+        queue.add(PythonReferenceQueueNode(0, owner, localSeed))
+    }
+
+    while (queue.isNotEmpty()) {
+        val current = queue.remove()
+        if (current.cost != distances[current.localIndex] ||
+            current.owner != owners[current.localIndex]
+        ) continue
+        val globalIndex = component.sourceIndices[current.localIndex]
+        val x = globalIndex % imageWidth
+        val y = globalIndex / imageWidth
+        for (dy in -1..1) {
+            for (dx in -1..1) {
+                if (dx == 0 && dy == 0) continue
+                val nx = x + dx
+                val ny = y + dy
+                if (nx < component.left || nx >= component.left + component.width ||
+                    ny < component.top || ny >= component.top + component.height
+                ) continue
+                val neighborLocal = localIndexByGlobal[ny * imageWidth + nx] ?: continue
+                val nextCost = current.cost + if (dx == 0 || dy == 0) 10 else 14
+                val oldCost = distances[neighborLocal]
+                val oldOwner = owners[neighborLocal]
+                if (nextCost < oldCost ||
+                    (nextCost == oldCost && (oldOwner < 0 || current.owner < oldOwner))
+                ) {
+                    distances[neighborLocal] = nextCost
+                    owners[neighborLocal] = current.owner
+                    queue.add(PythonReferenceQueueNode(nextCost, current.owner, neighborLocal))
+                }
+            }
+        }
+    }
+
+    val partitions = Array(anchors.size) { ArrayList<Int>() }
+    component.sourceIndices.forEachIndexed { localIndex, globalIndex ->
+        val owner = owners[localIndex]
+        if (owner >= 0) partitions[owner] += globalIndex
+    }
+    if (partitions.any { it.isEmpty() }) return null
+    val split = partitions.mapIndexed { owner, pixels ->
+        val piece = pythonComponentFromPixels(
+            label = component.label * 1000 + owner + 1,
+            sourceIndices = pixels.toIntArray(),
+            imageWidth = imageWidth,
+        ) ?: return null
+        anchors[owner] to piece
+    }
+    if (split.sumOf { it.second.area } != component.area) return null
+    return split
+}
+
 private fun pythonAnchorCenter(points: List<Offset>): Offset = Offset(
     points.sumOf { it.x.toDouble() }.toFloat() / points.size,
     points.sumOf { it.y.toDouble() }.toFloat() / points.size,
@@ -254,25 +425,31 @@ internal fun scanPythonReferenceGlyphs(
         diagnostics += "Python 参考连通域：8 邻域=$componentCount；可定位组件=${components.size}；小组件排除=$rejectedSmallComponents。"
         check(components.isNotEmpty()) { "PYTHON_SCAN_NO_ELIGIBLE_COMPONENTS" }
 
+
         val validLabels = ocrCharacters.filter {
             it.quadrilateral.size == 4 && it.text.isNotBlank()
         }.distinctBy { it.id }
-        val provisionalMatches = LinkedHashMap<Int, PythonReferenceComponent>()
-        val ambiguousLabels = mutableSetOf<Int>()
         val missingLabels = mutableSetOf<Int>()
+        val ambiguousLabels = mutableSetOf<Int>()
+        val provisionalMatches = LinkedHashMap<Int, PythonReferenceAnchorMatch>()
         val matchDiagnostics = ArrayList<String>()
 
+        // Use the nearest original ink pixel instead of the component centroid.
+        // The OCR quadrilateral supplies only its center; its edges never crop ink.
         for (ocr in validLabels) {
             val anchor = pythonAnchorCenter(ocr.quadrilateral)
             val labelHeight = (
                 ocr.quadrilateral.maxOf { it.y } - ocr.quadrilateral.minOf { it.y }
             ).coerceAtLeast(1f)
-            // Exact Python reference default: anchor_radius=8.0px.
-            val anchorRadius = 8f
+            val anchorRadius = max(8f, min(18f, labelHeight * 0.45f))
             val candidates = components.mapNotNull { component ->
-                val distance = hypot(component.centerX - anchor.x, component.centerY - anchor.y)
-                if (distance <= anchorRadius) component to distance else null
-            }.sortedBy { it.second }
+                val nearest = pythonNearestInkPixel(component, anchor, width, anchorRadius)
+                    ?: return@mapNotNull null
+                PythonReferenceAnchorMatch(component, nearest.first, nearest.second)
+            }.sortedWith(
+                compareBy<PythonReferenceAnchorMatch> { it.distance }
+                    .thenByDescending { it.component.area },
+            )
 
             val best = candidates.firstOrNull()
             if (best == null) {
@@ -280,51 +457,149 @@ internal fun scanPythonReferenceGlyphs(
                 continue
             }
             val second = candidates.getOrNull(1)
-            if (second != null && second.second - best.second < 0.25f) {
+            if (second != null &&
+                second.distance - best.distance < 0.25f &&
+                second.component.area >= best.component.area * 0.67f &&
+                best.component.area >= second.component.area * 0.67f
+            ) {
                 ambiguousLabels += ocr.id
                 continue
             }
-            provisionalMatches[ocr.id] = best.first
+            provisionalMatches[ocr.id] = best
         }
 
-        // A connected component can belong to only one OCR grapheme. If two OCR
-        // anchors resolve to the same component, neither label may claim the full glyph.
-        val duplicateComponentLabels = provisionalMatches.entries
-            .groupBy { it.value.label }
-            .values
-            .filter { it.size > 1 }
-            .flatten()
-            .mapTo(mutableSetOf()) { it.key }
-        duplicateComponentLabels.forEach { id ->
-            provisionalMatches.remove(id)
-            ambiguousLabels += id
+        // If multiple OCR centers land in one CC, partition only that CC's
+        // original foreground pixels by multi-source geodesic distance.
+        val labelsByRawComponent = provisionalMatches.entries
+            .groupBy { it.value.component.label }
+        val glyphComponents = ArrayList<PythonReferenceComponent>(components.size)
+        val matchedByComponent = LinkedHashMap<Int, OcrCharacterRegion>()
+        var touchingComponentsSplit = 0
+        components.forEach { component ->
+            val matches = labelsByRawComponent[component.label].orEmpty()
+            when {
+                matches.isEmpty() -> glyphComponents += component
+                matches.size == 1 -> {
+                    glyphComponents += component
+                    matchedByComponent[component.label] =
+                        validLabels.first { it.id == matches.single().key }
+                }
+                else -> {
+                    val anchorLabels = matches.map { entry ->
+                        validLabels.first { it.id == entry.key }
+                    }.sortedBy {
+                        pythonProjection(pythonAnchorCenter(it.quadrilateral), pythonAdvanceAxis(it))
+                    }
+                    val split = pythonSplitConnectedComponentByAnchors(
+                        component = component,
+                        anchors = anchorLabels,
+                        imageWidth = width,
+                    )
+                    if (split == null) {
+                        matches.forEach { entry -> ambiguousLabels += entry.key }
+                        glyphComponents += component
+                    } else {
+                        touchingComponentsSplit++
+                        split.forEach { (label, piece) ->
+                            glyphComponents += piece
+                            matchedByComponent[piece.label] = label
+                        }
+                    }
+                }
+            }
         }
-        val matchedByComponent = provisionalMatches.entries.associate {
-            entry -> entry.value.label to validLabels.first { label -> label.id == entry.key }
+
+        // Merge only small, immediately adjacent unclaimed components into a
+        // matched glyph (e.g. detached dots). OCR-owned components remain separate.
+        fun boxGap(first: PythonReferenceComponent, second: PythonReferenceComponent): Float {
+            val dx = max(
+                0,
+                max(first.left - (second.left + second.width), second.left - (first.left + first.width)),
+            )
+            val dy = max(
+                0,
+                max(first.top - (second.top + second.height), second.top - (first.top + first.height)),
+            )
+            return hypot(dx.toFloat(), dy.toFloat())
         }
-        // Keep only the selected character's association details. Logging every
-        // matched OCR component creates hundreds of lines without helping diagnose
-        // a one-character replacement.
+        val claimedRawLabels = provisionalMatches.values.mapTo(mutableSetOf()) { it.component.label }
+        val absorbedSatellites = mutableSetOf<Int>()
+        val satelliteLabels = components.filter { it.label !in claimedRawLabels }
+        satelliteLabels.forEach { fragment ->
+            val owners = matchedByComponent.keys.mapNotNull { glyphLabel ->
+                val primary = glyphComponents.firstOrNull { it.label == glyphLabel } ?: return@mapNotNull null
+                val allowedArea = max(6, (primary.area * 0.30f).roundToInt())
+                if (fragment.area > allowedArea || boxGap(primary, fragment) > 4.5f) {
+                    null
+                } else {
+                    Triple(glyphLabel, primary, boxGap(primary, fragment))
+                }
+            }.sortedBy { it.third }
+            val bestOwner = owners.firstOrNull()
+            val secondOwner = owners.getOrNull(1)
+            if (bestOwner != null &&
+                (secondOwner == null || secondOwner.third - bestOwner.third >= 1f)
+            ) {
+                val merged = pythonComponentFromPixels(
+                    label = bestOwner.first,
+                    sourceIndices = (bestOwner.second.sourceIndices + fragment.sourceIndices)
+                        .distinct()
+                        .toIntArray(),
+                    imageWidth = width,
+                )
+                if (merged != null) {
+                    val index = glyphComponents.indexOfFirst { it.label == bestOwner.first }
+                    if (index >= 0) {
+                        glyphComponents[index] = merged
+                        absorbedSatellites += fragment.label
+                    }
+                }
+            }
+        }
+        if (absorbedSatellites.isNotEmpty()) {
+            glyphComponents.removeAll { it.label in absorbedSatellites }
+        }
+
         validLabels.asSequence()
             .filter { it.id in diagnosticOcrIds }
             .forEach { ocr ->
-                val component = provisionalMatches[ocr.id]
+                val entry = matchedByComponent.entries.firstOrNull { it.value.id == ocr.id }
                 when {
-                    ocr.id in missingLabels -> {
-                        matchDiagnostics += "所选 OCR ${ocr.text}#${ocr.id}：8px 锚点半径内未命中真实连通域。"
+                    entry == null && ocr.id in missingLabels -> {
+                        matchDiagnostics += "所选 OCR " + ocr.text + "#" + ocr.id +
+                            "：自适应像素锚点范围内未命中真实连通域。"
                     }
-                    ocr.id in ambiguousLabels -> {
-                        matchDiagnostics += "所选 OCR ${ocr.text}#${ocr.id}：锚点歧义或连通域重复归属，已拒绝关联。"
+                    entry == null && ocr.id in ambiguousLabels -> {
+                        matchDiagnostics += "所选 OCR " + ocr.text + "#" + ocr.id +
+                            "：像素锚点歧义或粘连组件无法可靠拆分，已拒绝关联。"
                     }
-                    component != null -> {
+                    entry != null -> {
+                        val component = glyphComponents.first { it.label == entry.key }
                         val anchor = pythonAnchorCenter(ocr.quadrilateral)
-                        val distance = hypot(component.centerX - anchor.x, component.centerY - anchor.y)
-                        matchDiagnostics += "所选 OCR ${ocr.text}#${ocr.id} -> CC#${component.label}；bbox=(${component.left},${component.top},${component.width},${component.height})；面积=${component.area}；中心=(${component.centerX},${component.centerY})；锚点距离=$distance。"
+                        val labelHeight = (
+                            ocr.quadrilateral.maxOf { it.y } - ocr.quadrilateral.minOf { it.y }
+                        ).coerceAtLeast(1f)
+                        val distance = pythonNearestInkPixel(
+                            component,
+                            anchor,
+                            width,
+                            max(8f, min(18f, labelHeight * 0.45f)),
+                        )?.first ?: Float.NaN
+                        matchDiagnostics += "所选 OCR " + ocr.text + "#" + ocr.id +
+                            " -> 像素字素#" + component.label +
+                            "；bbox=(" + component.left + "," + component.top + "," +
+                            component.width + "," + component.height + ")；面积=" +
+                            component.area + "；锚点最近墨迹距离=" + distance + "。"
                     }
                 }
             }
         diagnostics += matchDiagnostics
-        diagnostics += "Python 锚点关联：有效 OCR 标签=${validLabels.size}；直接匹配=${provisionalMatches.size}；未命中=${missingLabels.size}；歧义/重复=${ambiguousLabels.size}。"
+        diagnostics += "像素锚点关联：有效 OCR 标签=" + validLabels.size +
+            "；唯一关联=" + matchedByComponent.size +
+            "；未命中=" + missingLabels.size +
+            "；歧义=" + ambiguousLabels.size +
+            "；粘连组件测地拆分=" + touchingComponentsSplit +
+            "；断开小笔画归并=" + absorbedSatellites.size + "。"
 
         val lineDirections = validLabels.associate { it.id to pythonAdvanceAxis(it) }
         fun orientationFor(component: PythonReferenceComponent): OcrCharacterRegion? {
@@ -345,7 +620,7 @@ internal fun scanPythonReferenceGlyphs(
                 ?.first
         }
 
-        val drafts = components.map { component ->
+        val drafts = glyphComponents.map { component ->
             val orientationLabel = orientationFor(component)
             val advanceAxis = orientationLabel?.let { lineDirections[it.id] } ?: Offset(1f, 0f)
             val crossAxis = Offset(-advanceAxis.y, advanceAxis.x)
@@ -459,18 +734,18 @@ internal fun scanPythonReferenceGlyphs(
             diagnostics,
             TextReplacementStage.CHARACTER_SEGMENTATION,
             if (glyphs.isNotEmpty()) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
-            "8 邻域连通组件；每个组件独立成字；不执行谷值拆分或间距扩框",
+            "8 邻域连通组件；断开小笔画按邻近关系归并；粘连字按多源测地距离拆分",
             "真实像素字符格=${glyphs.size}；墨迹像素=${glyphs.sumOf { it.cell.sourceInkPixelIndices.size }}",
         )
         TextReplacementStageTrace.record(
             diagnostics,
             TextReplacementStage.OCR_ASSOCIATION,
             if (labelsByGlyphIndex.isNotEmpty()) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
-            "OCR 四边形中心作为锚点；严格使用 Python 参考半径=8.0px",
+            "OCR 四边形中心只作像素锚点；自适应半径 8–18px；粘连组件按原始像素测地拆分",
             "唯一 OCR/连通域关联=${labelsByGlyphIndex.size}/${validLabels.size}",
             "未命中=${missingLabels.size}；歧义/重复=${ambiguousLabels.size}",
         )
-        diagnostics += "Python 参考扫描汇总：连通域=$componentCount；字符格=${glyphs.size}；OCR 关联=${labelsByGlyphIndex.size}；行/列=$rowCount；谷值拆分=0；间距扩框=0。"
+        diagnostics += "真实像素扫描汇总：连通域=$componentCount；字素格=${glyphs.size}；OCR 关联=${labelsByGlyphIndex.size}；行/列=$rowCount；粘连组件测地拆分=$touchingComponentsSplit；断开小笔画归并=${absorbedSatellites.size}；无 OCR 框裁切、无合成墨迹像素。"
 
         return PythonReferencePixelScan(
             glyphs = glyphs,
