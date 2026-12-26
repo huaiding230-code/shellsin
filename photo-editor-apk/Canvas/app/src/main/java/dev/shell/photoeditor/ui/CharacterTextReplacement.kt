@@ -4707,138 +4707,191 @@ private fun drawImageGlyphReferenceMask(
 ): LocalGlyphRenderMetrics? {
     val reference = matchingImageGlyphReference(snapshot, replacement) ?: return null
     val geometry = imageGlyphTargetGeometry(snapshot, reference)
-    val visualBounds = imageGlyphVisibleBounds(reference)
+    val source = projectImageGlyph(reference)
     val pixelCount = reference.cropWidthPx.toLong() * reference.cropHeightPx
     require(pixelCount in 1..Int.MAX_VALUE.toLong() &&
         reference.inkMask.size.toLong() == pixelCount &&
         reference.edgeCoverage.size.toLong() == pixelCount &&
         snapshot.sourceInkMask.size.toLong() ==
             snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
-    ) { "全图 OCR 同字符样本或目标原字形的遮罩尺寸不匹配" }
+    ) { "全图真实字形样本或目标原字形的遮罩尺寸不匹配" }
 
-    // sourceCenter 已由整行排版分析确定；这里不再重复依据邻距修正或读取 OCR 框偏移。
-    val sourceCenterCross = snapshot.sourceCenter.x * snapshot.sourceCrossAxis.x +
-        snapshot.sourceCenter.y * snapshot.sourceCrossAxis.y
-    val targetInkLeftOffset = -geometry.widthPx / 2f
-    // 上边线、下边线分别采用同行同类别字符得出的坐标，不能只定位底边再推算顶部。
-    val targetBaselineProjection = if (snapshot.isVertical) {
-        sourceCenterCross
-    } else {
-        snapshot.sourceLineBaselineProjectionPx
-    }
-    val targetInkBottomOffset = if (snapshot.isVertical) {
-        0f
-    } else {
-        targetBaselineProjection - sourceCenterCross
-    }
-    val sampleVisualBottom = if (snapshot.isVertical) {
-        0f
-    } else {
-        val bottomCenter = Offset(
-            reference.cropOffset.x + visualBounds.center.x,
-            reference.cropOffset.y + visualBounds.bottom,
-        )
-        bottomCenter.x * snapshot.sourceCrossAxis.x +
-            bottomCenter.y * snapshot.sourceCrossAxis.y -
-            imageGlyphBaselineProjection(snapshot, reference)
-    }
-    val descender = if (
-        snapshot.isVertical || !isTypographicDescender(reference.text)
-    ) {
-        0f
-    } else {
-        sampleVisualBottom * geometry.scale
-    }
-    // 上边线必须使用清理前从同行同类别字符独立投票得到的真实位置；
-    // 不得再用「目标底边 - 被选样本高度」反推，否则会把样本自身的高度误差带进来。
-    val targetTopProjection = snapshot.sourceReferenceContext
-        ?.topEdgeProjectionPx
-        ?.takeIf { !snapshot.isVertical && it.isFinite() }
-        ?: (targetBaselineProjection + descender - geometry.heightPx)
-    val targetInkTopOffset = targetTopProjection - sourceCenterCross
-    val patchCenterCross = centerX * snapshot.sourceCrossAxis.x +
-        centerY * snapshot.sourceCrossAxis.y
-    val targetBottomForPatch = patchCenterCross + targetInkBottomOffset
-    val targetTopForPatch = patchCenterCross + targetInkTopOffset
-
-    val sourceLeft = (visualBounds.left.toInt() - 2).coerceIn(0, reference.cropWidthPx - 1)
-    val sourceTop = (visualBounds.top.toInt() - 2).coerceIn(0, reference.cropHeightPx - 1)
-    val sourceRight = (visualBounds.right.roundToInt() + 2).coerceIn(sourceLeft + 1, reference.cropWidthPx)
-    val sourceBottom = (visualBounds.bottom.roundToInt() + 2).coerceIn(sourceTop + 1, reference.cropHeightPx)
+    // 只复制真实墨迹核心和原始抗锯齿覆盖率；源样本没有的颜色/边缘不在这里合成。
     val sourcePixels = IntArray(pixelCount.toInt())
-    for (y in sourceTop until sourceBottom) {
-        for (x in sourceLeft until sourceRight) {
-            val index = y * reference.cropWidthPx + x
-            val core = (reference.inkMask[index].toInt() and 0xFF) >= 128
-            val edge = reference.edgeCoverage[index].toInt() and 0xFF
-            // 核心像素保持不透明，抗锯齿覆盖率只作用于核心外的一像素边缘带。
-            val alpha = if (core) 255 else edge
-            sourcePixels[index] = (alpha shl 24) or 0x00FFFFFF
-        }
+    for (index in sourcePixels.indices) {
+        val core = (reference.inkMask[index].toInt() and 0xFF) >= 128
+        val edge = reference.edgeCoverage[index].toInt() and 0xFF
+        sourcePixels[index] = ((if (core) 255 else edge) shl 24) or 0x00FFFFFF
     }
 
     val sourceMask = Bitmap.createBitmap(
-        reference.cropWidthPx, reference.cropHeightPx, Bitmap.Config.ARGB_8888,
+        reference.cropWidthPx,
+        reference.cropHeightPx,
+        Bitmap.Config.ARGB_8888,
     )
     try {
         sourceMask.setPixels(
-            sourcePixels, 0, reference.cropWidthPx, 0, 0,
-            reference.cropWidthPx, reference.cropHeightPx,
+            sourcePixels,
+            0,
+            reference.cropWidthPx,
+            0,
+            0,
+            reference.cropWidthPx,
+            reference.cropHeightPx,
         )
 
-        val scaleX = geometry.widthPx / visualBounds.width.coerceAtLeast(1f)
-        val scaleY = geometry.scale
-        val destinationInkLeft = targetInkLeftOffset
-        var destinationInkTop = targetInkTopOffset
-        var destinationInkBottom = targetInkBottomOffset + descender
-        val sourceRect = android.graphics.Rect(sourceLeft, sourceTop, sourceRight, sourceBottom)
-        val targetBottomProjection = targetBottomForPatch + descender
+        val targetAdvance = snapshot.sourceAdvanceAxis
+        val targetCross = snapshot.sourceCrossAxis
+        val sourceAdvance = source.advanceAxis
+        val sourceCross = source.crossAxis
+        val sourceCenterAdvance = source.center.x * sourceAdvance.x +
+            source.center.y * sourceAdvance.y
+        val sourceAnchorCross = if (snapshot.isVertical) {
+            source.center.x * sourceCross.x + source.center.y * sourceCross.y
+        } else {
+            source.baselineAnchor.x * sourceCross.x +
+                source.baselineAnchor.y * sourceCross.y
+        }
 
-        // 只有 1:1 缩放且平移落在整数像素网格时才直接复制；源样本自身角度不用于拉直字形。
-        val destinationLeftExact =
-            centerX + destinationInkLeft + sourceLeft - visualBounds.left
-        val destinationTopExact =
-            centerY + destinationInkTop + sourceTop - visualBounds.top
+        val targetCenterAdvance = centerX * targetAdvance.x + centerY * targetAdvance.y
+        val patchCenterCross = centerX * targetCross.x + centerY * targetCross.y
+        val originalCenterCross = snapshot.sourceCenter.x * targetCross.x +
+            snapshot.sourceCenter.y * targetCross.y
+
+        // 横排文字以共同基线作锚点；竖排文字以字符格中心作锚点。
+        val targetBaselineCross = if (snapshot.isVertical) {
+            patchCenterCross
+        } else {
+            patchCenterCross +
+                snapshot.sourceLineBaselineProjectionPx - originalCenterCross
+        }
+        val descender = if (snapshot.isVertical) {
+            0f
+        } else {
+            source.belowBaselineExtentPx * geometry.scale
+        }
+        val targetTopCross = if (snapshot.isVertical) {
+            patchCenterCross - geometry.widthPx * 0.5f
+        } else {
+            val savedTop = snapshot.sourceReferenceContext
+                ?.topEdgeProjectionPx
+                ?.takeIf { it.isFinite() }
+                ?: (snapshot.sourceLineBaselineProjectionPx -
+                    (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize))
+            patchCenterCross + savedTop - originalCenterCross
+        }
+        val targetBottomCross = if (snapshot.isVertical) {
+            patchCenterCross + geometry.widthPx * 0.5f
+        } else {
+            targetBaselineCross + descender
+        }
+
+        // 把源字形的前进轴和横截轴分别映射到目标文字行的两条轴。
+        // 这样跨行取样时会对齐目标行倾斜角，而不会把斜字拉回水平。
+        val scaleAdvance = if (snapshot.isVertical) {
+            geometry.scale
+        } else {
+            geometry.widthPx / source.inkWidthPx.coerceAtLeast(1f)
+        }
+        val scaleCross = if (snapshot.isVertical) {
+            geometry.widthPx / source.inkWidthPx.coerceAtLeast(1f)
+        } else {
+            geometry.scale
+        }
+        var activeScaleAdvance = scaleAdvance.coerceAtLeast(0.01f)
+        var activeScaleCross = scaleCross.coerceAtLeast(0.01f)
+        var activeAnchorCross = if (snapshot.isVertical) {
+            patchCenterCross
+        } else {
+            targetBaselineCross
+        }
+
+        val originX = reference.cropOffset.x.toFloat()
+        val originY = reference.cropOffset.y.toFloat()
+        val originAdvance = originX * sourceAdvance.x + originY * sourceAdvance.y
+        val originCross = originX * sourceCross.x + originY * sourceCross.y
+
+        fun createMappingMatrix(): Matrix {
+            val a = activeScaleAdvance * targetAdvance.x * sourceAdvance.x +
+                activeScaleCross * targetCross.x * sourceCross.x
+            val b = activeScaleAdvance * targetAdvance.x * sourceAdvance.y +
+                activeScaleCross * targetCross.x * sourceCross.y
+            val c = activeScaleAdvance * targetAdvance.y * sourceAdvance.x +
+                activeScaleCross * targetCross.y * sourceCross.x
+            val d = activeScaleAdvance * targetAdvance.y * sourceAdvance.y +
+                activeScaleCross * targetCross.y * sourceCross.y
+
+            val mappedOriginAdvance = targetCenterAdvance +
+                (originAdvance - sourceCenterAdvance) * activeScaleAdvance
+            val mappedOriginCross = activeAnchorCross +
+                (originCross - sourceAnchorCross) * activeScaleCross
+            val tx = targetAdvance.x * mappedOriginAdvance +
+                targetCross.x * mappedOriginCross
+            val ty = targetAdvance.y * mappedOriginAdvance +
+                targetCross.y * mappedOriginCross
+
+            return Matrix().apply {
+                setValues(
+                    floatArrayOf(
+                        a, b, tx,
+                        c, d, ty,
+                        0f, 0f, 1f,
+                    )
+                )
+            }
+        }
+
+        fun drawCurrentTransform(paint: Paint): Matrix {
+            val matrix = createMappingMatrix()
+            canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
+            canvas.drawBitmap(sourceMask, matrix, paint)
+            return matrix
+        }
+
+        val firstMatrix = createMappingMatrix()
+        val firstValues = FloatArray(9)
+        firstMatrix.getValues(firstValues)
         val exactPixelCopy =
-            abs(scaleX - 1f) <= 0.001f &&
-            abs(scaleY - 1f) <= 0.001f &&
-            abs(destinationLeftExact - destinationLeftExact.roundToInt()) <= 0.001f &&
-            abs(destinationTopExact - destinationTopExact.roundToInt()) <= 0.001f
-        canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
+            abs(firstValues[0] - 1f) <= 0.001f &&
+                abs(firstValues[1]) <= 0.001f &&
+                abs(firstValues[3]) <= 0.001f &&
+                abs(firstValues[4] - 1f) <= 0.001f &&
+                abs(firstValues[2] - firstValues[2].roundToInt()) <= 0.001f &&
+                abs(firstValues[5] - firstValues[5].roundToInt()) <= 0.001f
+
         var nativePixelCopyMismatchPixels: Int? = null
         var measurement: LocalGlyphMaskMeasurement? = null
         var calibrationIterations = 0
-        if (exactPixelCopy) {
-            val destinationLeft = destinationLeftExact.roundToInt()
-            val destinationTop = destinationTopExact.roundToInt()
-            val sourceWidth = sourceRight - sourceLeft
-            val sourceHeight = sourceBottom - sourceTop
-            val destinationRect = android.graphics.Rect(
-                destinationLeft,
-                destinationTop,
-                destinationLeft + sourceWidth,
-                destinationTop + sourceHeight,
-            )
-            canvas.drawBitmap(sourceMask, sourceRect, destinationRect, Paint())
 
-            // 不估算笔画宽度：直接核对绘制后的 alpha 是否逐像素保留了源字形。
-            val expectedPixels = IntArray(sourceWidth * sourceHeight)
+        if (exactPixelCopy) {
+            drawCurrentTransform(Paint())
+            val destinationLeft = firstValues[2].roundToInt()
+            val destinationTop = firstValues[5].roundToInt()
+            val expectedPixels = IntArray(pixelCount.toInt())
             sourceMask.getPixels(
-                expectedPixels, 0, sourceWidth, sourceLeft, sourceTop, sourceWidth, sourceHeight,
+                expectedPixels,
+                0,
+                reference.cropWidthPx,
+                0,
+                0,
+                reference.cropWidthPx,
+                reference.cropHeightPx,
             )
             var mismatches = 0
-            for (y in 0 until sourceHeight) {
-                for (x in 0 until sourceWidth) {
+            for (y in 0 until reference.cropHeightPx) {
+                for (x in 0 until reference.cropWidthPx) {
                     val outX = destinationLeft + x
                     val outY = destinationTop + y
-                    if (outX !in 0 until maskBitmap.width ||
-                        outY !in 0 until maskBitmap.height
+                    val expectedAlpha =
+                        (expectedPixels[y * reference.cropWidthPx + x] ushr 24) and 0xFF
+                    val actualAlpha = if (
+                        outX in 0 until maskBitmap.width &&
+                        outY in 0 until maskBitmap.height
                     ) {
-                        mismatches++
-                        continue
+                        (maskBitmap.getPixel(outX, outY) ushr 24) and 0xFF
+                    } else {
+                        0
                     }
-                    val actualAlpha = (maskBitmap.getPixel(outX, outY) ushr 24) and 0xFF
-                    val expectedAlpha = (expectedPixels[y * sourceWidth + x] ushr 24) and 0xFF
                     if (actualAlpha != expectedAlpha) mismatches++
                 }
             }
@@ -4849,59 +4902,87 @@ private fun drawImageGlyphReferenceMask(
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                 color = android.graphics.Color.WHITE
             }
-            // 对最终栅格化后的上下外沿进行反馈校准，分别修正顶部和底部映射。
-            // 测量结果与目标边界使用同一像素外沿坐标，最多 6 次；未收敛仍然拒绝合成。
             for (iteration in 0 until 6) {
                 calibrationIterations = iteration + 1
-                canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
-                val destination = RectF(
-                    destinationInkLeft + (sourceLeft - visualBounds.left) * scaleX,
-                    destinationInkTop + (sourceTop - visualBounds.top) * scaleY,
-                    destinationInkLeft + (sourceRight - visualBounds.left) * scaleX,
-                    destinationInkBottom + (sourceBottom - visualBounds.bottom) * scaleY,
-                )
-                canvas.save()
-                canvas.translate(centerX, centerY)
-                // OCR 检测框角度不代表字形自身斜度；保留原图样本的真实倾斜。
-                canvas.drawBitmap(sourceMask, sourceRect, destination, paint)
-                canvas.restore()
-
-                measurement = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
+                drawCurrentTransform(paint)
+                val measured = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
                     ?: break
-                val topError = targetTopForPatch - measurement!!.minCrossProjectionPx
-                val bottomError = targetBottomProjection - measurement!!.maxCrossProjectionPx
-                if (abs(topError) <= 0.001f && abs(bottomError) <= 0.001f) break
-                if (iteration < 5) {
-                    destinationInkTop += topError
-                    destinationInkBottom += bottomError
+                measurement = measured
+
+                val sizeError = geometry.heightPx - measured.inkHeightPx
+                val measuredCrossCenter =
+                    (measured.minCrossProjectionPx + measured.maxCrossProjectionPx) * 0.5f
+                val crossError = if (snapshot.isVertical) {
+                    patchCenterCross - measuredCrossCenter
+                } else {
+                    targetBottomCross - measured.maxCrossProjectionPx
                 }
+                val oppositeEdgeError = if (snapshot.isVertical) {
+                    0f
+                } else {
+                    targetTopCross - measured.minCrossProjectionPx
+                }
+                if (abs(sizeError) <= 0.55f &&
+                    abs(crossError) <= 0.55f &&
+                    abs(oppositeEdgeError) <= 0.75f
+                ) {
+                    break
+                }
+                if (iteration == 5) break
+
+                // 两轴按相同比例微调，避免校准改变字符宽高比；再单独平移基线/中心。
+                if (measured.inkHeightPx > 0.5f) {
+                    val factor = (geometry.heightPx / measured.inkHeightPx)
+                        .coerceIn(0.85f, 1.15f)
+                    activeScaleAdvance *= factor
+                    activeScaleCross *= factor
+                }
+                activeAnchorCross += crossError
             }
         }
 
-        val actualWidth = measurement?.inkWidthPx ?: 0f
-        val actualHeight = measurement?.inkHeightPx ?: 0f
-        val actualTop = measurement?.minCrossProjectionPx ?: 0f
-        val actualBottom = measurement?.maxCrossProjectionPx ?: 0f
-        val targetBottomProjectionInSourceImage = targetBaselineProjection + descender
-        val converged = measurement != null &&
-            abs(actualWidth - geometry.widthPx) <= 1f &&
-            abs(actualHeight - geometry.heightPx) <= 1f &&
-            (snapshot.isVertical ||
-                (abs(actualTop - targetTopForPatch) <= 0.001f &&
-                    abs(actualBottom - targetBottomProjection) <= 0.001f))
+        val measured = measurement
+        val actualWidth = measured?.inkWidthPx ?: 0f
+        val actualHeight = measured?.inkHeightPx ?: 0f
+        val actualTop = measured?.minCrossProjectionPx ?: 0f
+        val actualBottom = measured?.maxCrossProjectionPx ?: 0f
+        val targetWidthAfterCalibration = source.inkWidthPx *
+            (if (snapshot.isVertical) activeScaleCross else activeScaleAdvance)
+        val targetHeightAfterCalibration = source.inkHeightPx *
+            (if (snapshot.isVertical) activeScaleAdvance else activeScaleCross)
+
+        val crossBoundaryAligned = if (snapshot.isVertical) {
+            measured != null &&
+                abs((actualTop + actualBottom) * 0.5f - patchCenterCross) <= 0.75f
+        } else {
+            measured != null &&
+                abs(actualTop - targetTopCross) <= 0.75f &&
+                abs(actualBottom - targetBottomCross) <= 0.75f
+        }
+        val converged = measured != null &&
+            abs(actualWidth - targetWidthAfterCalibration) <= 1f &&
+            abs(actualHeight - targetHeightAfterCalibration) <= 1f &&
+            crossBoundaryAligned
+
         val selectionScore = imageGlyphReferenceScore(snapshot, reference)
+        val targetAngle = Math.toDegrees(
+            atan2(targetAdvance.y.toDouble(), targetAdvance.x.toDouble())
+        ).toFloat()
+        val averageScale = (activeScaleAdvance + activeScaleCross) * 0.5f
         return LocalGlyphRenderMetrics(
-            targetInkWidthPx = geometry.widthPx,
-            targetInkHeightPx = geometry.heightPx,
-            strokeWidthPx = reference.strokeWidthPx * geometry.scale,
-            blurRadiusPx = snapshot.sourceReferenceContext?.edgeBlurRadiusPx ?: reference.edgeBlurRadiusPx * geometry.scale,
-            usedFontSizePx = geometry.heightPx,
-            usedHorizontalScale = geometry.widthPx / geometry.heightPx.coerceAtLeast(1f),
+            targetInkWidthPx = targetWidthAfterCalibration,
+            targetInkHeightPx = targetHeightAfterCalibration,
+            strokeWidthPx = reference.strokeWidthPx * averageScale,
+            blurRadiusPx = snapshot.sourceReferenceContext?.edgeBlurRadiusPx
+                ?: reference.edgeBlurRadiusPx * averageScale,
+            usedFontSizePx = targetHeightAfterCalibration,
+            usedHorizontalScale = targetWidthAfterCalibration /
+                targetHeightAfterCalibration.coerceAtLeast(1f),
             usedSlotWidthPx = snapshot.slotWidth,
             usedBaselineOffsetPx = snapshot.baselineOffset,
-            pathBaselineAnchorPx = destinationInkBottom,
-            usedRotationDegrees = 0f,
-            actualPaintStrokeWidthPx = reference.strokeWidthPx * geometry.scale,
+            pathBaselineAnchorPx = targetBottomCross,
+            usedRotationDegrees = targetAngle,
+            actualPaintStrokeWidthPx = reference.strokeWidthPx * averageScale,
             actualBlurFilterRadiusPx = 0f,
             actualInkWidthPx = actualWidth,
             actualInkHeightPx = actualHeight,
@@ -4909,17 +4990,22 @@ private fun drawImageGlyphReferenceMask(
             descenderExtentPx = descender,
             calibrationIterations = calibrationIterations,
             calibrationConverged = converged,
-            renderMethod = "image-ocr-copy",
+            renderMethod = "image-ocr-copy-affine",
             copiedReferenceText = reference.text,
             referenceSelectionScore = selectionScore,
             targetInkAnchorOffsetPx = 0f,
-            targetInkBottomProjectionPx = targetBottomProjectionInSourceImage,
+            targetInkBottomProjectionPx = if (snapshot.isVertical) {
+                patchCenterCross
+            } else {
+                targetBottomCross
+            },
             nativePixelCopyMismatchPixels = nativePixelCopyMismatchPixels,
         )
     } finally {
         sourceMask.recycle()
     }
 }
+
 private fun drawLocalVectorGlyphCandidate(
     canvas: AndroidCanvas,
     maskBitmap: Bitmap,
