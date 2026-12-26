@@ -178,9 +178,12 @@ private fun voteExactRowInkColor(
         val top: Int,
         val right: Int,
         val bottom: Int,
-        val centerY: Float,
+        val minAdvance: Float,
+        val centerCross: Float,
     )
 
+    // Use the target's measured reading axes so the same exact-pixel vote also
+    // works on slanted rows and vertical columns, not only horizontal receipts.
     fun componentPixels(stats: CharacterInkStats): ComponentPixels? {
         val width = stats.bounds.width
         val height = stats.bounds.height
@@ -193,24 +196,42 @@ private fun voteExactRowInkColor(
         val top = indices.minOf { stats.bounds.top + it / width }
         val right = indices.maxOf { stats.bounds.left + it % width } + 1
         val bottom = indices.maxOf { stats.bounds.top + it / width } + 1
-        val centerY = indices.map { stats.bounds.top + it / width }.average().toFloat()
-        return ComponentPixels(stats, indices, left, top, right, bottom, centerY)
+        val points = indices.map { index ->
+            Offset(
+                stats.bounds.left + index % width + 0.5f,
+                stats.bounds.top + index / width + 0.5f,
+            )
+        }
+        val minAdvance = points.minOf {
+            it.x * target.advanceAxis.x + it.y * target.advanceAxis.y
+        }
+        val centerCross = points.map {
+            it.x * target.crossAxis.x + it.y * target.crossAxis.y
+        }.average().toFloat()
+        return ComponentPixels(
+            stats, indices, left, top, right, bottom, minAdvance, centerCross,
+        )
     }
 
     val targetPixels = componentPixels(target)
         ?: return ExactRowInkColorVote(target.color.toArgb(), 0, 0, 0, 0)
-    val targetHeight = (targetPixels.bottom - targetPixels.top).coerceAtLeast(1)
-    val xStart = max(0, targetPixels.left - 12 * targetHeight)
-    val xEnd = min(source.width, targetPixels.left + 12 * targetHeight)
-    val rowCenterY = targetPixels.centerY
+    val targetCrossSpan = (
+        if (target.isVertical) target.inkWidth else target.inkHeight
+    ).coerceAtLeast(1f)
+    val minimumAdvance = targetPixels.minAdvance - 12f * targetCrossSpan
+    val maximumAdvance = targetPixels.minAdvance + 12f * targetCrossSpan
+    val targetCrossCenter = targetPixels.centerCross
 
     val candidates = rowCharacters.mapNotNull(::componentPixels)
-        .sortedWith(compareBy<ComponentPixels> { it.left }.thenBy { it.top })
+        .sortedBy { it.minAdvance }
         .filter { candidate ->
-            candidate.left in xStart until xEnd &&
-                candidate.bottom - candidate.top >= 8 &&
-                candidate.right - candidate.left >= 3 &&
-                abs(candidate.centerY - rowCenterY) <= 4f
+            val componentWidth = candidate.right - candidate.left
+            val componentHeight = candidate.bottom - candidate.top
+            max(componentWidth, componentHeight) >= 8 &&
+                min(componentWidth, componentHeight) >= 3 &&
+                candidate.minAdvance >= minimumAdvance &&
+                candidate.minAdvance < maximumAdvance &&
+                abs(candidate.centerCross - targetCrossCenter) <= 4f
         }
 
     val votes = LinkedHashMap<Int, Int>()
@@ -225,17 +246,17 @@ private fun voteExactRowInkColor(
             val red = (pixel ushr 16) and 0xFF
             val green = (pixel ushr 8) and 0xFF
             val blue = pixel and 0xFF
-            Triple(index, pixel, 0.299f * red + 0.587f * green + 0.114f * blue)
-        }.filter { ((it.second ushr 24) and 0xFF) > 0 }
+            Triple(pixel, 0.299f * red + 0.587f * green + 0.114f * blue)
+        }.filter { ((it.first ushr 24) and 0xFF) > 0 }
         if (luminanceByIndex.isEmpty()) return@forEach
-        val sortedLuminance = luminanceByIndex.map { it.third }.sorted()
+        val sortedLuminance = luminanceByIndex.map { it.second }.sorted()
         val position = (sortedLuminance.size - 1) * 0.30f
         val low = kotlin.math.floor(position).toInt()
         val high = kotlin.math.ceil(position).toInt()
         val threshold = sortedLuminance[low] +
             (sortedLuminance[high] - sortedLuminance[low]) * (position - low)
         var componentDarkPixels = 0
-        luminanceByIndex.forEach pixelVote@{ (_, pixel, luminance) ->
+        luminanceByIndex.forEach pixelVote@{ (pixel, luminance) ->
             if (luminance > threshold) return@pixelVote
             val rgb = pixel and 0x00FFFFFF
             votes[rgb] = (votes[rgb] ?: 0) + 1
