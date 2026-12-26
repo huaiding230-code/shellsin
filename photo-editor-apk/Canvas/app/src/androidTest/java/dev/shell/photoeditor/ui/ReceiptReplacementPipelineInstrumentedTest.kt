@@ -35,6 +35,74 @@ import java.io.File
 @RunWith(AndroidJUnit4::class)
 class ReceiptReplacementPipelineInstrumentedTest {
     @Test
+    fun pythonReferenceScannerKeepsExactEightConnectedComponentPixels() {
+        val bitmap = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.eraseColor(android.graphics.Color.WHITE)
+
+            // Two same-row components with known native pixel geometry.
+            for (y in 15 until 31) {
+                for (x in 20 until 24) bitmap.setPixel(x, y, android.graphics.Color.BLACK)
+                for (x in 42 until 46) bitmap.setPixel(x, y, android.graphics.Color.BLACK)
+            }
+
+            // Three diagonal pixels must remain one 8-connected component.
+            bitmap.setPixel(70, 8, android.graphics.Color.BLACK)
+            bitmap.setPixel(71, 9, android.graphics.Color.BLACK)
+            bitmap.setPixel(72, 10, android.graphics.Color.BLACK)
+
+            fun label(id: Int, text: String, left: Float): OcrCharacterRegion =
+                OcrCharacterRegion(
+                    id = id,
+                    text = text,
+                    quadrilateral = listOf(
+                        androidx.compose.ui.geometry.Offset(left, 15f),
+                        androidx.compose.ui.geometry.Offset(left + 4f, 15f),
+                        androidx.compose.ui.geometry.Offset(left + 4f, 31f),
+                        androidx.compose.ui.geometry.Offset(left, 31f),
+                    ),
+                    confidence = 1f,
+                    isVertical = false,
+                    regionId = 0,
+                )
+
+            val diagnostics = mutableListOf<String>()
+            val scan = scanPythonReferenceGlyphs(
+                source = bitmap,
+                ocrCharacters = listOf(label(1, "5", 20f), label(2, "6", 42f)),
+                diagnostics = diagnostics,
+            )
+
+            assertEquals("Only the three expected connected components should exist", 3, scan.componentCount)
+            assertEquals("Every qualifying component must retain its own pixel cell", 3, scan.glyphs.size)
+            assertEquals("Both OCR anchors must map directly to their source components", 2, scan.labelsByGlyphIndex.size)
+
+            val targetIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == 1 }.key
+            val sampleIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == 2 }.key
+            val target = scan.glyphs[targetIndex]
+            val sample = scan.glyphs[sampleIndex]
+
+            assertEquals(64, target.cell.sourceInkPixelIndices.size)
+            assertEquals(64, sample.cell.sourceInkPixelIndices.size)
+            assertEquals(19, target.cell.cropBounds.left)
+            assertEquals(14, target.cell.cropBounds.top)
+            assertEquals(25, target.cell.cropBounds.right)
+            assertEquals(32, target.cell.cropBounds.bottom)
+            assertEquals("Same baseline digits must be grouped into one row", target.lineId, sample.lineId)
+            assertTrue(
+                "Diagonal pixels should be one 8-connected component",
+                scan.glyphs.any { it.cell.sourceInkPixelIndices.size == 3 },
+            )
+            assertTrue(
+                "The scanner must report the Python adaptive-threshold parameters",
+                diagnostics.any { it.contains("blockSize=25") && it.contains("C=11") },
+            )
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
     fun replacesFiveWithSixThroughTheProductionAndroidPipeline() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext

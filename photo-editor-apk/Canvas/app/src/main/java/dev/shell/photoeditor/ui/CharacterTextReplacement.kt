@@ -443,143 +443,45 @@ private fun captureTextCharacterSnapshotsImpl(
     val originalOcrCharacters = (characters + referenceCharacters).distinctBy { it.id }
     val selectedOcrIds = characters.mapTo(mutableSetOf()) { it.id }
 
-    // 保留全图视觉扫描；若方向/行分组或语义匹配不完整，则按目标锚点独立执行局部像素精扫。
+    // 生产扫描统一使用 Python 改图原型：整图固定阈值、8 邻域连通域、OCR 中心仅作锚点。
     val scanDiagnostics = diagnostics
-    var initiallyScannedGlyphs: List<ScannedImageGlyph> = emptyList()
-    var globalScanFailure: Throwable? = null
-    try {
-        initiallyScannedGlyphs = scanWholeImageForGlyphs(source, scanDiagnostics)
-        scanDiagnostics += if (initiallyScannedGlyphs.isEmpty()) {
-            "全图扫描返回 0 个字符格；继续尝试目标局部精扫。"
-        } else {
-            "全图扫描成功：字符格 " + initiallyScannedGlyphs.size + " 个。"
-        }
+    val pythonScan = try {
+        scanPythonReferenceGlyphs(
+            source = source,
+            ocrCharacters = originalOcrCharacters,
+            diagnostics = scanDiagnostics,
+        )
     } catch (failure: Throwable) {
-        globalScanFailure = failure
-        scanDiagnostics += "全图扫描失败但不立即终止：" + failure.javaClass.name +
-            ": " + (failure.message ?: "无异常详情")
-        scanDiagnostics += "保留全图已产生的统计，继续尝试目标局部精扫。"
-    }
-
-    fun associateLabels(
-        glyphs: List<ScannedImageGlyph>,
-        labels: List<OcrCharacterRegion>,
-        phase: String,
-    ): PixelSemanticAssociationResult? {
-        if (glyphs.isEmpty()) {
-            TextReplacementStageTrace.record(
-                scanDiagnostics,
-                TextReplacementStage.OCR_ASSOCIATION,
-                TextReplacementStageState.FALLBACK,
-                phase + "像素字符格=0；OCR 标签=" + labels.size,
-                "本次尝试未进入标签关联；等待局部/备用扫描",
-            )
-            return null
-        }
-        return try {
-            associateOcrLabelsWithPixelGlyphs(
-                glyphs = glyphs,
-                ocrCharacters = labels,
-                selectedIds = selectedOcrIds,
-                sourceWidth = source.width,
-                sourceHeight = source.height,
-            ).also { result ->
-                val uniquelyMatchedSelected = result.labelsByGlyphIndex.values
-                    .count { it.id in selectedOcrIds }
-                val selectedPassed = uniquelyMatchedSelected == characters.size
-                scanDiagnostics += phase + "语义关联：像素字格 " + result.glyphs.size +
-                    " 个；唯一 OCR 匹配 " + result.labelsByGlyphIndex.size +
-                    " 个；粘连拆分 " + result.splitMergedPixelRuns +
-                    " 次；恢复标签 " + result.recoveredCharacterLabels +
-                    " 个；歧义标签 " + result.ambiguousCharacterLabels + " 个。"
-                TextReplacementStageTrace.record(
-                    scanDiagnostics,
-                    TextReplacementStage.OCR_ASSOCIATION,
-                    if (selectedPassed) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
-                    phase + "像素字格=" + glyphs.size + "；OCR 标签=" + labels.size,
-                    "唯一匹配=" + result.labelsByGlyphIndex.size +
-                        "；选中唯一关联=" + uniquelyMatchedSelected + "/" + characters.size,
-                    "粘连拆分=" + result.splitMergedPixelRuns +
-                        "；恢复标签=" + result.recoveredCharacterLabels +
-                        "；歧义标签=" + result.ambiguousCharacterLabels,
-                )
-            }
-        } catch (failure: Throwable) {
-            scanDiagnostics += phase + "语义关联异常：" + failure.javaClass.name +
-                ": " + (failure.message ?: "无异常详情")
-            TextReplacementStageTrace.record(
-                scanDiagnostics,
-                TextReplacementStage.OCR_ASSOCIATION,
-                TextReplacementStageState.FAIL,
-                phase + "像素字符格=" + glyphs.size + "；OCR 标签=" + labels.size,
-                "关联异常：" + failure.javaClass.simpleName,
-                failure.message ?: "无异常详情",
-            )
-            null
-        }
-    }
-
-    var labelsForAssociation = originalOcrCharacters
-    var semanticAssociation = associateLabels(
-        initiallyScannedGlyphs,
-        labelsForAssociation,
-        "全图",
-    )
-    if (needsTargetLocalPixelScan(characters, replacements, semanticAssociation)) {
-        scanDiagnostics += "触发目标局部精扫：选中字未唯一匹配，或缺少替换字符的真实像素样本。"
-        val localScan = try {
-            scanTargetLocalRoisForGlyphs(
-                source = source,
-                selectedCharacters = characters,
-                allOcrCharacters = originalOcrCharacters,
-                diagnostics = scanDiagnostics,
-            )
-        } catch (failure: Throwable) {
-            scanDiagnostics += "目标局部精扫异常：" + failure.javaClass.name +
-                ": " + (failure.message ?: "无异常详情")
-            TargetLocalPixelScan(emptyList(), emptyList())
-        }
-        if (localScan.glyphs.isNotEmpty()) {
-            initiallyScannedGlyphs = localScan.glyphs
-            labelsForAssociation = localScan.ocrCharacters
-            semanticAssociation = associateLabels(
-                initiallyScannedGlyphs,
-                labelsForAssociation,
-                "目标局部",
-            )
-        } else {
-            scanDiagnostics += "目标局部精扫没有产生字符格；保留所有 ROI 扫描原因。"
-        }
-    }
-
-    val finalAssociation = semanticAssociation
-    if (finalAssociation == null) {
         throw TextReplacementCaptureException(
-            message = "全图扫描和目标局部精扫均未能建立可靠像素字符格；已取消替换，没有使用 OCR 框伪造边界。",
+            message = "Python 参考视觉扫描失败；已取消替换，没有继续使用投影字格或 OCR 框代替真实像素边界。",
             diagnostics = scanDiagnostics.toList(),
-            cause = globalScanFailure,
+            cause = failure,
         )
     }
-    val semanticMissingSelected = characters.filter { selected ->
-        finalAssociation.labelsByGlyphIndex.values.none { it.id == selected.id }
+    val finalAssociation = PixelSemanticAssociationResult(
+        glyphs = pythonScan.glyphs,
+        labelsByGlyphIndex = pythonScan.labelsByGlyphIndex,
+        splitMergedPixelRuns = 0,
+        recoveredCharacterLabels = 0,
+        ambiguousCharacterLabels = pythonScan.ambiguousLabelCount,
+    )
+    val missingSelectedLabels = characters.filter { selected ->
+        pythonScan.labelsByGlyphIndex.values.none { it.id == selected.id }
     }
-    if (semanticMissingSelected.isNotEmpty()) {
+    if (missingSelectedLabels.isNotEmpty()) {
         throw TextReplacementCaptureException(
-            message = "像素扫描已产生字符格，但选中字符仍未能唯一关联：" +
-                semanticMissingSelected.joinToString { "「" + it.text + "」#" + it.id } +
-                "；像素格 " + initiallyScannedGlyphs.size +
-                " 个；未使用 OCR 框代替真实像素边界。",
+            message = "Python 连通域锚点扫描未能唯一定位选中字符：" +
+                missingSelectedLabels.joinToString { "「" + it.text + "」#" + it.id } +
+                "；连通域=" + pythonScan.componentCount +
+                "；唯一 OCR 关联=" + pythonScan.matchedLabelCount +
+                "；歧义=" + pythonScan.ambiguousLabelCount +
+                "。已停止，不使用 OCR 框伪造字符边界。",
             diagnostics = scanDiagnostics.toList(),
-            cause = globalScanFailure,
         )
     }
     val ocrLabelsByGlyphIndex = finalAssociation.labelsByGlyphIndex
-    val scannedGlyphs = applyPixelGapVotes(
-        glyphs = finalAssociation.glyphs,
-        labelsByGlyphIndex = ocrLabelsByGlyphIndex,
-        sourceWidth = source.width,
-        sourceHeight = source.height,
-    )
+    // Python 参考链只使用连通域原始 bbox 和原始像素索引；不二次扩框或投票改边界。
+    val scannedGlyphs = finalAssociation.glyphs
     // 未能附加文字标签的候选不参与语义字形/字号匹配；
     // 仅在后面的独立同行真实像素颜色投票中取样，并继续经过行轴、尺寸和像素明暗过滤。
     val labelledGlyphIndices = ocrLabelsByGlyphIndex.keys.sorted()
@@ -613,13 +515,53 @@ private fun captureTextCharacterSnapshotsImpl(
         lineIdByCharacterId.getValue(character.id)
     }
 
-    // 候选字形按 OCR 标签匹配，几何仍全部来自像素扫描结果。
+    // 候选字形只从同一视觉行/列的真实连通域中选择。
+    // 数字替数字严格执行 Python 原型的同高、顶边对齐检查；不合格时禁止静默缩放/矢量回退。
     val imageGlyphCandidatesByTargetId = selectedPixelCharacters.mapIndexed { index, target ->
-        target.id to allCharacters.filter { candidate ->
-            candidate.id !in selectedCharacterIds &&
-                candidate.text == replacements[index]
+        val replacement = replacements[index]
+        val targetCell = checkNotNull(pixelCellsById[target.id])
+        val targetIsDigit = firstGraphemeCodePoint(target.text)
+            ?.let { Character.isDigit(it) } == true
+        val replacementIsDigit = firstGraphemeCodePoint(replacement)
+            ?.let { Character.isDigit(it) } == true
+        val digitToDigit = !target.isVertical && targetIsDigit && replacementIsDigit
+        val targetLineId = lineIdByCharacterId[target.id]
+        val heightTolerance = max(
+            1,
+            (targetCell.cropBounds.height * 0.08f).roundToInt(),
+        )
+        val candidates = allCharacters.filter { candidate ->
+            if (candidate.id in selectedCharacterIds || candidate.text != replacement) {
+                false
+            } else {
+                val candidateCell = pixelCellsById[candidate.id] ?: return@filter false
+                val sameLine = lineIdByCharacterId[candidate.id] == targetLineId
+                val sameDigitGeometry = !digitToDigit ||
+                    (abs(candidateCell.cropBounds.height - targetCell.cropBounds.height) <= heightTolerance &&
+                        abs(candidateCell.cropBounds.top - targetCell.cropBounds.top) <= 1)
+                sameLine && sameDigitGeometry
+            }
         }
+        diagnostics += "Python 同行样本筛选：目标「${target.text}」→「$replacement」；同一行/列候选=${candidates.size}；数字同高容差=${heightTolerance}px；顶边差≤1px。"
+        target.id to candidates
     }.toMap()
+    val missingDigitSamples = selectedPixelCharacters.mapIndexedNotNull { index, target ->
+        val targetIsDigit = firstGraphemeCodePoint(target.text)
+            ?.let { Character.isDigit(it) } == true
+        val replacementIsDigit = firstGraphemeCodePoint(replacements[index])
+            ?.let { Character.isDigit(it) } == true
+        if (!target.isVertical && targetIsDigit && replacementIsDigit &&
+            imageGlyphCandidatesByTargetId[target.id].orEmpty().isEmpty()
+        ) target else null
+    }
+    if (missingDigitSamples.isNotEmpty()) {
+        throw TextReplacementCaptureException(
+            message = "Python 参考算法未找到同一行、同字高且顶边差不超过 1px 的真实数字样本：" +
+                missingDigitSamples.joinToString { "「" + it.text + "」#" + it.id } +
+                "；已停止，不改用跨行小字或矢量字体。",
+            diagnostics = diagnostics.toList(),
+        )
+    }
     val imageGlyphCandidateIds = imageGlyphCandidatesByTargetId.values
         .flatten()
         .mapTo(mutableSetOf()) { it.id }
