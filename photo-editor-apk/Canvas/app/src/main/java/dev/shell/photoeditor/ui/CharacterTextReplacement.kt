@@ -4916,42 +4916,30 @@ private fun drawImageGlyphReferenceMask(
 
         val originX = reference.cropOffset.x.toFloat()
         val originY = reference.cropOffset.y.toFloat()
-        val originAdvance = originX * sourceAdvance.x + originY * sourceAdvance.y
-        val originCross = originX * sourceCross.x + originY * sourceCross.y
-
         fun createMappingMatrix(): Matrix {
-            val a = activeScaleAdvance * targetAdvance.x * sourceAdvance.x +
-                activeScaleCross * targetCross.x * sourceCross.x
-            val b = activeScaleAdvance * targetAdvance.x * sourceAdvance.y +
-                activeScaleCross * targetCross.x * sourceCross.y
-            val c = activeScaleAdvance * targetAdvance.y * sourceAdvance.x +
-                activeScaleCross * targetCross.y * sourceCross.x
-            val d = activeScaleAdvance * targetAdvance.y * sourceAdvance.y +
-                activeScaleCross * targetCross.y * sourceCross.y
-
-            val mappedOriginAdvance = targetCenterAdvance +
-                (originAdvance - sourceCenterAdvance) * activeScaleAdvance
-            val mappedOriginCross = activeAnchorCross +
-                (originCross - sourceAnchorCross) * activeScaleCross
-            // 上面的坐标推导使用原图全局坐标，但 sourceMask 是裁剪后的局部位图，
-            // 它的左上角在位图内部是 (0,0)。把全局矩阵换算成裁剪位图局部矩阵：
-            // M_local(p) = M_global(p + cropOffset)。
-            // 缺少这一步会把 (700,1500) 一带的小票字形整体平移到补丁画布之外，
-            // 导致绘制结果为空，随后误报“新字形没有实心像素”。
-            val localTx = mappedOriginAdvance * targetAdvance.x +
-                mappedOriginCross * targetCross.x
-            val localTy = mappedOriginAdvance * targetAdvance.y +
-                mappedOriginCross * targetCross.y
-
-            return Matrix().apply {
-                setValues(
-                    floatArrayOf(
-                        a, b, localTx,
-                        c, d, localTy,
-                        0f, 0f, 1f,
-                    )
+            // 几何计算独立于 Android Matrix；输入源图裁剪原点，输出裁剪位图局部矩阵。
+            // 同一套纯 Kotlin 变换由自动回归测试覆盖，避免只在编译时漏检坐标问题。
+            val matrixValues = buildCroppedGlyphMaskTransformValues(
+                GlyphMaskTransformSpec(
+                    scaleAdvance = activeScaleAdvance,
+                    scaleCross = activeScaleCross,
+                    targetAdvanceX = targetAdvance.x,
+                    targetAdvanceY = targetAdvance.y,
+                    targetCrossX = targetCross.x,
+                    targetCrossY = targetCross.y,
+                    sourceAdvanceX = sourceAdvance.x,
+                    sourceAdvanceY = sourceAdvance.y,
+                    sourceCrossX = sourceCross.x,
+                    sourceCrossY = sourceCross.y,
+                    cropOriginX = originX,
+                    cropOriginY = originY,
+                    sourceCenterAdvance = sourceCenterAdvance,
+                    sourceAnchorCross = sourceAnchorCross,
+                    targetCenterAdvance = targetCenterAdvance,
+                    targetAnchorCross = activeAnchorCross,
                 )
-            }
+            )
+            return Matrix().apply { setValues(matrixValues) }
         }
 
         fun drawCurrentTransform(paint: Paint): Matrix {
