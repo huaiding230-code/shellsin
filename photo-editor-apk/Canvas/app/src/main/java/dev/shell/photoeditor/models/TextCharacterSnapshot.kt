@@ -61,6 +61,8 @@ data class TextGlyphReference(
     val cropHeightPx: Int,
     val inkMask: ByteArray,
     val edgeCoverage: ByteArray,
+    // 每个源像素的原始 alpha；核心像素和抗锯齿边缘复制时都会乘回该 alpha。
+    val sourceAlphaCoverage: ByteArray,
     val inkBounds: Rect,
     val inkWidthPx: Float,
     val inkHeightPx: Float,
