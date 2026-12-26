@@ -128,6 +128,7 @@ private data class CharacterInkStats(
     val edgePixelCount: Int,
     val inkMask: ByteArray,
     val edgeCoverage: ByteArray,
+    val edgeRecoveryDiagnostics: String,
     val sourceAlphaCoverage: ByteArray,
     val inkThreshold: Int,
     val inkPerimeterPx: Float,
@@ -151,6 +152,124 @@ private data class CharacterInkStats(
     val boxWidth: Float,
     val boxHeight: Float,
 )
+
+private data class ExactRowInkColorVote(
+    val argb: Int,
+    val components: Int,
+    val darkPixels: Int,
+    val uniqueColors: Int,
+    val votes: Int,
+)
+
+/**
+ * Mirrors the receipt prototype's pixel-weighted row vote. A qualifying
+ * component contributes its darkest 30% of real source pixels; the winner is
+ * an exact RGB value already present in the source bitmap.
+ */
+private fun voteExactRowInkColor(
+    source: Bitmap,
+    target: CharacterInkStats,
+    rowCharacters: List<CharacterInkStats>,
+): ExactRowInkColorVote {
+    data class ComponentPixels(
+        val stats: CharacterInkStats,
+        val indices: List<Int>,
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+        val centerY: Float,
+    )
+
+    fun componentPixels(stats: CharacterInkStats): ComponentPixels? {
+        val width = stats.bounds.width
+        val height = stats.bounds.height
+        if (width <= 0 || height <= 0 || stats.inkMask.size != width * height) return null
+        val indices = stats.inkMask.indices.filter {
+            (stats.inkMask[it].toInt() and 0xFF) >= 128
+        }
+        if (indices.isEmpty()) return null
+        val left = indices.minOf { stats.bounds.left + it % width }
+        val top = indices.minOf { stats.bounds.top + it / width }
+        val right = indices.maxOf { stats.bounds.left + it % width } + 1
+        val bottom = indices.maxOf { stats.bounds.top + it / width } + 1
+        val centerY = indices.map { stats.bounds.top + it / width }.average().toFloat()
+        return ComponentPixels(stats, indices, left, top, right, bottom, centerY)
+    }
+
+    val targetPixels = componentPixels(target)
+        ?: return ExactRowInkColorVote(target.color.toArgb(), 0, 0, 0, 0)
+    val targetHeight = (targetPixels.bottom - targetPixels.top).coerceAtLeast(1)
+    val xStart = max(0, targetPixels.left - 12 * targetHeight)
+    val xEnd = min(source.width, targetPixels.left + 12 * targetHeight)
+    val rowCenterY = targetPixels.centerY
+
+    val candidates = rowCharacters.mapNotNull(::componentPixels)
+        .sortedWith(compareBy<ComponentPixels> { it.left }.thenBy { it.top })
+        .filter { candidate ->
+            candidate.left in xStart until xEnd &&
+                candidate.bottom - candidate.top >= 8 &&
+                candidate.right - candidate.left >= 3 &&
+                abs(candidate.centerY - rowCenterY) <= 4f
+        }
+
+    val votes = LinkedHashMap<Int, Int>()
+    var darkPixelCount = 0
+    var componentCount = 0
+    candidates.forEach { candidate ->
+        val width = candidate.stats.bounds.width
+        val luminanceByIndex = candidate.indices.map { index ->
+            val x = candidate.stats.bounds.left + index % width
+            val y = candidate.stats.bounds.top + index / width
+            val pixel = source.getPixel(x, y)
+            val red = (pixel ushr 16) and 0xFF
+            val green = (pixel ushr 8) and 0xFF
+            val blue = pixel and 0xFF
+            Triple(index, pixel, 0.299f * red + 0.587f * green + 0.114f * blue)
+        }.filter { ((it.second ushr 24) and 0xFF) > 0 }
+        if (luminanceByIndex.isEmpty()) return@forEach
+        val sortedLuminance = luminanceByIndex.map { it.third }.sorted()
+        val position = (sortedLuminance.size - 1) * 0.30f
+        val low = kotlin.math.floor(position).toInt()
+        val high = kotlin.math.ceil(position).toInt()
+        val threshold = sortedLuminance[low] +
+            (sortedLuminance[high] - sortedLuminance[low]) * (position - low)
+        var componentDarkPixels = 0
+        luminanceByIndex.forEach { (_, pixel, luminance) ->
+            if (luminance > threshold) return@forEach
+            val rgb = pixel and 0x00FFFFFF
+            votes[rgb] = (votes[rgb] ?: 0) + 1
+            componentDarkPixels++
+        }
+        if (componentDarkPixels > 0) {
+            componentCount++
+            darkPixelCount += componentDarkPixels
+        }
+    }
+
+    if (votes.isEmpty()) {
+        return ExactRowInkColorVote(target.color.toArgb(), componentCount, darkPixelCount, 0, 0)
+    }
+    var winningColor = votes.keys.first()
+    var winningVotes = votes.getValue(winningColor)
+    votes.forEach { (color, count) ->
+        if (count > winningVotes) {
+            winningColor = color
+            winningVotes = count
+        }
+    }
+    return ExactRowInkColorVote(
+        argb = android.graphics.Color.rgb(
+            (winningColor ushr 16) and 0xFF,
+            (winningColor ushr 8) and 0xFF,
+            winningColor and 0xFF,
+        ),
+        components = componentCount,
+        darkPixels = darkPixelCount,
+        uniqueColors = votes.size,
+        votes = winningVotes,
+    )
+}
 
 internal data class TextReplacementRenderReport(
     val characterCount: Int,
@@ -495,6 +614,9 @@ private fun captureTextCharacterSnapshotsImpl(
                 glyphSampleCell = checkNotNull(pixelCellsById[candidate.id]),
             )
         }
+    statsById.values.groupBy { it.edgeRecoveryDiagnostics }.forEach { (method, values) ->
+        diagnostics += "字形抗锯齿覆盖率恢复：${values.size} 个字符；${method}"
+    }
 
     val capturedSnapshots = selectedPixelCharacters.mapIndexed { characterIndex, character ->
         val target = statsById[character.id]
@@ -674,35 +796,12 @@ private fun captureTextCharacterSnapshotsImpl(
 
         // 基础高度按目标类别取值；之后若左右同类字符都存在，会用两侧上下边线的中值修正。
         var referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
-        // 同行所有字符都参与颜色投票（数字、大小写字母、符号均包括），每个字符一票。
-        // 每个字符的颜色已从其自身实心像素的中间明暗区提取，不取最深/最浅两端。
-        val rowColorCandidates = rowCharacters.map { it.color.toArgb() and 0x00FFFFFF }
-        fun colorLuminance(rgb: Int): Float =
-            (0.2126f * ((rgb ushr 16) and 0xFF) +
-                0.7152f * ((rgb ushr 8) and 0xFF) +
-                0.0722f * (rgb and 0xFF)) / 255f
-        val rowMedianLuminance = median(
-            rowColorCandidates.map(::colorLuminance),
-            colorLuminance(target.color.toArgb()),
-        )
-        // 近似颜色允许每通道 4 级误差，以吸收压缩噪声；最终仍选择同行真实存在的完整 RGB。
-        // 平票时取明度最接近同行中位明度的真实样本色，不拼接 RGB 通道。
-        val majorityRowColor = rowColorCandidates.maxWithOrNull(
-            compareBy<Int> { candidate ->
-                rowColorCandidates.count { peer ->
-                    abs(((candidate ushr 16) and 0xFF) - ((peer ushr 16) and 0xFF)) <= 4 &&
-                        abs(((candidate ushr 8) and 0xFF) - ((peer ushr 8) and 0xFF)) <= 4 &&
-                        abs((candidate and 0xFF) - (peer and 0xFF)) <= 4
-                }
-            }.thenBy { -abs(colorLuminance(it) - rowMedianLuminance) }
-        ) ?: (target.color.toArgb() and 0x00FFFFFF)
-        val textColor = Color(
-            android.graphics.Color.rgb(
-                (majorityRowColor ushr 16) and 0xFF,
-                (majorityRowColor ushr 8) and 0xFF,
-                majorityRowColor and 0xFF,
-            )
-        )
+        // 精确复制同行真实墨迹像素的众数；不按字符一票、不做RGB容差聚类、不合成颜色。
+        val exactRowColorVote = voteExactRowInkColor(source, target, rowCharacters)
+        val textColor = Color(exactRowColorVote.argb)
+        diagnostics += "同行真实像素颜色投票：${exactRowColorVote.components} 个有效字符组件；" +
+            "深色墨迹像素 ${exactRowColorVote.darkPixels} 个；真实RGB候选 ${exactRowColorVote.uniqueColors} 种；" +
+            "最终选取原图中实际存在的颜色 ${colorHex(exactRowColorVote.argb)}（票数 ${exactRowColorVote.votes}）。"
         val referenceStrokeWidth = median(styleMetrics.map { it.strokeWidthPx }, target.strokeWidthPx)
         val referenceInkWidth = median(
             styleMetrics.map { it.inkWidth },
@@ -2139,7 +2238,7 @@ private fun analyzeCharacter(
                 }
             }
         }
-        val edgeCoverage = ByteArray(contrasts.size) { index ->
+        var edgeCoverage = ByteArray(contrasts.size) { index ->
             val globalX = left + index % width + 0.5f
             val globalY = top + index / width + 0.5f
             if (!inkSupport[index] ||
@@ -2160,6 +2259,22 @@ private fun analyzeCharacter(
                     ) / colorVectorLengthSquared
                 (projection.coerceIn(0f, 1f) * 255f).roundToInt().toByte()
             }
+        }
+        val teleaAlphaAttempt = runCatching {
+            TeleaGlyphAlphaRecovery.recover(
+                source = source,
+                cropBounds = bounds,
+                sourceInkMask = inkMask,
+            )
+        }
+        val teleaAlphaRecovery = teleaAlphaAttempt.getOrNull()
+        val edgeRecoveryDiagnostics = teleaAlphaRecovery?.diagnostics
+            ?: teleaAlphaAttempt.exceptionOrNull()?.let {
+                "Telea逐像素恢复不可用，保留原有局部颜色向量投影：${it.javaClass.simpleName}: ${it.message}"
+            }
+            ?: "Telea逐像素恢复没有形成可靠的非零边缘alpha，保留原有局部颜色向量投影。"
+        if (teleaAlphaRecovery != null) {
+            edgeCoverage = teleaAlphaRecovery.edgeCoverage
         }
         val edgePixelCount = edgeCoverage.count { (it.toInt() and 0xFF) in 1..254 }
         val meanEdgeCoverage = edgeCoverage.asSequence()
@@ -2289,6 +2404,7 @@ private fun analyzeCharacter(
             edgePixelCount = edgePixelCount,
             inkMask = inkMask,
             edgeCoverage = edgeCoverage,
+            edgeRecoveryDiagnostics = edgeRecoveryDiagnostics,
             sourceAlphaCoverage = sourceAlphaCoverage,
             inkThreshold = threshold,
             inkPerimeterPx = inkPerimeterPx,
