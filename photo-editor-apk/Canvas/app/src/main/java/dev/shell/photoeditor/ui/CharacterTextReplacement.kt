@@ -44,6 +44,48 @@ import org.opencv.android.Utils
 private fun colorHex(color: Int): String =
     "#" + Integer.toHexString(color and 0x00FFFFFF).uppercase().padStart(6, '0')
 
+/** Returns the text only when it contains exactly one Unicode grapheme cluster. */
+private fun singleGrapheme(text: String): String? {
+    if (text.isEmpty()) return null
+    val iterator = java.text.BreakIterator.getCharacterInstance(java.util.Locale.ROOT)
+    iterator.setText(text)
+    val start = iterator.first()
+    val end = iterator.next()
+    if (end == java.text.BreakIterator.DONE ||
+        iterator.next() != java.text.BreakIterator.DONE
+    ) return null
+    return text.substring(start, end)
+}
+
+private fun firstGraphemeCodePoint(text: String): Int? =
+    singleGrapheme(text)?.codePointAt(0)
+
+private fun characterSpacingClass(text: String): Int {
+    val codePoint = firstGraphemeCodePoint(text) ?: return -1
+    return when {
+        Character.isDigit(codePoint) -> 0
+        Character.isLetter(codePoint) -> 1
+        else -> 2
+    }
+}
+
+private fun baselineCharacterClass(text: String): Int {
+    val codePoint = firstGraphemeCodePoint(text) ?: return -1
+    return when {
+        Character.isDigit(codePoint) -> 0
+        Character.isUpperCase(codePoint) -> 1
+        Character.isLowerCase(codePoint) -> 2
+        Character.isLetterOrDigit(codePoint) -> 3
+        else -> 4
+    }
+}
+
+private fun isTypographicDescender(text: String): Boolean {
+    val codePoint = firstGraphemeCodePoint(text) ?: return false
+    return Character.isLowerCase(codePoint) &&
+        codePoint in intArrayOf('g'.code, 'j'.code, 'p'.code, 'q'.code, 'y'.code)
+}
+
 private fun matchesPremultipliedColor(pixel: Int, expectedColor: Int): Boolean {
     val alpha = (pixel ushr 24) and 0xFF
     if (alpha == 0) return true
@@ -281,33 +323,18 @@ internal fun captureTextCharacterSnapshots(
         )
         fun crossProjection(point: Offset): Float =
             point.x * targetBaselineAxis.x + point.y * targetBaselineAxis.y
-        fun spacingClass(text: String): Int = when (text.singleOrNull()) {
-            null -> -1
-            else -> when {
-                text.single().isDigit() -> 0 // 数字
-                text.single().isLetter() -> 1 // 大小写字母
-                else -> 2 // 符号
-            }
-        }
+        fun spacingClass(text: String): Int = characterSpacingClass(text)
         val targetSpacingClass = spacingClass(replacements[characterIndex])
         // 只有小写 g/j/p/q/y 属于下伸字母；对应大写字符不能被误判为下伸字形。
         fun isDescender(stats: CharacterInkStats): Boolean =
-            stats.character.text.singleOrNull()
-                ?.let { it.isLowerCase() && it in setOf('g', 'j', 'p', 'q', 'y') } == true
-        fun isBaselineBearing(stats: CharacterInkStats): Boolean =
-            stats.character.text.singleOrNull()?.let { it.isLetterOrDigit() && !isDescender(stats) } == true
+            isTypographicDescender(stats.character.text)
+        fun isBaselineBearing(stats: CharacterInkStats): Boolean {
+            val codePoint = firstGraphemeCodePoint(stats.character.text) ?: return false
+            return Character.isLetterOrDigit(codePoint) && !isDescender(stats)
+        }
         // 字距统计仍按数字/字母/符号三类；字形高度和上边线另区分数字、大写、小写。
         // 小写 g/j/p/q/y 仍归入小写组，上下伸展由独立的下伸量处理。
-        fun baselineMetricClass(text: String): Int {
-            val character = text.singleOrNull() ?: return -1
-            return when {
-                character.isDigit() -> 0
-                character.isUpperCase() -> 1
-                character.isLowerCase() -> 2
-                character.isLetterOrDigit() -> 3
-                else -> 4
-            }
-        }
+        fun baselineMetricClass(text: String): Int = baselineCharacterClass(text)
         // 新字的上/下边线类别由替换后的字符决定，不能沿用被替换原字的类别。
         val targetBaselineMetricClass = baselineMetricClass(replacements[characterIndex])
         // 上/下边界都按最终会被复制的可见遮罩计算：实心核心或 alpha 覆盖率达到 128。
@@ -916,12 +943,15 @@ internal fun captureTextCharacterSnapshots(
         )
         val requestedReplacement = replacements[characterIndex]
         if (requestedReplacement != character.text && requestedReplacement.isNotBlank()) {
-            require(requestedReplacement.length == 1) {
-                "每个 OCR 字符格只能替换为一个字符"
+            require(singleGrapheme(requestedReplacement) != null) {
+                "每个 OCR 字符格只能替换为一个 Unicode 字素簇"
             }
+            val vectorGlyphAvailable = requestedReplacement.singleOrNull()
+                ?.let { LOCAL_VECTOR_GLYPHS[it]?.pathData?.isNotEmpty() }
+                ?: false
             require(
                 matchingImageGlyphReference(snapshot, requestedReplacement) != null ||
-                    LOCAL_VECTOR_GLYPHS[requestedReplacement.single()]?.pathData?.isNotEmpty() == true
+                    vectorGlyphAvailable
             ) {
                 "整张图片没有找到可用的「$requestedReplacement」真实像素样本，且本地矢量字形库也不支持该字符；" +
                     "已在背景清理前停止，避免生成错误结果。"
@@ -2307,7 +2337,7 @@ private fun associateOcrLabelsWithPixelGlyphs(
 
     // OCR 只提供文字标签。像素字符格已经由整图扫描生成，不能反过来被 OCR 框修正。
     val plans = ocrCharacters
-        .filter { it.quadrilateral.size == 4 && it.text.singleOrNull() != null }
+        .filter { it.quadrilateral.size == 4 && singleGrapheme(it.text) != null }
         .distinctBy { it.id }
         .mapNotNull { ocr ->
             val anchor = centerOf(ocr.quadrilateral)
@@ -2321,9 +2351,10 @@ private fun associateOcrLabelsWithPixelGlyphs(
                         (cell.maxAdvance - cell.minAdvance) * 0.85f,
                     ),
                 )
-                val character = ocr.text.single()
+                val character = checkNotNull(singleGrapheme(ocr.text))
                 val implausiblySmallAlphanumeric =
-                    character.isLetterOrDigit() && cell.sourceInkPixelIndices.size < 2
+                    Character.isLetterOrDigit(character.codePointAt(0)) &&
+                        cell.sourceInkPixelIndices.size < 2
                 if (distance <= tolerance && !implausiblySmallAlphanumeric) {
                     LabelCandidate(ocr, index, distance, tolerance)
                 } else {
@@ -2394,14 +2425,7 @@ private fun applyPixelGapVotes(
     sourceWidth: Int,
     sourceHeight: Int,
 ): List<ScannedImageGlyph> {
-    fun spacingClass(text: String): Int {
-        val character = text.singleOrNull() ?: return -1
-        return when {
-            character.isDigit() -> 0
-            character.isLetter() -> 1
-            else -> 2
-        }
-    }
+    fun spacingClass(text: String): Int = characterSpacingClass(text)
 
     val result = glyphs.toMutableList()
     glyphs.indices.groupBy { glyphs[it].lineId }.forEach { (_, lineIndices) ->
@@ -4464,10 +4488,6 @@ private data class ImageGlyphTargetGeometry(
     val sameVisualLine: Boolean,
 )
 
-private fun isTypographicDescender(text: String): Boolean =
-    text.singleOrNull()?.let {
-        it.isLowerCase() && it in setOf('g', 'j', 'p', 'q', 'y')
-    } == true
 
 private data class ProjectedImageGlyph(
     val advanceAxis: Offset,
