@@ -2060,8 +2060,7 @@ private fun associateOcrLabelsWithPixelGlyphs(
         val selected: Boolean,
     )
 
-    // 这里只用 OCR 四边形中心给已经由像素扫描找到的字符贴语义标签；
-    // OCR 的宽高、旋转框边线和尺寸不参与像素格的生成或修正。
+    // OCR 只提供文字标签。像素字符格已经由整图扫描生成，不能反过来被 OCR 框修正。
     val plans = ocrCharacters
         .filter { it.quadrilateral.size == 4 && it.text.singleOrNull() != null }
         .distinctBy { it.id }
@@ -2078,10 +2077,8 @@ private fun associateOcrLabelsWithPixelGlyphs(
                     ),
                 )
                 val character = ocr.text.single()
-                val pixelArea = cell.sourceInkPixelIndices.size
-                // 单像素孤点不作为数字或字母的真实字形；符号仍允许极小墨迹候选。
                 val implausiblySmallAlphanumeric =
-                    character.isLetterOrDigit() && pixelArea < 2
+                    character.isLetterOrDigit() && cell.sourceInkPixelIndices.size < 2
                 if (distance <= tolerance && !implausiblySmallAlphanumeric) {
                     LabelCandidate(ocr, index, distance, tolerance)
                 } else {
@@ -2094,36 +2091,52 @@ private fun associateOcrLabelsWithPixelGlyphs(
                 selected = ocr.id in selectedIds,
             )
         }
-        .sortedWith(
-            compareByDescending<OcrLabelPlan> { it.selected }
-                .thenBy { it.candidates.first().distance }
-                .thenByDescending { it.ocr.confidence }
-        )
 
-    val availableGlyphs = glyphs.indices.toMutableSet()
-    val assignedOcrIds = mutableSetOf<Int>()
+    // 建立反向索引：一个像素格可能被多个 OCR 框靠近，一个 OCR 标签也可能靠近多个像素格。
+    val candidatesByGlyph = plans
+        .flatMap { it.candidates }
+        .groupBy { it.glyphIndex }
+        .mapValues { (_, values) ->
+            values.sortedWith(
+                compareBy<LabelCandidate> { it.distance }
+                    .thenByDescending { it.ocr.confidence }
+            )
+        }
+
     val assignments = LinkedHashMap<Int, OcrCharacterRegion>()
+    val usedOcrIds = mutableSetOf<Int>()
+    val orderedPlans = plans.sortedWith(
+        compareByDescending<OcrLabelPlan> { it.selected }
+            .thenBy { it.candidates.first().distance }
+            .thenByDescending { it.ocr.confidence }
+    )
 
-    // 全局按最近且确定性最高的标签先分配。若其首选格已被占用，只允许
-    // 在距离增加很小的前提下换到下一个空闲格；不能把标签硬塞给远处字符。
-    for (plan in plans) {
-        if (plan.ocr.id in assignedOcrIds) continue
-        val available = plan.candidates.filter { it.glyphIndex in availableGlyphs }
-        val chosen = available.firstOrNull() ?: continue
-        val originalBestDistance = plan.candidates.first().distance
-        val maximumAssignmentDrift = max(2f, chosen.tolerance * 0.15f)
-        if (chosen.distance - originalBestDistance > maximumAssignmentDrift) continue
+    for (plan in orderedPlans) {
+        if (plan.ocr.id in usedOcrIds) continue
+        val nearestPixel = plan.candidates.firstOrNull { it.glyphIndex !in assignments }
+            ?: continue
+        val nextPixel = plan.candidates.firstOrNull {
+            it.glyphIndex != nearestPixel.glyphIndex && it.glyphIndex !in assignments
+        }
 
-        val secondAvailable = available.getOrNull(1)
-        if (secondAvailable != null &&
-            secondAvailable.distance - chosen.distance < 0.75f
-        ) {
+        // OCR 标签对两个像素格几乎同样接近时不猜。
+        if (nextPixel != null && nextPixel.distance - nearestPixel.distance < 0.75f) {
             continue
         }
 
-        assignments[chosen.glyphIndex] = plan.ocr
-        assignedOcrIds += plan.ocr.id
-        availableGlyphs.remove(chosen.glyphIndex)
+        // 只有 OCR 标签和像素格互为唯一最近邻时才贴标签；
+        // 避免两个 OCR 框抢同一个格子后，把较远的框硬塞进相邻字符。
+        val nearestLabels = candidatesByGlyph[nearestPixel.glyphIndex].orEmpty()
+            .filter { it.ocr.id !in usedOcrIds }
+        val bestLabel = nearestLabels.firstOrNull() ?: continue
+        val secondLabel = nearestLabels.getOrNull(1)
+        if (bestLabel.ocr.id != plan.ocr.id) continue
+        if (secondLabel != null && secondLabel.distance - bestLabel.distance < 0.75f) {
+            continue
+        }
+
+        assignments[nearestPixel.glyphIndex] = plan.ocr
+        usedOcrIds += plan.ocr.id
     }
     return assignments
 }
@@ -2225,10 +2238,29 @@ private fun analyzeCharacter(
     try {
         val pixels = IntArray(width * height)
         crop.getPixels(pixels, 0, width, 0, 0, width, height)
-        val sourceAlphaValues = pixels.map { (it ushr 24) and 0xFF }
-        val sourceAlphaMean = sourceAlphaValues.average().toFloat()
-        val sourceAlphaMin = sourceAlphaValues.minOrNull() ?: 255
-        val sourceAlphaMax = sourceAlphaValues.maxOrNull() ?: 255
+        var sourceAlphaTotal = 0L
+        var sourceAlphaCount = 0
+        var sourceAlphaMin = 255
+        var sourceAlphaMax = 0
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                if (!glyphSampleCell.contains(left + x + 0.5f, top + y + 0.5f)) continue
+                val alpha = (pixels[y * width + x] ushr 24) and 0xFF
+                sourceAlphaTotal += alpha.toLong()
+                sourceAlphaCount++
+                sourceAlphaMin = min(sourceAlphaMin, alpha)
+                sourceAlphaMax = max(sourceAlphaMax, alpha)
+            }
+        }
+        val sourceAlphaMean = if (sourceAlphaCount > 0) {
+            sourceAlphaTotal.toFloat() / sourceAlphaCount
+        } else {
+            255f
+        }
+        if (sourceAlphaCount == 0) {
+            sourceAlphaMin = 255
+            sourceAlphaMax = 255
+        }
 
         // 先建立全图扫描阶段已经确认的真实前景像素位置。
         // 背景样本只从当前倾斜字格内部、且离墨迹/抗锯齿边缘至少 2px 的区域取，
@@ -4431,6 +4463,9 @@ private fun normalizedGlyphShapeSignature(
                 globalY * projection.advanceAxis.y
             val cross = globalX * projection.crossAxis.x +
                 globalY * projection.crossAxis.y
+            if (advance < projection.minAdvance || advance >= projection.maxAdvance ||
+                cross < projection.minCross || cross >= projection.maxCross
+            ) continue
 
             val advanceFraction = ((advance - projection.minAdvance) / advanceExtent)
                 .coerceIn(0f, 0.999999f)
