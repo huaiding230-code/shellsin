@@ -1113,8 +1113,10 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
     val rgba = Mat()
     val backgroundFine = Mat()
     val background = Mat()
+    val backgroundVeryWide = Mat()
     val deltaFine = Mat()
     val deltaBroad = Mat()
+    val deltaVeryWide = Mat()
     val binaryMask = Mat()
     val labels = Mat()
     val stats = Mat()
@@ -1130,6 +1132,9 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         var broadKernelSize = (shortSide * 0.022f).roundToInt().coerceIn(11, 81)
         if (broadKernelSize % 2 == 0) broadKernelSize++
         if (broadKernelSize <= fineKernelSize) broadKernelSize = fineKernelSize + 2
+        var veryWideKernelSize = (shortSide * 0.06f).roundToInt().coerceIn(21, 255)
+        if (veryWideKernelSize % 2 == 0) veryWideKernelSize++
+        if (veryWideKernelSize <= broadKernelSize) veryWideKernelSize = broadKernelSize + 2
 
         Imgproc.GaussianBlur(
             rgba,
@@ -1143,21 +1148,30 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             CvSize(broadKernelSize.toDouble(), broadKernelSize.toDouble()),
             0.0,
         )
-        // 使用颜色向量距离而非单一灰度差，避免彩色文字因亮度接近背景而漏检。
+        Imgproc.GaussianBlur(
+            rgba,
+            backgroundVeryWide,
+            CvSize(veryWideKernelSize.toDouble(), veryWideKernelSize.toDouble()),
+            0.0,
+        )
+        // 三种背景尺度分别保留细笔画、普通字号和超大/粗体笔画的局部 RGB 对比。
         Core.absdiff(backgroundFine, rgba, deltaFine)
         Core.absdiff(background, rgba, deltaBroad)
+        Core.absdiff(backgroundVeryWide, rgba, deltaVeryWide)
 
         val channels = rgba.channels()
         check(channels >= 3) { "原图颜色通道不足，无法执行 RGB 像素分割" }
         val rowBytes = width * channels
         val fineRow = ByteArray(rowBytes)
         val broadRow = ByteArray(rowBytes)
+        val veryWideRow = ByteArray(rowBytes)
         // 每个原图像素保留完整 16 位 RGB 对比距离；不因节省内存而降低扫描精度。
         val contrastByPixel = ShortArray(pixelCount)
         val contrastHistogram = IntArray(443)
         for (y in 0 until height) {
             check(deltaFine.get(y, 0, fineRow) > 0)
             check(deltaBroad.get(y, 0, broadRow) > 0)
+            check(deltaVeryWide.get(y, 0, veryWideRow) > 0)
             val rowOffset = y * width
             for (x in 0 until width) {
                 val offset = x * channels
@@ -1167,13 +1181,21 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 val broadRed = broadRow[offset].toInt() and 0xFF
                 val broadGreen = broadRow[offset + 1].toInt() and 0xFF
                 val broadBlue = broadRow[offset + 2].toInt() and 0xFF
+                val veryWideRed = veryWideRow[offset].toInt() and 0xFF
+                val veryWideGreen = veryWideRow[offset + 1].toInt() and 0xFF
+                val veryWideBlue = veryWideRow[offset + 2].toInt() and 0xFF
                 val fineDistance = sqrt(
                     (fineRed * fineRed + fineGreen * fineGreen + fineBlue * fineBlue).toFloat()
                 ).roundToInt()
                 val broadDistance = sqrt(
                     (broadRed * broadRed + broadGreen * broadGreen + broadBlue * broadBlue).toFloat()
                 ).roundToInt()
-                val contrast = max(fineDistance, broadDistance).coerceIn(0, 442)
+                val veryWideDistance = sqrt(
+                    (veryWideRed * veryWideRed + veryWideGreen * veryWideGreen +
+                        veryWideBlue * veryWideBlue).toFloat()
+                ).roundToInt()
+                val contrast = max(max(fineDistance, broadDistance), veryWideDistance)
+                    .coerceIn(0, 442)
                 contrastByPixel[rowOffset + x] = contrast.toShort()
                 contrastHistogram[contrast]++
             }
@@ -1271,8 +1293,10 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         binaryMask.put(0, 0, foregroundPixels)
         deltaFine.release()
         deltaBroad.release()
+        deltaVeryWide.release()
         backgroundFine.release()
         background.release()
+        backgroundVeryWide.release()
         Imgproc.connectedComponentsWithStats(
             binaryMask,
             labels,
@@ -2031,8 +2055,10 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         rgba.release()
         backgroundFine.release()
         background.release()
+        backgroundVeryWide.release()
         deltaFine.release()
         deltaBroad.release()
+        deltaVeryWide.release()
         binaryMask.release()
         labels.release()
         stats.release()
