@@ -2113,21 +2113,19 @@ private fun associateOcrLabelsWithPixelGlyphs(
 
     for (plan in orderedPlans) {
         if (plan.ocr.id in usedOcrIds) continue
-        val nearestPixel = plan.candidates.firstOrNull { it.glyphIndex !in assignments }
-            ?: continue
-        val nextPixel = plan.candidates.firstOrNull {
-            it.glyphIndex != nearestPixel.glyphIndex && it.glyphIndex !in assignments
-        }
+        val nearestPixel = plan.candidates.firstOrNull() ?: continue
+        // 首选像素格已被别的 OCR 标签占用时，不把当前标签挪到第二近的字符上。
+        if (nearestPixel.glyphIndex in assignments) continue
+        val nextPixel = plan.candidates.getOrNull(1)
 
         // OCR 标签对两个像素格几乎同样接近时不猜。
         if (nextPixel != null && nextPixel.distance - nearestPixel.distance < 0.75f) {
             continue
         }
 
-        // 只有 OCR 标签和像素格互为唯一最近邻时才贴标签；
-        // 避免两个 OCR 框抢同一个格子后，把较远的框硬塞进相邻字符。
+        // 反向比较必须包含全部 OCR 标签（包括已分配的标签），否则会把落败标签
+        // 误当成下一格的最近邻，造成语义串位。
         val nearestLabels = candidatesByGlyph[nearestPixel.glyphIndex].orEmpty()
-            .filter { it.ocr.id !in usedOcrIds }
         val bestLabel = nearestLabels.firstOrNull() ?: continue
         val secondLabel = nearestLabels.getOrNull(1)
         if (bestLabel.ocr.id != plan.ocr.id) continue
