@@ -303,7 +303,8 @@ internal fun captureTextCharacterSnapshots(
                 character.isDigit() -> 0
                 character.isUpperCase() -> 1
                 character.isLowerCase() -> 2
-                else -> 3
+                character.isLetterOrDigit() -> 3
+                else -> 4
             }
         }
         val targetBaselineMetricClass = baselineMetricClass(target.character.text)
@@ -1622,7 +1623,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             var maxCross: Float,
             var advanceAxis: Offset,
             var crossAxis: Offset,
-            val isVertical: Boolean,
+            var isVertical: Boolean,
         )
         val lineDrafts = ArrayList<PixelLineDraft>()
 
@@ -1745,6 +1746,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                         if (deviation <= 15.0) {
                             line.advanceAxis = fittedAxis
                             line.crossAxis = Offset(-fittedAxis.y, fittedAxis.x)
+                            line.isVertical = abs(fittedAxis.y) > abs(fittedAxis.x)
 
                             var refinedMinCross = Float.POSITIVE_INFINITY
                             var refinedMaxCross = Float.NEGATIVE_INFINITY
