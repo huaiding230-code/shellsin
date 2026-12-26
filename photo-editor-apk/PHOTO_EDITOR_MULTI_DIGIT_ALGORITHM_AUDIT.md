@@ -46,30 +46,30 @@
 | `CharacterTextReplacement.kt` | 按像素行、方向、数字高度和顶部差筛选供体；生成 79 字段原字符档案；把通过筛选的供体 OCR ID 一并返回。 |
 | `CanvasApp.kt` | 将前置扫描批准的供体 ID 传给 Python 重绘步骤，避免后续重新挑选另一个 OCR 近似字符。 |
 | `PythonReferenceReplacement.kt` | 数字替数字时只允许使用像素扫描批准的供体；其他非数字路径保留原有选择逻辑。 |
-| `Canvas/scripts/receipt_local_glyph_replacement.py` | APK 内 Chaquopy 实际调用的 Python 实现：前景分割、组件锚定、同高/顶边限制、同行颜色、alpha 恢复、Telea 修复、供体原尺寸贴回、邻字重叠拒绝与像素审计。 |
+| `Canvas/scripts/receipt_local_glyph_replacement.py` | APK 内 Chaquopy 调用的完整 Python 参考算法：真实连通域扫描、目标/供体锚定、尺寸/顶边校验、真实颜色 medoid 多数投票、供体 alpha 恢复、目标 Telea 修复、原尺寸合成、邻字重叠拒绝与最终像素审计；通过 `replace_from_bytes` 向 Android 暴露接口。 |
 
 本次修正的核心是消除原先的双重选样：之前 Kotlin 前置阶段已经按真实像素筛选供体，但 Python 重绘阶段又按 OCR 框距离重新选供体，两个阶段可能选中不同字符。现在数字路径直接传递并使用同一份供体 ID 白名单。
 
 ## Android 回归验收
 
-`ReceiptReplacementPipelineInstrumentedTest.kt` 的合成数字行扩展为七组：3→7、4→9、5→0、6→8、7→8、2→9、5→6。另有一行更小的重复数字 `79860`，用来明确检查较小的跨行候选不会成为供体。
+Android 模拟器构建 #554（commit `7130b3f63ca5a478aa3789ceb3127d60ac77f2b9`）已通过，JUnit 报告为 **5 tests / 0 failures / 0 errors / 0 skipped**。
 
-每组应验证：
-- 扫描目标与供体映射到同一像素行；
-- 跨行小字被排除；
-- 原始字符档案为 79/79；
-- Python 最终像素审计通过；
-- 供体字形未变、邻字 alpha 重叠为 0；
-- Android 重建结果的变化像素数量与 Python patch 一致。
+实际通过的五项：
+1. `pythonReferenceAlgorithmReplacesSevenDigitPairsWithoutOcrInput`：直接将合成原图和目标/供体坐标交给 APK 内 Python 算法，完全不经过 OCR 或 Kotlin 预处理，七组均通过。
+2. `syntheticReceiptReplacesSevenDifferentDigitPairsOnAndroid`：现有 Android 生产路径的七组替换通过，79 字段档案完整，供体像素保持不变，邻字 alpha 重叠为 0。
+3. `replacesFiveWithSixThroughTheProductionAndroidPipeline`：5→6 生产 OCR 链路通过。
+4. `bundledPythonReferenceRunsOpenCvPixelReplacementOnAndroid`：Chaquopy Python/OpenCV 运行与像素替换通过。
+5. `pythonReferenceScannerKeepsExactEightConnectedComponentPixels`：像素扫描连通域回归通过。
 
-另保留公开收据回归夹具上的 5→6 OCR 生产流水线测试。私有原图用例要求本地放入对应 Android test asset；当前公开仓库不携带用户原图。
+私有原图测试方法仍保留在测试源码中作为手动入口，但不加入公开 CI 自动发现，避免把私人照片放入公开仓库；本地参考算法在该原图的七组结果仍以本地原始像素审计为准，不能将其描述成 Android 模拟器实测。
 
-## 本轮尚未宣告完成的项目
+Release APK 已成功构建并签名。构建与测试链接：
+https://github.com/huaiding230-code/shellsin/actions/runs/51976380653
 
-- 本地原始小票参考算法：七组均已完成并通过审计。
-- Android 合成七数字回归：已加入测试，必须以新的 Actions 模拟器结果为准。
-- 公开收据夹具 5→6：保留生产 OCR 回归。
-- 用户私有原图的 Android 七位置测试：因不能把私人照片发布到公开仓库，当前为有条件运行；未执行不能算通过。
-- APK Release：以本轮新提交的 Release 构建与签名结果为准，不能沿用旧 #545 的成功状态。
+## 本轮完成状态
 
-本轮不放宽同行、字高、顶部对齐和邻字保护限制。任何失败都应根据具体阶段日志修复，再重新跑整组回归。
+- **第一步：完整像素替换算法已移植。** APK 内 Python 源码与本地独立参考算法共用同一套处理步骤；OCR-free Android 合成小票七组测试已通过。
+- **第二步：OCR 生产接入已通过合成回归。** OCR 提供用户目标文字与锚点；像素扫描验证供体候选；Python 再从原图重新计算真实连通域、背景、alpha、颜色和最终像素，不使用 OCR 框作为字形掩码。
+- **真实私有照片的 Android 运行**仍需在不公开上传照片的本地环境中执行，当前没有把这项结果冒充成模拟器通过。
+
+同行、字高、顶部对齐、供体原尺寸与邻字保护条件没有放宽。
