@@ -1,5 +1,7 @@
 package dev.shell.photoeditor.ui
 
+import android.graphics.Bitmap
+
 /**
  * Geometry needed to map a cropped source glyph bitmap into the repaired
  * destination patch. All source origin values are in original-image space;
@@ -75,5 +77,52 @@ internal fun buildCroppedGlyphMaskTransformValues(
         a, b, localTranslationX,
         c, d, localTranslationY,
         0f, 0f, 1f,
+    )
+}
+
+/**
+ * Copies a same-size glyph bitmap region through Android's pixel API without
+ * Canvas rasterization, filtering, or alpha blending. The caller supplies an
+ * integer destination offset and performs a read-back audit after this write.
+ */
+internal fun copyBitmapPixelsExact(
+    source: Bitmap,
+    destination: Bitmap,
+    destinationLeft: Int,
+    destinationTop: Int,
+) {
+    require(!source.isRecycled && !destination.isRecycled) {
+        "Cannot copy a recycled glyph bitmap"
+    }
+    require(source.width > 0 && source.height > 0) {
+        "Source glyph bitmap must not be empty"
+    }
+    require(
+        destinationLeft >= 0 &&
+            destinationTop >= 0 &&
+            destinationLeft + source.width <= destination.width &&
+            destinationTop + source.height <= destination.height
+    ) {
+        "Source glyph bitmap does not fit inside the destination patch"
+    }
+
+    val pixels = IntArray(source.width * source.height)
+    source.getPixels(
+        pixels,
+        0,
+        source.width,
+        0,
+        0,
+        source.width,
+        source.height,
+    )
+    destination.setPixels(
+        pixels,
+        0,
+        source.width,
+        destinationLeft,
+        destinationTop,
+        source.width,
+        source.height,
     )
 }

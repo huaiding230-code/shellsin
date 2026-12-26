@@ -1,5 +1,6 @@
 package dev.shell.photoeditor.ui
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -140,6 +141,54 @@ class GlyphMaskTransformTest {
         assertEquals(0, output.getPixel(3, 10) ushr 24)
         source.recycle()
         output.recycle()
+    }
+
+    @Test
+    fun directBitmapPixelCopyPreservesEveryAntialiasAlphaValue() {
+        val sourceWidth = 16
+        val sourceHeight = 30
+        val source = Bitmap.createBitmap(
+            sourceWidth,
+            sourceHeight,
+            Bitmap.Config.ARGB_8888,
+        )
+        val sourcePixels = IntArray(sourceWidth * sourceHeight) { index ->
+            val alphaValues = intArrayOf(0, 1, 2, 3, 7, 16, 32, 64, 96, 127, 128, 192, 224, 254, 255)
+            val alpha = alphaValues[index % alphaValues.size]
+            (alpha shl 24) or 0x00FFFFFF
+        }
+        source.setPixels(
+            sourcePixels,
+            0,
+            sourceWidth,
+            0,
+            0,
+            sourceWidth,
+            sourceHeight,
+        )
+
+        val destination = Bitmap.createBitmap(40, 48, Bitmap.Config.ARGB_8888)
+        copyBitmapPixelsExact(
+            source = source,
+            destination = destination,
+            destinationLeft = 13,
+            destinationTop = 5,
+        )
+
+        val expected = IntArray(sourceWidth * sourceHeight)
+        val actual = IntArray(sourceWidth * sourceHeight)
+        source.getPixels(expected, 0, sourceWidth, 0, 0, sourceWidth, sourceHeight)
+        destination.getPixels(actual, 0, sourceWidth, 13, 5, sourceWidth, sourceHeight)
+        assertArrayEquals(
+            "Direct Bitmap copy must retain every source ARGB/antialias value",
+            expected,
+            actual,
+        )
+        assertEquals(0, destination.getPixel(0, 0) ushr 24)
+        assertEquals(0, destination.getPixel(39, 47) ushr 24)
+
+        source.recycle()
+        destination.recycle()
     }
 
     @Test
