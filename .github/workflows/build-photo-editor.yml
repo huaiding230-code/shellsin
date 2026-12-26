@@ -173,6 +173,50 @@ jobs:
             "$MODEL_DIR/garnet_512.onnx" | sha256sum --check
           test "$(stat -c '%s' "$MODEL_DIR/garnet_512.onnx")" -gt 20000000
 
+      - name: Prepare Android end-to-end test assets
+        run: |
+          set -euo pipefail
+          TEST_ASSETS="photo-editor-apk/Canvas/app/src/androidTest/assets"
+          mkdir -p "$TEST_ASSETS/models" "$TEST_ASSETS/regression"
+          MODEL_DIR="$RUNNER_TEMP/photo-editor-models"
+          cp "$MODEL_DIR/ocr_det.onnx" "$TEST_ASSETS/models/"
+          cp "$MODEL_DIR/ocr_rec.onnx" "$TEST_ASSETS/models/"
+          cp "$MODEL_DIR/ocr_rec.yml" "$TEST_ASSETS/models/"
+          cp "$MODEL_DIR/garnet_512.onnx" "$TEST_ASSETS/models/"
+          cp photo-editor-apk/Canvas/testdata/regression/images/receipt_monospace.png \
+            "$TEST_ASSETS/regression/receipt_monospace.png"
+
+      - name: Run Android end-to-end image replacement test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: |
+            set +e
+            cd photo-editor-apk/Canvas
+            chmod +x gradlew
+            ./gradlew --no-daemon connectedDebugAndroidTest -PincludeX86TestAbi=true
+            TEST_EXIT=$?
+            cd ../..
+            mkdir -p "$RUNNER_TEMP/photo-editor-e2e-output"
+            adb pull /sdcard/Android/data/dev.shell.photoeditor.dev/files/receipt-pipeline-report.txt \
+              "$RUNNER_TEMP/photo-editor-e2e-output/" 2>/dev/null || true
+            adb pull /sdcard/Android/data/dev.shell.photoeditor.dev/files/receipt-pipeline-output.png \
+              "$RUNNER_TEMP/photo-editor-e2e-output/" 2>/dev/null || true
+            exit "$TEST_EXIT"
+
+      - name: Upload Android end-to-end test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: photo-editor-android-e2e-receipt
+          path: ${{ runner.temp }}/photo-editor-e2e-output/
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Build signed release APK
         working-directory: photo-editor-apk/Canvas
         env:
