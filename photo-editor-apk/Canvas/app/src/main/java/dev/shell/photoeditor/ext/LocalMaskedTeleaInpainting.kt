@@ -217,7 +217,11 @@ internal object LocalMaskedTeleaInpainting {
 
                 crop = Bitmap.createBitmap(source, rect.left, rect.top, rect.width(), rect.height())
                 Utils.bitmapToMat(crop, rgba)
-                Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+                when (rgba.channels()) {
+                    4 -> Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+                    3 -> Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGB2GRAY)
+                    else -> error("TELEA_ASSESS_CHANNELS_INVALID: " + rgba.channels())
+                }
                 var blockSize = min(25, min(rect.width(), rect.height()))
                 if (blockSize % 2 == 0) blockSize--
                 blockSize = blockSize.coerceAtLeast(3)
@@ -345,10 +349,21 @@ internal object LocalMaskedTeleaInpainting {
         val repairedRgb = Mat()
         val repairedRgba = Mat()
         try {
-            crop = Bitmap.createBitmap(source, roiLeft, roiTop, roiWidth, roiHeight)
-            Utils.bitmapToMat(crop, rgba)
-            Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
-            Core.extractChannel(rgba, alphaChannel, 3)
+            val sourceCrop = Bitmap.createBitmap(source, roiLeft, roiTop, roiWidth, roiHeight)
+            crop = sourceCrop
+            Utils.bitmapToMat(sourceCrop, rgba)
+            when (rgba.channels()) {
+                4 -> {
+                    Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
+                    Core.extractChannel(rgba, alphaChannel, 3)
+                }
+                3 -> {
+                    rgba.copyTo(rgb)
+                    alphaChannel.create(roiHeight, roiWidth, CvType.CV_8UC1)
+                    alphaChannel.setTo(org.opencv.core.Scalar.all(255.0))
+                }
+                else -> error("TELEA_REPAIR_CHANNELS_INVALID: " + rgba.channels())
+            }
 
             mask.create(roiHeight, roiWidth, CvType.CV_8UC1)
             mask.put(0, 0, maskBytes)

@@ -1353,12 +1353,14 @@ private fun scanTargetRoiWithAdaptiveGaussianMask(
     val gray = Mat()
     val foreground = Mat()
     try {
-        sourceRoi = Bitmap.createBitmap(source, left, top, width, height)
-        Utils.bitmapToMat(sourceRoi, rgba)
-        check(rgba.channels() >= 3) {
-            "LOCAL_ADAPTIVE_RGBA_CHANNELS_INVALID: " + rgba.channels()
+        val roiBitmap = Bitmap.createBitmap(source, left, top, width, height)
+        sourceRoi = roiBitmap
+        Utils.bitmapToMat(roiBitmap, rgba)
+        when (rgba.channels()) {
+            4 -> Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+            3 -> Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGB2GRAY)
+            else -> error("LOCAL_ADAPTIVE_CHANNELS_INVALID: " + rgba.channels())
         }
-        Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
         var blockSize = min(25, min(width, height))
         if (blockSize % 2 == 0) blockSize--
         blockSize = blockSize.coerceAtLeast(3)
@@ -1394,10 +1396,11 @@ private fun scanTargetRoiWithAdaptiveGaussianMask(
                 android.graphics.Color.WHITE
             }
         }
-        binaryBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        binaryBitmap.setPixels(binaryPixels, 0, width, 0, 0, width, height)
+        val thresholdBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        binaryBitmap = thresholdBitmap
+        thresholdBitmap.setPixels(binaryPixels, 0, width, 0, 0, width, height)
         diagnostics += "局部几何分割：在原尺寸二值前景上执行连通组件、阅读方向、行列投影与真实空白段分析。"
-        return scanWholeImageForGlyphs(binaryBitmap, diagnostics)
+        return scanWholeImageForGlyphs(thresholdBitmap, diagnostics)
     } finally {
         sourceRoi?.takeIf { !it.isRecycled }?.recycle()
         binaryBitmap?.takeIf { !it.isRecycled }?.recycle()
