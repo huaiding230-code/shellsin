@@ -373,7 +373,8 @@ internal fun captureTextCharacterSnapshots(
             crossProjection(inkTopCenter(target)) - pixelHalfExtentOnAxis(targetBaselineAxis)
         val targetAlongProjectionForClass =
             targetInkCenter.x * targetAdvanceAxis.x + targetInkCenter.y * targetAdvanceAxis.y
-        val sameLineTolerance = max(3f, target.inkHeight * 0.22f)
+        val targetCrossSpan = if (isVertical) target.inkWidth else target.inkHeight
+        val sameLineTolerance = max(3f, targetCrossSpan * 0.22f)
 
         // 先按目标字符类别找同行基线；数字只参考数字，字母只参考字母。
         // 该初筛只用于排除其它行，最终上/下边线会再按左右最近的同类字符确定。
@@ -388,12 +389,12 @@ internal fun captureTextCharacterSnapshots(
         val rowLayoutStats = candidateLayoutStats.filter { candidate ->
             if (isVertical) {
                 abs(crossProjection(inkCenter(candidate)) - targetInkCenterCross) <=
-                    max(3f, target.inkHeight * 0.28f)
+                    max(3f, targetCrossSpan * 0.28f)
             } else {
                 val bottomDelta = crossProjection(candidate.inkBottomCenter) - baselineSeed
                 if (isDescender(candidate)) {
                     bottomDelta >= -sameLineTolerance &&
-                        bottomDelta <= max(3f, target.inkHeight * 0.35f)
+                        bottomDelta <= max(3f, targetCrossSpan * 0.35f)
                 } else {
                     abs(bottomDelta) <= sameLineTolerance
                 }
@@ -410,12 +411,12 @@ internal fun captureTextCharacterSnapshots(
             rowLayoutStats + candidateLayoutStats.filter { candidate ->
                 if (isVertical) {
                     abs(crossProjection(inkCenter(candidate)) - targetInkCenterCross) <=
-                        max(3f, target.inkHeight * 0.28f)
+                        max(3f, targetCrossSpan * 0.28f)
                 } else {
                     val bottomDelta = crossProjection(candidate.inkBottomCenter) - baselineSeed
                     if (isDescender(candidate)) {
                         bottomDelta >= -sameLineTolerance &&
-                            bottomDelta <= max(3f, target.inkHeight * 0.35f)
+                            bottomDelta <= max(3f, targetCrossSpan * 0.35f)
                     } else {
                         abs(bottomDelta) <= sameLineTolerance
                     }
