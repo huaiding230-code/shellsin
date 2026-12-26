@@ -589,9 +589,12 @@ private fun captureTextCharacterSnapshotsImpl(
             ?.let { Character.isDigit(it) } == true
         val digitToDigit = !target.isVertical && targetIsDigit && replacementIsDigit
         val targetLineId = lineIdByCharacterId[target.id]
+        val targetInkBounds = checkNotNull(targetCell.sourceInkBounds(source.width, source.height)) {
+            "目标字符缺少真实墨迹边界；已停止，不以编辑裁切框估算字高。"
+        }
         val heightTolerance = max(
             1,
-            (targetCell.cropBounds.height * 0.08f).roundToInt(),
+            (targetInkBounds.height * 0.08f).roundToInt(),
         )
         val replacementTextCandidates = allCharacters.filter { candidate ->
             candidate.id !in selectedCharacterIds && candidate.text == replacement
@@ -605,14 +608,16 @@ private fun captureTextCharacterSnapshotsImpl(
         val sameHeightCandidates = if (digitToDigit) {
             sameLineCandidates.filter { candidate ->
                 val cell = pixelCellsById[candidate.id] ?: return@filter false
-                abs(cell.cropBounds.height - targetCell.cropBounds.height) <= heightTolerance
+                val inkBounds = cell.sourceInkBounds(source.width, source.height) ?: return@filter false
+                abs(inkBounds.height - targetInkBounds.height) <= heightTolerance
             }
         } else {
             sameLineCandidates
         }
         val sameLinePixelCandidates = sameHeightCandidates.filter { candidate ->
             val cell = pixelCellsById[candidate.id] ?: return@filter false
-            !digitToDigit || abs(cell.cropBounds.top - targetCell.cropBounds.top) <= 1
+            val inkBounds = cell.sourceInkBounds(source.width, source.height) ?: return@filter false
+            !digitToDigit || abs(inkBounds.top - targetInkBounds.top) <= 1
         }
         // Same-row glyphs remain the first choice. If that row does not contain
         // a usable replacement, allow an original glyph from another visual row
@@ -623,8 +628,8 @@ private fun captureTextCharacterSnapshotsImpl(
         ) {
             sameDirectionCandidates.filter { candidate ->
                 lineIdByCharacterId[candidate.id] != targetLineId &&
-                    pixelCellsById[candidate.id]?.let { cell ->
-                        abs(cell.cropBounds.height - targetCell.cropBounds.height) <= heightTolerance
+                    pixelCellsById[candidate.id]?.sourceInkBounds(source.width, source.height)?.let { inkBounds ->
+                        abs(inkBounds.height - targetInkBounds.height) <= heightTolerance
                     } == true
             }
         } else {
@@ -645,22 +650,23 @@ private fun captureTextCharacterSnapshotsImpl(
             .take(40)
             .joinToString(" | ") { candidate ->
                 val cell = pixelCellsById[candidate.id]
+                val inkBounds = cell?.sourceInkBounds(source.width, source.height)
                 val candidateLine = lineIdByCharacterId[candidate.id]
-                val heightDelta = cell?.let { it.cropBounds.height - targetCell.cropBounds.height }
-                val topDelta = cell?.let { it.cropBounds.top - targetCell.cropBounds.top }
+                val heightDelta = inkBounds?.let { it.height - targetInkBounds.height }
+                val topDelta = inkBounds?.let { it.top - targetInkBounds.top }
                 candidate.text + "#" + candidate.id +
                     "@L" + (candidateLine?.toString() ?: "?") +
-                    "[" + (cell?.cropBounds?.left?.toString() ?: "?") + "," +
-                    (cell?.cropBounds?.top?.toString() ?: "?") + "," +
-                    (cell?.cropBounds?.width?.toString() ?: "?") + "," +
-                    (cell?.cropBounds?.height?.toString() ?: "?") + "]" +
+                    "[" + (inkBounds?.left?.toString() ?: "?") + "," +
+                    (inkBounds?.top?.toString() ?: "?") + "," +
+                    (inkBounds?.width?.toString() ?: "?") + "," +
+                    (inkBounds?.height?.toString() ?: "?") + "]" +
                     "Δh=" + (heightDelta?.toString() ?: "?") +
                     " Δtop=" + (topDelta?.toString() ?: "?") +
                     " vertical=" + candidate.isVertical
             }
         diagnostics += "样本候选逐级过滤：目标「${target.text}」#${target.id}→「$replacement」；" +
-            "目标像素格=L${targetLineId ?: "?"} bbox=(${targetCell.cropBounds.left},${targetCell.cropBounds.top}," +
-            "${targetCell.cropBounds.width},${targetCell.cropBounds.height})；" +
+            "目标真实墨迹=L${targetLineId ?: "?"} bbox=(${targetInkBounds.left},${targetInkBounds.top}," +
+            "${targetInkBounds.width},${targetInkBounds.height})；" +
             "全图同字候选=${replacementTextCandidates.size}；同方向=${sameDirectionCandidates.size}；" +
             "同行=${sameLineCandidates.size}；同行同高=${sameHeightCandidates.size}；" +
             "同行顶边合格=${sameLinePixelCandidates.size}；跨行同方向同高回退=${crossLineSameHeightCandidates.size}；" +

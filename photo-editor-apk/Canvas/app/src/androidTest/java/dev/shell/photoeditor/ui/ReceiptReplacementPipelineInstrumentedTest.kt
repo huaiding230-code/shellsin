@@ -25,7 +25,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.junit.Assume.assumeTrue
 import org.junit.runner.RunWith
 import java.io.File
 import kotlin.math.roundToInt
@@ -535,9 +534,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
     @Test
     fun realUserReceiptReplacesMultipleDigitPairsThroughProductionAndroidPipeline() = runBlocking {
         val testContext = InstrumentationRegistry.getInstrumentation().context
-        assumeTrue(
-            "Original receipt fixture is not present in this CI run; real-photo case is skipped, not passed",
-            testContext.assets.list("regression").orEmpty().contains("user_receipt_5618.webp"),
+        assertTrue(
+            "Required original receipt fixture missing: real-photo test must not be skipped",
+            testContext.assets.list("regression").orEmpty().contains("user_receipt_5618.png"),
         )
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
@@ -554,19 +553,20 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
         PythonReferenceReplacement.prepareRuntime(appContext)
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
-        val sourceBitmap = testContext.assets.open("regression/user_receipt_5618.webp").use { input ->
+        val sourceBitmap = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
             BitmapFactory.decodeStream(input)
                 ?: error("Could not decode original user receipt")
         }
         var recognizer: PaddleOCR? = null
         var successfulCases = 0
         val failedCases = mutableListOf<String>()
+        val testedPixelRows = mutableSetOf<Int>()
         try {
             assertEquals("Original receipt width changed", 974, sourceBitmap.width)
             assertEquals("Original receipt height changed", 1615, sourceBitmap.height)
             report.appendLine("package=" + appContext.packageName)
             report.appendLine("externalFiles=" + outputDirectory.absolutePath)
-            report.appendLine("image=user_receipt_5618.webp; size=" +
+            report.appendLine("image=user_receipt_5618.png; size=" +
                 sourceBitmap.width + "x" + sourceBitmap.height)
 
             recognizer = PaddleOCR.create(
@@ -612,8 +612,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 // Same-size real donors exist, but only in other visual rows.
                 DigitCase("3", "9", 746f, 1331.5f, 212f, 1067.5f, expectCrossRow = true),
                 DigitCase("0", "8", 668f, 1062.5f, 645f, 1257f, expectCrossRow = true),
-                // This 7 is too short for the target 3 and must be rejected without resizing.
-                DigitCase("3", "7", 766f, 1494f, 223f, 1067.5f, expectCrossRow = true, expectCompatible = false),
+                // The 7 glyph is compatible by raw ink height; edit-cell padding must not reject it.
+                DigitCase("3", "7", 766f, 1494f, 223f, 1067.5f, expectCrossRow = true),
+                DigitCase("1", "7", 794f, 1450.5f, 223f, 1067.5f, expectCrossRow = true),
             )
 
             var expectedRejectedCases = 0
@@ -660,9 +661,16 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         ?: error("Pixel scanner did not uniquely map donor OCR id=" + donor.id)
                     val targetGlyph = scan.glyphs[targetIndex]
                     val donorGlyph = scan.glyphs[donorIndex]
+                    testedPixelRows += targetGlyph.lineId
                     val targetBox = targetGlyph.cell.cropBounds
                     val donorBox = donorGlyph.cell.cropBounds
-                    val heightTolerance = maxOf(1, (targetBox.height * 0.08f).roundToInt())
+                    val targetInkBox = checkNotNull(
+                        targetGlyph.cell.sourceInkBounds(sourceBitmap.width, sourceBitmap.height),
+                    )
+                    val donorInkBox = checkNotNull(
+                        donorGlyph.cell.sourceInkBounds(sourceBitmap.width, sourceBitmap.height),
+                    )
+                    val heightTolerance = maxOf(1, (targetInkBox.height * 0.08f).roundToInt())
                     if (digitCase.expectCrossRow) {
                         assertTrue(
                             "Expected a different pixel-derived donor row",
@@ -679,16 +687,16 @@ class ReceiptReplacementPipelineInstrumentedTest {
                             kotlin.math.abs(targetBox.top - donorBox.top) <= 1,
                         )
                     }
-                    val heightMatches = kotlin.math.abs(targetBox.height - donorBox.height) <= heightTolerance
+                    val heightMatches = kotlin.math.abs(targetInkBox.height - donorInkBox.height) <= heightTolerance
                     if (digitCase.expectCompatible) {
                         assertTrue(
-                            "Donor height mismatch: target=" + targetBox.height +
-                                " donor=" + donorBox.height + " tolerance=" + heightTolerance,
+                            "Donor raw ink height mismatch: target=" + targetInkBox.height +
+                                " donor=" + donorInkBox.height + " tolerance=" + heightTolerance,
                             heightMatches,
                         )
                     } else {
                         assertTrue(
-                            "The 7 donor must be rejected because its native height is incompatible",
+                            "Incompatible donor must be rejected by its raw source-pixel height",
                             !heightMatches,
                         )
                     }
@@ -830,7 +838,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             report.insert(0,
                 "Android original-photo test: " + successfulCases + "/" +
                     cases.count { it.expectCompatible } + " replacements passed; " +
-                    "expected safe rejections=" + expectedRejectedCases + "\n" +
+                    "expected safe rejections=" + expectedRejectedCases +
+                    "; distinct target pixel rows=" + testedPixelRows.size + "\n" +
                     "Failures: " + failedCases.joinToString(" | ") + "\n\n")
             File(outputDirectory, "receipt-real-multidigit-report.txt").writeText(report.toString())
             android.util.Log.i("ReceiptMultiDigit", report.toString())
@@ -839,9 +848,13 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 cases.count { it.expectCompatible },
                 successfulCases,
             )
+            assertTrue(
+                "Receipt test must cover at least eight distinct text rows; got " + testedPixelRows.size,
+                testedPixelRows.size >= 8,
+            )
             assertEquals(
-                "Expected the incompatible 3->7 donor to be safely rejected",
-                1,
+                "Unexpected compatible donor rejection",
+                cases.count { !it.expectCompatible },
                 expectedRejectedCases,
             )
         } catch (failure: Throwable) {

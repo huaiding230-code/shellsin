@@ -74,6 +74,29 @@ internal data class GlyphSampleCell(
     }
 }
 
+/**
+ * Pixel-derived ink bounds without the extra whitespace used by the editable cell.
+ * Donor compatibility must compare actual foreground pixels, not crop padding.
+ */
+internal fun GlyphSampleCell.sourceInkBounds(imageWidth: Int, imageHeight: Int): IntRect? {
+    if (imageWidth <= 0 || imageHeight <= 0) return null
+    val pixelCount = imageWidth.toLong() * imageHeight.toLong()
+    var left = imageWidth
+    var top = imageHeight
+    var right = -1
+    var bottom = -1
+    sourceInkPixelIndices.forEach { index ->
+        if (index < 0 || index.toLong() >= pixelCount) return@forEach
+        val x = index % imageWidth
+        val y = index / imageWidth
+        left = min(left, x)
+        top = min(top, y)
+        right = max(right, x + 1)
+        bottom = max(bottom, y + 1)
+    }
+    return if (right > left && bottom > top) IntRect(left, top, right, bottom) else null
+}
+
 internal data class ScannedImageGlyph(
     val cell: GlyphSampleCell,
     val lineId: Int,
