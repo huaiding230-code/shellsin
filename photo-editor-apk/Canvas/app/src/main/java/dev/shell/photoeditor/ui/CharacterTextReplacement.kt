@@ -1679,61 +1679,49 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 },
                 componentScale,
             ).coerceAtLeast(2f)
-            // 主体字符使用更紧的行间阈值；只有明显更小、且沿文字前进轴靠近主体笔画的
-            // 点画/标点才允许跨越较大的横截空白。避免普通行距把两行正文合并成一行。
-            val maximumMarkJoinGap = max(2f, typicalCrossSpan * 0.36f)
+            // 先用主体笔画建立所有稳定行带，再把小标点分配给最近且沿文字轴对齐的行。
+            // 两阶段处理避免第二行主体尚未出现时，小数点提前被吸收到上一行。
+            val typicalBodyArea = median(
+                projectedComponents
+                    .filter { it.area >= 4 && max(it.width, it.height) >= 3 }
+                    .map { it.area.toFloat() },
+                8f,
+            ).coerceAtLeast(4f)
+            val bodyAreaFloor = max(6f, typicalBodyArea * 0.12f)
+            val bodyCrossFloor = max(2f, typicalCrossSpan * 0.45f)
+            val bodyComponents = projectedComponents.filter { component ->
+                val crossSpan = (component.maxCross - component.minCross).coerceAtLeast(1f)
+                crossSpan >= bodyCrossFloor || component.area >= bodyAreaFloor
+            }
+            val markComponents = projectedComponents.filter { it !in bodyComponents }
+
+            val bodyJoinGap = max(1.5f, typicalCrossSpan * 0.18f)
+            val markJoinGap = max(2f, typicalCrossSpan * 0.36f)
             val modeLines = ArrayList<PixelLineDraft>()
-            val activeLines = ArrayList<PixelLineDraft>()
-            for (component in projectedComponents) {
-                val componentCrossSpan =
-                    (component.maxCross - component.minCross).coerceAtLeast(1f)
-                val componentAlongCenter =
-                    component.centerX * advanceAxis.x + component.centerY * advanceAxis.y
+            val activeBodyLines = ArrayList<PixelLineDraft>()
 
-                fun lineJoinCandidate(line: PixelLineDraft): Pair<Float, Float>? {
-                    val gap = when {
-                        component.minCross > line.maxCross -> component.minCross - line.maxCross
-                        line.minCross > component.maxCross -> line.minCross - component.maxCross
-                        else -> 0f
-                    }
-                    val lineCrossSpan = (line.maxCross - line.minCross).coerceAtLeast(1f)
-                    val smallerSpan = min(componentCrossSpan, lineCrossSpan)
-                    val largerSpan = max(componentCrossSpan, lineCrossSpan)
-                    val spanRatio = smallerSpan / largerSpan
-                    val bothAreSmallMarks = largerSpan < typicalCrossSpan * 0.45f
-                    val isDetachedMark = spanRatio < 0.50f || bothAreSmallMarks
-                    val allowedGap = if (isDetachedMark) {
-                        maximumMarkJoinGap
-                    } else {
-                        max(1.5f, typicalCrossSpan * 0.18f)
-                    }
-                    if (gap > allowedGap) return null
-
-                    val nearestAdvanceDistance = line.components.minOfOrNull { peer ->
-                        val peerAlong = peer.centerX * advanceAxis.x + peer.centerY * advanceAxis.y
-                        abs(componentAlongCenter - peerAlong)
-                    } ?: return null
-                    val alignmentLimit = max(4f, typicalCrossSpan * 0.80f)
-                    if (isDetachedMark && nearestAdvanceDistance > alignmentLimit) return null
-
-                    // 优先选择横截距离近、并且沿文字轴与现有笔画对齐的行带。
-                    val score = gap / allowedGap +
-                        if (isDetachedMark) nearestAdvanceDistance / alignmentLimit * 0.25f else 0f
-                    return score to gap
+            // 第一阶段：主体组件只按较小的横截空白聚合，防止相邻文字行合并。
+            for (component in bodyComponents) {
+                activeBodyLines.removeAll { line ->
+                    line.maxCross < component.minCross - bodyJoinGap
                 }
-
-                // 组件按 minCross 升序处理；仅当所有候选行都已在允许范围之外时才移出活动集合。
-                // 使用最大标点容差清理活动集，具体匹配仍按主体/小标点两种阈值判断。
-                activeLines.removeAll { line ->
-                    line.maxCross < component.minCross - maximumMarkJoinGap
-                }
-
-                val match = activeLines
-                    .mapNotNull { line ->
-                        lineJoinCandidate(line)?.let { candidate -> line to candidate.first }
+                val match = activeBodyLines
+                    .filter { line ->
+                        val gap = when {
+                            component.minCross > line.maxCross ->
+                                component.minCross - line.maxCross
+                            line.minCross > component.maxCross ->
+                                line.minCross - component.maxCross
+                            else -> 0f
+                        }
+                        gap <= bodyJoinGap
                     }
-                    .minByOrNull { it.second }
-                    ?.first
+                    .minByOrNull { line ->
+                        abs(
+                            (component.minCross + component.maxCross) * 0.5f -
+                                (line.minCross + line.maxCross) * 0.5f
+                        )
+                    }
 
                 if (match == null) {
                     val line = PixelLineDraft(
@@ -1745,13 +1733,103 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                         isVertical = mode.isVertical,
                     )
                     modeLines += line
-                    activeLines += line
+                    activeBodyLines += line
                 } else {
                     match.components += component
                     match.minCross = min(match.minCross, component.minCross)
                     match.maxCross = max(match.maxCross, component.maxCross)
                 }
             }
+
+            // 第二阶段：所有主体行已存在，小点画可以在相邻行之间选择真正最近的一行。
+            val unattachedMarks = ArrayList<PixelTextComponent>()
+            val alignmentLimit = max(4f, typicalCrossSpan * 0.80f)
+            markComponents.forEach { component ->
+                val componentAlong = component.centerX * advanceAxis.x +
+                    component.centerY * advanceAxis.y
+                val lineMatch = modeLines.mapNotNull { line ->
+                    val gap = when {
+                        component.minCross > line.maxCross ->
+                            component.minCross - line.maxCross
+                        line.minCross > component.maxCross ->
+                            line.minCross - component.maxCross
+                        else -> 0f
+                    }
+                    if (gap > markJoinGap) return@mapNotNull null
+
+                    val nearestAlong = line.components.minOfOrNull { peer ->
+                        val peerAlong = peer.centerX * advanceAxis.x +
+                            peer.centerY * advanceAxis.y
+                        abs(componentAlong - peerAlong)
+                    } ?: return@mapNotNull null
+                    if (nearestAlong > alignmentLimit) return@mapNotNull null
+
+                    val score = gap / markJoinGap +
+                        nearestAlong / alignmentLimit * 0.25f
+                    line to score
+                }.minByOrNull { it.second }?.first
+
+                if (lineMatch != null) {
+                    lineMatch.components += component
+                    lineMatch.minCross = min(lineMatch.minCross, component.minCross)
+                    lineMatch.maxCross = max(lineMatch.maxCross, component.maxCross)
+                } else {
+                    unattachedMarks += component
+                }
+            }
+
+            // 没有可依附主体行的相邻小点画仍可互相组成一行（例如冒号上下两点）；
+            // 远离文字的孤立小噪点保留在独立候选行，不强行并入最大文字行。
+            val markOnlyLines = ArrayList<PixelLineDraft>()
+            val activeMarkLines = ArrayList<PixelLineDraft>()
+            unattachedMarks.sortedBy { it.minCross }.forEach { component ->
+                activeMarkLines.removeAll { line ->
+                    line.maxCross < component.minCross - markJoinGap
+                }
+                val componentAlong = component.centerX * advanceAxis.x +
+                    component.centerY * advanceAxis.y
+                val match = activeMarkLines
+                    .filter { line ->
+                        val gap = when {
+                            component.minCross > line.maxCross ->
+                                component.minCross - line.maxCross
+                            line.minCross > component.maxCross ->
+                                line.minCross - component.maxCross
+                            else -> 0f
+                        }
+                        val nearestAlong = line.components.minOfOrNull { peer ->
+                            val peerAlong = peer.centerX * advanceAxis.x +
+                                peer.centerY * advanceAxis.y
+                            abs(componentAlong - peerAlong)
+                        } ?: Float.POSITIVE_INFINITY
+                        gap <= markJoinGap && nearestAlong <= alignmentLimit
+                    }
+                    .minByOrNull { line ->
+                        abs(
+                            (component.minCross + component.maxCross) * 0.5f -
+                                (line.minCross + line.maxCross) * 0.5f
+                        )
+                    }
+
+                if (match == null) {
+                    val line = PixelLineDraft(
+                        components = mutableListOf(component),
+                        minCross = component.minCross,
+                        maxCross = component.maxCross,
+                        advanceAxis = advanceAxis,
+                        crossAxis = crossAxis,
+                        isVertical = mode.isVertical,
+                    )
+                    markOnlyLines += line
+                    activeMarkLines += line
+                } else {
+                    match.components += component
+                    match.minCross = min(match.minCross, component.minCross)
+                    match.maxCross = max(match.maxCross, component.maxCross)
+                }
+            }
+            lineDrafts += modeLines
+            lineDrafts += markOnlyLines
 
             // 不同文字行可能有轻微透视或拍摄倾斜差异；每条行带再用主体组件中心 PCA
             // 做一次局部方向拟合。小数点、标点和细碎组件只参与行归属，不参与角度估计。
