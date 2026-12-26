@@ -388,6 +388,7 @@ fun CanvasApp(
         ocrScope.launch {
             var engine: GaRNetInpaintingEngine? = null
             var replacementStage = "读取字符信息"
+            var captureDiagnosticsForLog = ""
             try {
                 // 在清理背景之前，先采集原字符的像素、位置、颜色、字形和重绘参数。
                 val captureResult = withContext(Dispatchers.Default) {
@@ -399,6 +400,7 @@ fun CanvasApp(
                     )
                 }
                 val replacementPlan = captureResult.snapshots
+                captureDiagnosticsForLog = captureResult.diagnostics.joinToString("\n")
 
                 replacementStage = "加载 GaRNet 模型"
                 engine = withContext(Dispatchers.IO) {
@@ -434,6 +436,9 @@ fun CanvasApp(
                     appendLine("选中字符：${selectedCharacters.joinToString { it.text }}")
                     appendLine("替换字符：${replacements.joinToString(separator = "")}")
                     appendLine("阶段：扫描、字素关联、GaRNet 背景清理、像素重绘与审计")
+                    appendLine()
+                    appendLine("扫描与字素关联诊断：")
+                    appendLine(captureDiagnosticsForLog)
                     appendLine()
                     appendLine(reportText)
                 }
@@ -481,6 +486,9 @@ fun CanvasApp(
                     appendLine("失败阶段：$replacementStage")
                     appendLine("异常类型：${failure.javaClass.name}")
                     appendLine("异常详情：$failureMessage")
+                    appendLine()
+                    appendLine("扫描与字素关联诊断：")
+                    appendLine(captureDiagnosticsForLog.ifBlank { "扫描未完成或未产生诊断记录。" })
                     generateSequence(failure.cause) { it.cause }.forEachIndexed { index, cause ->
                         appendLine("Cause ${index + 1}：${cause.javaClass.name}: ${cause.message}")
                     }
