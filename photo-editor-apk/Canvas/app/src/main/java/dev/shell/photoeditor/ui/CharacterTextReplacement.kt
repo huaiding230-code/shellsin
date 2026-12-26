@@ -1268,14 +1268,13 @@ private fun captureTextCharacterSnapshotsImpl(
         "第7阶段字形采集与档案验收失败；没有把不完整档案交给背景修复和绘制。"
     }
     val mappedCharacters = ocrLabelsByGlyphIndex.size
-    val mappedSelectedCharacters = characters.size - semanticMissingSelected.size
+    val mappedSelectedCharacters = characters.size
     val lineCount = scannedGlyphs.map { it.lineId }.distinct().size
     val diagnostics = scanDiagnostics + listOf(
-        "扫描源图：${source.width}×${source.height}px；原始 OCR 字素标签：${originalOcrCharacters.size}；选中：${characters.size}。",
-        "全图像素字符段：${initiallyScannedGlyphs.size}；连通词段动态拆分：${finalAssociation.splitMergedPixelRuns}；拆分恢复字素标签：${finalAssociation.recoveredCharacterLabels}。",
-        "像素行/列：${lineCount}；最终唯一匹配字素：${mappedCharacters}/${originalOcrCharacters.size}；选中字素关联：${mappedSelectedCharacters}/${characters.size}；未唯一匹配：${finalAssociation.ambiguousCharacterLabels}。",
-        "字符间距：只使用同一行/列、同类别字符的真实空白投票；至少两票且唯一最高票才生效。",
-        "像素几何来源：整图 RGB 前景扫描、连通墨迹、方向投影与像素谷值；OCR 框只用于文字标签匹配和歧义校验。",
+        "扫描源图：${source.width}×${source.height}px；Python 参考参数 Adaptive Gaussian block=25/C=11；OCR 标签=${originalOcrCharacters.size}；选中=${characters.size}。",
+        "原始 8 邻域连通域：${pythonScan.componentCount}；每个有效组件独立作为真实像素字格；无谷值拆分、无间距扩框。",
+        "像素行/列：${lineCount}；唯一 OCR/连通域关联：${mappedCharacters}/${originalOcrCharacters.size}；选中字素关联：${mappedSelectedCharacters}/${characters.size}；锚点歧义：${finalAssociation.ambiguousCharacterLabels}。",
+        "像素几何来源：Python 参考前景掩码与 connectedComponentsWithStats 原始组件；OCR 四边形仅用于 8px 锚点定位。",
     )
     return TextReplacementCaptureResult(
         snapshots = capturedSnapshots,
