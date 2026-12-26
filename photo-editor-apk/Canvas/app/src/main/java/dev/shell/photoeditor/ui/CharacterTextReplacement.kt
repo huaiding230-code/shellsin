@@ -233,6 +233,46 @@ internal fun captureTextCharacterSnapshots(
     referenceCharacters: List<OcrCharacterRegion>,
     replacements: List<String>,
 ): TextReplacementCaptureResult {
+    val diagnostics = mutableListOf(
+        "字符采集入口：原图 " + image.width + "×" + image.height + "px；" +
+            "选中字符 " + characters.size + " 个；参考 OCR 标签 " +
+            referenceCharacters.size + " 个；替换字符 " + replacements.joinToString(""),
+    )
+    return try {
+        captureTextCharacterSnapshotsImpl(
+            image = image,
+            characters = characters,
+            referenceCharacters = referenceCharacters,
+            replacements = replacements,
+            diagnostics = diagnostics,
+        )
+    } catch (failure: TextReplacementCaptureException) {
+        val completeDiagnostics = (diagnostics + failure.diagnostics).distinct().toMutableList()
+        completeDiagnostics += "采集异常完整堆栈：\n" + failure.stackTraceToString()
+        throw TextReplacementCaptureException(
+            message = failure.message ?: "字符采集失败",
+            diagnostics = completeDiagnostics,
+            cause = failure.cause ?: failure,
+        )
+    } catch (failure: Throwable) {
+        diagnostics += "字符采集阶段未捕获异常：" + failure.javaClass.name +
+            "：" + (failure.message ?: "无异常详情")
+        diagnostics += "采集异常完整堆栈：\n" + failure.stackTraceToString()
+        throw TextReplacementCaptureException(
+            message = "字符采集失败：" + (failure.message ?: failure.javaClass.simpleName),
+            diagnostics = diagnostics.toList(),
+            cause = failure,
+        )
+    }
+}
+
+private fun captureTextCharacterSnapshotsImpl(
+    image: ImageBitmap,
+    characters: List<OcrCharacterRegion>,
+    referenceCharacters: List<OcrCharacterRegion>,
+    replacements: List<String>,
+    diagnostics: MutableList<String>,
+): TextReplacementCaptureResult {
     require(characters.isNotEmpty()) { "No characters selected" }
     require(characters.size == replacements.size) {
         "Replacement character count does not match the selection"
@@ -242,50 +282,108 @@ internal fun captureTextCharacterSnapshots(
     val originalOcrCharacters = (characters + referenceCharacters).distinctBy { it.id }
     val selectedOcrIds = characters.mapTo(mutableSetOf()) { it.id }
 
-    // 第一步完全独立扫描整张原图；此时不把任何 OCR 坐标传给像素分析器。
-    val scanDiagnostics = mutableListOf<String>()
-    val initiallyScannedGlyphs = try {
-        scanWholeImageForGlyphs(source, scanDiagnostics)
+    // 保留全图视觉扫描；若方向/行分组或语义匹配不完整，则按目标锚点独立执行局部像素精扫。
+    val scanDiagnostics = diagnostics
+    var initiallyScannedGlyphs: List<ScannedImageGlyph> = emptyList()
+    var globalScanFailure: Throwable? = null
+    try {
+        initiallyScannedGlyphs = scanWholeImageForGlyphs(source, scanDiagnostics)
+        scanDiagnostics += if (initiallyScannedGlyphs.isEmpty()) {
+            "全图扫描返回 0 个字符格；继续尝试目标局部精扫。"
+        } else {
+            "全图扫描成功：字符格 " + initiallyScannedGlyphs.size + " 个。"
+        }
     } catch (failure: Throwable) {
-        scanDiagnostics += "扫描终止异常：${failure.javaClass.simpleName}: ${failure.message ?: "无异常详情"}。"
-        throw TextReplacementCaptureException(
-            message = "整图像素扫描异常，已停止替换；${failure.message ?: failure.javaClass.simpleName}",
-            diagnostics = scanDiagnostics.toList(),
-            cause = failure,
-        )
-    }
-    if (initiallyScannedGlyphs.isEmpty()) {
-        scanDiagnostics += "最终扫描结果：0 个字符像素格。已在字符分割前停止，没有使用 OCR 框补造字符边界。"
-        throw TextReplacementCaptureException(
-            message = "整张原图像素扫描没有找到可用的文字字符区域；已停止替换，没有使用 OCR 框生成字符边界。",
-            diagnostics = scanDiagnostics.toList(),
-        )
+        globalScanFailure = failure
+        scanDiagnostics += "全图扫描失败但不立即终止：" + failure.javaClass.name +
+            ": " + (failure.message ?: "无异常详情")
+        scanDiagnostics += "保留全图已产生的统计，继续尝试目标局部精扫。"
     }
 
-    // 第二步把 OCR 字素标签关联到真实像素段；多个字素粘在同一段时，
-    // 仅依据原图像素密度谷值拆分，不使用 OCR 框尺寸或边线确定字符边界。
-    val semanticAssociation = associateOcrLabelsWithPixelGlyphs(
-        glyphs = initiallyScannedGlyphs,
-        ocrCharacters = originalOcrCharacters,
-        selectedIds = selectedOcrIds,
-        sourceWidth = source.width,
-        sourceHeight = source.height,
+    fun associateLabels(
+        glyphs: List<ScannedImageGlyph>,
+        labels: List<OcrCharacterRegion>,
+        phase: String,
+    ): PixelSemanticAssociationResult? {
+        if (glyphs.isEmpty()) return null
+        return try {
+            associateOcrLabelsWithPixelGlyphs(
+                glyphs = glyphs,
+                ocrCharacters = labels,
+                selectedIds = selectedOcrIds,
+                sourceWidth = source.width,
+                sourceHeight = source.height,
+            ).also { result ->
+                scanDiagnostics += phase + "语义关联：像素字格 " + result.glyphs.size +
+                    " 个；唯一 OCR 匹配 " + result.labelsByGlyphIndex.size +
+                    " 个；粘连拆分 " + result.splitMergedPixelRuns +
+                    " 次；恢复标签 " + result.recoveredCharacterLabels +
+                    " 个；歧义标签 " + result.ambiguousCharacterLabels + " 个。"
+            }
+        } catch (failure: Throwable) {
+            scanDiagnostics += phase + "语义关联异常：" + failure.javaClass.name +
+                ": " + (failure.message ?: "无异常详情")
+            null
+        }
+    }
+
+    var labelsForAssociation = originalOcrCharacters
+    var semanticAssociation = associateLabels(
+        initiallyScannedGlyphs,
+        labelsForAssociation,
+        "全图",
     )
-    val ocrLabelsByGlyphIndex = semanticAssociation.labelsByGlyphIndex
-    val missingSelectedOcr = characters.filter { selected ->
-        ocrLabelsByGlyphIndex.values.none { it.id == selected.id }
-    }
-    require(missingSelectedOcr.isEmpty()) {
-        "全图像素扫描已完成，但选中字符不能全部唯一对应真实像素格；已停止替换。" +
-            "像素段 ${initiallyScannedGlyphs.size} 个，OCR 字素标签 ${originalOcrCharacters.size} 个，" +
-            "唯一匹配 ${semanticAssociation.labelsByGlyphIndex.size} 个，" +
-            "连通段拆分 ${semanticAssociation.splitMergedPixelRuns} 次，" +
-            "拆分恢复 ${semanticAssociation.recoveredCharacterLabels} 个字素；" +
-            "未匹配选中字素：${missingSelectedOcr.joinToString { "「${it.text}」#${it.id}" }}。"
+    if (needsTargetLocalPixelScan(characters, replacements, semanticAssociation)) {
+        scanDiagnostics += "触发目标局部精扫：选中字未唯一匹配，或缺少替换字符的真实像素样本。"
+        val localScan = try {
+            scanTargetLocalRoisForGlyphs(
+                source = source,
+                selectedCharacters = characters,
+                allOcrCharacters = originalOcrCharacters,
+                diagnostics = scanDiagnostics,
+            )
+        } catch (failure: Throwable) {
+            scanDiagnostics += "目标局部精扫异常：" + failure.javaClass.name +
+                ": " + (failure.message ?: "无异常详情")
+            TargetLocalPixelScan(emptyList(), emptyList())
+        }
+        if (localScan.glyphs.isNotEmpty()) {
+            initiallyScannedGlyphs = localScan.glyphs
+            labelsForAssociation = localScan.ocrCharacters
+            semanticAssociation = associateLabels(
+                initiallyScannedGlyphs,
+                labelsForAssociation,
+                "目标局部",
+            )
+        } else {
+            scanDiagnostics += "目标局部精扫没有产生字符格；保留所有 ROI 扫描原因。"
+        }
     }
 
+    val finalAssociation = semanticAssociation
+    if (finalAssociation == null) {
+        throw TextReplacementCaptureException(
+            message = "全图扫描和目标局部精扫均未能建立可靠像素字符格；已取消替换，没有使用 OCR 框伪造边界。",
+            diagnostics = scanDiagnostics.toList(),
+            cause = globalScanFailure,
+        )
+    }
+    val semanticMissingSelected = characters.filter { selected ->
+        finalAssociation.labelsByGlyphIndex.values.none { it.id == selected.id }
+    }
+    if (semanticMissingSelected.isNotEmpty()) {
+        throw TextReplacementCaptureException(
+            message = "像素扫描已产生字符格，但选中字符仍未能唯一关联：" +
+                semanticMissingSelected.joinToString { "「" + it.text + "」#" + it.id } +
+                "；像素格 " + initiallyScannedGlyphs.size +
+                " 个；未使用 OCR 框代替真实像素边界。",
+            diagnostics = scanDiagnostics.toList(),
+            cause = globalScanFailure,
+        )
+    }
+    val ocrLabelsByGlyphIndex = finalAssociation.labelsByGlyphIndex
     val scannedGlyphs = applyPixelGapVotes(
-        glyphs = semanticAssociation.glyphs,
+        glyphs = finalAssociation.glyphs,
         labelsByGlyphIndex = ocrLabelsByGlyphIndex,
         sourceWidth = source.width,
         sourceHeight = source.height,
@@ -1027,8 +1125,8 @@ internal fun captureTextCharacterSnapshots(
     val lineCount = scannedGlyphs.map { it.lineId }.distinct().size
     val diagnostics = scanDiagnostics + listOf(
         "扫描源图：${source.width}×${source.height}px；原始 OCR 字素标签：${originalOcrCharacters.size}；选中：${characters.size}。",
-        "全图像素字符段：${initiallyScannedGlyphs.size}；连通词段动态拆分：${semanticAssociation.splitMergedPixelRuns}；拆分恢复字素标签：${semanticAssociation.recoveredCharacterLabels}。",
-        "像素行/列：${lineCount}；最终唯一匹配字素：${mappedCharacters}/${originalOcrCharacters.size}；选中字素关联：${mappedSelectedCharacters}/${characters.size}；未唯一匹配：${semanticAssociation.ambiguousCharacterLabels}。",
+        "全图像素字符段：${initiallyScannedGlyphs.size}；连通词段动态拆分：${finalAssociation.splitMergedPixelRuns}；拆分恢复字素标签：${finalAssociation.recoveredCharacterLabels}。",
+        "像素行/列：${lineCount}；最终唯一匹配字素：${mappedCharacters}/${originalOcrCharacters.size}；选中字素关联：${mappedSelectedCharacters}/${characters.size}；未唯一匹配：${finalAssociation.ambiguousCharacterLabels}。",
         "字符间距：只使用同一行/列、同类别字符的真实空白投票；至少两票且唯一最高票才生效。",
         "像素几何来源：整图 RGB 前景扫描、连通墨迹、方向投影与像素谷值；OCR 框只用于文字标签匹配和歧义校验。",
     )
@@ -1222,6 +1320,201 @@ private class IntArrayBuffer(initialCapacity: Int = 256) {
  * 只从整张原图像素建立文字行和字符格。OCR 坐标不会传入此函数。
  * 先估计局部背景，再按墨迹连通组件聚合文字行，最后用行内真实空白分割字符。
  */
+
+private data class TargetLocalPixelScan(
+    val glyphs: List<ScannedImageGlyph>,
+    val ocrCharacters: List<OcrCharacterRegion>,
+)
+
+/**
+ * OCR 四边形只用于确定局部搜索邻域；ROI 内的真实字符格仍由原始像素建立。
+ * 全图扫描失败时，此路径能独立定位目标所在行/列，不用 OCR 框伪造字形边界。
+ */
+private fun scanTargetLocalRoisForGlyphs(
+    source: Bitmap,
+    selectedCharacters: List<OcrCharacterRegion>,
+    allOcrCharacters: List<OcrCharacterRegion>,
+    diagnostics: MutableList<String>,
+): TargetLocalPixelScan {
+    val collectedGlyphs = ArrayList<ScannedImageGlyph>()
+    val collectedLabels = LinkedHashMap<Int, OcrCharacterRegion>()
+    val maxRoiPixels = 3_000_000L
+
+    selectedCharacters.forEachIndexed { targetIndex, target ->
+        val points = target.quadrilateral
+        if (points.size != 4) {
+            diagnostics += "局部精扫跳过目标 " + target.text + "#" + target.id +
+                "：OCR 四边形不是 4 个点。"
+            return@forEachIndexed
+        }
+        val advanceVector = if (target.isVertical) {
+            Offset(points[3].x - points[0].x, points[3].y - points[0].y)
+        } else {
+            Offset(points[1].x - points[0].x, points[1].y - points[0].y)
+        }
+        val advanceLength = hypot(advanceVector.x, advanceVector.y)
+        if (!advanceLength.isFinite() || advanceLength < 1f) {
+            diagnostics += "局部精扫跳过目标 " + target.text + "#" + target.id +
+                "：推进轴长度无效 " + advanceLength.formatDiagnostic() + "px。"
+            return@forEachIndexed
+        }
+        val advanceAxis = Offset(advanceVector.x / advanceLength, advanceVector.y / advanceLength)
+        val crossAxis = Offset(-advanceAxis.y, advanceAxis.x)
+        fun along(point: Offset) = point.x * advanceAxis.x + point.y * advanceAxis.y
+        fun across(point: Offset) = point.x * crossAxis.x + point.y * crossAxis.y
+
+        val alongValues = points.map(::along)
+        val crossValues = points.map(::across)
+        val minAlong = alongValues.minOrNull() ?: return@forEachIndexed
+        val maxAlong = alongValues.maxOrNull() ?: return@forEachIndexed
+        val minCross = crossValues.minOrNull() ?: return@forEachIndexed
+        val maxCross = crossValues.maxOrNull() ?: return@forEachIndexed
+        val crossSpan = (maxCross - minCross).coerceAtLeast(4f)
+        val alongPadding = max(120f, crossSpan * 10f)
+        val crossPadding = max(18f, crossSpan * 0.85f)
+
+        val roiCorners = listOf(
+            Offset(advanceAxis.x * (minAlong - alongPadding) + crossAxis.x * (minCross - crossPadding),
+                advanceAxis.y * (minAlong - alongPadding) + crossAxis.y * (minCross - crossPadding)),
+            Offset(advanceAxis.x * (maxAlong + alongPadding) + crossAxis.x * (minCross - crossPadding),
+                advanceAxis.y * (maxAlong + alongPadding) + crossAxis.y * (minCross - crossPadding)),
+            Offset(advanceAxis.x * (maxAlong + alongPadding) + crossAxis.x * (maxCross + crossPadding),
+                advanceAxis.y * (maxAlong + alongPadding) + crossAxis.y * (maxCross + crossPadding)),
+            Offset(advanceAxis.x * (minAlong - alongPadding) + crossAxis.x * (maxCross + crossPadding),
+                advanceAxis.y * (minAlong - alongPadding) + crossAxis.y * (maxCross + crossPadding)),
+        )
+        val left = kotlin.math.floor(roiCorners.minOf { it.x }).toInt().coerceIn(0, source.width - 1)
+        val top = kotlin.math.floor(roiCorners.minOf { it.y }).toInt().coerceIn(0, source.height - 1)
+        val right = kotlin.math.ceil(roiCorners.maxOf { it.x }).toInt().coerceIn(left + 1, source.width)
+        val bottom = kotlin.math.ceil(roiCorners.maxOf { it.y }).toInt().coerceIn(top + 1, source.height)
+        val roiWidth = right - left
+        val roiHeight = bottom - top
+        val roiPixels = roiWidth.toLong() * roiHeight
+        diagnostics += "局部 ROI " + (targetIndex + 1) + "/" + selectedCharacters.size +
+            "：目标 " + target.text + "#" + target.id +
+            "；范围 (" + left + "," + top + ")–(" + right + "," + bottom + ")" +
+            "；尺寸 " + roiWidth + "×" + roiHeight + "px；像素 " + roiPixels + "。"
+        if (roiPixels !in 9..maxRoiPixels) {
+            diagnostics += "局部 ROI 拒绝：像素数超出 9.." + maxRoiPixels + " 安全范围。"
+            return@forEachIndexed
+        }
+
+        val localDiagnostics = mutableListOf<String>()
+        val roiBitmap = try {
+            Bitmap.createBitmap(source, left, top, roiWidth, roiHeight)
+        } catch (failure: Throwable) {
+            diagnostics += "局部 ROI 创建失败：" + failure.javaClass.name + ": " + failure.message
+            return@forEachIndexed
+        }
+        val localGlyphs = try {
+            scanWholeImageForGlyphs(roiBitmap, localDiagnostics)
+        } catch (failure: Throwable) {
+            diagnostics += "局部 ROI 扫描异常：" + failure.javaClass.name + ": " + failure.message
+            diagnostics += localDiagnostics.map { "  " + it }
+            emptyList()
+        } finally {
+            if (!roiBitmap.isRecycled) roiBitmap.recycle()
+        }
+        diagnostics += localDiagnostics.map { "局部扫描：" + it }
+        if (localGlyphs.isEmpty()) {
+            diagnostics += "局部 ROI 扫描仍为 0 字格；此 ROI 的阶段统计已完整保留。"
+            return@forEachIndexed
+        }
+
+        val localLabels = allOcrCharacters.filter { label ->
+            if (label.quadrilateral.size != 4) return@filter false
+            val anchor = centerOf(label.quadrilateral)
+            anchor.x >= left && anchor.x < right && anchor.y >= top && anchor.y < bottom
+        }
+        if (localLabels.none { it.id == target.id }) {
+            diagnostics += "局部 ROI 没有包含选中标签 " + target.text + "#" + target.id +
+                "；单独保留目标锚点用于关联。"
+            collectedLabels[target.id] = target
+        }
+        localLabels.forEach { collectedLabels[it.id] = it }
+
+        val targetCenter = centerOf(points)
+        val targetCross = across(targetCenter)
+        val lineToken = (targetCross / 4f).roundToInt() * 100_000
+        localGlyphs.forEach { glyph ->
+            val cell = glyph.cell
+            val advanceOffset = left * cell.advanceAxis.x + top * cell.advanceAxis.y
+            val crossOffset = left * cell.crossAxis.x + top * cell.crossAxis.y
+            val globalInkIndices = IntArray(cell.sourceInkPixelIndices.size) { index ->
+                val localIndex = cell.sourceInkPixelIndices[index]
+                val localY = localIndex / roiWidth
+                val localX = localIndex - localY * roiWidth
+                require(localX in 0 until roiWidth && localY in 0 until roiHeight) {
+                    "局部像素索引越界：" + localIndex + "，ROI=" + roiWidth + "x" + roiHeight
+                }
+                (top + localY) * source.width + left + localX
+            }
+            val globalCell = cell.copy(
+                cropBounds = IntRect(
+                    cell.cropBounds.left + left,
+                    cell.cropBounds.top + top,
+                    cell.cropBounds.right + left,
+                    cell.cropBounds.bottom + top,
+                ),
+                minAdvance = cell.minAdvance + advanceOffset,
+                maxAdvance = cell.maxAdvance + advanceOffset,
+                minCross = cell.minCross + crossOffset,
+                maxCross = cell.maxCross + crossOffset,
+                sourceInkPixelIndices = globalInkIndices,
+            )
+            collectedGlyphs += glyph.copy(
+                cell = globalCell,
+                lineId = lineToken + glyph.lineId,
+                inkStart = glyph.inkStart + advanceOffset,
+                inkEnd = glyph.inkEnd + advanceOffset,
+            )
+        }
+        diagnostics += "局部 ROI 成功：像素字符格 " + localGlyphs.size +
+            " 个；OCR 标签 " + localLabels.size + " 个；坐标已映射回原图。"
+    }
+
+    val uniqueGlyphs = ArrayList<ScannedImageGlyph>()
+    collectedGlyphs.forEach { candidate ->
+        val candidateCenter = pixelCellCenter(candidate.cell)
+        val duplicateIndex = uniqueGlyphs.indexOfFirst { existing ->
+            val existingCenter = pixelCellCenter(existing.cell)
+            hypot(candidateCenter.x - existingCenter.x, candidateCenter.y - existingCenter.y) < 1.25f &&
+                candidate.cell.isVertical == existing.cell.isVertical
+        }
+        if (duplicateIndex < 0) uniqueGlyphs += candidate
+        else if (candidate.cell.sourceInkPixelIndices.size >
+            uniqueGlyphs[duplicateIndex].cell.sourceInkPixelIndices.size
+        ) uniqueGlyphs[duplicateIndex] = candidate
+    }
+    diagnostics += "局部精扫汇总：合并前 " + collectedGlyphs.size +
+        " 个字符格；去重后 " + uniqueGlyphs.size + " 个；OCR 标签 " +
+        collectedLabels.size + " 个。"
+    return TargetLocalPixelScan(
+        glyphs = uniqueGlyphs.sortedWith(compareBy<ScannedImageGlyph> { it.lineId }.thenBy { it.inkStart }),
+        ocrCharacters = collectedLabels.values.toList(),
+    )
+}
+
+private fun needsTargetLocalPixelScan(
+    selectedCharacters: List<OcrCharacterRegion>,
+    replacements: List<String>,
+    association: PixelSemanticAssociationResult?,
+): Boolean {
+    if (association == null) return true
+    val matchedIds = association.labelsByGlyphIndex.values.mapTo(mutableSetOf()) { it.id }
+    if (selectedCharacters.any { it.id !in matchedIds }) return true
+    return selectedCharacters.zip(replacements).any { (target, replacement) ->
+        if (replacement.isBlank() || replacement == target.text) {
+            false
+        } else {
+            association.labelsByGlyphIndex.any { (glyphIndex, label) ->
+                glyphIndex in association.glyphs.indices &&
+                    label.text == replacement && label.id != target.id
+            }.not()
+        }
+    }
+}
+
 private fun scanWholeImageForGlyphs(
     source: Bitmap,
     diagnostics: MutableList<String>,

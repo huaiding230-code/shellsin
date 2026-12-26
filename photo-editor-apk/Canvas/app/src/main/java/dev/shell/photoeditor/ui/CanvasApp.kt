@@ -47,7 +47,9 @@ import com.paddle.ocr.util.OpenCVUtils
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.models.Action
 import dev.shell.photoeditor.models.ModelStorage
+import dev.shell.photoeditor.ext.EraserPatch
 import dev.shell.photoeditor.ext.GaRNetInpaintingEngine
+import dev.shell.photoeditor.ext.LocalMaskedTeleaInpainting
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.OcrResultDialog
 import dev.shell.photoeditor.ui.composables.HistorySheet
@@ -402,20 +404,59 @@ fun CanvasApp(
                 val replacementPlan = captureResult.snapshots
                 captureDiagnosticsForLog = captureResult.diagnostics.joinToString("\n")
 
-                replacementStage = "加载 GaRNet 模型"
-                engine = withContext(Dispatchers.IO) {
-                    GaRNetInpaintingEngine.create(context)
-                }
-
-                replacementStage = "GaRNet 文字清理"
-                // 第一步：使用专门的 GaRNet 场景文字模型修复选中字符背后的背景。
-                // 手动擦除仍由独立的 LaMa 引擎负责，两套功能不混用。
-                val cleanBackground = withContext(Dispatchers.Default) {
-                    engine!!.eraseRectangles(
-                        image = sourceImage,
-                        rectangles = replacementPlan.map { it.bounds },
+                replacementStage = "局部背景复杂度分析"
+                val teleaAssessment = try {
+                    withContext(Dispatchers.Default) {
+                        LocalMaskedTeleaInpainting.assess(sourceImage, replacementPlan)
+                    }
+                } catch (failure: Throwable) {
+                    TeleaBackgroundAssessment(
+                        useTelea = false,
+                        diagnostics = listOf(
+                            "Telea 背景判断异常，改走 GaRNet：" +
+                                failure.javaClass.name + ": " +
+                                (failure.message ?: "无异常详情") +
+                                "\\n" + failure.stackTraceToString(),
+                        ),
                     )
                 }
+                val completeCaptureDiagnostics = (captureResult.diagnostics +
+                    teleaAssessment.diagnostics).toMutableList()
+                captureDiagnosticsForLog = completeCaptureDiagnostics.joinToString("\n")
+
+                suspend fun repairWithGaRNet(): EraserPatch {
+                    replacementStage = "加载 GaRNet 模型"
+                    engine = withContext(Dispatchers.IO) {
+                        GaRNetInpaintingEngine.create(context)
+                    }
+                    replacementStage = "GaRNet 文字清理"
+                    return withContext(Dispatchers.Default) {
+                        engine!!.eraseRectangles(
+                            image = sourceImage,
+                            rectangles = replacementPlan.map { it.bounds },
+                        )
+                    }
+                }
+
+                val cleanBackground = if (teleaAssessment.useTelea) {
+                    replacementStage = "像素掩码 Telea 局部背景修复"
+                    try {
+                        withContext(Dispatchers.Default) {
+                            LocalMaskedTeleaInpainting.erase(sourceImage, replacementPlan)
+                        }
+                    } catch (failure: Throwable) {
+                        completeCaptureDiagnostics +=
+                            "Telea 局部修复异常，保留原始失败并回退 GaRNet：" +
+                                failure.javaClass.name + ": " +
+                                (failure.message ?: "无异常详情") +
+                                "\\n" + failure.stackTraceToString()
+                        captureDiagnosticsForLog = completeCaptureDiagnostics.joinToString("\n")
+                        repairWithGaRNet()
+                    }
+                } else {
+                    repairWithGaRNet()
+                }
+                captureDiagnosticsForLog = completeCaptureDiagnostics.joinToString("\n")
 
                 replacementStage = "绘制替换数字"
                 // 第二步：根据清理前保存的字符档案，绘制替换文字并记录最终实际使用的参数。
@@ -424,7 +465,7 @@ fun CanvasApp(
                         repaired = cleanBackground,
                         snapshots = replacementPlan,
                         replacements = replacements,
-                        captureDiagnostics = captureResult.diagnostics,
+                        captureDiagnostics = completeCaptureDiagnostics,
                     )
                 }
 
@@ -435,7 +476,7 @@ fun CanvasApp(
                     appendLine("源图尺寸：${sourceImage.width}×${sourceImage.height}")
                     appendLine("选中字符：${selectedCharacters.joinToString { it.text }}")
                     appendLine("替换字符：${replacements.joinToString(separator = "")}")
-                    appendLine("阶段：扫描、字素关联、GaRNet 背景清理、像素重绘与审计")
+                    appendLine("阶段：全图/局部扫描、字素关联、自适应局部背景修复、像素重绘与审计")
                     appendLine()
                     appendLine("扫描与字素关联诊断：")
                     appendLine(captureDiagnosticsForLog)
