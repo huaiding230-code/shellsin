@@ -2265,6 +2265,7 @@ private fun analyzeCharacter(
                 source = source,
                 cropBounds = bounds,
                 sourceInkMask = inkMask,
+                glyphSampleCell = glyphSampleCell,
             )
         }
         val teleaAlphaRecovery = teleaAlphaAttempt.getOrNull()
@@ -4478,9 +4479,31 @@ private fun matchingImageGlyphReference(
     val sameVisualLineCandidates = widthPlausibleCandidates.filter {
         imageGlyphTargetGeometry(snapshot, it).sameVisualLine
     }
-    val preferredCandidates = sameVisualLineCandidates.ifEmpty {
-        widthPlausibleCandidates
+    // 数字替数字时严格复刻成功原型：先要求真实像素字高一致、顶边投影对齐。
+    // 仅数字使用这项规则，字母上下伸部和符号不能套用数字字高。
+    val isDigitToDigit = !snapshot.isVertical &&
+        firstGraphemeCodePoint(snapshot.originalText)?.let { Character.isDigit(it) } == true &&
+        firstGraphemeCodePoint(replacement)?.let { Character.isDigit(it) } == true
+    val strictSameHeightTopCandidates = if (isDigitToDigit) {
+        val context = snapshot.sourceReferenceContext
+        val targetTop = context?.topEdgeProjectionPx?.takeIf { it.isFinite() }
+            ?: (snapshot.sourceLineBaselineProjectionPx -
+                (context?.inkHeightPx ?: snapshot.fontSize))
+        val targetHeight = abs(snapshot.sourceLineBaselineProjectionPx - targetTop)
+        val heightTolerance = max(1f, (targetHeight * 0.08f).roundToInt().toFloat())
+        sameVisualLineCandidates.filter { candidate ->
+            val projected = projectImageGlyph(candidate)
+            val sampleBaseline = imageGlyphBaselineProjection(snapshot, candidate)
+            val sampleTop = sampleBaseline - projected.aboveBaselineHeightPx
+            abs(projected.aboveBaselineHeightPx - targetHeight) <= heightTolerance &&
+                abs(sampleTop - targetTop) <= 1f
+        }
+    } else {
+        emptyList()
     }
+    val preferredCandidates = strictSameHeightTopCandidates
+        .ifEmpty { sameVisualLineCandidates }
+        .ifEmpty { widthPlausibleCandidates }
 
     // 第二优先级：先在同行候选中对完整轮廓投票，避免尺寸恰好接近的异形样本抢先胜出。
     val shapeScores = glyphShapeConsensusScores(preferredCandidates)
