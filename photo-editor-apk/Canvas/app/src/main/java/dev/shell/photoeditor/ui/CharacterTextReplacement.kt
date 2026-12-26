@@ -3459,6 +3459,10 @@ private fun auditReplacementPixelLayer(
         val maskAlpha = (maskPixels[index] ushr 24) and 0xFF
         val outputPixel = outputPixels[index]
         val outputAlpha = (outputPixel ushr 24) and 0xFF
+        if (maskAlpha == 0 && useMaskCoverageAsAlpha && outputAlpha > 0) {
+            // 真实图像字形复制必须严格限制在已恢复的源 alpha 掩码内。
+            maskMismatchPixels++
+        }
         if (maskAlpha > 0) {
             maskPixelsCount++
             if (maskAlpha in 1..249) {
@@ -3690,6 +3694,9 @@ private fun auditReplacementPixelLayer(
     }
     if (isOriginalGlyph && maskMismatchPixels > 0) {
         issues += "原字形遮罩位置/数量恢复不一致：$maskMismatchPixels 个像素。"
+    }
+    if (useMaskCoverageAsAlpha && maskMismatchPixels > 0) {
+        issues += "真实字形复制在源 alpha 掩码以外产生了可见像素：$maskMismatchPixels 个；已停止合成。"
     }
     val bounds = if (visiblePixels > 0) {
         "${actualMaxX - actualMinX + 1}×${actualMaxY - actualMinY + 1}"
