@@ -18,6 +18,7 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 internal data class TeleaGlyphAlphaRecoveryResult(
     val edgeCoverage: ByteArray,
@@ -34,6 +35,8 @@ internal data class TeleaGlyphAlphaRecoveryResult(
  */
 internal object TeleaGlyphAlphaRecovery {
     private const val INPAINT_RADIUS = 2.0
+    private const val MAX_MEDIAN_RECONSTRUCTION_RESIDUAL = 12f
+    private const val MAX_P95_RECONSTRUCTION_RESIDUAL = 32f
 
     fun recover(
         source: Bitmap,
@@ -175,6 +178,7 @@ internal object TeleaGlyphAlphaRecovery {
             supportMask.get(0, 0, supportBytes)
             var validEdgePixels = 0
             var nonzeroAlphaPixels = 0
+            val reconstructionResiduals = ArrayList<Float>()
             for (y in 0 until cropHeight) {
                 for (x in 0 until cropWidth) {
                     val localIndex = y * cropWidth + x
@@ -207,6 +211,17 @@ internal object TeleaGlyphAlphaRecovery {
                     val globalY = cropTop + y
                     // 倾斜/旋转字符只在真实扫描字符格内恢复边缘，不能侵入邻字或邻行。
                     if (!glyphSampleCell.contains(globalX + 0.5f, globalY + 0.5f)) continue
+                    val fittedRed = alpha * foregroundRed + (1f - alpha) * backgroundRed
+                    val fittedGreen = alpha * foregroundGreen + (1f - alpha) * backgroundGreen
+                    val fittedBlue = alpha * foregroundBlue + (1f - alpha) * backgroundBlue
+                    val residualRed = observedRed - fittedRed
+                    val residualGreen = observedGreen - fittedGreen
+                    val residualBlue = observedBlue - fittedBlue
+                    reconstructionResiduals += sqrt(
+                        residualRed * residualRed +
+                            residualGreen * residualGreen +
+                            residualBlue * residualBlue
+                    )
                     val targetX = globalX - cropBounds.left
                     val targetY = globalY - cropBounds.top
                     if (targetX !in 0 until width || targetY !in 0 until height) continue
@@ -217,11 +232,24 @@ internal object TeleaGlyphAlphaRecovery {
                     if (coverage > 0) nonzeroAlphaPixels++
                 }
             }
-            if (validEdgePixels == 0 || nonzeroAlphaPixels == 0) return null
+            if (validEdgePixels == 0 || nonzeroAlphaPixels == 0 ||
+                reconstructionResiduals.isEmpty()
+            ) return null
+            val sortedResiduals = reconstructionResiduals.sorted()
+            val medianResidual = sortedResiduals[sortedResiduals.size / 2]
+            val p95Residual = sortedResiduals[
+                ceil((sortedResiduals.size - 1) * 0.95f).toInt()
+                    .coerceIn(0, sortedResiduals.lastIndex)
+            ]
+            if (medianResidual > MAX_MEDIAN_RECONSTRUCTION_RESIDUAL ||
+                p95Residual > MAX_P95_RECONSTRUCTION_RESIDUAL
+            ) return null
+            val medianResidualText = String.format(java.util.Locale.ROOT, "%.2f", medianResidual)
+            val p95ResidualText = String.format(java.util.Locale.ROOT, "%.2f", p95Residual)
 
             return TeleaGlyphAlphaRecoveryResult(
                 edgeCoverage = edgeCoverage,
-                diagnostics = "Telea逐像素背景恢复；前景采用最深25%真实墨迹中位色；核心=$coreCount；有效边缘=$validEdgePixels；非零alpha=$nonzeroAlphaPixels；背景ROI=$cropWidth×$cropHeight；radius=2px。",
+                diagnostics = "Telea逐像素背景恢复；前景采用最深25%真实墨迹中位色；核心=$coreCount；有效边缘=$validEdgePixels；非零alpha=$nonzeroAlphaPixels；重建残差中位数=$medianResidualText，P95=$p95ResidualText；背景ROI=$cropWidth×$cropHeight；radius=2px。",
             )
         } finally {
             backgroundBitmap?.recycle()
