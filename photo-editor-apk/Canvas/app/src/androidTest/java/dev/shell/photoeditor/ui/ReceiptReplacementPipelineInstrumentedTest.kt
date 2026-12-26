@@ -6,6 +6,7 @@ package dev.shell.photoeditor.ui
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -82,12 +83,11 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 line.regions.flatMap { it.characters }.any { it.text == "5" } &&
                     line.regions.flatMap { it.characters }.any { it.text == "6" }
             }
-            assertNotNull(
+            val selectedLine = candidateLine ?: error(
                 "PaddleOCR did not find a text line containing both 5 and 6. OCR=" +
                     ocrRegions.joinToString(" | ") { it.text },
-                candidateLine,
             )
-            val lineCharacters = candidateLine!!.regions
+            val lineCharacters = selectedLine.regions
                 .flatMap { it.characters }
                 .sortedBy { it.bounds.left }
             val target = lineCharacters.firstOrNull { it.text == "5" }
@@ -131,7 +131,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             val outputDirectory = checkNotNull(appContext.getExternalFilesDir(null))
             File(outputDirectory, "receipt-pipeline-report.txt").writeText(
                 buildString {
-                    appendLine("OCR row: " + candidateLine.regions.joinToString(" ") { it.text })
+                    appendLine("OCR row: " + selectedLine.regions.joinToString(" ") { it.text })
                     appendLine("Target: 5 -> 6")
                     appendLine("OCR total: ${ocrResult.totalTimeMs} ms")
                     appendLine("Background path: " + if (assessment.useTelea) "Telea" else "GaRNet")
