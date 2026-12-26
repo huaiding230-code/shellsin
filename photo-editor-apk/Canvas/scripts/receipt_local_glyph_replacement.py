@@ -39,39 +39,136 @@ def component_near(mask, anchor, radius):
     return labels, candidates[0]
 
 
-def vote_exact_row_color(image, labels, stats, center_y, x_range):
-    """Choose a real RGB/BGR value from the target row; never average channels."""
-    row_dark_pixels = []
-    row_components = 0
-    for label in range(1, len(stats)):
-        x, y, w, h, _ = map(int, stats[label])
-        if not (x_range[0] <= x < x_range[1]) or h < 8 or w < 3:
-            continue
-        ys, xs = np.where(labels == label)
-        if not len(xs) or abs(float(ys.mean()) - center_y) > 4:
-            continue
-        pixels = image[ys, xs]
-        luminance = cv2.cvtColor(
+def vote_exact_row_color(image, labels, stats, center_y, x_range, target_label):
+    """Choose a same-row majority color from real glyph pixels; never synthesize RGB."""
+    glyph_cores = []
+
+    def luminance(pixels):
+        return cv2.cvtColor(
             pixels.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY
         ).ravel()
-        row_dark_pixels.extend(
-            tuple(map(int, pixel))
-            for pixel in pixels[luminance <= np.percentile(luminance, 30)]
-        )
-        row_components += 1
-    if not row_dark_pixels:
-        raise RuntimeError("ROW_COLOR_VOTE_EMPTY: no same-row ink pixels")
-    counts = Counter(row_dark_pixels)
-    color, votes = counts.most_common(1)[0]
-    return color, {
-        "components": row_components,
-        "dark_pixels": len(row_dark_pixels),
-        "unique_actual_colors": len(counts),
-        "chosen_actual_bgr": list(color),
-        "exact_color_votes": votes,
-        "method": "most frequent existing pixel color; no synthetic RGB",
-    }
 
+    def darkest_core(pixels, percentile=30):
+        values = luminance(pixels)
+        ordered = np.sort(values.astype(np.float32))
+        position = (len(ordered) - 1) * (percentile / 100.0)
+        low = int(np.floor(position))
+        high = int(np.ceil(position))
+        threshold = ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+        return pixels[values <= threshold]
+
+    # Vote once per neighboring glyph, not once per noisy photo pixel.
+    # The selected color must still be an existing BGR value from the source.
+    for label in range(1, len(stats)):
+        if label == target_label:
+            continue
+        x, y, w, h, _ = map(int, stats[label])
+        if not (x_range[0] <= x < x_range[1]) or min(w, h) < 3 or max(w, h) < 8:
+            continue
+
+        local_labels = labels[y:y + h, x:x + w]
+        local_y, local_x = np.where(local_labels == label)
+        if not len(local_x):
+            continue
+        ys = local_y + y
+        xs = local_x + x
+        if abs(float(ys.mean()) - center_y) > 4:
+            continue
+
+        pixels = image[ys, xs]
+        dark = darkest_core(pixels, 30)
+        if not len(dark):
+            continue
+
+        unique_colors, frequencies = np.unique(
+            dark.reshape(-1, 3), axis=0, return_counts=True
+        )
+        differences = (
+            unique_colors[:, None, :].astype(np.int32) -
+            unique_colors[None, :, :].astype(np.int32)
+        )
+        distances_squared = np.sum(differences * differences, axis=2)
+        medoid_costs = distances_squared @ frequencies.astype(np.int64)
+        medoid_index = int(np.argmin(medoid_costs))
+        glyph_cores.append((
+            tuple(map(int, unique_colors[medoid_index])),
+            int(len(dark)),
+            int(frequencies[medoid_index]),
+        ))
+
+    target_x, target_y, target_w, target_h, _ = map(
+        int, stats[target_label]
+    )
+    target_labels = labels[
+        target_y:target_y + target_h,
+        target_x:target_x + target_w,
+    ]
+    target_local_y, target_local_x = np.where(target_labels == target_label)
+    target_pixels = image[
+        target_local_y + target_y,
+        target_local_x + target_x,
+    ]
+    if not len(target_pixels):
+        raise RuntimeError("ROW_COLOR_VOTE_EMPTY: target has no source ink pixels")
+
+    if glyph_cores:
+        colors = np.asarray([entry[0] for entry in glyph_cores], dtype=np.int32)
+        dark_counts = np.asarray([entry[1] for entry in glyph_cores], dtype=np.int64)
+        differences = colors[:, None, :] - colors[None, :, :]
+        distances_squared = np.sum(differences * differences, axis=2)
+
+        # Match the Kotlin reference: radius 14 in RGB space, majority by
+        # independent glyph count, then by the amount of dark-core evidence.
+        clusters = [
+            np.flatnonzero(distances_squared[index] <= 14 * 14).tolist()
+            for index in range(len(glyph_cores))
+        ]
+        winning_cluster = max(
+            clusters,
+            key=lambda members: (
+                len(members),
+                int(dark_counts[members].sum()) if members else 0,
+            ),
+        )
+        required_support = len(glyph_cores) // 2 + 1
+    else:
+        winning_cluster = []
+        required_support = 1
+        distances_squared = np.empty((0, 0), dtype=np.int32)
+
+    if glyph_cores and len(winning_cluster) >= required_support:
+        selected_index = min(
+            winning_cluster,
+            key=lambda candidate: int(
+                distances_squared[candidate, winning_cluster].sum()
+            ),
+        )
+        selected_color = glyph_cores[selected_index][0]
+        method = "same-row glyph majority cluster medoid; actual source pixel"
+        color_votes = len(winning_cluster)
+    else:
+        # No majority among neighboring glyphs: use the target's own darkest
+        # real pixel mode as a same-row fallback, never a channel average.
+        dark_target = darkest_core(target_pixels, 30)
+        colors, frequencies = np.unique(
+            dark_target.reshape(-1, 3), axis=0, return_counts=True
+        )
+        selected_index = int(np.argmax(frequencies))
+        selected_color = tuple(map(int, colors[selected_index]))
+        method = "target glyph exact-color fallback; actual source pixel"
+        color_votes = int(frequencies[selected_index])
+
+    return selected_color, {
+        "components": len(glyph_cores),
+        "dark_pixels": int(sum(entry[1] for entry in glyph_cores)),
+        "unique_actual_colors": len({entry[0] for entry in glyph_cores}),
+        "exact_color_votes": color_votes,
+        "majority_cluster_glyphs": len(winning_cluster),
+        "majority_required_glyphs": required_support,
+        "per_glyph_actual_bgr": [list(entry[0]) for entry in glyph_cores],
+        "chosen_actual_bgr": list(selected_color),
+        "method": method + "; RGB channels are never averaged",
+    }
 
 def recover_sample_alpha(image, labels, sample_label, sample_box, radius):
     x, y, w, h, _ = sample_box
@@ -152,8 +249,12 @@ def replace_receipt_character(
 
     count, all_labels, all_stats, _ = cv2.connectedComponentsWithStats(binary, 8)
     row_color, color_diag = vote_exact_row_color(
-        source, all_labels, all_stats, target_center[1],
+        source,
+        all_labels,
+        all_stats,
+        target_center[1],
         (max(0, tx - 12 * th), min(source.shape[1], tx + 12 * th)),
+        target_label,
     )
     alpha, sample_diag = recover_sample_alpha(
         source, all_labels, sample_label, sample_box, inpaint_radius
