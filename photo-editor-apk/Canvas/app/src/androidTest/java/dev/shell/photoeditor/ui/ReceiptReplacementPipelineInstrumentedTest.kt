@@ -333,6 +333,94 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
 
     @Test
+    fun pythonReferenceAlgorithmReplacesSevenDigitPairsWithoutOcrInput() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        PythonReferenceReplacement.prepareRuntime(context)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
+
+        val (source, labels) = createSyntheticDigitReceipt()
+        try {
+            val encoded = ByteArrayOutputStream().use { stream ->
+                check(source.compress(Bitmap.CompressFormat.PNG, 100, stream))
+                stream.toByteArray()
+            }
+            val module = Python.getInstance().getModule("receipt_local_glyph_replacement")
+            val cases = listOf(
+                Triple(3001, 3002, "3->7"),
+                Triple(3003, 3004, "4->9"),
+                Triple(3005, 3006, "5->0"),
+                Triple(3007, 3008, "6->8"),
+                Triple(3002, 3008, "7->8"),
+                Triple(3009, 3004, "2->9"),
+                Triple(3005, 3008, "5->6"),
+            )
+
+            cases.forEach { (targetId, donorId, name) ->
+                val target = labels.first { it.id == targetId }
+                val donor = labels.first { it.id == donorId }
+                fun anchor(region: OcrCharacterRegion): Pair<Double, Double> {
+                    return region.quadrilateral.map { it.x }.average() to
+                        region.quadrilateral.map { it.y }.average()
+                }
+                val (targetX, targetY) = anchor(target)
+                val (donorX, donorY) = anchor(donor)
+                val result = module.callAttr(
+                    "replace_from_bytes",
+                    encoded,
+                    targetX,
+                    targetY,
+                    donorX,
+                    donorY,
+                    25,
+                    11,
+                    2.0,
+                )
+                val outputBytes = result.callAttr("__getitem__", "output_png")
+                    .toJava(ByteArray::class.java)
+                val report = result.callAttr("__getitem__", "report_json").toString()
+                val output = BitmapFactory.decodeByteArray(outputBytes, 0, outputBytes.size)
+                    ?: error("Python full reference algorithm returned an invalid PNG for $name")
+                try {
+                    assertEquals("$name image width must remain native", source.width, output.width)
+                    assertEquals("$name image height must remain native", source.height, output.height)
+                    assertTrue(
+                        "$name failed the complete Python pixel audit: $report",
+                        report.contains("\"pass\": true") || report.contains("\"pass\":true"),
+                    )
+                    assertTrue(
+                        "$name changed no pixels in its target",
+                        target.quadrilateral.any { point ->
+                            (point.y.toInt() until point.y.toInt() + 1).any { y ->
+                                (point.x.toInt() until point.x.toInt() + 1).any { x ->
+                                    output.getPixel(x, y) != source.getPixel(x, y)
+                                }
+                            }
+                        } || report.contains("\"target_region_changed_pixels\": "),
+                    )
+                    val left = donor.quadrilateral.minOf { it.x }.toInt()
+                    val top = donor.quadrilateral.minOf { it.y }.toInt()
+                    val right = donor.quadrilateral.maxOf { it.x }.toInt()
+                    val bottom = donor.quadrilateral.maxOf { it.y }.toInt()
+                    for (y in top until bottom) {
+                        for (x in left until right) {
+                            assertEquals(
+                                "$name must leave every original donor pixel untouched",
+                                source.getPixel(x, y),
+                                output.getPixel(x, y),
+                            )
+                        }
+                    }
+                } finally {
+                    output.recycle()
+                }
+            }
+        } finally {
+            source.recycle()
+        }
+    }
+
+
+    @Test
     fun syntheticReceiptReplacesSevenDifferentDigitPairsOnAndroid() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         PythonReferenceReplacement.prepareRuntime(context)
