@@ -118,6 +118,13 @@ jobs:
       - name: Install Android 17 SDK
         run: sdkmanager --channel=1 "platforms;android-37.0" "build-tools;37.0.0"
 
+      - name: Run glyph transform regression tests
+        working-directory: photo-editor-apk/Canvas
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest
+
       - name: Download and verify standalone models
         env:
           GH_TOKEN: ${{ github.token }}
