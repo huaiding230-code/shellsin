@@ -412,6 +412,8 @@ fun CanvasApp(
                         replacements = replacements,
                         approvedImageGlyphSampleIdsByTargetId =
                             captureResult.approvedImageGlyphSampleIdsByTargetId,
+                        crossRowImageGlyphSampleIdsByTargetId =
+                            captureResult.crossRowImageGlyphSampleIdsByTargetId,
                     )
                 }
                 val pythonReportText = buildString {
