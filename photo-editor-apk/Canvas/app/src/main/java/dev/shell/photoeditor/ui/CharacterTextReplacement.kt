@@ -1619,10 +1619,18 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 }
             }
 
-            // 不同文字行可能有轻微透视或拍摄倾斜差异；每条行带再用组件中心 PCA
-            // 做一次局部方向拟合。只接受与全图方向峰相差不超过 15° 的稳定修正。
+            // 不同文字行可能有轻微透视或拍摄倾斜差异；每条行带再用主体组件中心 PCA
+            // 做一次局部方向拟合。小数点、标点和细碎组件只参与行归属，不参与角度估计。
             modeLines.forEach { line ->
-                val centers = line.components.map {
+                val bodyComponents = line.components.filter {
+                    it.area >= 3 && max(it.width, it.height) >= 3
+                }
+                val fittedComponents = if (bodyComponents.size >= 3) {
+                    bodyComponents
+                } else {
+                    line.components
+                }
+                val centers = fittedComponents.map {
                     Offset(it.centerX, it.centerY)
                 }
                 if (centers.size >= 3) {
@@ -1854,11 +1862,31 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                     if (ratio <= 0.18f) candidates += ValleyCandidate(bin, ratio)
                 }
 
+                // 同一个宽谷可能连续很多个投影 bin 都低于阈值；
+                // 先把相邻低谷合并成一个候选，再选择谷底中心，不能在同一谷重复切割。
+                val valleyClusters = ArrayList<MutableList<ValleyCandidate>>()
+                val clusterJoinDistance = max(2, minimumCutSeparation / 3)
+                candidates.sortedBy { it.bin }.forEach { candidate ->
+                    val current = valleyClusters.lastOrNull()
+                    if (current != null &&
+                        candidate.bin - current.last().bin <= clusterJoinDistance
+                    ) {
+                        current += candidate
+                    } else {
+                        valleyClusters += mutableListOf(candidate)
+                    }
+                }
+                val representativeValleys = valleyClusters.map { cluster ->
+                    val bestRatio = cluster.minOf { it.ratio }
+                    val nearBest = cluster.filter { it.ratio <= bestRatio + 0.015f }
+                    nearBest[nearBest.size / 2]
+                }
+
                 val maximumCuts = (
                     runWidthPx / (typicalAdvance * 0.78f)
                 ).toInt().coerceAtLeast(1).coerceAtMost(8)
                 val selectedCuts = ArrayList<Int>()
-                candidates.sortedBy { it.ratio }.forEach { candidate ->
+                representativeValleys.sortedBy { it.ratio }.forEach { candidate ->
                     if (selectedCuts.size >= maximumCuts) return@forEach
                     if (selectedCuts.all {
                         abs(candidate.bin - it) >= minimumCutSeparation
