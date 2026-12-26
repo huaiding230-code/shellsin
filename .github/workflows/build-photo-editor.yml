@@ -188,6 +188,8 @@ jobs:
 
       - name: Run Android end-to-end image replacement test
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          ANDROID_I_WANT_MY_TCG: "yes"
         with:
           api-level: 36
           target: google_apis
