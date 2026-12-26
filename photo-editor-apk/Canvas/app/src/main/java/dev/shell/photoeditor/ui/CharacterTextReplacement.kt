@@ -1194,6 +1194,26 @@ private fun captureTextCharacterSnapshotsImpl(
  * 根据相邻字符测得的基线，计算横排字符的背景清理区域。
  * 清理区域左右边缘限制在目标字符与未修改相邻字符的中点之前。
  */
+internal fun needsTargetLocalPixelScan(
+    selectedCharacters: List<OcrCharacterRegion>,
+    replacements: List<String>,
+    association: PixelSemanticAssociationResult?,
+): Boolean {
+    if (association == null) return true
+    val matchedIds = association.labelsByGlyphIndex.values.mapTo(mutableSetOf()) { it.id }
+    if (selectedCharacters.any { it.id !in matchedIds }) return true
+    return selectedCharacters.zip(replacements).any { (target, replacement) ->
+        if (replacement.isBlank() || replacement == target.text) {
+            false
+        } else {
+            association.labelsByGlyphIndex.any { (glyphIndex, label) ->
+                glyphIndex in association.glyphs.indices &&
+                    label.text == replacement && label.id != target.id
+            }.not()
+        }
+    }
+}
+
 private fun visibleInkProjectionBounds(
     stats: CharacterInkStats,
     axis: Offset,
