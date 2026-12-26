@@ -47,10 +47,6 @@ import com.paddle.ocr.util.OpenCVUtils
 import dev.shell.photoeditor.models.EditMode
 import dev.shell.photoeditor.models.Action
 import dev.shell.photoeditor.models.ModelStorage
-import dev.shell.photoeditor.ext.EraserPatch
-import dev.shell.photoeditor.ext.GaRNetInpaintingEngine
-import dev.shell.photoeditor.ext.LocalMaskedTeleaInpainting
-import dev.shell.photoeditor.ext.TeleaBackgroundAssessment
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.OcrResultDialog
 import dev.shell.photoeditor.ui.composables.HistorySheet
@@ -389,7 +385,6 @@ fun CanvasApp(
         textReplacementDebugLog = ""
         textReplacementReportVisible = false
         ocrScope.launch {
-            var engine: GaRNetInpaintingEngine? = null
             var replacementStage = "读取字符信息"
             var captureDiagnosticsForLog = ""
             try {
@@ -405,117 +400,33 @@ fun CanvasApp(
                 val replacementPlan = captureResult.snapshots
                 captureDiagnosticsForLog = captureResult.diagnostics.joinToString("\n")
 
-                replacementStage = "局部背景复杂度分析"
-                val teleaAssessment = try {
-                    withContext(Dispatchers.Default) {
-                        LocalMaskedTeleaInpainting.assess(sourceImage, replacementPlan)
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    TeleaBackgroundAssessment(
-                        useTelea = false,
-                        diagnostics = listOf(
-                            "Telea 背景判断异常，改走 GaRNet：" +
-                                failure.javaClass.name + ": " +
-                                (failure.message ?: "无异常详情") +
-                                "\\n" + failure.stackTraceToString(),
-                        ),
+                replacementStage = "Python 参考字符替换"
+                val pythonReplacement = withContext(Dispatchers.Default) {
+                    PythonReferenceReplacement.replace(
+                        context = context,
+                        source = sourceImage.asAndroidBitmap(),
+                        selectedCharacters = selectedCharacters,
+                        referenceCharacters = referenceCharacters,
+                        replacements = replacements,
                     )
                 }
-                val completeCaptureDiagnostics = (captureResult.diagnostics +
-                    teleaAssessment.diagnostics).toMutableList()
-                captureDiagnosticsForLog = completeCaptureDiagnostics.joinToString("\n")
-
-                suspend fun repairWithGaRNet(): EraserPatch {
-                    replacementStage = "加载 GaRNet 模型"
-                    engine = withContext(Dispatchers.IO) {
-                        GaRNetInpaintingEngine.create(context)
-                    }
-                    replacementStage = "GaRNet 文字清理"
-                    return withContext(Dispatchers.Default) {
-                        engine!!.eraseRectangles(
-                            image = sourceImage,
-                            rectangles = replacementPlan.map { it.bounds },
-                        )
-                    }
+                val pythonReportText = buildString {
+                    appendLine("执行引擎：APK 内置 Python 3.10 + OpenCV/NumPy")
+                    appendLine("算法源码：receipt_local_glyph_replacement.py（与本地 Python 参考脚本共用）")
+                    appendLine("前景提取：cv2.adaptiveThreshold；blockSize=25；C=11；THRESH_BINARY_INV")
+                    appendLine("字符定位：8 邻域 connectedComponentsWithStats；OCR 中心只作像素锚点")
+                    appendLine("背景修复与重绘：Python Telea + 原始样本 alpha 覆盖率")
+                    appendLine("Python 像素补丁：变化像素=\${pythonReplacement.changedPixels}；" +
+                        "范围=\${pythonReplacement.bitmap.width}×\${pythonReplacement.bitmap.height}；" +
+                        "偏移=\${pythonReplacement.offset}")
+                    pythonReplacement.reports.forEach(::appendLine)
+                    appendLine("最终像素审计：Python 参考函数已完成边界外像素与样本完整性检查；未通过会直接抛错。")
                 }
+                captureDiagnosticsForLog = (
+                    captureResult.diagnostics + pythonReportText.lines()
+                ).joinToString("\n")
+                val reportText = pythonReportText
 
-                var backgroundRepairMethod = "未执行"
-                val cleanBackground = if (teleaAssessment.useTelea) {
-                    replacementStage = "像素掩码 Telea 局部背景修复"
-                    try {
-                        withContext(Dispatchers.Default) {
-                            LocalMaskedTeleaInpainting.erase(sourceImage, replacementPlan)
-                        }.also {
-                            backgroundRepairMethod = "局部掩码 Telea（半径 2px）"
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Throwable) {
-                        backgroundRepairMethod = "GaRNet（Telea 局部修复失败后回退）"
-                        completeCaptureDiagnostics +=
-                            "Telea 局部修复异常，保留原始失败并回退 GaRNet：" +
-                                failure.javaClass.name + ": " +
-                                (failure.message ?: "无异常详情") +
-                                "\\n" + failure.stackTraceToString()
-                        captureDiagnosticsForLog = completeCaptureDiagnostics.joinToString("\n")
-                        repairWithGaRNet()
-                    }
-                } else {
-                    backgroundRepairMethod = "GaRNet（局部背景复杂或 Telea 不可用）"
-                    repairWithGaRNet()
-                }
-                val repairedWidth = cleanBackground.bitmap.width
-                val repairedHeight = cleanBackground.bitmap.height
-                val backgroundRepairPassed = repairedWidth > 0 && repairedHeight > 0 &&
-                    cleanBackground.offset.x >= 0 && cleanBackground.offset.y >= 0 &&
-                    cleanBackground.offset.x + repairedWidth <= sourceImage.width &&
-                    cleanBackground.offset.y + repairedHeight <= sourceImage.height
-                TextReplacementStageTrace.record(
-                    completeCaptureDiagnostics,
-                    TextReplacementStage.BACKGROUND_REPAIR,
-                    if (backgroundRepairPassed) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
-                    "原图 ${sourceImage.width}×${sourceImage.height}px；目标数=${replacementPlan.size}",
-                    "${backgroundRepairMethod}；修复块=${repairedWidth}×${repairedHeight}px；偏移=${cleanBackground.offset}",
-                )
-                captureDiagnosticsForLog = completeCaptureDiagnostics.joinToString("\n")
-                check(backgroundRepairPassed) {
-                    "第8阶段局部背景修复未生成有效且位于原图范围内的修复块；停止绘制。"
-                }
-
-                replacementStage = "绘制替换数字"
-                // 第二步：根据清理前保存的字符档案，绘制替换文字并记录最终实际使用的参数。
-                val renderedReplacement = try {
-                    withContext(Dispatchers.Default) {
-                        renderTextReplacementPatch(
-                            repaired = cleanBackground,
-                            snapshots = replacementPlan,
-                            replacements = replacements,
-                            captureDiagnostics = completeCaptureDiagnostics,
-                        )
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    val renderFailureDiagnostics = (
-                        completeCaptureDiagnostics +
-                            (failure as? TextReplacementStageException)?.stageDiagnostics.orEmpty() +
-                            listOf(
-                                "第9阶段绘制入口：修复块尺寸=${cleanBackground.bitmap.width}×" +
-                                    "${cleanBackground.bitmap.height}px；偏移=${cleanBackground.offset}；" +
-                                    "目标数=${replacementPlan.size}；替换字符=${replacements.joinToString("")}。",
-                                "第9阶段完整异常堆栈：\n" + failure.stackTraceToString(),
-                            )
-                        ).distinct()
-                    throw TextReplacementStageException(
-                        "第9阶段绘制替换数字失败：${failure.message ?: failure.javaClass.simpleName}",
-                        renderFailureDiagnostics,
-                        failure,
-                    )
-                }
-
-                val reportText = renderedReplacement.report.toDisplayText()
                 val debugLogText = buildString {
                     appendLine("Photo Editor 字符替换诊断日志")
                     appendLine("时间戳：${System.currentTimeMillis()}")
@@ -552,9 +463,9 @@ fun CanvasApp(
                 editViewModel.addAction(
                     Action.Drawing.TextReplacement(
                         text = replacements.joinToString(separator = ""),
-                        patchBitmap = renderedReplacement.bitmap,
-                        patchOffset = cleanBackground.offset,
-                        originalCharacters = renderedReplacement.snapshots,
+                        patchBitmap = pythonReplacement.bitmap,
+                        patchOffset = pythonReplacement.offset,
+                        originalCharacters = replacementPlan,
                     )
                 )
                 ocrResultImage = null
@@ -612,7 +523,6 @@ fun CanvasApp(
                 }
                 textReplacementError = true
             } finally {
-                runCatching { engine?.close() }
                 textReplacementLoading = false
             }
         }
