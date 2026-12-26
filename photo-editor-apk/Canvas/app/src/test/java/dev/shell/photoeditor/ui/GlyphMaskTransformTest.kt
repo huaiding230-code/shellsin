@@ -94,9 +94,15 @@ class GlyphMaskTransformTest {
         // Verify the actual Android Bitmap/Canvas path, not only the matrix numbers.
         for (y in 0 until 26) {
             for (x in 0 until 13) {
+                val expected = source.getPixel(x, y)
+                val actual = output.getPixel(x + 13, y)
                 assertEquals(
-                    source.getPixel(x, y),
-                    output.getPixel(x + 13, y),
+                    String.format(
+                        "Bitmap/Canvas mismatch at source (%d,%d), destination (%d,%d): expected=0x%08X, actual=0x%08X",
+                        x, y, x + 13, y, expected, actual,
+                    ),
+                    expected,
+                    actual,
                 )
             }
         }
