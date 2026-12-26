@@ -4935,6 +4935,8 @@ private data class ImageGlyphTargetGeometry(
 private data class GlyphMaskShapeMetrics(
     val corePixelCount: Long,
     val perimeterEdgeCount: Long,
+    val horizontalPerimeterEdgeCount: Long,
+    val verticalPerimeterEdgeCount: Long,
     val partialPixelCount: Long,
     val partialAlphaMean: Float,
     val coverageAlphaSum: Long,
@@ -4975,6 +4977,8 @@ private fun measureGlyphMaskShape(
     readAlphaRow(1, next)
     var corePixels = 0L
     var perimeterEdges = 0L
+    var horizontalPerimeterEdges = 0L
+    var verticalPerimeterEdges = 0L
     var partialPixels = 0L
     var partialAlphaSum = 0L
     var coverageSum = 0L
@@ -4989,10 +4993,22 @@ private fun measureGlyphMaskShape(
             }
             if (alpha < 128) continue
             corePixels++
-            if (x == 0 || current[x - 1] < 128) perimeterEdges++
-            if (x == width - 1 || current[x + 1] < 128) perimeterEdges++
-            if (y == 0 || previous[x] < 128) perimeterEdges++
-            if (y == height - 1 || next[x] < 128) perimeterEdges++
+            if (x == 0 || current[x - 1] < 128) {
+                perimeterEdges++
+                verticalPerimeterEdges++
+            }
+            if (x == width - 1 || current[x + 1] < 128) {
+                perimeterEdges++
+                verticalPerimeterEdges++
+            }
+            if (y == 0 || previous[x] < 128) {
+                perimeterEdges++
+                horizontalPerimeterEdges++
+            }
+            if (y == height - 1 || next[x] < 128) {
+                perimeterEdges++
+                horizontalPerimeterEdges++
+            }
         }
 
         val recycledRow = previous
@@ -5005,6 +5021,8 @@ private fun measureGlyphMaskShape(
     return GlyphMaskShapeMetrics(
         corePixelCount = corePixels,
         perimeterEdgeCount = perimeterEdges,
+        horizontalPerimeterEdgeCount = horizontalPerimeterEdges,
+        verticalPerimeterEdgeCount = verticalPerimeterEdges,
         partialPixelCount = partialPixels,
         partialAlphaMean = if (partialPixels > 0L) {
             partialAlphaSum.toFloat() / partialPixels
@@ -5018,11 +5036,10 @@ private fun measureGlyphMaskShape(
 private fun compareGlyphMaskFidelity(
     source: GlyphMaskShapeMetrics,
     rendered: GlyphMaskShapeMetrics,
-    scaleAdvance: Float,
-    scaleCross: Float,
+    scaleX: Float,
+    scaleY: Float,
 ): GlyphMaskFidelity {
-    val determinant = abs(scaleAdvance * scaleCross).coerceAtLeast(0.0001f)
-    val perimeterScale = sqrt(determinant)
+    val determinant = abs(scaleX * scaleY).coerceAtLeast(0.0001f)
     fun relativeError(actual: Double, expected: Double): Float {
         if (expected <= 0.0) return if (actual <= 0.0) 0f else 1f
         return (abs(actual - expected) / expected).toFloat()
@@ -5036,9 +5053,14 @@ private fun compareGlyphMaskFidelity(
         rendered.corePixelCount.toDouble(),
         source.corePixelCount.toDouble() * determinant,
     )
+    // 水平边段和垂直边段沿仿射矩阵两条基向量分别缩放，避免非等比缩放
+    // 被误判成轮廓损伤。
+    val expectedPerimeter =
+        source.horizontalPerimeterEdgeCount.toDouble() * abs(scaleX) +
+            source.verticalPerimeterEdgeCount.toDouble() * abs(scaleY)
     val perimeterError = relativeError(
         rendered.perimeterEdgeCount.toDouble(),
-        source.perimeterEdgeCount.toDouble() * perimeterScale,
+        expectedPerimeter,
     )
     val sourceCompactness = if (source.corePixelCount > 0L) {
         source.perimeterEdgeCount.toDouble() * source.perimeterEdgeCount /
@@ -5945,11 +5967,13 @@ private fun drawImageGlyphReferenceMask(
                 1,
             )
         }
+        val finalMatrixValues = FloatArray(9)
+        createMappingMatrix().getValues(finalMatrixValues)
         val edgeFidelity = compareGlyphMaskFidelity(
             source = sourceShape,
             rendered = renderedShape,
-            scaleAdvance = activeScaleAdvance,
-            scaleCross = activeScaleCross,
+            scaleX = hypot(finalMatrixValues[0], finalMatrixValues[3]),
+            scaleY = hypot(finalMatrixValues[1], finalMatrixValues[4]),
         )
         val selectionScore = imageGlyphReferenceScore(snapshot, reference)
         val targetAngle = Math.toDegrees(
