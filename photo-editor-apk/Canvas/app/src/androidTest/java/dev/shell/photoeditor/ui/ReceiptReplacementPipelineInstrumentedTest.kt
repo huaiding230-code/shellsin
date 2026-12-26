@@ -214,17 +214,17 @@ class ReceiptReplacementPipelineInstrumentedTest {
             val lineCharacters = selectedLine.regions
                 .flatMap { it.characters }
                 .sortedBy { it.bounds.left }
-            val target = lineCharacters.firstOrNull { it.text == "5" }
-            assertNotNull("The selected OCR line has no 5 character box", target)
+            val selectedTarget = lineCharacters.firstOrNull { it.text == "5" }
+                ?: error("The selected OCR line has no 5 character box")
             assertTrue(
                 "The same OCR line has no independent 6 glyph sample",
-                lineCharacters.any { it.text == "6" && it.id != target!!.id },
+                lineCharacters.any { it.text == "6" && it.id != selectedTarget.id },
             )
 
             val allCharacters = ocrRegions.flatMap { it.characters }
             val capture = captureTextCharacterSnapshots(
                 image = sourceBitmap.asImageBitmap(),
-                characters = listOf(target!!),
+                characters = listOf(selectedTarget),
                 referenceCharacters = allCharacters,
                 replacements = listOf("6"),
             )
@@ -239,7 +239,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             val pythonPatch = PythonReferenceReplacement.replace(
                 context = appContext,
                 source = sourceBitmap,
-                selectedCharacters = listOf(target),
+                selectedCharacters = listOf(selectedTarget),
                 referenceCharacters = allCharacters,
                 replacements = listOf("6"),
             )
@@ -278,7 +278,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 changed.size,
             )
 
-            val sample = lineCharacters.first { it.text == "6" && it.id != target.id }
+            val sample = lineCharacters.first { it.text == "6" && it.id != selectedTarget.id }
             for (y in sample.bounds.top until sample.bounds.bottom) {
                 for (x in sample.bounds.left until sample.bounds.right) {
                     assertEquals(
@@ -290,8 +290,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
             }
             assertTrue(
                 "Python reference script did not record a passing strict pixel audit",
-                pythonPatch.reports.single().contains("\\"pass\\": true") ||
-                    pythonPatch.reports.single().contains("\\"pass\\":true"),
+                pythonPatch.reports.single().contains("\"pass\": true") ||
+                    pythonPatch.reports.single().contains("\"pass\":true"),
             )
 
             val reportText = buildString {
