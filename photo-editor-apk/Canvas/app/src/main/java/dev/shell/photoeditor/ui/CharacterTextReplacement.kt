@@ -308,7 +308,8 @@ internal fun captureTextCharacterSnapshots(
                 else -> 4
             }
         }
-        val targetBaselineMetricClass = baselineMetricClass(target.character.text)
+        // 新字的上/下边线类别由替换后的字符决定，不能沿用被替换原字的类别。
+        val targetBaselineMetricClass = baselineMetricClass(replacements[characterIndex])
         // 上/下边界都按最终会被复制的可见遮罩计算：实心核心或 alpha 覆盖率达到 128。
         // 不能只看实心 inkMask，否则会漏掉参与最终绘制的抗锯齿边缘像素。
         fun visibleInkBoundaryCenter(stats: CharacterInkStats, top: Boolean): Offset {
