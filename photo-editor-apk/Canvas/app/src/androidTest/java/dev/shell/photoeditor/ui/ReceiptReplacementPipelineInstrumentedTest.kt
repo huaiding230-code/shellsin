@@ -28,8 +28,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import kotlin.math.roundToInt
-import org.junit.Ignore
-import org.junit.Assume.assumeTrue
 
 /**
  * Runs the same OCR -> pixel capture -> Telea/GaRNet -> render -> pixel-audit
@@ -532,15 +530,13 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
     }
 
 
-    @Ignore("Requires the private user_receipt_5618.png asset; never upload it to the public repository.")
-    @Test
+    // Manual-only regression entry point. It is deliberately not annotated with @Test
+    // because the source photo is private and must never be uploaded to public CI.
     fun realUserReceiptReplacesMultipleDigitPairsThroughProductionAndroidPipeline() = runBlocking {
         val testContext = InstrumentationRegistry.getInstrumentation().context
-        assumeTrue(
-            "The original user receipt is private and is not committed to this public repository. " +
-                "Provide regression/user_receipt_5618.png locally to run this exact-photo test.",
-            testContext.assets.list("regression").orEmpty().contains("user_receipt_5618.png"),
-        )
+        check(testContext.assets.list("regression").orEmpty().contains("user_receipt_5618.png")) {
+            "Private regression asset missing: regression/user_receipt_5618.png"
+        }
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val outputDirectory = checkNotNull(appContext.getExternalFilesDir(null))
