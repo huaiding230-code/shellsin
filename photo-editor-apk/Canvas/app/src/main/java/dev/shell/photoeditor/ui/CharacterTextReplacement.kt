@@ -210,12 +210,16 @@ internal fun captureTextCharacterSnapshots(
         "整张原图像素扫描没有找到可用的文字字符区域；已停止替换，没有使用 OCR 框生成字符边界。"
     }
 
-    // 第二步只把 OCR 的字符文字标签关联到已找到的像素格；框宽、高、方向、边界均不参与。
-    val ocrLabelsByGlyphIndex = associateOcrLabelsWithPixelGlyphs(
+    // 第二步把 OCR 字素标签关联到真实像素段；多个字素粘在同一段时，
+    // 仅依据原图像素密度谷值拆分，不使用 OCR 框尺寸或边线确定字符边界。
+    val semanticAssociation = associateOcrLabelsWithPixelGlyphs(
         glyphs = initiallyScannedGlyphs,
         ocrCharacters = originalOcrCharacters,
         selectedIds = selectedOcrIds,
+        sourceWidth = source.width,
+        sourceHeight = source.height,
     )
+    val ocrLabelsByGlyphIndex = semanticAssociation.labelsByGlyphIndex
     val missingSelectedOcr = characters.filter { selected ->
         ocrLabelsByGlyphIndex.values.none { it.id == selected.id }
     }
@@ -224,7 +228,7 @@ internal fun captureTextCharacterSnapshots(
     }
 
     val scannedGlyphs = applyPixelGapVotes(
-        glyphs = initiallyScannedGlyphs,
+        glyphs = semanticAssociation.glyphs,
         labelsByGlyphIndex = ocrLabelsByGlyphIndex,
         sourceWidth = source.width,
         sourceHeight = source.height,
@@ -2360,11 +2364,251 @@ private fun ocrAnchorDistanceToPixelCell(anchor: Offset, cell: GlyphSampleCell):
 }
 
 /** OCR 只给像素字符贴文字标签；一个 OCR 标签最多关联一个全图像素字符。 */
+private data class PixelSemanticAssociationResult(
+    val glyphs: List<ScannedImageGlyph>,
+    val labelsByGlyphIndex: Map<Int, OcrCharacterRegion>,
+    val splitMergedPixelRuns: Int,
+    val recoveredCharacterLabels: Int,
+    val ambiguousCharacterLabels: Int,
+)
+
+/**
+ * 根据真实像素投影密度谷值拆开连在一起的字符。
+ * OCR 只提供字素数量和阅读顺序；切割位置、字符宽度和像素归属全部来自原图。
+ */
+private fun splitMergedPixelGlyphByDensity(
+    glyph: ScannedImageGlyph,
+    labelsInReadingOrder: List<OcrCharacterRegion>,
+    sourceWidth: Int,
+    sourceHeight: Int,
+): List<ScannedImageGlyph>? {
+    val characterCount = labelsInReadingOrder.size
+    val sourceIndices = glyph.cell.sourceInkPixelIndices
+    if (characterCount < 2 || sourceIndices.size < characterCount * 2) return null
+    if (labelsInReadingOrder.map { it.regionId }.distinct().size != 1) return null
+
+    val cell = glyph.cell
+    val advanceAxis = cell.advanceAxis
+    val crossAxis = cell.crossAxis
+    val halfExtent = pixelHalfExtentOnAxis(advanceAxis)
+    val projectionScale = 4f
+
+    var minCenter = Float.POSITIVE_INFINITY
+    var maxCenter = Float.NEGATIVE_INFINITY
+    val pixelAdvance = FloatArray(sourceIndices.size)
+    for (position in sourceIndices.indices) {
+        val index = sourceIndices[position]
+        if (index !in 0 until sourceWidth * sourceHeight) return null
+        val x = index % sourceWidth + 0.5f
+        val y = index / sourceWidth + 0.5f
+        val along = x * advanceAxis.x + y * advanceAxis.y
+        val across = x * crossAxis.x + y * crossAxis.y
+        if (across < cell.minCross - 0.01f || across > cell.maxCross + 0.01f) continue
+        pixelAdvance[position] = along
+        minCenter = min(minCenter, along)
+        maxCenter = max(maxCenter, along)
+    }
+    if (!minCenter.isFinite() || !maxCenter.isFinite()) return null
+
+    val axisOrigin = kotlin.math.floor((minCenter - halfExtent) * projectionScale) /
+        projectionScale
+    val binCount = (
+        kotlin.math.ceil((maxCenter + halfExtent - axisOrigin) * projectionScale).toInt() + 1
+    ).coerceAtLeast(1)
+    if (binCount < characterCount * 4 || binCount > max(sourceWidth, sourceHeight) * 8) {
+        return null
+    }
+
+    val profile = IntArray(binCount)
+    for (position in sourceIndices.indices) {
+        val along = pixelAdvance[position]
+        if (along == 0f && sourceIndices[position] != 0) continue
+        val first = kotlin.math.floor(
+            (along - halfExtent - axisOrigin) * projectionScale
+        ).toInt().coerceAtLeast(0)
+        val end = kotlin.math.ceil(
+            (along + halfExtent - axisOrigin) * projectionScale
+        ).toInt().coerceAtMost(binCount)
+        for (bin in first until end) profile[bin]++
+    }
+
+    val firstOccupied = profile.indexOfFirst { it > 0 }
+    val lastOccupied = profile.indexOfLast { it > 0 }
+    if (firstOccupied < 0 || lastOccupied <= firstOccupied) return null
+    val activeProfile = profile.copyOfRange(firstOccupied, lastOccupied + 1)
+    val activeBins = activeProfile.size
+    val totalAdvance = activeBins / projectionScale
+    val expectedWidth = totalAdvance / characterCount
+    val crossSpan = (cell.maxCross - cell.minCross).coerceAtLeast(1f)
+
+    // 允许窄字母（如 i/l）和宽字母（如 M/W），但不允许分割出近乎空白的小段。
+    val minimumWidth = max(1f, min(crossSpan * 0.12f, expectedWidth * 0.48f))
+    val maximumWidth = max(crossSpan * 1.85f, expectedWidth * 1.65f)
+    val minimumBins = max(2, kotlin.math.ceil(minimumWidth * projectionScale).toInt())
+    val maximumBins = kotlin.math.floor(maximumWidth * projectionScale)
+        .toInt().coerceAtMost(activeBins)
+
+    val prefixInk = IntArray(activeBins + 1)
+    for (i in activeProfile.indices) prefixInk[i + 1] = prefixInk[i] + activeProfile[i]
+    val minimumInkPerSegment = max(
+        characterCount,
+        (prefixInk.last() * 0.035f / characterCount).roundToInt(),
+    )
+
+    fun valleyRatio(boundary: Int): Float {
+        val radius = max(3, (expectedWidth * 0.42f * projectionScale).roundToInt())
+        var leftPeak = 0
+        var rightPeak = 0
+        for (i in max(0, boundary - radius) until max(0, boundary - 1)) {
+            leftPeak = max(leftPeak, activeProfile.getOrElse(i) { 0 })
+        }
+        for (i in min(activeBins, boundary + 1) until min(activeBins, boundary + radius)) {
+            rightPeak = max(rightPeak, activeProfile.getOrElse(i) { 0 })
+        }
+        val weakerPeak = min(leftPeak, rightPeak)
+        if (weakerPeak <= 0) return 1f
+        val valley = min(
+            activeProfile.getOrElse(boundary - 1) { 0 },
+            activeProfile.getOrElse(boundary) { 0 },
+        )
+        return valley.toFloat() / weakerPeak
+    }
+
+    val infinity = Float.POSITIVE_INFINITY
+    val costs = Array(characterCount + 1) { FloatArray(activeBins + 1) { infinity } }
+    val previous = Array(characterCount + 1) { IntArray(activeBins + 1) { -1 } }
+    costs[0][0] = 0f
+
+    for (segmentCount in 1..characterCount) {
+        for (endBin in 1..activeBins) {
+            val earliestStart = max(
+                if (segmentCount == 1) 0 else (segmentCount - 1) * minimumBins,
+                endBin - maximumBins,
+            )
+            val latestStart = endBin - minimumBins
+            if (earliestStart > latestStart) continue
+
+            for (startBin in earliestStart..latestStart) {
+                val priorCost = costs[segmentCount - 1][startBin]
+                if (!priorCost.isFinite()) continue
+                val segmentInk = prefixInk[endBin] - prefixInk[startBin]
+                if (segmentInk < minimumInkPerSegment) continue
+
+                val width = (endBin - startBin) / projectionScale
+                val widthPenalty = abs(kotlin.math.ln(width / expectedWidth.coerceAtLeast(0.5f))) * 0.12f
+                val cutPenalty = if (segmentCount == 1) {
+                    0f
+                } else {
+                    valleyRatio(startBin) * 1.65f
+                }
+                val score = priorCost + widthPenalty + cutPenalty
+                if (score < costs[segmentCount][endBin]) {
+                    costs[segmentCount][endBin] = score
+                    previous[segmentCount][endBin] = startBin
+                }
+            }
+        }
+    }
+
+    if (!costs[characterCount][activeBins].isFinite()) return null
+    val cutBins = ArrayList<Int>(characterCount - 1)
+    var cursor = activeBins
+    for (segmentCount in characterCount downTo 1) {
+        val startBin = previous[segmentCount][cursor]
+        if (startBin < 0) return null
+        if (segmentCount > 1) cutBins += startBin
+        cursor = startBin
+    }
+    if (cursor != 0) return null
+    val orderedCuts = cutBins.sorted()
+    if (orderedCuts.size != characterCount - 1) return null
+
+    val cutRatios = orderedCuts.map(::valleyRatio)
+    if (cutRatios.any { it > 0.78f } || cutRatios.average() > 0.48) return null
+
+    val boundaries = listOf(0) + orderedCuts + activeBins
+    val pixelBuffers = Array(characterCount) { IntArrayBuffer() }
+    for (position in sourceIndices.indices) {
+        val along = pixelAdvance[position]
+        val bin = kotlin.math.floor((along - axisOrigin) * projectionScale).toInt()
+        val activeBin = bin - firstOccupied
+        val segment = (0 until characterCount).firstOrNull { segmentIndex ->
+            activeBin >= boundaries[segmentIndex] && activeBin < boundaries[segmentIndex + 1]
+        } ?: (characterCount - 1)
+        pixelBuffers[segment].add(sourceIndices[position])
+    }
+
+    val result = ArrayList<ScannedImageGlyph>(characterCount)
+    val halfExtentForAxis = pixelHalfExtentOnAxis(advanceAxis)
+    for (segmentIndex in 0 until characterCount) {
+        val pixelIndices = pixelBuffers[segmentIndex].toIntArray()
+        if (pixelIndices.size < 2) return null
+        var segmentMin = Float.POSITIVE_INFINITY
+        var segmentMax = Float.NEGATIVE_INFINITY
+        for (index in pixelIndices) {
+            val x = index % sourceWidth + 0.5f
+            val y = index / sourceWidth + 0.5f
+            val along = x * advanceAxis.x + y * advanceAxis.y
+            segmentMin = min(segmentMin, along)
+            segmentMax = max(segmentMax, along)
+        }
+        if (!segmentMin.isFinite() || !segmentMax.isFinite()) return null
+
+        val inkStart = segmentMin - halfExtentForAxis
+        val inkEnd = segmentMax + halfExtentForAxis
+        val cropBounds = pixelCellCropBounds(
+            minAdvance = inkStart,
+            maxAdvance = inkEnd,
+            minCross = cell.minCross,
+            maxCross = cell.maxCross,
+            advanceAxis = advanceAxis,
+            crossAxis = crossAxis,
+            imageWidth = sourceWidth,
+            imageHeight = sourceHeight,
+        )
+        result += ScannedImageGlyph(
+            cell = cell.copy(
+                cropBounds = cropBounds,
+                minAdvance = inkStart,
+                maxAdvance = inkEnd,
+                sourceInkPixelIndices = pixelIndices,
+            ),
+            lineId = glyph.lineId,
+            inkStart = inkStart,
+            inkEnd = inkEnd,
+        )
+    }
+
+    // OCR 中心只用于校验文本顺序能否贴到切好的像素格，不参与 cutBins 的选择。
+    val ocrProjections = labelsInReadingOrder.map { label ->
+        val anchor = centerOf(label.quadrilateral)
+        anchor.x * advanceAxis.x + anchor.y * advanceAxis.y
+    }
+    val directionDelta = ocrProjections.last() - ocrProjections.first()
+    if (abs(directionDelta) < 0.5f) return null
+    val orderedSegments = if (directionDelta < 0f) result.reversed() else result
+
+    orderedSegments.zip(labelsInReadingOrder).forEach { (segment, label) ->
+        val distance = ocrAnchorDistanceToPixelCell(
+            centerOf(label.quadrilateral),
+            segment.cell,
+        )
+        if (distance > max(18f, crossSpan * 1.25f)) return null
+    }
+    return orderedSegments
+}
+
+/**
+ * OCR 标签先尝试一对一贴到像素字符格。
+ * 当多个同区域字素唯一落在同一个宽像素段时，先按像素密度谷值拆段，再贴语义标签。
+ */
 private fun associateOcrLabelsWithPixelGlyphs(
     glyphs: List<ScannedImageGlyph>,
     ocrCharacters: List<OcrCharacterRegion>,
     selectedIds: Set<Int>,
-): Map<Int, OcrCharacterRegion> {
+    sourceWidth: Int,
+    sourceHeight: Int,
+): PixelSemanticAssociationResult {
     data class LabelCandidate(
         val ocr: OcrCharacterRegion,
         val glyphIndex: Int,
@@ -2377,7 +2621,6 @@ private fun associateOcrLabelsWithPixelGlyphs(
         val selected: Boolean,
     )
 
-    // OCR 只提供文字标签。像素字符格已经由整图扫描生成，不能反过来被 OCR 框修正。
     val plans = ocrCharacters
         .filter { it.quadrilateral.size == 4 && singleGrapheme(it.text) != null }
         .distinctBy { it.id }
@@ -2394,10 +2637,10 @@ private fun associateOcrLabelsWithPixelGlyphs(
                     ),
                 )
                 val character = checkNotNull(singleGrapheme(ocr.text))
-                val implausiblySmallAlphanumeric =
+                val isTinyAlphanumeric =
                     Character.isLetterOrDigit(character.codePointAt(0)) &&
                         cell.sourceInkPixelIndices.size < 2
-                if (distance <= tolerance && !implausiblySmallAlphanumeric) {
+                if (distance <= tolerance && !isTinyAlphanumeric) {
                     LabelCandidate(ocr, index, distance, tolerance)
                 } else {
                     null
@@ -2410,9 +2653,59 @@ private fun associateOcrLabelsWithPixelGlyphs(
             )
         }
 
-    // 建立反向索引：一个像素格可能被多个 OCR 框靠近，一个 OCR 标签也可能靠近多个像素格。
+    // 先找多个字素是否共同落在同一个像素连通段上；只处理同一 OCR 检测区域。
+    val nearestPlanByGlyph = plans
+        .filter { plan ->
+            val second = plan.candidates.getOrNull(1)
+            second == null || second.distance - plan.candidates.first().distance >= 0.75f
+        }
+        .groupBy { it.candidates.first().glyphIndex }
+
+    val splitByOriginalGlyph = LinkedHashMap<Int, Pair<List<OcrCharacterRegion>, List<ScannedImageGlyph>>>()
+    val splitLabelIds = mutableSetOf<Int>()
+    nearestPlanByGlyph.forEach { (glyphIndex, group) ->
+        if (group.size < 2) return@forEach
+        val regionIds = group.map { it.ocr.regionId }.distinct()
+        if (regionIds.size != 1) return@forEach
+        val orderedLabels = group.map { it.ocr }.sortedBy { it.id }
+        val splitSegments = splitMergedPixelGlyphByDensity(
+            glyph = glyphs[glyphIndex],
+            labelsInReadingOrder = orderedLabels,
+            sourceWidth = sourceWidth,
+            sourceHeight = sourceHeight,
+        ) ?: return@forEach
+        splitByOriginalGlyph[glyphIndex] = orderedLabels to splitSegments
+        orderedLabels.forEach { splitLabelIds += it.id }
+    }
+
+    val expandedGlyphs = ArrayList<ScannedImageGlyph>(glyphs.size + splitLabelIds.size)
+    val assignments = LinkedHashMap<Int, OcrCharacterRegion>()
+    val newIndexByOriginalIndex = mutableMapOf<Int, Int>()
+    var recoveredLabels = 0
+    glyphs.indices.forEach { oldIndex ->
+        val split = splitByOriginalGlyph[oldIndex]
+        if (split != null) {
+            val (labels, segments) = split
+            segments.zip(labels).forEach { (segment, label) ->
+                assignments[expandedGlyphs.size] = label
+                expandedGlyphs += segment
+                recoveredLabels++
+            }
+        } else {
+            newIndexByOriginalIndex[oldIndex] = expandedGlyphs.size
+            expandedGlyphs += glyphs[oldIndex]
+        }
+    }
+
     val candidatesByGlyph = plans
-        .flatMap { it.candidates }
+        .filter { it.ocr.id !in splitLabelIds }
+        .flatMap { plan ->
+            plan.candidates.mapNotNull { candidate ->
+                val newIndex = newIndexByOriginalIndex[candidate.glyphIndex]
+                    ?: return@mapNotNull null
+                candidate.copy(glyphIndex = newIndex)
+            }
+        }
         .groupBy { it.glyphIndex }
         .mapValues { (_, values) ->
             values.sortedWith(
@@ -2421,40 +2714,45 @@ private fun associateOcrLabelsWithPixelGlyphs(
             )
         }
 
-    val assignments = LinkedHashMap<Int, OcrCharacterRegion>()
-    val usedOcrIds = mutableSetOf<Int>()
-    val orderedPlans = plans.sortedWith(
-        compareByDescending<OcrLabelPlan> { it.selected }
-            .thenBy { it.candidates.first().distance }
-            .thenByDescending { it.ocr.confidence }
-    )
+    val orderedPlans = plans
+        .filter { it.ocr.id !in splitLabelIds }
+        .sortedWith(
+            compareByDescending<OcrLabelPlan> { it.selected }
+                .thenBy { it.candidates.first().distance }
+                .thenByDescending { it.ocr.confidence }
+        )
+    val assignedOcrIds = assignments.values.mapTo(mutableSetOf()) { it.id }
 
     for (plan in orderedPlans) {
-        if (plan.ocr.id in usedOcrIds) continue
-        val nearestPixel = plan.candidates.firstOrNull() ?: continue
-        // 首选像素格已被别的 OCR 标签占用时，不把当前标签挪到第二近的字符上。
-        if (nearestPixel.glyphIndex in assignments) continue
-        val nextPixel = plan.candidates.getOrNull(1)
+        if (plan.ocr.id in assignedOcrIds) continue
+        val originalCandidate = plan.candidates.firstOrNull() ?: continue
+        val newGlyphIndex = newIndexByOriginalIndex[originalCandidate.glyphIndex] ?: continue
+        if (newGlyphIndex in assignments) continue
+        val second = plan.candidates.getOrNull(1)
+        if (second != null &&
+            second.distance - originalCandidate.distance < 0.75f
+        ) continue
 
-        // OCR 标签对两个像素格几乎同样接近时不猜。
-        if (nextPixel != null && nextPixel.distance - nearestPixel.distance < 0.75f) {
-            continue
-        }
-
-        // 反向比较必须包含全部 OCR 标签（包括已分配的标签），否则会把落败标签
-        // 误当成下一格的最近邻，造成语义串位。
-        val nearestLabels = candidatesByGlyph[nearestPixel.glyphIndex].orEmpty()
+        val nearestLabels = candidatesByGlyph[newGlyphIndex].orEmpty()
         val bestLabel = nearestLabels.firstOrNull() ?: continue
         val secondLabel = nearestLabels.getOrNull(1)
         if (bestLabel.ocr.id != plan.ocr.id) continue
-        if (secondLabel != null && secondLabel.distance - bestLabel.distance < 0.75f) {
-            continue
-        }
+        if (secondLabel != null &&
+            secondLabel.distance - bestLabel.distance < 0.75f
+        ) continue
 
-        assignments[nearestPixel.glyphIndex] = plan.ocr
-        usedOcrIds += plan.ocr.id
+        assignments[newGlyphIndex] = plan.ocr
+        assignedOcrIds += plan.ocr.id
     }
-    return assignments
+
+    val ambiguous = plans.size - assignments.size
+    return PixelSemanticAssociationResult(
+        glyphs = expandedGlyphs,
+        labelsByGlyphIndex = assignments,
+        splitMergedPixelRuns = splitByOriginalGlyph.size,
+        recoveredCharacterLabels = recoveredLabels,
+        ambiguousCharacterLabels = ambiguous,
+    )
 }
 
 /**
