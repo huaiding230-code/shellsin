@@ -162,6 +162,7 @@ def replace_one(
     threshold_c: int = 11,
     anchor_radius: float = 8.0,
     inpaint_radius: float = 2.0,
+    allow_cross_row_donor: bool = False,
 ):
     if block_size < 3 or block_size % 2 == 0:
         raise ValueError("ADAPTIVE_THRESHOLD_BLOCK_SIZE_MUST_BE_ODD_AND_GE_3")
@@ -182,7 +183,7 @@ def replace_one(
     dx, dy, dw, dh, donor_area = donor_box
     if abs(th - dh) > max(1, round(th * 0.08)):
         raise RuntimeError(f"DONOR_HEIGHT_MISMATCH target={th}px donor={dh}px")
-    if abs(ty - dy) > 1:
+    if abs(ty - dy) > 1 and not allow_cross_row_donor:
         raise RuntimeError(f"DONOR_TOP_EDGE_MISMATCH target={ty}px donor={dy}px")
 
     _, all_labels, all_stats, _ = cv2.connectedComponentsWithStats(binary, 8)
@@ -265,6 +266,8 @@ def replace_one(
             "ink_pixels": donor_area,
             "top_delta_px": dy - ty,
             "height_delta_px": dh - th,
+            "cross_row_donor_allowed": bool(allow_cross_row_donor),
+            "top_edge_delta_px": dy - ty,
             "native_size_preserved": True,
         },
         "donor_alpha_recovery": donor_alpha_report,
@@ -299,6 +302,7 @@ def replace_from_bytes(
     threshold_block=25,
     threshold_c=11,
     inpaint_radius=2.0,
+    allow_cross_row_donor=False,
 ):
     """Android/Chaquopy entry point: OCR coordinates are anchors, not glyph masks."""
     encoded = np.frombuffer(bytes(encoded_image), dtype=np.uint8)
@@ -313,6 +317,7 @@ def replace_from_bytes(
         threshold_c=int(threshold_c),
         anchor_radius=8.0,
         inpaint_radius=float(inpaint_radius),
+        allow_cross_row_donor=bool(allow_cross_row_donor),
     )
     ok, output_png = cv2.imencode(".png", output)
     if not ok:
