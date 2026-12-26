@@ -305,7 +305,16 @@ private fun captureTextCharacterSnapshotsImpl(
         labels: List<OcrCharacterRegion>,
         phase: String,
     ): PixelSemanticAssociationResult? {
-        if (glyphs.isEmpty()) return null
+        if (glyphs.isEmpty()) {
+            TextReplacementStageTrace.record(
+                scanDiagnostics,
+                TextReplacementStage.OCR_ASSOCIATION,
+                TextReplacementStageState.FALLBACK,
+                phase + "像素字符格=0；OCR 标签=" + labels.size,
+                "本次尝试未进入标签关联；等待局部/备用扫描",
+            )
+            return null
+        }
         return try {
             associateOcrLabelsWithPixelGlyphs(
                 glyphs = glyphs,
@@ -314,15 +323,37 @@ private fun captureTextCharacterSnapshotsImpl(
                 sourceWidth = source.width,
                 sourceHeight = source.height,
             ).also { result ->
+                val uniquelyMatchedSelected = result.labelsByGlyphIndex.values
+                    .count { it.id in selectedOcrIds }
+                val selectedPassed = uniquelyMatchedSelected == characters.size
                 scanDiagnostics += phase + "语义关联：像素字格 " + result.glyphs.size +
                     " 个；唯一 OCR 匹配 " + result.labelsByGlyphIndex.size +
                     " 个；粘连拆分 " + result.splitMergedPixelRuns +
                     " 次；恢复标签 " + result.recoveredCharacterLabels +
                     " 个；歧义标签 " + result.ambiguousCharacterLabels + " 个。"
+                TextReplacementStageTrace.record(
+                    scanDiagnostics,
+                    TextReplacementStage.OCR_ASSOCIATION,
+                    if (selectedPassed) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
+                    phase + "像素字格=" + glyphs.size + "；OCR 标签=" + labels.size,
+                    "唯一匹配=" + result.labelsByGlyphIndex.size +
+                        "；选中唯一关联=" + uniquelyMatchedSelected + "/" + characters.size,
+                    "粘连拆分=" + result.splitMergedPixelRuns +
+                        "；恢复标签=" + result.recoveredCharacterLabels +
+                        "；歧义标签=" + result.ambiguousCharacterLabels,
+                )
             }
         } catch (failure: Throwable) {
             scanDiagnostics += phase + "语义关联异常：" + failure.javaClass.name +
                 ": " + (failure.message ?: "无异常详情")
+            TextReplacementStageTrace.record(
+                scanDiagnostics,
+                TextReplacementStage.OCR_ASSOCIATION,
+                TextReplacementStageState.FAIL,
+                phase + "像素字符格=" + glyphs.size + "；OCR 标签=" + labels.size,
+                "关联异常：" + failure.javaClass.simpleName,
+                failure.message ?: "无异常详情",
+            )
             null
         }
     }
@@ -1120,6 +1151,29 @@ private fun captureTextCharacterSnapshotsImpl(
         sealOriginalCharacterArchive(snapshot)
     }
 
+    val archiveExpectedFields = capturedSnapshots.size * 79
+    val archiveStoredFields = capturedSnapshots.sumOf { it.rendererReadbackFieldHashes.size }
+    val glyphArchiveValid = capturedSnapshots.size == characters.size &&
+        capturedSnapshots.all { snapshot ->
+            snapshot.cropWidthPx > 0 && snapshot.cropHeightPx > 0 &&
+                snapshot.sourceInkMask.size.toLong() ==
+                    snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx &&
+                snapshot.sourceEdgeCoverage.size.toLong() ==
+                    snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
+        } &&
+        archiveStoredFields == archiveExpectedFields
+    TextReplacementStageTrace.record(
+        scanDiagnostics,
+        TextReplacementStage.GLYPH_ARCHIVE,
+        if (glyphArchiveValid) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
+        "已唯一关联选中字符=" + selectedPixelCharacters.size + "/" + characters.size,
+        "字形档案=" + capturedSnapshots.size +
+            "；字段校验=" + archiveStoredFields + "/" + archiveExpectedFields,
+        "原始墨迹遮罩、边缘覆盖和裁剪尺寸均需一致",
+    )
+    require(glyphArchiveValid) {
+        "第7阶段字形采集与档案验收失败；没有把不完整档案交给背景修复和绘制。"
+    }
     val mappedCharacters = ocrLabelsByGlyphIndex.size
     val mappedSelectedCharacters = characters.size - semanticMissingSelected.size
     val lineCount = scannedGlyphs.map { it.lineId }.distinct().size
