@@ -162,7 +162,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 assertEquals(source.height, output.height)
                 assertTrue(
                     "Python OpenCV/NumPy did not report a passing pixel audit: $report",
-                    report.contains("\\"pass\\": true") || report.contains("\\"pass\\":true"),
+                    report.contains("\"pass\": true") || report.contains("\"pass\":true"),
                 )
                 val targetChanged = (15 until 31).any { y ->
                     (20 until 27).any { x ->
