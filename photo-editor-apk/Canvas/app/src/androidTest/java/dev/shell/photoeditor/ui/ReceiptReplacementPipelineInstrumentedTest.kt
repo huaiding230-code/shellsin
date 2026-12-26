@@ -478,6 +478,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     referenceCharacters = labels,
                     replacements = listOf(replacement),
 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                    crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                 )
                 val pythonReport = patch.reports.joinToString("\n")
                 assertTrue("Python pixel audit failed for $original->$replacement: $pythonReport",
@@ -689,6 +690,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                         referenceCharacters = allCharacters,
                         replacements = listOf(digitCase.to),
 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                    crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                     )
                     val patchReport = patch.reports.joinToString("\n")
                     assertTrue(
@@ -889,6 +891,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 referenceCharacters = allCharacters,
                 replacements = listOf("6"),
 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                    crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
             )
             patchBitmap = pythonPatch.bitmap.asAndroidBitmap()
             outputBitmap = Bitmap.createBitmap(
