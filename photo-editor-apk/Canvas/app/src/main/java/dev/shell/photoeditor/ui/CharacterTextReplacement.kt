@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
+import android.graphics.Matrix
 import android.graphics.Path
 import android.graphics.RectF
 import androidx.compose.ui.geometry.Offset
@@ -4136,45 +4137,123 @@ private fun isTypographicDescender(text: String): Boolean =
         it.isLowerCase() && it in setOf('g', 'j', 'p', 'q', 'y')
     } == true
 
+private data class ProjectedImageGlyph(
+    val advanceAxis: Offset,
+    val crossAxis: Offset,
+    val minAdvance: Float,
+    val maxAdvance: Float,
+    val minCross: Float,
+    val maxCross: Float,
+    val advanceHalfExtent: Float,
+    val crossHalfExtent: Float,
+    val center: Offset,
+    val baselineAnchor: Offset,
+    val inkWidthPx: Float,
+    val inkHeightPx: Float,
+    val aboveBaselineHeightPx: Float,
+    val belowBaselineExtentPx: Float,
+)
+
+private fun projectImageGlyph(reference: TextGlyphReference): ProjectedImageGlyph {
+    val radians = Math.toRadians(reference.angleDegrees.toDouble())
+    val advanceAxis = Offset(cos(radians).toFloat(), sin(radians).toFloat())
+    val crossAxis = Offset(-advanceAxis.y, advanceAxis.x)
+    val advanceHalfExtent = pixelHalfExtentOnAxis(advanceAxis)
+    val crossHalfExtent = pixelHalfExtentOnAxis(crossAxis)
+    val pixelCount = reference.cropWidthPx.toLong() * reference.cropHeightPx
+    val validMask = pixelCount in 1..Int.MAX_VALUE.toLong() &&
+        reference.inkMask.size.toLong() == pixelCount &&
+        reference.edgeCoverage.size.toLong() == pixelCount
+
+    var minimumAdvance = Float.POSITIVE_INFINITY
+    var maximumAdvance = Float.NEGATIVE_INFINITY
+    var minimumCross = Float.POSITIVE_INFINITY
+    var maximumCross = Float.NEGATIVE_INFINITY
+
+    if (validMask) {
+        for (index in 0 until pixelCount.toInt()) {
+            val solid = (reference.inkMask[index].toInt() and 0xFF) >= 128
+            val edge = (reference.edgeCoverage[index].toInt() and 0xFF) >= 128
+            if (!solid && !edge) continue
+
+            val x = reference.cropOffset.x + index % reference.cropWidthPx + 0.5f
+            val y = reference.cropOffset.y + index / reference.cropWidthPx + 0.5f
+            val advance = x * advanceAxis.x + y * advanceAxis.y
+            val cross = x * crossAxis.x + y * crossAxis.y
+            minimumAdvance = min(minimumAdvance, advance)
+            maximumAdvance = max(maximumAdvance, advance)
+            minimumCross = min(minimumCross, cross)
+            maximumCross = max(maximumCross, cross)
+        }
+    }
+
+    if (!minimumAdvance.isFinite() || !maximumAdvance.isFinite() ||
+        !minimumCross.isFinite() || !maximumCross.isFinite()
+    ) {
+        // 档案遮罩损坏时只用保存的墨迹矩形作有限回退；不会借用 OCR 框。
+        val bounds = reference.inkBounds
+        val corners = arrayOf(
+            Offset(reference.cropOffset.x + bounds.left, reference.cropOffset.y + bounds.top),
+            Offset(reference.cropOffset.x + bounds.right, reference.cropOffset.y + bounds.top),
+            Offset(reference.cropOffset.x + bounds.right, reference.cropOffset.y + bounds.bottom),
+            Offset(reference.cropOffset.x + bounds.left, reference.cropOffset.y + bounds.bottom),
+        )
+        minimumAdvance = corners.minOf { it.x * advanceAxis.x + it.y * advanceAxis.y }
+        maximumAdvance = corners.maxOf { it.x * advanceAxis.x + it.y * advanceAxis.y }
+        minimumCross = corners.minOf { it.x * crossAxis.x + it.y * crossAxis.y }
+        maximumCross = corners.maxOf { it.x * crossAxis.x + it.y * crossAxis.y }
+    }
+
+    val advanceExtent = (maximumAdvance - minimumAdvance + 2f * advanceHalfExtent)
+        .coerceAtLeast(1f)
+    val crossExtent = (maximumCross - minimumCross + 2f * crossHalfExtent)
+        .coerceAtLeast(1f)
+    val centerAdvance = (minimumAdvance + maximumAdvance) * 0.5f
+
+    // 下伸量只由真正的下伸字母保留；数字、普通字母及符号统一落到共同基线。
+    val descenderOffset = if (
+        isTypographicDescender(reference.text) &&
+        reference.bottomOffsetFromBaselinePx.isFinite()
+    ) {
+        reference.bottomOffsetFromBaselinePx
+    } else {
+        0f
+    }
+    val baselineCross = maximumCross + crossHalfExtent - descenderOffset
+    val topCross = minimumCross - crossHalfExtent
+    val aboveBaseline = (baselineCross - topCross).coerceAtLeast(1f)
+    val belowBaseline = (descenderOffset).coerceAtLeast(0f)
+
+    fun pointAt(advance: Float, cross: Float) = Offset(
+        advanceAxis.x * advance + crossAxis.x * cross,
+        advanceAxis.y * advance + crossAxis.y * cross,
+    )
+
+    return ProjectedImageGlyph(
+        advanceAxis = advanceAxis,
+        crossAxis = crossAxis,
+        minAdvance = minimumAdvance - advanceHalfExtent,
+        maxAdvance = maximumAdvance + advanceHalfExtent,
+        minCross = topCross,
+        maxCross = maximumCross + crossHalfExtent,
+        advanceHalfExtent = advanceHalfExtent,
+        crossHalfExtent = crossHalfExtent,
+        center = pointAt(centerAdvance, (minimumCross + maximumCross) * 0.5f),
+        baselineAnchor = pointAt(centerAdvance, baselineCross),
+        inkWidthPx = if (reference.isVertical) crossExtent else advanceExtent,
+        inkHeightPx = if (reference.isVertical) advanceExtent else aboveBaseline,
+        aboveBaselineHeightPx = aboveBaseline,
+        belowBaselineExtentPx = belowBaseline,
+    )
+}
+
 private fun imageGlyphBaselineProjection(
     snapshot: TextCharacterSnapshot,
     reference: TextGlyphReference,
 ): Float {
-    val anchor = if (snapshot.isVertical) {
-        Offset(
-            reference.cropOffset.x + reference.inkBounds.center.x,
-            reference.cropOffset.y + reference.inkBounds.center.y,
-        )
-    } else {
-        // 与最终复制遮罩使用同一边界：实心像素或可见抗锯齿覆盖率达到 128。
-        val visibleBounds = imageGlyphVisibleBounds(reference)
-        val bottomRow = (visibleBounds.bottom - 0.5f)
-            .roundToInt().coerceIn(0, reference.cropHeightPx - 1)
-        var bottomCenterX = visibleBounds.center.x
-        val left = visibleBounds.left.toInt().coerceIn(0, reference.cropWidthPx - 1)
-        val right = visibleBounds.right.roundToInt()
-            .coerceIn(left + 1, reference.cropWidthPx)
-        var sumX = 0f
-        var count = 0
-        for (x in left until right) {
-            val index = bottomRow * reference.cropWidthPx + x
-            val solid = (reference.inkMask[index].toInt() and 0xFF) >= 128
-            val edge = (reference.edgeCoverage[index].toInt() and 0xFF) >= 128
-            if (solid || edge) {
-                sumX += x + 0.5f
-                count++
-            }
-        }
-        if (count > 0) bottomCenterX = sumX / count
-        Offset(
-            reference.cropOffset.x + bottomCenterX,
-            reference.cropOffset.y + bottomRow + 0.5f,
-        )
-    }
-    val edgeProjection = anchor.x * snapshot.sourceCrossAxis.x +
-        anchor.y * snapshot.sourceCrossAxis.y +
-        if (snapshot.isVertical) 0f else pixelHalfExtentOnAxis(snapshot.sourceCrossAxis)
-    return edgeProjection - reference.bottomOffsetFromBaselinePx
+    val projected = projectImageGlyph(reference)
+    return projected.baselineAnchor.x * snapshot.sourceCrossAxis.x +
+        projected.baselineAnchor.y * snapshot.sourceCrossAxis.y
 }
 
 private fun imageGlyphReferenceScore(
@@ -4204,7 +4283,7 @@ private fun imageGlyphReferenceScore(
     val sameVisualLineForWidth = crossDistanceForWidth <= max(3f, targetHeight * 0.18f)
     val naturalWidthScale = if (sameVisualLineForWidth) 1f else scaleToRow
     val maximumTargetWidth = maximumImageGlyphInkWidth(snapshot)
-    val naturalTargetWidth = imageGlyphVisibleBounds(reference).width * naturalWidthScale
+    val naturalTargetWidth = projectImageGlyph(reference).inkWidthPx * naturalWidthScale
     val widthOverflowPenalty = if (maximumTargetWidth.isFinite()) {
         (max(0f, naturalTargetWidth - maximumTargetWidth) /
             maximumTargetWidth.coerceAtLeast(1f)) * 1.5f
@@ -4298,33 +4377,47 @@ private fun normalizedGlyphShapeSignature(
         expectedPixels > Int.MAX_VALUE ||
         reference.inkMask.size.toLong() != expectedPixels
     ) return null
-    val bounds = reference.inkBounds
-    if (bounds.width <= 0f || bounds.height <= 0f) return null
 
-    // 归一化到固定网格，只比较字形轮廓，不让字号、颜色和抗锯齿覆盖率左右选样。
+    val projection = projectImageGlyph(reference)
     val gridWidth = 16
     val gridHeight = 24
     val inkCounts = IntArray(gridWidth * gridHeight)
     val pixelCounts = IntArray(gridWidth * gridHeight)
-    val left = bounds.left.toInt().coerceIn(0, reference.cropWidthPx - 1)
-    val top = bounds.top.toInt().coerceIn(0, reference.cropHeightPx - 1)
-    val right = bounds.right.roundToInt().coerceIn(left + 1, reference.cropWidthPx)
-    val bottom = bounds.bottom.roundToInt().coerceIn(top + 1, reference.cropHeightPx)
+    val advanceExtent = (projection.maxAdvance - projection.minAdvance).coerceAtLeast(1f)
+    val crossExtent = (projection.maxCross - projection.minCross).coerceAtLeast(1f)
 
-    for (y in top until bottom) {
-        val gridY = (((y + 0.5f - bounds.top) / bounds.height) * gridHeight)
-            .toInt().coerceIn(0, gridHeight - 1)
-        for (x in left until right) {
-            val gridX = (((x + 0.5f - bounds.left) / bounds.width) * gridWidth)
-                .toInt().coerceIn(0, gridWidth - 1)
+    for (y in 0 until reference.cropHeightPx) {
+        for (x in 0 until reference.cropWidthPx) {
+            val index = y * reference.cropWidthPx + x
+            val globalX = reference.cropOffset.x + x + 0.5f
+            val globalY = reference.cropOffset.y + y + 0.5f
+            val advance = globalX * projection.advanceAxis.x +
+                globalY * projection.advanceAxis.y
+            val cross = globalX * projection.crossAxis.x +
+                globalY * projection.crossAxis.y
+
+            val advanceFraction = ((advance - projection.minAdvance) / advanceExtent)
+                .coerceIn(0f, 0.999999f)
+            val crossFraction = ((cross - projection.minCross) / crossExtent)
+                .coerceIn(0f, 0.999999f)
+            val gridX = if (reference.isVertical) {
+                (crossFraction * gridWidth).toInt()
+            } else {
+                (advanceFraction * gridWidth).toInt()
+            }
+            val gridY = if (reference.isVertical) {
+                (advanceFraction * gridHeight).toInt()
+            } else {
+                (crossFraction * gridHeight).toInt()
+            }
             val bin = gridY * gridWidth + gridX
             pixelCounts[bin]++
-            val sourceIndex = y * reference.cropWidthPx + x
-            if ((reference.inkMask[sourceIndex].toInt() and 0xFF) >= 128) {
+            if ((reference.inkMask[index].toInt() and 0xFF) >= 128) {
                 inkCounts[bin]++
             }
         }
     }
+
     return FloatArray(inkCounts.size) { index ->
         if (pixelCounts[index] > 0) {
             inkCounts[index].toFloat() / pixelCounts[index]
@@ -4398,7 +4491,7 @@ private fun matchingImageGlyphReference(
         (snapshot.sourceReferenceContext?.inkHeightPx ?: snapshot.fontSize) * 0.98f,
     )
     val widthPlausibleCandidates = candidates.filter {
-        imageGlyphVisibleBounds(it).width <= maximumGlyphInkWidth
+        projectImageGlyph(it).inkWidthPx <= maximumGlyphInkWidth
     }.ifEmpty {
         candidates
     }
@@ -4450,53 +4543,41 @@ private fun imageGlyphTargetGeometry(
         (context?.inkHeightPx ?: snapshot.fontSize)
     }.coerceAtLeast(1f)
 
-    // 同行样本仍优先；最终高度由独立保存的上/下边线决定。
-    // 若同行样本的上下边界本来一致，比例自然为 1，不会发生二次缩放。
-    val sampleCenterX = reference.cropOffset.x + reference.inkBounds.center.x
-    val sampleCenterY = reference.cropOffset.y + reference.inkBounds.center.y
-    val deltaX = sampleCenterX - snapshot.sourceCenter.x
-    val deltaY = sampleCenterY - snapshot.sourceCenter.y
-    val crossDistance = abs(
-        imageGlyphBaselineProjection(snapshot, reference) -
-            snapshot.sourceLineBaselineProjectionPx
-    )
-    val sameVisualLine = crossDistance <= max(3f, preferredHeight * 0.18f)
-    val visualBounds = imageGlyphVisibleBounds(reference)
-    val visualWidth = visualBounds.width.coerceAtLeast(1f)
-    val visualHeight = visualBounds.height.coerceAtLeast(1f)
-    val heightScale = (preferredHeight / visualHeight).coerceAtLeast(0.01f)
-    // 实际墨迹底部可能低于共同基线；该下伸量会进入绘制位置，也必须计入最终字形高度。
-    val sampleVisualBottom = if (snapshot.isVertical) {
-        0f
-    } else {
-        val bottomCenter = Offset(
-            reference.cropOffset.x + visualBounds.center.x,
-            reference.cropOffset.y + visualBounds.bottom,
+    // 真实样本先投影到自身文字轴，再映射到目标文字轴；AABB 不再参与字号计算。
+    val source = projectImageGlyph(reference)
+    val sampleBaselineInTargetAxis = imageGlyphBaselineProjection(snapshot, reference)
+    val targetBaseline = snapshot.sourceLineBaselineProjectionPx
+    val crossDistance = if (snapshot.isVertical) {
+        abs(
+            source.center.x * snapshot.sourceCrossAxis.x +
+                source.center.y * snapshot.sourceCrossAxis.y -
+                snapshot.sourceCenter.x * snapshot.sourceCrossAxis.x -
+                snapshot.sourceCenter.y * snapshot.sourceCrossAxis.y
         )
-        bottomCenter.x * snapshot.sourceCrossAxis.x +
-            bottomCenter.y * snapshot.sourceCrossAxis.y -
-            imageGlyphBaselineProjection(snapshot, reference)
+    } else {
+        abs(sampleBaselineInTargetAxis - targetBaseline)
     }
-    // 普通数字、大写字母和符号的下边线必须落在目标行共同基线上；
-    // 只有真正的小写下伸字母才保留样本下伸量，避免把样本自身的基线误差带到新行。
+    val sameVisualLine = crossDistance <= max(3f, preferredHeight * 0.18f)
+
+    // 高度以源样本自身基线以上的真实投影高度计算；下伸量单独保留。
+    val heightScale = (preferredHeight / source.aboveBaselineHeightPx).coerceAtLeast(0.01f)
     val scaledDescender = if (isTypographicDescender(reference.text)) {
-        sampleVisualBottom * heightScale
+        source.belowBaselineExtentPx * heightScale
     } else {
         0f
     }
-    // 复制真实字符时不能为适应错误的字距估计而横向压窄，否则会改变原字形比例。
-    // 同行保持原像素宽度；跨行只按与字高相同的比例缩放宽度，不再单独收窄。
+
+    // 同行保留原始像素宽度；跨行使用与高度相同的比例，避免单独横向挤压字形。
     val naturalWidthScale = if (sameVisualLine) 1f else heightScale
-    val naturalWidth = visualWidth * naturalWidthScale
+    val naturalWidth = source.inkWidthPx * naturalWidthScale
     return ImageGlyphTargetGeometry(
         widthPx = naturalWidth.coerceAtLeast(1f),
-        // 高度始终由本行独立测得的上、下边线决定，不能用所选样本自身高度代替目标边界。
         heightPx = (preferredHeight + scaledDescender).coerceAtLeast(1f),
-        // 同行样本也必须服从目标上下边线；尺寸一致时比例自然为 1。
         scale = heightScale,
         sameVisualLine = sameVisualLine,
     )
 }
+
 private fun expectedReplacementGlyphWidthFromArchive(
     snapshot: TextCharacterSnapshot,
     replacement: String,
