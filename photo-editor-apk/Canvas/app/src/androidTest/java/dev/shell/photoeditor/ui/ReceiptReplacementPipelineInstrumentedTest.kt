@@ -171,15 +171,11 @@ class ReceiptReplacementPipelineInstrumentedTest {
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
         val modelDirectory = ModelStorage.directory(appContext)
-        val modelNames = listOf(
-            "ocr_det.onnx",
-            "ocr_rec.onnx",
-            "ocr_rec.yml",
-            "garnet_512.onnx",
-        )
-        modelNames.forEach { name ->
+        listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
             testContext.assets.open("models/$name").use { input ->
-                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
+                File(modelDirectory, name).outputStream().buffered().use { output ->
+                    input.copyTo(output)
+                }
             }
         }
 
@@ -188,10 +184,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
             BitmapFactory.decodeStream(input)
                 ?: error("Could not decode receipt regression fixture")
         }
-        require(sourceBitmap.width > 0 && sourceBitmap.height > 0)
-
         var recognizer: PaddleOCR? = null
-        var garnet: GaRNetInpaintingEngine? = null
+        var outputBitmap: Bitmap? = null
+        var patchBitmap: Bitmap? = null
         try {
             recognizer = PaddleOCR.create(
                 appContext,
@@ -227,78 +222,104 @@ class ReceiptReplacementPipelineInstrumentedTest {
             )
 
             val allCharacters = ocrRegions.flatMap { it.characters }
-            val sourceImage = sourceBitmap.asImageBitmap()
             val capture = captureTextCharacterSnapshots(
-                image = sourceImage,
+                image = sourceBitmap.asImageBitmap(),
                 characters = listOf(target!!),
                 referenceCharacters = allCharacters,
                 replacements = listOf("6"),
             )
             assertEquals(1, capture.snapshots.size)
-
-            val assessment = LocalMaskedTeleaInpainting.assess(
-                sourceImage,
-                capture.snapshots,
-            )
-            val repaired = if (assessment.useTelea) {
-                LocalMaskedTeleaInpainting.erase(sourceImage, capture.snapshots)
-            } else {
-                garnet = GaRNetInpaintingEngine.create(appContext)
-                garnet!!.eraseRectangles(
-                    image = sourceImage,
-                    rectangles = capture.snapshots.map { it.bounds },
-                )
-            }
-
-            val rendered = renderTextReplacementPatch(
-                repaired = repaired,
-                snapshots = capture.snapshots,
-                replacements = listOf("6"),
-                captureDiagnostics = capture.diagnostics + assessment.diagnostics,
-            )
-            val verdict = rendered.report.toDisplayText()
-            val outputDirectory = checkNotNull(appContext.getExternalFilesDir(null))
-            File(outputDirectory, "receipt-pipeline-report.txt").writeText(
-                buildString {
-                    appendLine("OCR row: " + selectedLine.regions.joinToString(" ") { it.text })
-                    appendLine("Target: 5 -> 6")
-                    appendLine("OCR total: ${ocrResult.totalTimeMs} ms")
-                    appendLine("Background path: " + if (assessment.useTelea) "Telea" else "GaRNet")
-                    appendLine("Assessment:")
-                    assessment.diagnostics.forEach(::appendLine)
-                    appendLine("Capture:")
-                    capture.diagnostics.forEach(::appendLine)
-                    appendLine("Render:")
-                    appendLine(verdict)
-                },
-            )
-            val outputBitmap = rendered.bitmap.asAndroidBitmap()
-            File(outputDirectory, "receipt-pipeline-output.png").outputStream().buffered().use {
-                check(outputBitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
-            }
-
-            assertTrue("Production render reported issues:\n$verdict", rendered.report.issues.isEmpty())
             assertEquals(
-                "Original character archive was not fully verified:\n$verdict",
-                rendered.report.expectedArchiveFields,
-                rendered.report.verifiedArchiveFields,
+                "Original 79-field character archive must remain complete",
+                79,
+                capture.snapshots.single().rendererReadbackFieldHashes.size,
             )
-            assertTrue(
-                "No final pixel-audit PASS was recorded:\n$verdict",
-                rendered.report.checks.any {
-                    it.contains("[阶段 10/10 PASS]") || it.contains("第10阶段") && it.contains("PASS")
+
+            // This is the same runner used by the actual Replace button.
+            val pythonPatch = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = sourceBitmap,
+                selectedCharacters = listOf(target),
+                referenceCharacters = allCharacters,
+                replacements = listOf("6"),
+            )
+            patchBitmap = pythonPatch.bitmap.asAndroidBitmap()
+            outputBitmap = Bitmap.createBitmap(
+                sourceBitmap.width,
+                sourceBitmap.height,
+                Bitmap.Config.ARGB_8888,
+            )
+            val canvas = android.graphics.Canvas(outputBitmap!!)
+            canvas.drawBitmap(sourceBitmap, 0f, 0f, null)
+            canvas.drawBitmap(
+                patchBitmap!!,
+                pythonPatch.offset.x.toFloat(),
+                pythonPatch.offset.y.toFloat(),
+                android.graphics.Paint().apply {
+                    isFilterBitmap = false
+                    isAntiAlias = false
                 },
             )
+
+            val originalPixels = IntArray(sourceBitmap.width * sourceBitmap.height)
+            val outputPixels = IntArray(sourceBitmap.width * sourceBitmap.height)
+            sourceBitmap.getPixels(
+                originalPixels, 0, sourceBitmap.width, 0, 0, sourceBitmap.width, sourceBitmap.height,
+            )
+            outputBitmap!!.getPixels(
+                outputPixels, 0, outputBitmap!!.width, 0, 0, outputBitmap!!.width, outputBitmap!!.height,
+            )
+            val changed = originalPixels.indices.filter {
+                originalPixels[it] != outputPixels[it]
+            }
+            assertEquals(
+                "The action patch must reproduce the exact Python output pixel count",
+                pythonPatch.changedPixels,
+                changed.size,
+            )
+
+            val sample = lineCharacters.first { it.text == "6" && it.id != target.id }
+            for (y in sample.bounds.top until sample.bounds.bottom) {
+                for (x in sample.bounds.left until sample.bounds.right) {
+                    assertEquals(
+                        "Python replacement changed the original sample glyph",
+                        sourceBitmap.getPixel(x, y),
+                        outputBitmap!!.getPixel(x, y),
+                    )
+                }
+            }
+            assertTrue(
+                "Python reference script did not record a passing strict pixel audit",
+                pythonPatch.reports.single().contains("\\"pass\\": true") ||
+                    pythonPatch.reports.single().contains("\\"pass\\":true"),
+            )
+
+            val reportText = buildString {
+                appendLine("Engine: bundled Python reference via Chaquopy")
+                appendLine("OCR row: " + selectedLine.regions.joinToString(" ") { it.text })
+                appendLine("Target: 5 -> 6")
+                appendLine("OCR total: ${ocrResult.totalTimeMs} ms")
+                appendLine("Python changed pixels: ${pythonPatch.changedPixels}")
+                appendLine("Patch: ${patchBitmap!!.width}x${patchBitmap!!.height} at ${pythonPatch.offset}")
+                appendLine("Android patch reconstruction changed pixels: ${changed.size}")
+                appendLine("Archive fields: ${capture.snapshots.single().rendererReadbackFieldHashes.size}/79")
+                capture.diagnostics.forEach(::appendLine)
+                pythonPatch.reports.forEach(::appendLine)
+            }
+            val outputDirectory = checkNotNull(appContext.getExternalFilesDir(null))
+            File(outputDirectory, "receipt-pipeline-report.txt").writeText(reportText)
+            File(outputDirectory, "receipt-pipeline-output.png").outputStream().buffered().use {
+                check(outputBitmap!!.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
         } catch (failure: Throwable) {
             appContext.getExternalFilesDir(null)?.let { directory ->
-                File(directory, "receipt-pipeline-failure.txt").writeText(
-                    failure.stackTraceToString(),
-                )
+                File(directory, "receipt-pipeline-failure.txt").writeText(failure.stackTraceToString())
             }
             throw failure
         } finally {
             runCatching { recognizer?.release() }
-            runCatching { garnet?.close() }
+            patchBitmap?.takeIf { !it.isRecycled }?.recycle()
+            outputBitmap?.takeIf { !it.isRecycled }?.recycle()
             sourceBitmap.recycle()
         }
     }
