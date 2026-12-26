@@ -74,6 +74,7 @@ private data class CharacterInkStats(
     val edgePixelCount: Int,
     val inkMask: ByteArray,
     val edgeCoverage: ByteArray,
+    val sourceAlphaCoverage: ByteArray,
     val inkThreshold: Int,
     val inkPerimeterPx: Float,
     val strokeWidthPx: Float,
@@ -709,6 +710,7 @@ internal fun captureTextCharacterSnapshots(
                 cropHeightPx = reference.bounds.height,
                 inkMask = reference.inkMask.copyOf(),
                 edgeCoverage = reference.edgeCoverage.copyOf(),
+                sourceAlphaCoverage = reference.sourceAlphaCoverage.copyOf(),
                 inkBounds = reference.inkBounds,
                 inkWidthPx = reference.inkWidth,
                 inkHeightPx = reference.inkHeight,
@@ -2363,6 +2365,9 @@ private fun analyzeCharacter(
     try {
         val pixels = IntArray(width * height)
         crop.getPixels(pixels, 0, width, 0, 0, width, height)
+        val sourceAlphaCoverage = ByteArray(pixels.size) { index ->
+            ((pixels[index] ushr 24) and 0xFF).toByte()
+        }
         var sourceAlphaTotal = 0L
         var sourceAlphaCount = 0
         var sourceAlphaMin = 255
@@ -2798,6 +2803,7 @@ private fun analyzeCharacter(
             edgePixelCount = edgePixelCount,
             inkMask = inkMask,
             edgeCoverage = edgeCoverage,
+            sourceAlphaCoverage = sourceAlphaCoverage,
             inkThreshold = threshold,
             inkPerimeterPx = inkPerimeterPx,
             strokeWidthPx = strokeWidthPx,
@@ -3028,11 +3034,13 @@ private fun archiveImageGlyphReferencesValue(
         val expected = reference.cropWidthPx.toLong() * reference.cropHeightPx
         require(expected in 1..Int.MAX_VALUE.toLong() &&
             reference.inkMask.size.toLong() == expected &&
-            reference.edgeCoverage.size.toLong() == expected
+            reference.edgeCoverage.size.toLong() == expected &&
+            reference.sourceAlphaCoverage.size.toLong() == expected
         ) { "同行字形遮罩/边缘数组尺寸不匹配：${reference.text}" }
         mix(reference.text); mix(reference.confidence); mix(reference.cropOffset)
         mix(reference.cropWidthPx); mix(reference.cropHeightPx)
-        mix(reference.inkMask); mix(reference.edgeCoverage); mix(reference.inkBounds)
+        mix(reference.inkMask); mix(reference.edgeCoverage)
+        mix(reference.sourceAlphaCoverage); mix(reference.inkBounds)
         mix(reference.inkWidthPx); mix(reference.inkHeightPx); mix(reference.inkDensity)
         mix(reference.strokeWidthPx); mix(reference.edgeBlurRadiusPx)
         mix(reference.bottomOffsetFromBaselinePx); mix(reference.edgeSoftness); mix(reference.meanEdgeCoverage); mix(reference.meanContrast)
@@ -3045,7 +3053,7 @@ private fun archiveImageGlyphReferencesValue(
         fingerprint = hash,
         summary = "整张图片 OCR 中可复制的目标字符样本 ${references.size} 个：" +
             references.joinToString { "「${it.text}」${it.cropWidthPx}×${it.cropHeightPx}px/墨迹${it.inkWidthPx}×${it.inkHeightPx}px" } +
-            "；像素遮罩与边缘覆盖均已校验。",
+            "；像素遮罩、边缘覆盖与源 alpha 均已校验。",
     )
 }
 private fun readAllCharacterArchiveForRedraw(
@@ -4355,7 +4363,8 @@ private fun projectImageGlyph(reference: TextGlyphReference): ProjectedImageGlyp
     val pixelCount = reference.cropWidthPx.toLong() * reference.cropHeightPx
     val validMask = pixelCount in 1..Int.MAX_VALUE.toLong() &&
         reference.inkMask.size.toLong() == pixelCount &&
-        reference.edgeCoverage.size.toLong() == pixelCount
+        reference.edgeCoverage.size.toLong() == pixelCount &&
+        reference.sourceAlphaCoverage.size.toLong() == pixelCount
 
     var minimumAdvance = Float.POSITIVE_INFINITY
     var maximumAdvance = Float.NEGATIVE_INFINITY
@@ -4906,6 +4915,7 @@ private fun drawImageGlyphReferenceMask(
     require(pixelCount in 1..Int.MAX_VALUE.toLong() &&
         reference.inkMask.size.toLong() == pixelCount &&
         reference.edgeCoverage.size.toLong() == pixelCount &&
+        reference.sourceAlphaCoverage.size.toLong() == pixelCount &&
         snapshot.sourceInkMask.size.toLong() ==
             snapshot.cropWidthPx.toLong() * snapshot.cropHeightPx
     ) { "全图真实字形样本或目标原字形的遮罩尺寸不匹配" }
@@ -4915,7 +4925,10 @@ private fun drawImageGlyphReferenceMask(
     for (index in sourcePixels.indices) {
         val core = (reference.inkMask[index].toInt() and 0xFF) >= 128
         val edge = reference.edgeCoverage[index].toInt() and 0xFF
-        sourcePixels[index] = ((if (core) 255 else edge) shl 24) or 0x00FFFFFF
+        val sourceAlpha = reference.sourceAlphaCoverage[index].toInt() and 0xFF
+        val coverage = if (core) 255 else edge
+        val effectiveAlpha = (coverage * sourceAlpha + 127) / 255
+        sourcePixels[index] = (effectiveAlpha shl 24) or 0x00FFFFFF
     }
 
     val sourceMask = Bitmap.createBitmap(
