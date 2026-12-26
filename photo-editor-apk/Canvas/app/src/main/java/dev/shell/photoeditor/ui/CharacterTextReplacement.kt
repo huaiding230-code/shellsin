@@ -1360,7 +1360,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         }
 
         val selectedDirectionAngles = mutableListOf<Float>()
-        repeat(3) {
+        for (attempt in 0 until 3) {
             val peak = (0 until 36)
                 .filter { bin ->
                     selectedDirectionAngles.all { selected ->
@@ -1368,7 +1368,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                     }
                 }
                 .maxByOrNull(::directionPeakScore)
-                ?: return@repeat
+                ?: break
             val peakCenter = peak * 5f
             val inliers = directionPairs.filter {
                 axialAngleDistance(it.angleDegrees, peakCenter) <= 12f
@@ -1380,7 +1380,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                     axialAngleDistance(it.angleDegrees, selectedDirectionAngles.first()) <= 12f
                 } * 0.35f).roundToInt())
             }
-            if (inliers.size < minimumSupport) return@repeat
+            if (inliers.size < minimumSupport) break
 
             // 轴向角平均使用双角度，避免 1° 与 179° 被错误平均成 90°。
             val doubleAngles = inliers.map {
@@ -1394,6 +1394,8 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
 
             if (selectedDirectionAngles.none { axialAngleDistance(it, angle) < 25f }) {
                 selectedDirectionAngles += angle
+            } else {
+                break
             }
         }
 
@@ -1441,6 +1443,23 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                     modeComponentLists[modeIndex].size
                 } ?: 0
                 modeComponentLists[fallback] += component
+            }
+        }
+
+        // 极小组件（例如单像素点）不能参加方向投票，但若紧邻真实文字，
+        // 仍可能是低分辨率小数点或标点；只在近邻范围内保留，远处孤立噪点丢弃。
+        val directionalLabels = directionComponentIndex.keys
+        components.filter { it.label !in directionalLabels }.forEach { component ->
+            val nearestMode = modeComponentLists.indices.mapNotNull { modeIndex ->
+                val nearest = modeComponentLists[modeIndex].minOfOrNull { peer ->
+                    hypot(peer.centerX - component.centerX, peer.centerY - component.centerY)
+                } ?: return@mapNotNull null
+                modeIndex to nearest
+            }.minByOrNull { it.second }
+            if (nearestMode != null &&
+                nearestMode.second <= max(4f, componentScale * 2.5f)
+            ) {
+                modeComponentLists[nearestMode.first] += component
             }
         }
 
