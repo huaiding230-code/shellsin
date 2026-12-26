@@ -235,8 +235,8 @@ private fun voteExactRowInkColor(
         val threshold = sortedLuminance[low] +
             (sortedLuminance[high] - sortedLuminance[low]) * (position - low)
         var componentDarkPixels = 0
-        luminanceByIndex.forEach pixelVote@{ (_, pixel, luminance) ->
-            if (luminance > threshold) return@pixelVote
+        luminanceByIndex.forEach { (_, pixel, luminance) ->
+            if (luminance > threshold) return@forEach
             val rgb = pixel and 0x00FFFFFF
             votes[rgb] = (votes[rgb] ?: 0) + 1
             componentDarkPixels++
