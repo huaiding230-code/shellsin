@@ -194,12 +194,32 @@ jobs:
           api-level: 36
           target: google_apis
           arch: x86_64
-          profile: pixel_6
+          profile: pixel_2
+          emulator-boot-timeout: 900
           disable-animations: true
+          pre-emulator-launch-script: |
+            set -eu
+            adb kill-server || true
+            adb start-server
+            cat > /tmp/photo-editor-adb-recovery.sh <<'ADB_RECOVERY'
+            #!/usr/bin/env bash
+            for attempt in $(seq 1 450); do
+              state="$(adb devices | awk '/^emulator-[0-9]+[[:space:]]/ {print $2; exit}')"
+              printf '%s adb_state=%s attempt=%s\\n' "$(date -Is)" "${state:-missing}" "$attempt"
+              case "$state" in
+                device) exit 0 ;;
+                offline) adb reconnect offline >/dev/null 2>&1 || true ;;
+              esac
+              sleep 2
+            done
+            ADB_RECOVERY
+            chmod +x /tmp/photo-editor-adb-recovery.sh
+            nohup /tmp/photo-editor-adb-recovery.sh >/tmp/photo-editor-adb-recovery.log 2>&1 </dev/null &
           script: |
             set +e
             cd photo-editor-apk/Canvas
             chmod +x gradlew
+            adb devices -l
             ./gradlew --no-daemon connectedDebugAndroidTest -PincludeX86TestAbi=true
             TEST_EXIT=$?
             cd ../..
@@ -208,6 +228,7 @@ jobs:
               "$RUNNER_TEMP/photo-editor-e2e-output/" 2>/dev/null || true
             adb pull /sdcard/Android/data/dev.shell.photoeditor.dev/files/receipt-pipeline-output.png \
               "$RUNNER_TEMP/photo-editor-e2e-output/" 2>/dev/null || true
+            cp /tmp/photo-editor-adb-recovery.log "$RUNNER_TEMP/photo-editor-e2e-output/" 2>/dev/null || true
             exit "$TEST_EXIT"
 
       - name: Upload Android end-to-end test results
