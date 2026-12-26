@@ -8,11 +8,9 @@ package dev.shell.photoeditor.ui
 import android.graphics.Bitmap
 import androidx.compose.ui.unit.IntRect
 import org.opencv.android.Utils
-import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Scalar
-import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import org.opencv.photo.Photo
 import kotlin.math.ceil
@@ -209,7 +207,8 @@ internal object TeleaGlyphAlphaRecovery {
                     val targetX = globalX - cropBounds.left
                     val targetY = globalY - cropBounds.top
                     if (targetX !in 0 until width || targetY !in 0 until height) continue
-                    val coverage = (alpha * 255f).roundToInt().coerceIn(0, 255)
+                    // Python/NumPy reference uses ties-to-even for uint8 conversion.
+                    val coverage = Math.rint(alpha.toDouble() * 255.0).toInt().coerceIn(0, 255)
                     edgeCoverage[targetY * width + targetX] = coverage.toByte()
                     validEdgePixels++
                     if (coverage > 0) nonzeroAlphaPixels++
