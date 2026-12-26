@@ -121,12 +121,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
         }
 
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
-        val inputFile = File(testContext.cacheDir, "receipt_monospace.png")
-        testContext.assets.open("regression/receipt_monospace.png").use { input ->
-            inputFile.outputStream().buffered().use { output -> input.copyTo(output) }
+        val sourceBitmap = testContext.assets.open("regression/receipt_monospace.png").use { input ->
+            BitmapFactory.decodeStream(input)
+                ?: error("Could not decode receipt regression fixture")
         }
-        val sourceBitmap = BitmapFactory.decodeFile(inputFile.absolutePath)
-            ?: error("Could not decode receipt regression fixture")
         require(sourceBitmap.width > 0 && sourceBitmap.height > 0)
 
         var recognizer: PaddleOCR? = null
