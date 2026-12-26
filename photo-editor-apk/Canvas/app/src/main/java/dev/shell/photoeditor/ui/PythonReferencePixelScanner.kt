@@ -28,6 +28,7 @@ internal data class PythonReferencePixelScan(
     val glyphs: List<ScannedImageGlyph>,
     val labelsByGlyphIndex: Map<Int, OcrCharacterRegion>,
     val componentCount: Int,
+    val validLabelCount: Int,
     val matchedLabelCount: Int,
     val ambiguousLabelCount: Int,
     val lineCount: Int,
@@ -102,6 +103,7 @@ internal fun scanPythonReferenceGlyphs(
     source: Bitmap,
     ocrCharacters: List<OcrCharacterRegion>,
     diagnostics: MutableList<String>,
+    diagnosticOcrIds: Set<Int> = emptySet(),
 ): PythonReferencePixelScan {
     val width = source.width
     val height = source.height
@@ -280,11 +282,9 @@ internal fun scanPythonReferenceGlyphs(
             val second = candidates.getOrNull(1)
             if (second != null && second.second - best.second < 0.25f) {
                 ambiguousLabels += ocr.id
-                matchDiagnostics += "OCR ${ocr.text}#${ocr.id} 锚点歧义：最近组件距离=${best.second}，次近=${second.second}。"
                 continue
             }
             provisionalMatches[ocr.id] = best.first
-            matchDiagnostics += "OCR ${ocr.text}#${ocr.id} -> CC#${best.first.label}；bbox=(${best.first.left},${best.first.top},${best.first.width},${best.first.height})；面积=${best.first.area}；中心=(${best.first.centerX},${best.first.centerY})；锚点距离=${best.second}。"
         }
 
         // A connected component can belong to only one OCR grapheme. If two OCR
@@ -302,8 +302,29 @@ internal fun scanPythonReferenceGlyphs(
         val matchedByComponent = provisionalMatches.entries.associate {
             entry -> entry.value.label to validLabels.first { label -> label.id == entry.key }
         }
+        // Keep only the selected character's association details. Logging every
+        // matched OCR component creates hundreds of lines without helping diagnose
+        // a one-character replacement.
+        validLabels.asSequence()
+            .filter { it.id in diagnosticOcrIds }
+            .forEach { ocr ->
+                val component = provisionalMatches[ocr.id]
+                when {
+                    ocr.id in missingLabels -> {
+                        matchDiagnostics += "所选 OCR ${ocr.text}#${ocr.id}：8px 锚点半径内未命中真实连通域。"
+                    }
+                    ocr.id in ambiguousLabels -> {
+                        matchDiagnostics += "所选 OCR ${ocr.text}#${ocr.id}：锚点歧义或连通域重复归属，已拒绝关联。"
+                    }
+                    component != null -> {
+                        val anchor = pythonAnchorCenter(ocr.quadrilateral)
+                        val distance = hypot(component.centerX - anchor.x, component.centerY - anchor.y)
+                        matchDiagnostics += "所选 OCR ${ocr.text}#${ocr.id} -> CC#${component.label}；bbox=(${component.left},${component.top},${component.width},${component.height})；面积=${component.area}；中心=(${component.centerX},${component.centerY})；锚点距离=$distance。"
+                    }
+                }
+            }
         diagnostics += matchDiagnostics
-        diagnostics += "Python 锚点关联：OCR 标签=${validLabels.size}；直接匹配=${provisionalMatches.size}；未命中=${missingLabels.size}；歧义/重复=${ambiguousLabels.size}。"
+        diagnostics += "Python 锚点关联：有效 OCR 标签=${validLabels.size}；直接匹配=${provisionalMatches.size}；未命中=${missingLabels.size}；歧义/重复=${ambiguousLabels.size}。"
 
         val lineDirections = validLabels.associate { it.id to pythonAdvanceAxis(it) }
         fun orientationFor(component: PythonReferenceComponent): OcrCharacterRegion? {
@@ -445,7 +466,7 @@ internal fun scanPythonReferenceGlyphs(
             diagnostics,
             TextReplacementStage.OCR_ASSOCIATION,
             if (labelsByGlyphIndex.isNotEmpty()) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
-            "OCR 四边形中心作为锚点；半径=max(8px,min(16px,字框高×0.30))",
+            "OCR 四边形中心作为锚点；严格使用 Python 参考半径=8.0px",
             "唯一 OCR/连通域关联=${labelsByGlyphIndex.size}/${validLabels.size}",
             "未命中=${missingLabels.size}；歧义/重复=${ambiguousLabels.size}",
         )
@@ -455,6 +476,7 @@ internal fun scanPythonReferenceGlyphs(
             glyphs = glyphs,
             labelsByGlyphIndex = labelsByGlyphIndex,
             componentCount = componentCount,
+            validLabelCount = validLabels.size,
             matchedLabelCount = labelsByGlyphIndex.size,
             ambiguousLabelCount = ambiguousLabels.size,
             lineCount = rowCount,

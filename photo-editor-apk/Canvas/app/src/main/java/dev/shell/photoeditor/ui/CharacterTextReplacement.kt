@@ -161,6 +161,58 @@ private data class ExactRowInkColorVote(
     val votes: Int,
 )
 
+private data class ExactInkColorMode(
+    val argb: Int,
+    val votes: Int,
+    val sampledPixels: Int,
+)
+
+private fun exactInkColorMode(
+    source: Bitmap,
+    target: CharacterInkStats,
+): ExactInkColorMode? {
+    val samples = ArrayList<Pair<Int, Float>>()
+    target.inkMask.forEachIndexed { localIndex, value ->
+        if ((value.toInt() and 0xFF) < 128) return@forEachIndexed
+        val x = target.bounds.left + localIndex % target.bounds.width
+        val y = target.bounds.top + localIndex / target.bounds.width
+        if (x !in 0 until source.width || y !in 0 until source.height) return@forEachIndexed
+        val pixel = source.getPixel(x, y)
+        if (((pixel ushr 24) and 0xFF) == 0) return@forEachIndexed
+        val red = (pixel ushr 16) and 0xFF
+        val green = (pixel ushr 8) and 0xFF
+        val blue = pixel and 0xFF
+        val luminance = 0.299f * red + 0.587f * green + 0.114f * blue
+        samples += (pixel and 0x00FFFFFF) to luminance
+    }
+    if (samples.isEmpty()) return null
+
+    val sortedLuminance = samples.map { it.second }.sorted()
+    val position = (sortedLuminance.size - 1) * 0.30f
+    val low = kotlin.math.floor(position).toInt()
+    val high = kotlin.math.ceil(position).toInt()
+    val threshold = sortedLuminance[low] +
+        (sortedLuminance[high] - sortedLuminance[low]) * (position - low)
+    val votes = HashMap<Int, Int>()
+    var sampledPixels = 0
+    samples.forEach { (rgb, luminance) ->
+        if (luminance <= threshold) {
+            votes[rgb] = (votes[rgb] ?: 0) + 1
+            sampledPixels++
+        }
+    }
+    val winner = votes.maxByOrNull { it.value } ?: return null
+    return ExactInkColorMode(
+        argb = android.graphics.Color.rgb(
+            (winner.key ushr 16) and 0xFF,
+            (winner.key ushr 8) and 0xFF,
+            winner.key and 0xFF,
+        ),
+        votes = winner.value,
+        sampledPixels = sampledPixels,
+    )
+}
+
 /**
  * Mirrors the receipt prototype's pixel-weighted row vote. A qualifying
  * component contributes its darkest 30% of real source pixels; the winner is
@@ -450,6 +502,7 @@ private fun captureTextCharacterSnapshotsImpl(
             source = source,
             ocrCharacters = originalOcrCharacters,
             diagnostics = scanDiagnostics,
+            diagnosticOcrIds = selectedOcrIds,
         )
     } catch (failure: Throwable) {
         throw TextReplacementCaptureException(
@@ -793,9 +846,20 @@ private fun captureTextCharacterSnapshotsImpl(
         // 精确复制同行全部真实墨迹像素的众数；不按OCR标签一票、不做RGB容差聚类、不合成颜色。
         val exactRowColorVote = voteExactRowInkColor(source, target, pixelRowGlyphCells)
         val textColor = Color(exactRowColorVote.argb)
+        val targetInkMode = exactInkColorMode(source, target)
+        val rowVoteShare = if (exactRowColorVote.darkPixels > 0) {
+            exactRowColorVote.votes * 100f / exactRowColorVote.darkPixels
+        } else {
+            0f
+        }
         diagnostics += "同行真实像素颜色投票：${exactRowColorVote.components} 个有效字符组件；" +
             "深色墨迹像素 ${exactRowColorVote.darkPixels} 个；真实RGB候选 ${exactRowColorVote.uniqueColors} 种；" +
-            "最终选取原图中实际存在的颜色 ${colorHex(exactRowColorVote.argb)}（票数 ${exactRowColorVote.votes}）。"
+            "最终选取原图中实际存在的颜色 ${colorHex(exactRowColorVote.argb)}；最高票=${exactRowColorVote.votes}/${exactRowColorVote.darkPixels}（${rowVoteShare.formatDiagnostic(2)}%）。"
+        diagnostics += if (targetInkMode != null) {
+            "被替换原字实心墨迹最深30%真实RGB众数：${colorHex(targetInkMode.argb)}；票数=${targetInkMode.votes}/${targetInkMode.sampledPixels}。"
+        } else {
+            "被替换原字实心墨迹真实RGB众数：不可用。"
+        }
         val referenceStrokeWidth = median(styleMetrics.map { it.strokeWidthPx }, target.strokeWidthPx)
         val referenceInkWidth = median(
             styleMetrics.map { it.inkWidth },
@@ -1273,7 +1337,7 @@ private fun captureTextCharacterSnapshotsImpl(
     val diagnostics = scanDiagnostics + listOf(
         "扫描源图：${source.width}×${source.height}px；Python 参考参数 Adaptive Gaussian block=25/C=11；OCR 标签=${originalOcrCharacters.size}；选中=${characters.size}。",
         "原始 8 邻域连通域：${pythonScan.componentCount}；每个有效组件独立作为真实像素字格；无谷值拆分、无间距扩框。",
-        "像素行/列：${lineCount}；唯一 OCR/连通域关联：${mappedCharacters}/${originalOcrCharacters.size}；选中字素关联：${mappedSelectedCharacters}/${characters.size}；锚点歧义：${finalAssociation.ambiguousCharacterLabels}。",
+        "像素行/列：${lineCount}；唯一 OCR/连通域关联：${mappedCharacters}/${pythonScan.validLabelCount} 个有效 OCR 标签（原始标签总数 ${originalOcrCharacters.size}）；选中字素关联：${mappedSelectedCharacters}/${characters.size}；锚点歧义：${finalAssociation.ambiguousCharacterLabels}。",
         "像素几何来源：Python 参考前景掩码与 connectedComponentsWithStats 原始组件；OCR 四边形仅用于 8px 锚点定位。",
     )
     return TextReplacementCaptureResult(
