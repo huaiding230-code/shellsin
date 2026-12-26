@@ -830,7 +830,7 @@ internal fun captureTextCharacterSnapshots(
         )
 
         val snapshot = TextCharacterSnapshot(
-            schemaVersion = 4,
+            schemaVersion = 5,
             originalText = character.text,
             sourceImageWidthPx = source.width,
             sourceImageHeightPx = source.height,
