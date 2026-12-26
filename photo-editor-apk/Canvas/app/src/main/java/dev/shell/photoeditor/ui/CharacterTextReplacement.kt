@@ -4933,16 +4933,19 @@ private fun drawImageGlyphReferenceMask(
                 (originAdvance - sourceCenterAdvance) * activeScaleAdvance
             val mappedOriginCross = activeAnchorCross +
                 (originCross - sourceAnchorCross) * activeScaleCross
-            val tx = targetAdvance.x * mappedOriginAdvance +
-                targetCross.x * mappedOriginCross
-            val ty = targetAdvance.y * mappedOriginAdvance +
-                targetCross.y * mappedOriginCross
+            // 上面的坐标推导使用原图全局坐标，但 sourceMask 是裁剪后的局部位图，
+            // 它的左上角在位图内部是 (0,0)。把全局矩阵换算成裁剪位图局部矩阵：
+            // M_local(p) = M_global(p + cropOffset)。
+            // 缺少这一步会把 (700,1500) 一带的小票字形整体平移到补丁画布之外，
+            // 导致绘制结果为空，随后误报“新字形没有实心像素”。
+            val localTx = tx + a * originX + b * originY
+            val localTy = ty + c * originX + d * originY
 
             return Matrix().apply {
                 setValues(
                     floatArrayOf(
-                        a, b, tx,
-                        c, d, ty,
+                        a, b, localTx,
+                        c, d, localTy,
                         0f, 0f, 1f,
                     )
                 )
