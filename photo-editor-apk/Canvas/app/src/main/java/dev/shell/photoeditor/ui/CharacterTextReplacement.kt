@@ -4823,8 +4823,44 @@ private fun drawImageGlyphReferenceMask(
                 source.baselineAnchor.y * sourceCross.y
         }
 
-        val targetCenterAdvance = centerX * targetAdvance.x + centerY * targetAdvance.y
+        var targetCenterAdvance = centerX * targetAdvance.x + centerY * targetAdvance.y
         val patchCenterCross = centerX * targetCross.x + centerY * targetCross.y
+
+        // 同行同类字形优先按真实墨迹起始边界对齐，而不是按不同宽度的字符中心对齐。
+        // 这会让源裁剪框映射到整数像素平移，避免 0.5px 位移触发滤波重采样。
+        val targetSpacingClass = characterSpacingClass(snapshot.originalText)
+        val replacementSpacingClass = characterSpacingClass(replacement)
+        val sameNativePixelClass = geometry.sameVisualLine &&
+            targetSpacingClass >= 0 &&
+            targetSpacingClass == replacementSpacingClass &&
+            abs(source.advanceAxis.x - targetAdvance.x) <= 0.001f &&
+            abs(source.advanceAxis.y - targetAdvance.y) <= 0.001f
+        if (sameNativePixelClass &&
+            snapshot.cropWidthPx > 0 &&
+            snapshot.cropHeightPx > 0 &&
+            snapshot.sourceInkMask.size == snapshot.cropWidthPx * snapshot.cropHeightPx &&
+            snapshot.sourceEdgeCoverage.size == snapshot.sourceInkMask.size
+        ) {
+            var targetMinimumAdvance = Float.POSITIVE_INFINITY
+            for (index in snapshot.sourceInkMask.indices) {
+                val core = (snapshot.sourceInkMask[index].toInt() and 0xFF) >= 128
+                val edge = (snapshot.sourceEdgeCoverage[index].toInt() and 0xFF) >= 128
+                if (!core && !edge) continue
+                val x = snapshot.cropOffset.x + index % snapshot.cropWidthPx + 0.5f
+                val y = snapshot.cropOffset.y + index / snapshot.cropWidthPx + 0.5f
+                targetMinimumAdvance = min(
+                    targetMinimumAdvance,
+                    x * targetAdvance.x + y * targetAdvance.y,
+                )
+            }
+            if (targetMinimumAdvance.isFinite()) {
+                targetMinimumAdvance -= pixelHalfExtentOnAxis(targetAdvance)
+                val sourceCenterInTargetAxis =
+                    source.center.x * targetAdvance.x + source.center.y * targetAdvance.y
+                targetCenterAdvance = targetMinimumAdvance +
+                    sourceCenterInTargetAxis - source.minAdvance
+            }
+        }
         val originalCenterCross = snapshot.sourceCenter.x * targetCross.x +
             snapshot.sourceCenter.y * targetCross.y
 
