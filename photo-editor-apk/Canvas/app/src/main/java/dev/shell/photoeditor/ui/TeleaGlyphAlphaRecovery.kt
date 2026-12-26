@@ -7,7 +7,6 @@ package dev.shell.photoeditor.ui
 
 import android.graphics.Bitmap
 import androidx.compose.ui.unit.IntRect
-import dev.shell.photoeditor.ui.GlyphSampleCell
 import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
