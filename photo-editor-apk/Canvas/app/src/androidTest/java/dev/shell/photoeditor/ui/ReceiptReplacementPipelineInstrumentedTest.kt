@@ -28,6 +28,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import kotlin.math.roundToInt
+import org.junit.Ignore
 import org.junit.Assume.assumeTrue
 
 /**
@@ -490,7 +491,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 )
                 assertTrue(
                     "Source donor pixel audit missing or nonzero for $original->$replacement: $pythonReport",
-                    pythonReport.contains("\"sample_source_changed_pixels\": 0"),
+                    pythonReport.contains("\"donor_source_changed_pixels\": 0"),
                 )
 
                 val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
@@ -531,6 +532,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
     }
 
 
+    @Ignore("Requires the private user_receipt_5618.png asset; never upload it to the public repository.")
     @Test
     fun realUserReceiptReplacesMultipleDigitPairsThroughProductionAndroidPipeline() = runBlocking {
         val testContext = InstrumentationRegistry.getInstrumentation().context
