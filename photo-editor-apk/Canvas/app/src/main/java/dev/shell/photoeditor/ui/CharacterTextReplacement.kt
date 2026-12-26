@@ -5374,7 +5374,13 @@ private fun imageGlyphTargetGeometry(
     val naturalWidth = source.inkWidthPx * naturalWidthScale
     return ImageGlyphTargetGeometry(
         widthPx = naturalWidth.coerceAtLeast(1f),
-        heightPx = (preferredHeight + scaledDescender).coerceAtLeast(1f),
+        heightPx = (
+            if (sameVisualLine) {
+                source.aboveBaselineHeightPx + source.belowBaselineExtentPx
+            } else {
+                preferredHeight + scaledDescender
+            }
+        ).coerceAtLeast(1f),
         scale = heightScale,
         sameVisualLine = sameVisualLine,
     )
