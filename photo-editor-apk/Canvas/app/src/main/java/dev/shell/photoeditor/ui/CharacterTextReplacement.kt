@@ -436,6 +436,7 @@ internal data class TextReplacementCaptureResult(
     val snapshots: List<TextCharacterSnapshot>,
     val diagnostics: List<String>,
     val approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
+    val crossRowImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
 )
 
 internal class TextReplacementCaptureException(
@@ -578,6 +579,7 @@ private fun captureTextCharacterSnapshotsImpl(
 
     // 候选字形只从同一视觉行/列的真实连通域中选择。
     // 数字替数字严格执行 Python 原型的同高、顶边对齐检查；不合格时禁止静默缩放/矢量回退。
+    val sameLineSampleIdsByTargetId = mutableMapOf<Int, List<Int>>()
     val imageGlyphCandidatesByTargetId = selectedPixelCharacters.mapIndexed { index, target ->
         val replacement = replacements[index]
         val targetCell = checkNotNull(pixelCellsById[target.id])
@@ -666,7 +668,8 @@ private fun captureTextCharacterSnapshotsImpl(
         diagnostics += "目标视觉行OCR序列：L${targetLineId ?: "?"}：$targetLinePreview"
         diagnostics += "全图替换字候选明细（最多40个；bbox为原图真实像素格）：$rejectedCandidatePreview" +
             if (replacementTextCandidates.size > 40) " ……（其余省略）" else ""
-        diagnostics += "Python 同行样本筛选：目标「${target.text}」→「$replacement」；严格合格候选=${candidates.size}；数字同高容差=${heightTolerance}px；顶边差≤1px。"
+        diagnostics += "Python 样本筛选：目标「${target.text}」→「$replacement」；最终合格候选=${candidates.size}；数字同高容差=${heightTolerance}px。"
+        sameLineSampleIdsByTargetId[target.id] = sameLinePixelCandidates.map { it.id }
         target.id to candidates
     }.toMap()
     val missingDigitSamples = selectedPixelCharacters.mapIndexedNotNull { index, target ->
@@ -1421,6 +1424,12 @@ private fun captureTextCharacterSnapshotsImpl(
         approvedImageGlyphSampleIdsByTargetId = imageGlyphCandidatesByTargetId.mapValues { (_, candidates) ->
             candidates.map { it.id }
         },
+        crossRowImageGlyphSampleIdsByTargetId = selectedPixelCharacters.mapIndexedNotNull { index, target ->
+            val replacementCandidates = imageGlyphCandidatesByTargetId[target.id].orEmpty()
+            val sameLineIds = sameLineSampleIdsByTargetId[target.id].orEmpty()
+            val crossLineIds = replacementCandidates.map { it.id }.filter { it !in sameLineIds }
+            if (crossLineIds.isEmpty()) null else target.id to crossLineIds
+        }.toMap(),
     )
 }
 
