@@ -73,8 +73,7 @@ internal object LocalMaskedTeleaInpainting {
         var bottom = -1
         for (index in 0 until width * height) {
             val ink = snapshot.sourceInkMask[index].toInt() and 0xFF
-            val edge = snapshot.sourceEdgeCoverage[index].toInt() and 0xFF
-            if (ink < 128 && edge < 4) continue
+            if (ink < 128) continue
             val x = index % width
             val y = index / width
             left = min(left, x)
@@ -326,8 +325,7 @@ internal object LocalMaskedTeleaInpainting {
             val height = snapshot.cropHeightPx
             for (index in 0 until width * height) {
                 val ink = snapshot.sourceInkMask[index].toInt() and 0xFF
-                val edge = snapshot.sourceEdgeCoverage[index].toInt() and 0xFF
-                if (ink < 128 && edge < 4) continue
+                if (ink < 128) continue
                 val x = snapshot.cropOffset.x + index % width - roiLeft
                 val y = snapshot.cropOffset.y + index / width - roiTop
                 if (x in 0 until roiWidth && y in 0 until roiHeight) {
