@@ -4300,10 +4300,7 @@ private fun imageGlyphReferenceScore(
 
     // 同图取样时先选同一视觉行/列的真实字形，优先保留当前文字的透视、字号和基线。
     // 只把位置作为次级评分：若同一行没有合适样本，仍允许从整张图片其它位置取样。
-    val sampleCenter = Offset(
-        reference.cropOffset.x + reference.inkBounds.center.x,
-        reference.cropOffset.y + reference.inkBounds.center.y,
-    )
+    val sampleCenter = projectImageGlyph(reference).center
     val deltaX = sampleCenter.x - snapshot.sourceCenter.x
     val deltaY = sampleCenter.y - snapshot.sourceCenter.y
     val crossDistance = abs(
@@ -4948,7 +4945,12 @@ private fun drawImageGlyphReferenceMask(
         val actualBottom = measured?.maxCrossProjectionPx ?: 0f
         val targetWidthAfterCalibration = source.inkWidthPx *
             (if (snapshot.isVertical) activeScaleCross else activeScaleAdvance)
-        val targetHeightAfterCalibration = source.inkHeightPx *
+        val sourceFullHeight = if (snapshot.isVertical) {
+            source.inkHeightPx
+        } else {
+            source.aboveBaselineHeightPx + source.belowBaselineExtentPx
+        }
+        val targetHeightAfterCalibration = sourceFullHeight *
             (if (snapshot.isVertical) activeScaleAdvance else activeScaleCross)
 
         val crossBoundaryAligned = if (snapshot.isVertical) {
