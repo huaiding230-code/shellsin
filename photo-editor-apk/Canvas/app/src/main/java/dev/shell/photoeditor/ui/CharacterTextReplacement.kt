@@ -1194,7 +1194,7 @@ private fun captureTextCharacterSnapshotsImpl(
  * 根据相邻字符测得的基线，计算横排字符的背景清理区域。
  * 清理区域左右边缘限制在目标字符与未修改相邻字符的中点之前。
  */
-internal fun needsTargetLocalPixelScan(
+private fun needsTargetLocalPixelScan(
     selectedCharacters: List<OcrCharacterRegion>,
     replacements: List<String>,
     association: PixelSemanticAssociationResult?,
