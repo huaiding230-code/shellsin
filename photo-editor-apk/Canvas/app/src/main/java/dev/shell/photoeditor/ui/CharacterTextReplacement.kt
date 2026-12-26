@@ -560,8 +560,8 @@ private fun captureTextCharacterSnapshotsImpl(
         sourceWidth = source.width,
         sourceHeight = source.height,
     )
-    // 未能附加文字标签的像素候选仍由扫描器发现，但不进入字形/颜色/字号投票，
-    // 避免照片纹理和孤立噪点被当作未知字符参考。
+    // 未能附加文字标签的候选不参与语义字形/字号匹配；
+    // 仅在后面的独立同行真实像素颜色投票中取样，并继续经过行轴、尺寸和像素明暗过滤。
     val labelledGlyphIndices = ocrLabelsByGlyphIndex.keys.sorted()
     val pixelRegionsByIndex = labelledGlyphIndices.map { index ->
         val glyph = scannedGlyphs[index]
