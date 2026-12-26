@@ -4917,6 +4917,12 @@ private data class LocalGlyphRenderMetrics(
     val targetInkAnchorOffsetPx: Float = 0f,
     val targetInkBottomProjectionPx: Float = 0f,
     val nativePixelCopyMismatchPixels: Int? = null,
+    val edgeCoverageAreaErrorRatio: Float = 0f,
+    val edgeCoreAreaErrorRatio: Float = 0f,
+    val edgePerimeterErrorRatio: Float = 0f,
+    val edgeCompactnessErrorRatio: Float = 0f,
+    val edgeMeanAlphaError: Float = 0f,
+    val edgeQualityPassed: Boolean = true,
 )
 
 private data class ImageGlyphTargetGeometry(
@@ -4926,6 +4932,150 @@ private data class ImageGlyphTargetGeometry(
     val sameVisualLine: Boolean,
 )
 
+private data class GlyphMaskShapeMetrics(
+    val corePixelCount: Long,
+    val perimeterEdgeCount: Long,
+    val partialPixelCount: Long,
+    val partialAlphaMean: Float,
+    val coverageAlphaSum: Long,
+)
+
+private data class GlyphMaskFidelity(
+    val coverageAreaErrorRatio: Float,
+    val coreAreaErrorRatio: Float,
+    val perimeterErrorRatio: Float,
+    val compactnessErrorRatio: Float,
+    val meanEdgeAlphaError: Float,
+    val passed: Boolean,
+)
+
+private fun measureGlyphMaskShape(
+    width: Int,
+    height: Int,
+    fillArgbRow: (row: Int, destination: IntArray) -> Unit,
+): GlyphMaskShapeMetrics {
+    require(width > 0 && height > 0) { "Glyph mask dimensions must be positive" }
+    var previous = IntArray(width)
+    var current = IntArray(width)
+    var next = IntArray(width)
+    val argbRow = IntArray(width)
+
+    fun readAlphaRow(y: Int, destination: IntArray) {
+        if (y !in 0 until height) {
+            destination.fill(0)
+            return
+        }
+        fillArgbRow(y, argbRow)
+        for (x in 0 until width) {
+            destination[x] = (argbRow[x] ushr 24) and 0xFF
+        }
+    }
+
+    readAlphaRow(0, current)
+    readAlphaRow(1, next)
+    var corePixels = 0L
+    var perimeterEdges = 0L
+    var partialPixels = 0L
+    var partialAlphaSum = 0L
+    var coverageSum = 0L
+
+    for (y in 0 until height) {
+        for (x in 0 until width) {
+            val alpha = current[x]
+            coverageSum += alpha
+            if (alpha in 1..254) {
+                partialPixels++
+                partialAlphaSum += alpha
+            }
+            if (alpha < 128) continue
+            corePixels++
+            if (x == 0 || current[x - 1] < 128) perimeterEdges++
+            if (x == width - 1 || current[x + 1] < 128) perimeterEdges++
+            if (y == 0 || previous[x] < 128) perimeterEdges++
+            if (y == height - 1 || next[x] < 128) perimeterEdges++
+        }
+
+        val recycledRow = previous
+        previous = current
+        current = next
+        next = recycledRow
+        readAlphaRow(y + 2, next)
+    }
+
+    return GlyphMaskShapeMetrics(
+        corePixelCount = corePixels,
+        perimeterEdgeCount = perimeterEdges,
+        partialPixelCount = partialPixels,
+        partialAlphaMean = if (partialPixels > 0L) {
+            partialAlphaSum.toFloat() / partialPixels
+        } else {
+            0f
+        },
+        coverageAlphaSum = coverageSum,
+    )
+}
+
+private fun compareGlyphMaskFidelity(
+    source: GlyphMaskShapeMetrics,
+    rendered: GlyphMaskShapeMetrics,
+    scaleAdvance: Float,
+    scaleCross: Float,
+): GlyphMaskFidelity {
+    val determinant = abs(scaleAdvance * scaleCross).coerceAtLeast(0.0001f)
+    val perimeterScale = sqrt(determinant)
+    fun relativeError(actual: Double, expected: Double): Float {
+        if (expected <= 0.0) return if (actual <= 0.0) 0f else 1f
+        return (abs(actual - expected) / expected).toFloat()
+    }
+
+    val coverageAreaError = relativeError(
+        rendered.coverageAlphaSum.toDouble(),
+        source.coverageAlphaSum.toDouble() * determinant,
+    )
+    val coreAreaError = relativeError(
+        rendered.corePixelCount.toDouble(),
+        source.corePixelCount.toDouble() * determinant,
+    )
+    val perimeterError = relativeError(
+        rendered.perimeterEdgeCount.toDouble(),
+        source.perimeterEdgeCount.toDouble() * perimeterScale,
+    )
+    val sourceCompactness = if (source.corePixelCount > 0L) {
+        source.perimeterEdgeCount.toDouble() * source.perimeterEdgeCount /
+            source.corePixelCount
+    } else {
+        0.0
+    }
+    val renderedCompactness = if (rendered.corePixelCount > 0L) {
+        rendered.perimeterEdgeCount.toDouble() * rendered.perimeterEdgeCount /
+            rendered.corePixelCount
+    } else {
+        0.0
+    }
+    val compactnessError = relativeError(renderedCompactness, sourceCompactness)
+    val edgeMeanError = when {
+        source.partialPixelCount > 0L && rendered.partialPixelCount > 0L ->
+            abs(source.partialAlphaMean - rendered.partialAlphaMean)
+        source.partialPixelCount > 0L -> 255f
+        else -> 0f
+    }
+
+    // 复制后的覆盖面积、核心面积、轮廓复杂度和原有半透明边缘必须保持稳定。
+    val passed = coverageAreaError <= 0.08f &&
+        coreAreaError <= 0.12f &&
+        perimeterError <= 0.18f &&
+        compactnessError <= 0.18f &&
+        edgeMeanError <= 24f
+
+    return GlyphMaskFidelity(
+        coverageAreaErrorRatio = coverageAreaError,
+        coreAreaErrorRatio = coreAreaError,
+        perimeterErrorRatio = perimeterError,
+        compactnessErrorRatio = compactnessError,
+        meanEdgeAlphaError = edgeMeanError,
+        passed = passed,
+    )
+}
 
 private data class ProjectedImageGlyph(
     val advanceAxis: Offset,
@@ -5772,6 +5922,35 @@ private fun drawImageGlyphReferenceMask(
             snapshot.sourceLineBaselineProjectionPx + descender
         }
 
+        val sourceShape = measureGlyphMaskShape(
+            width = reference.cropWidthPx,
+            height = reference.cropHeightPx,
+        ) { row, destination ->
+            val start = row * reference.cropWidthPx
+            for (x in 0 until reference.cropWidthPx) {
+                destination[x] = sourcePixels[start + x]
+            }
+        }
+        val renderedShape = measureGlyphMaskShape(
+            width = maskBitmap.width,
+            height = maskBitmap.height,
+        ) { row, destination ->
+            maskBitmap.getPixels(
+                destination,
+                0,
+                maskBitmap.width,
+                0,
+                row,
+                maskBitmap.width,
+                1,
+            )
+        }
+        val edgeFidelity = compareGlyphMaskFidelity(
+            source = sourceShape,
+            rendered = renderedShape,
+            scaleAdvance = activeScaleAdvance,
+            scaleCross = activeScaleCross,
+        )
         val selectionScore = imageGlyphReferenceScore(snapshot, reference)
         val targetAngle = Math.toDegrees(
             atan2(targetAdvance.y.toDouble(), targetAdvance.x.toDouble())
@@ -5804,6 +5983,12 @@ private fun drawImageGlyphReferenceMask(
             targetInkAnchorOffsetPx = 0f,
             targetInkBottomProjectionPx = targetBottomProjectionInSourceImage,
             nativePixelCopyMismatchPixels = nativePixelCopyMismatchPixels,
+            edgeCoverageAreaErrorRatio = edgeFidelity.coverageAreaErrorRatio,
+            edgeCoreAreaErrorRatio = edgeFidelity.coreAreaErrorRatio,
+            edgePerimeterErrorRatio = edgeFidelity.perimeterErrorRatio,
+            edgeCompactnessErrorRatio = edgeFidelity.compactnessErrorRatio,
+            edgeMeanAlphaError = edgeFidelity.meanEdgeAlphaError,
+            edgeQualityPassed = edgeFidelity.passed,
         )
     } finally {
         sourceMask.recycle()
@@ -6192,9 +6377,10 @@ internal fun renderTextReplacementPatch(
                 maskBitmap.getPixels(
                     maskPixels, 0, output.width, 0, 0, output.width, output.height
                 )
-                // BlurMaskFilter 的内部最大 alpha 往往略低于 255；先归一化，
-                // 只保留边缘过渡，不允许它把整个字符的实心颜色一起压暗。
-                normalizeMaskAlpha(maskPixels)
+                // 矢量 BlurMaskFilter 可能需要归一化；图片样本的每像素 alpha 必须原样保留。
+                if (drawnGlyphMetrics?.renderMethod != "image-ocr-copy") {
+                    normalizeMaskAlpha(maskPixels)
+                }
                 if (!isEmptyGlyph) {
                     val measuredCenterOffset = measureReplacementGlyphCenterOffset(
                         maskPixels = maskPixels,
@@ -6293,6 +6479,12 @@ internal fun renderTextReplacementPatch(
                     useMaskCoverageAsAlpha = useReferenceEdgeCoverage,
                 )
                 reportChecks += "$label：${audit.summary}"
+                if (glyphMetrics?.renderMethod == "image-ocr-copy") {
+                    reportChecks += "$label：真实字形边缘保真审计：覆盖面积偏差 ${(glyphMetrics.edgeCoverageAreaErrorRatio * 100f).formatDiagnostic(2)}%；实心面积偏差 ${(glyphMetrics.edgeCoreAreaErrorRatio * 100f).formatDiagnostic(2)}%；轮廓周长偏差 ${(glyphMetrics.edgePerimeterErrorRatio * 100f).formatDiagnostic(2)}%；轮廓复杂度偏差 ${(glyphMetrics.edgeCompactnessErrorRatio * 100f).formatDiagnostic(2)}%；半透明边缘平均 alpha 偏差 ${glyphMetrics.edgeMeanAlphaError.formatDiagnostic(2)}；${if (glyphMetrics.edgeQualityPassed) "PASS" else "FAIL"}。"
+                    if (!glyphMetrics.edgeQualityPassed) {
+                        reportIssues += "$label：真实样本经过绘制变换后边缘保真度未通过，已记录覆盖面积/实心面积/轮廓/抗锯齿偏差；不能将本次绘制视为质量合格。"
+                    }
+                }
                 if (!isOriginalGlyph && !isEmptyGlyph && audit.issues.isNotEmpty()) {
                     throw IllegalStateException(
                         "新字符未通过目标行统一样式与最终像素校验，已取消合成：${audit.issues.joinToString("；")}"
