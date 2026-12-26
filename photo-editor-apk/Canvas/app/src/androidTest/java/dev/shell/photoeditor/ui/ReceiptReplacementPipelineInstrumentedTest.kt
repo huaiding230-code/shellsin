@@ -535,7 +535,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     fun realUserReceiptReplacesMultipleDigitPairsThroughProductionAndroidPipeline() = runBlocking {
         val testContext = InstrumentationRegistry.getInstrumentation().context
         check(testContext.assets.list("regression").orEmpty().contains("user_receipt_5618.webp")) {
-            "Private regression asset missing: regression/user_receipt_5618.png"
+            "Private regression asset missing: regression/user_receipt_5618.webp"
         }
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
@@ -552,7 +552,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
         PythonReferenceReplacement.prepareRuntime(appContext)
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
-        val sourceBitmap = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
+        val sourceBitmap = testContext.assets.open("regression/user_receipt_5618.webp").use { input ->
             BitmapFactory.decodeStream(input)
                 ?: error("Could not decode original user receipt")
         }
@@ -564,7 +564,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             assertEquals("Original receipt height changed", 1615, sourceBitmap.height)
             report.appendLine("package=" + appContext.packageName)
             report.appendLine("externalFiles=" + outputDirectory.absolutePath)
-            report.appendLine("image=user_receipt_5618.png; size=" +
+            report.appendLine("image=user_receipt_5618.webp; size=" +
                 sourceBitmap.width + "x" + sourceBitmap.height)
 
             recognizer = PaddleOCR.create(
