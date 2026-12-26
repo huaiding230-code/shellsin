@@ -6725,7 +6725,8 @@ private fun drawLocalVectorGlyphCandidate(
 
     // 对每个字形使用同一套闭环：实际栅格化 -> 测量 alpha>=128 的像素 -> 修正路径尺寸/底边。
     // 这样字形路径的控制点范围不同，也不会让 2、7、g、逗号等字符套用同一个错误比例。
-    for (iteration in 0 until 6) {
+    // 矢量回退也必须满足同一严格校准门槛；不能让 0.55px 的残差进入最终合成。
+    for (iteration in 0 until 12) {
         calibrationIterations = iteration + 1
         val pathTop = snapshot.baselineOffset -
             baselineAnchorY * pathHeight -
@@ -6762,16 +6763,16 @@ private fun drawLocalVectorGlyphCandidate(
         }
         val widthError = targetInkWidth - measurement.inkWidthPx
         val heightError = targetInkHeight - measurement.inkHeightPx
-        if (abs(widthError) <= 0.55f &&
-            abs(heightError) <= 0.55f &&
-            abs(baselineError) <= 0.55f
+        if (abs(widthError) <= 0.001f &&
+            abs(heightError) <= 0.001f &&
+            abs(baselineError) <= 0.001f
         ) {
             calibrationConverged = true
             finalPathTop = pathTop
             break
         }
         finalPathTop = pathTop
-        if (iteration == 5) break
+        if (iteration == 11) break
 
         // 固定的描边/模糊扩展不随路径尺寸变化，因此用像素误差除以真实路径范围修正。
         pathWidth = (pathWidth + widthError / normalizedWidth).coerceAtLeast(0.5f)
@@ -6891,7 +6892,11 @@ private fun drawLocalVectorGlyphMask(
     }
     val chosenPixels = bestPixels ?: throw IllegalStateException("目标字符的矢量生成候选均未生成有效像素")
     maskBitmap.setPixels(chosenPixels, 0, maskBitmap.width, 0, 0, maskBitmap.width, maskBitmap.height)
-    return bestMetrics ?: throw IllegalStateException("没有选出目标字符的最佳绘制候选")
+    val selectedMetrics = bestMetrics ?: throw IllegalStateException("没有选出目标字符的最佳绘制候选")
+    check(selectedMetrics.calibrationConverged) {
+        "矢量字符候选均未达到 0.001px 校准标准；已取消合成，未使用未收敛字形。"
+    }
+    return selectedMetrics
 }
 
 /**
@@ -7037,7 +7042,8 @@ internal fun renderTextReplacementPatch(
             val renderedSolidPixels = maskPixels.count {
                 ((it ushr 24) and 0xFF) >= 128
             }
-            val renderStagePassed = isEmptyGlyph || renderedSolidPixels > 0
+            val renderStagePassed = isEmptyGlyph ||
+                (renderedSolidPixels > 0 && drawnGlyphMetrics?.calibrationConverged == true)
             TextReplacementStageTrace.record(
                 reportChecks,
                 TextReplacementStage.GLYPH_RENDERING,
