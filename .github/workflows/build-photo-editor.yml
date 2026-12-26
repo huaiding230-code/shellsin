@@ -287,67 +287,67 @@ jobs:
       - name: Install Android 17 SDK
         run: sdkmanager --channel=1 "platforms;android-37.0" "build-tools;37.0.0"
 
-            - name: Build signed release APK
-              working-directory: photo-editor-apk/Canvas
-              env:
-                LAUNCHER9_KEYSTORE_BASE64: ${{ secrets.LAUNCHER9_KEYSTORE_BASE64 }}
-                LAUNCHER9_KEYSTORE_PASSWORD: ${{ secrets.LAUNCHER9_KEYSTORE_PASSWORD }}
-                LAUNCHER9_KEY_ALIAS: ${{ secrets.LAUNCHER9_KEY_ALIAS }}
-                LAUNCHER9_KEY_PASSWORD: ${{ secrets.LAUNCHER9_KEY_PASSWORD }}
-              run: |
-                set -euo pipefail
-                : "${LAUNCHER9_KEYSTORE_BASE64:?Missing LAUNCHER9_KEYSTORE_BASE64 secret}"
-                : "${LAUNCHER9_KEYSTORE_PASSWORD:?Missing LAUNCHER9_KEYSTORE_PASSWORD secret}"
-                : "${LAUNCHER9_KEY_ALIAS:?Missing LAUNCHER9_KEY_ALIAS secret}"
-                : "${LAUNCHER9_KEY_PASSWORD:?Missing LAUNCHER9_KEY_PASSWORD secret}"
-      
-                KEYSTORE_PATH="$RUNNER_TEMP/launcher9-release.jks"
-                printf '%s' "$LAUNCHER9_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-                chmod 600 "$KEYSTORE_PATH"
-                test -s "$KEYSTORE_PATH"
-                keytool -list -keystore "$KEYSTORE_PATH" \
-                  -storepass "$LAUNCHER9_KEYSTORE_PASSWORD" \
-                  -alias "$LAUNCHER9_KEY_ALIAS" >/dev/null
-      
-                APP_VERSION_CODE="$GITHUB_RUN_NUMBER"
-                APP_VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
-                echo "Building Photo Editor $APP_VERSION_NAME ($APP_VERSION_CODE)"
-      
-                chmod +x gradlew
-                ./gradlew --no-daemon assembleRelease \
-                  -PappVersionCode="$APP_VERSION_CODE" \
-                  -PappVersionName="$APP_VERSION_NAME" \
-                  -Prelease.storeFile="$KEYSTORE_PATH" \
-                  -Prelease.storePassword="$LAUNCHER9_KEYSTORE_PASSWORD" \
-                  -Prelease.keyAlias="$LAUNCHER9_KEY_ALIAS" \
-                  -Prelease.keyPassword="$LAUNCHER9_KEY_PASSWORD"
-      
-                APK="app/build/outputs/apk/release/app-release.apk"
-                test -s "$APK"
-                VERIFY_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$APK")"
-                printf '%s\n' "$VERIFY_OUTPUT"
-                printf '%s\n' "$VERIFY_OUTPUT" | grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true"
-      
-                BADGING_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$APK")"
-                printf '%s\n' "$BADGING_OUTPUT" | grep -F "package: name='dev.shell.photoeditor'"
-                NATIVE_LINE="$(printf '%s\n' "$BADGING_OUTPUT" | grep '^native-code:')"
-                printf '%s\n' "$NATIVE_LINE"
-                printf '%s\n' "$NATIVE_LINE" | grep -Fq "arm64-v8a"
-                printf '%s\n' "$NATIVE_LINE" | grep -Fq "armeabi-v7a"
-                ! printf '%s\n' "$NATIVE_LINE" | grep -Eq 'x86_64|x86'
-      
-                if unzip -l "$APK" | grep -Eq 'assets/models/.*\.(onnx|yml)$'; then
-                  echo "Model weights must not be packaged inside the APK"
-                  exit 1
-                fi
-                echo "APK size: $(stat -c '%s' "$APK") bytes (model weights excluded)"
-      
-            - name: Upload APK
-              uses: actions/upload-artifact@v7
-              with:
-                name: photo-editor-apk-ppocrv6-signed-release
-                path: photo-editor-apk/Canvas/app/build/outputs/apk/release/app-release.apk
-                if-no-files-found: error
-                retention-days: 14
-      
-      
+      - name: Build signed release APK
+        working-directory: photo-editor-apk/Canvas
+        env:
+          LAUNCHER9_KEYSTORE_BASE64: ${{ secrets.LAUNCHER9_KEYSTORE_BASE64 }}
+          LAUNCHER9_KEYSTORE_PASSWORD: ${{ secrets.LAUNCHER9_KEYSTORE_PASSWORD }}
+          LAUNCHER9_KEY_ALIAS: ${{ secrets.LAUNCHER9_KEY_ALIAS }}
+          LAUNCHER9_KEY_PASSWORD: ${{ secrets.LAUNCHER9_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${LAUNCHER9_KEYSTORE_BASE64:?Missing LAUNCHER9_KEYSTORE_BASE64 secret}"
+          : "${LAUNCHER9_KEYSTORE_PASSWORD:?Missing LAUNCHER9_KEYSTORE_PASSWORD secret}"
+          : "${LAUNCHER9_KEY_ALIAS:?Missing LAUNCHER9_KEY_ALIAS secret}"
+          : "${LAUNCHER9_KEY_PASSWORD:?Missing LAUNCHER9_KEY_PASSWORD secret}"
+
+          KEYSTORE_PATH="$RUNNER_TEMP/launcher9-release.jks"
+          printf '%s' "$LAUNCHER9_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          keytool -list -keystore "$KEYSTORE_PATH" \
+            -storepass "$LAUNCHER9_KEYSTORE_PASSWORD" \
+            -alias "$LAUNCHER9_KEY_ALIAS" >/dev/null
+
+          APP_VERSION_CODE="$GITHUB_RUN_NUMBER"
+          APP_VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
+          echo "Building Photo Editor $APP_VERSION_NAME ($APP_VERSION_CODE)"
+
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease \
+            -PappVersionCode="$APP_VERSION_CODE" \
+            -PappVersionName="$APP_VERSION_NAME" \
+            -Prelease.storeFile="$KEYSTORE_PATH" \
+            -Prelease.storePassword="$LAUNCHER9_KEYSTORE_PASSWORD" \
+            -Prelease.keyAlias="$LAUNCHER9_KEY_ALIAS" \
+            -Prelease.keyPassword="$LAUNCHER9_KEY_PASSWORD"
+
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK"
+          VERIFY_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$APK")"
+          printf '%s\n' "$VERIFY_OUTPUT"
+          printf '%s\n' "$VERIFY_OUTPUT" | grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true"
+
+          BADGING_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$APK")"
+          printf '%s\n' "$BADGING_OUTPUT" | grep -F "package: name='dev.shell.photoeditor'"
+          NATIVE_LINE="$(printf '%s\n' "$BADGING_OUTPUT" | grep '^native-code:')"
+          printf '%s\n' "$NATIVE_LINE"
+          printf '%s\n' "$NATIVE_LINE" | grep -Fq "arm64-v8a"
+          printf '%s\n' "$NATIVE_LINE" | grep -Fq "armeabi-v7a"
+          ! printf '%s\n' "$NATIVE_LINE" | grep -Eq 'x86_64|x86'
+
+          if unzip -l "$APK" | grep -Eq 'assets/models/.*\.(onnx|yml)$'; then
+            echo "Model weights must not be packaged inside the APK"
+            exit 1
+          fi
+          echo "APK size: $(stat -c '%s' "$APK") bytes (model weights excluded)"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: photo-editor-apk-ppocrv6-signed-release
+          path: photo-editor-apk/Canvas/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+
