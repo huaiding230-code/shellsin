@@ -329,6 +329,8 @@ fun CanvasApp(
                 val detModelFile = checkNotNull(modelFiles["ocr_det.onnx"])
                 val recModelFile = checkNotNull(modelFiles["ocr_rec.onnx"])
                 val recConfigFile = checkNotNull(modelFiles["ocr_rec.yml"])
+                // Load Chaquopy cv2 first; OpenCV AAR may otherwise load an older libc++_shared.
+                PythonReferenceReplacement.prepareRuntime(context)
                 check(OpenCVUtils.init(context)) { "OpenCV 初始化失败，无法加载 opencv_java4" }
                 recognizer = PaddleOCR.create(
                     context,

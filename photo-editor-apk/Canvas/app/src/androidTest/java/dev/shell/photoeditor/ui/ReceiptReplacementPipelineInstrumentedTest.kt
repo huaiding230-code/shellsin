@@ -69,11 +69,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     regionId = 0,
                 )
 
-            // Load the Android OpenCV AAR first, matching the production OCR flow.
-            assertTrue(
-                "OpenCV native runtime did not load",
-                OpenCVUtils.init(InstrumentationRegistry.getInstrumentation().targetContext),
-            )
+            val appContext = InstrumentationRegistry.getInstrumentation().targetContext
+            // Match production load order: Chaquopy cv2 before OpenCV JNI.
+            PythonReferenceReplacement.prepareRuntime(appContext)
+            assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
             val diagnostics = mutableListOf<String>()
             val scan = scanPythonReferenceGlyphs(
                 source = bitmap,
@@ -114,10 +113,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
     @Test
     fun bundledPythonReferenceRunsOpenCvPixelReplacementOnAndroid() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        // Production OCR loads the Android OpenCV AAR before the replacement action.
-        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
+        // Match production load order: import cv2 before the Android OpenCV AAR.
         PythonReferenceReplacement.prepareRuntime(context)
         assertTrue("Chaquopy Python runtime failed to start", Python.isStarted())
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
 
         val source = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888)
         try {
@@ -210,7 +209,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
             }
         }
 
-        // Match the real app: OCR initializes OpenCV before the user taps Replace.
+        // This test is independent of instrumentation test ordering.
+        PythonReferenceReplacement.prepareRuntime(appContext)
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
         val sourceBitmap = testContext.assets.open("regression/receipt_monospace.png").use { input ->
             BitmapFactory.decodeStream(input)
