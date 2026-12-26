@@ -74,12 +74,21 @@ private fun characterSpacingClass(text: String): Int {
 
 private fun baselineCharacterClass(text: String): Int {
     val codePoint = firstGraphemeCodePoint(text) ?: return -1
+    val script = Character.UnicodeScript.of(codePoint)
+    val isCjkScript = script in setOf(
+        Character.UnicodeScript.HAN,
+        Character.UnicodeScript.HIRAGANA,
+        Character.UnicodeScript.KATAKANA,
+        Character.UnicodeScript.HANGUL,
+        Character.UnicodeScript.BOPOMOFO,
+    )
     return when {
         Character.isDigit(codePoint) -> 0
         Character.isUpperCase(codePoint) -> 1
         Character.isLowerCase(codePoint) -> 2
-        Character.isLetterOrDigit(codePoint) -> 3
-        else -> 4
+        isCjkScript -> 3
+        Character.isLetterOrDigit(codePoint) -> 4
+        else -> 5
     }
 }
 
@@ -5053,10 +5062,14 @@ private fun imageGlyphReferenceScore(
     val projected = projectImageGlyph(reference)
     val sourceCapHeight = projected.aboveBaselineHeightPx.coerceAtLeast(1f)
     val heightError = abs(sourceCapHeight - targetHeight) / targetHeight
-    // 下伸笔画单独记录，比较选样高度时只比较共同基线以上的主体字高。
-    // 颜色、抗锯齿和模糊不参与字形样本评分，因为最终统一由目标行样式重绘。
-    val scaleToRow = targetHeight / sourceCapHeight
-    // 字形需要明显放大时，优先选择原始像素尺寸更接近目标行的样本，减少斜线锯齿。
+    val crossDistanceForWidth = abs(
+        imageGlyphBaselineProjection(snapshot, reference) -
+            snapshot.sourceLineBaselineProjectionPx
+    )
+    val sameVisualLineForWidth = crossDistanceForWidth <= max(3f, targetHeight * 0.18f)
+    // 同一视觉行/列直接复用原始像素，不能只保留宽度却单独拉伸高度。
+    // 跨行/列才按目标字号做等比例缩放。
+    val scaleToRow = if (sameVisualLineForWidth) 1f else targetHeight / sourceCapHeight
     val resamplingPenalty = abs(scaleToRow - 1f) * 1.4f +
         max(0f, scaleToRow - 1f) * 0.8f
     // OCR 样本的边缘质量也参与选样，因为最终直接复用的是该样本的真实边缘覆盖率。
@@ -5065,11 +5078,6 @@ private fun imageGlyphReferenceScore(
     val targetMeanEdgeCoverage = context?.meanEdgeCoverage ?: reference.meanEdgeCoverage
     val edgeCoveragePenalty =
         abs(reference.meanEdgeCoverage - targetMeanEdgeCoverage) / 255f * 0.35f
-    val crossDistanceForWidth = abs(
-        imageGlyphBaselineProjection(snapshot, reference) -
-            snapshot.sourceLineBaselineProjectionPx
-    )
-    val sameVisualLineForWidth = crossDistanceForWidth <= max(3f, targetHeight * 0.18f)
     val naturalWidthScale = if (sameVisualLineForWidth) 1f else scaleToRow
     val maximumTargetWidth = maximumImageGlyphInkWidth(snapshot)
     val naturalTargetWidth = projected.inkWidthPx * naturalWidthScale
@@ -5348,8 +5356,13 @@ private fun imageGlyphTargetGeometry(
     }
     val sameVisualLine = crossDistance <= max(3f, preferredHeight * 0.18f)
 
-    // 高度以源样本自身基线以上的真实投影高度计算；下伸量单独保留。
-    val heightScale = (preferredHeight / source.aboveBaselineHeightPx).coerceAtLeast(0.01f)
+    // 同一视觉行/列的原始字形尺寸是最终基准：宽度和高度都不得被分别拉伸。
+    // 只有跨行/列取样时才使用一个统一比例缩放，避免中文等全角字形被意外放大。
+    val heightScale = if (sameVisualLine) {
+        1f
+    } else {
+        (preferredHeight / source.aboveBaselineHeightPx).coerceAtLeast(0.01f)
+    }
     val scaledDescender = if (isTypographicDescender(reference.text)) {
         source.belowBaselineExtentPx * heightScale
     } else {
