@@ -1098,8 +1098,14 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
     }
     val pixelCount = pixelCountLong.toInt()
 
-    runCatching { System.loadLibrary("opencv_java4") }
-        .getOrElse { return emptyList() }
+    try {
+        System.loadLibrary("opencv_java4")
+    } catch (failure: Throwable) {
+        throw IllegalStateException(
+            "无法加载 OpenCV 图像分析引擎：${failure.message ?: failure.javaClass.simpleName}",
+            failure,
+        )
+    }
 
     val rgba = Mat()
     val backgroundFine = Mat()
