@@ -244,7 +244,12 @@ internal fun captureTextCharacterSnapshots(
         ocrLabelsByGlyphIndex.values.none { it.id == selected.id }
     }
     require(missingSelectedOcr.isEmpty()) {
-        "全图像素扫描已完成，但无法将选中的 OCR 文字标签唯一关联到真实像素字符；已停止替换。"
+        "全图像素扫描已完成，但选中字符不能全部唯一对应真实像素格；已停止替换。" +
+            "像素段 ${initiallyScannedGlyphs.size} 个，OCR 字素标签 ${originalOcrCharacters.size} 个，" +
+            "唯一匹配 ${semanticAssociation.labelsByGlyphIndex.size} 个，" +
+            "连通段拆分 ${semanticAssociation.splitMergedPixelRuns} 次，" +
+            "拆分恢复 ${semanticAssociation.recoveredCharacterLabels} 个字素；" +
+            "未匹配选中字素：${missingSelectedOcr.joinToString { "「${it.text}」#${it.id}" }}。"
     }
 
     val scannedGlyphs = applyPixelGapVotes(
@@ -2659,7 +2664,10 @@ private fun associateOcrLabelsWithPixelGlyphs(
     )
 
     val plans = ocrCharacters
-        .filter { it.quadrilateral.size == 4 && singleGrapheme(it.text) != null }
+        // 空格是阅读顺序的分隔符，不对应任何真实墨迹像素，不能抢占字符格。
+        .filter { it.quadrilateral.size == 4 &&
+            singleGrapheme(it.text) != null && !it.text.isBlank()
+        }
         .distinctBy { it.id }
         .mapNotNull { ocr ->
             val anchor = centerOf(ocr.quadrilateral)
