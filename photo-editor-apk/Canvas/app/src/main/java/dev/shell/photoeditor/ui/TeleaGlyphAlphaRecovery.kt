@@ -7,6 +7,7 @@ package dev.shell.photoeditor.ui
 
 import android.graphics.Bitmap
 import androidx.compose.ui.unit.IntRect
+import dev.shell.photoeditor.ui.GlyphSampleCell
 import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
@@ -41,6 +42,7 @@ internal object TeleaGlyphAlphaRecovery {
         source: Bitmap,
         cropBounds: IntRect,
         sourceInkMask: ByteArray,
+        glyphSampleCell: GlyphSampleCell,
     ): TeleaGlyphAlphaRecoveryResult? {
         val width = cropBounds.width
         val height = cropBounds.height
@@ -203,6 +205,8 @@ internal object TeleaGlyphAlphaRecovery {
                     val alpha = (numerator / denominator).coerceIn(0f, 1f)
                     val globalX = cropLeft + x
                     val globalY = cropTop + y
+                    // 倾斜/旋转字符只在真实扫描字符格内恢复边缘，不能侵入邻字或邻行。
+                    if (!glyphSampleCell.contains(globalX + 0.5f, globalY + 0.5f)) continue
                     val targetX = globalX - cropBounds.left
                     val targetY = globalY - cropBounds.top
                     if (targetX !in 0 until width || targetY !in 0 until height) continue
