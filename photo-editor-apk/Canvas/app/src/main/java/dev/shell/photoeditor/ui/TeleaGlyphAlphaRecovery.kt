@@ -129,6 +129,9 @@ internal object TeleaGlyphAlphaRecovery {
             val background = IntArray(cropWidth * cropHeight)
             crop.getPixels(observed, 0, cropWidth, 0, 0, cropWidth, cropHeight)
             repairedBitmap.getPixels(background, 0, cropWidth, 0, 0, cropWidth, cropHeight)
+            // Transparent-source pixels have separate alpha semantics; retain the existing
+            // source-alpha-aware fallback instead of fitting them as opaque RGB coverage.
+            if (observed.any { ((it ushr 24) and 0xFF) < 255 }) return null
 
             fun luminance(pixel: Int): Float {
                 val red = (pixel ushr 16) and 0xFF
