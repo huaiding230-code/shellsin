@@ -1680,6 +1680,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             val components: MutableList<PixelTextComponent>,
             var minCross: Float,
             var maxCross: Float,
+            var anchorCross: Float,
             var advanceAxis: Offset,
             var crossAxis: Offset,
             var isVertical: Boolean,
@@ -1736,32 +1737,29 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             }
             val markComponents = projectedComponents.filter { it !in bodyComponents }
 
-            val bodyJoinGap = max(1.5f, typicalCrossSpan * 0.18f)
-            val markJoinGap = max(2f, typicalCrossSpan * 0.36f)
-            val modeLines = ArrayList<PixelLineDraft>()
-            val activeBodyLines = ArrayList<PixelLineDraft>()
-
-            // 第一阶段：主体组件只按较小的横截空白聚合，防止相邻文字行合并。
-            for (component in bodyComponents) {
-                activeBodyLines.removeAll { line ->
-                    line.maxCross < component.minCross - bodyJoinGap
+            // 横排字符以真实墨迹下边缘作为行锚点；竖排字符以横截中心作为列锚点。
+            // 不使用不断扩张的 min/max 区间做匹配，避免相邻行通过重叠框逐步串成一行。
+            fun componentLineAnchor(component: PixelTextComponent, vertical: Boolean): Float =
+                if (vertical) {
+                    (component.minCross + component.maxCross) * 0.5f
+                } else {
+                    component.maxCross
                 }
-                val match = activeBodyLines
+
+            val bodyJoinGap = max(3f, typicalCrossSpan * 0.45f)
+            val markJoinGap = max(4f, typicalCrossSpan * 0.70f)
+            val modeLines = ArrayList<PixelLineDraft>()
+
+            // 第一阶段：主体组件按固定基线/列锚点聚合；新增组件只微调中位锚点，
+            // 不会因行框向外扩张而吸收下一行。
+            for (component in bodyComponents) {
+                val componentAnchor = componentLineAnchor(component, mode.isVertical)
+                val match = modeLines
                     .filter { line ->
-                        val gap = when {
-                            component.minCross > line.maxCross ->
-                                component.minCross - line.maxCross
-                            line.minCross > component.maxCross ->
-                                line.minCross - component.maxCross
-                            else -> 0f
-                        }
-                        gap <= bodyJoinGap
+                        abs(componentAnchor - line.anchorCross) <= bodyJoinGap
                     }
                     .minByOrNull { line ->
-                        abs(
-                            (component.minCross + component.maxCross) * 0.5f -
-                                (line.minCross + line.maxCross) * 0.5f
-                        )
+                        abs(componentAnchor - line.anchorCross)
                     }
 
                 if (match == null) {
@@ -1769,16 +1767,22 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                         components = mutableListOf(component),
                         minCross = component.minCross,
                         maxCross = component.maxCross,
+                        anchorCross = componentAnchor,
                         advanceAxis = advanceAxis,
                         crossAxis = crossAxis,
                         isVertical = mode.isVertical,
                     )
                     modeLines += line
-                    activeBodyLines += line
                 } else {
                     match.components += component
                     match.minCross = min(match.minCross, component.minCross)
                     match.maxCross = max(match.maxCross, component.maxCross)
+                    match.anchorCross = median(
+                        match.components.map {
+                            componentLineAnchor(it, match.isVertical)
+                        },
+                        componentAnchor,
+                    )
                 }
             }
 
@@ -1788,15 +1792,10 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             markComponents.forEach { component ->
                 val componentAlong = component.centerX * advanceAxis.x +
                     component.centerY * advanceAxis.y
+                val componentAnchor = componentLineAnchor(component, mode.isVertical)
                 val lineMatch = modeLines.mapNotNull { line ->
-                    val gap = when {
-                        component.minCross > line.maxCross ->
-                            component.minCross - line.maxCross
-                        line.minCross > component.maxCross ->
-                            line.minCross - component.maxCross
-                        else -> 0f
-                    }
-                    if (gap > markJoinGap) return@mapNotNull null
+                    val anchorDistance = abs(componentAnchor - line.anchorCross)
+                    if (anchorDistance > markJoinGap) return@mapNotNull null
 
                     val nearestAlong = line.components.minOfOrNull { peer ->
                         val peerAlong = peer.centerX * advanceAxis.x +
@@ -1805,7 +1804,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                     } ?: return@mapNotNull null
                     if (nearestAlong > alignmentLimit) return@mapNotNull null
 
-                    val score = gap / markJoinGap +
+                    val score = anchorDistance / markJoinGap +
                         nearestAlong / alignmentLimit * 0.25f
                     line to score
                 }.minByOrNull { it.second }?.first
@@ -1814,6 +1813,12 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                     lineMatch.components += component
                     lineMatch.minCross = min(lineMatch.minCross, component.minCross)
                     lineMatch.maxCross = max(lineMatch.maxCross, component.maxCross)
+                    lineMatch.anchorCross = median(
+                        lineMatch.components.map {
+                            componentLineAnchor(it, lineMatch.isVertical)
+                        },
+                        lineMatch.anchorCross,
+                    )
                 } else {
                     unattachedMarks += component
                 }
@@ -1822,34 +1827,24 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             // 没有可依附主体行的相邻小点画仍可互相组成一行（例如冒号上下两点）；
             // 远离文字的孤立小噪点保留在独立候选行，不强行并入最大文字行。
             val markOnlyLines = ArrayList<PixelLineDraft>()
-            val activeMarkLines = ArrayList<PixelLineDraft>()
-            unattachedMarks.sortedBy { it.minCross }.forEach { component ->
-                activeMarkLines.removeAll { line ->
-                    line.maxCross < component.minCross - markJoinGap
-                }
+            unattachedMarks.sortedBy {
+                componentLineAnchor(it, mode.isVertical)
+            }.forEach { component ->
                 val componentAlong = component.centerX * advanceAxis.x +
                     component.centerY * advanceAxis.y
-                val match = activeMarkLines
+                val componentAnchor = componentLineAnchor(component, mode.isVertical)
+                val match = markOnlyLines
                     .filter { line ->
-                        val gap = when {
-                            component.minCross > line.maxCross ->
-                                component.minCross - line.maxCross
-                            line.minCross > component.maxCross ->
-                                line.minCross - component.maxCross
-                            else -> 0f
-                        }
+                        val anchorDistance = abs(componentAnchor - line.anchorCross)
                         val nearestAlong = line.components.minOfOrNull { peer ->
                             val peerAlong = peer.centerX * advanceAxis.x +
                                 peer.centerY * advanceAxis.y
                             abs(componentAlong - peerAlong)
                         } ?: Float.POSITIVE_INFINITY
-                        gap <= markJoinGap && nearestAlong <= alignmentLimit
+                        anchorDistance <= markJoinGap && nearestAlong <= alignmentLimit
                     }
                     .minByOrNull { line ->
-                        abs(
-                            (component.minCross + component.maxCross) * 0.5f -
-                                (line.minCross + line.maxCross) * 0.5f
-                        )
+                        abs(componentAnchor - line.anchorCross)
                     }
 
                 if (match == null) {
@@ -1857,16 +1852,22 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                         components = mutableListOf(component),
                         minCross = component.minCross,
                         maxCross = component.maxCross,
+                        anchorCross = componentAnchor,
                         advanceAxis = advanceAxis,
                         crossAxis = crossAxis,
                         isVertical = mode.isVertical,
                     )
                     markOnlyLines += line
-                    activeMarkLines += line
                 } else {
                     match.components += component
                     match.minCross = min(match.minCross, component.minCross)
                     match.maxCross = max(match.maxCross, component.maxCross)
+                    match.anchorCross = median(
+                        match.components.map {
+                            componentLineAnchor(it, match.isVertical)
+                        },
+                        match.anchorCross,
+                    )
                 }
             }
             lineDrafts += modeLines
@@ -1951,6 +1952,16 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                             }
                             line.minCross = refinedMinCross
                             line.maxCross = refinedMaxCross
+                            line.anchorCross = median(
+                                line.components.map { component ->
+                                    if (line.isVertical) {
+                                        (component.minCross + component.maxCross) * 0.5f
+                                    } else {
+                                        component.maxCross
+                                    }
+                                },
+                                line.anchorCross,
+                            )
                         }
                     }
                 }
