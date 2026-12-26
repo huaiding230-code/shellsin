@@ -41,6 +41,9 @@ import org.opencv.core.CvType
 import org.opencv.core.Core
 import org.opencv.android.Utils
 
+private fun Float.formatDiagnostic(decimals: Int = 2): String =
+    java.lang.String.format(java.util.Locale.ROOT, "%.${decimals}f", this)
+
 private fun colorHex(color: Int): String =
     "#" + Integer.toHexString(color and 0x00FFFFFF).uppercase().padStart(6, '0')
 
@@ -225,7 +228,8 @@ internal fun captureTextCharacterSnapshots(
     val selectedOcrIds = characters.mapTo(mutableSetOf()) { it.id }
 
     // 第一步完全独立扫描整张原图；此时不把任何 OCR 坐标传给像素分析器。
-    val initiallyScannedGlyphs = scanWholeImageForGlyphs(source)
+    val scanDiagnostics = mutableListOf<String>()
+    val initiallyScannedGlyphs = scanWholeImageForGlyphs(source, scanDiagnostics)
     require(initiallyScannedGlyphs.isNotEmpty()) {
         "整张原图像素扫描没有找到可用的文字字符区域；已停止替换，没有使用 OCR 框生成字符边界。"
     }
@@ -993,7 +997,7 @@ internal fun captureTextCharacterSnapshots(
     val mappedCharacters = ocrLabelsByGlyphIndex.size
     val mappedSelectedCharacters = characters.size - missingSelectedOcr.size
     val lineCount = scannedGlyphs.map { it.lineId }.distinct().size
-    val diagnostics = listOf(
+    val diagnostics = scanDiagnostics + listOf(
         "扫描源图：${source.width}×${source.height}px；原始 OCR 字素标签：${originalOcrCharacters.size}；选中：${characters.size}。",
         "全图像素字符段：${initiallyScannedGlyphs.size}；连通词段动态拆分：${semanticAssociation.splitMergedPixelRuns}；拆分恢复字素标签：${semanticAssociation.recoveredCharacterLabels}。",
         "像素行/列：${lineCount}；最终唯一匹配字素：${mappedCharacters}/${originalOcrCharacters.size}；选中字素关联：${mappedSelectedCharacters}/${characters.size}；未唯一匹配：${semanticAssociation.ambiguousCharacterLabels}。",
@@ -1190,11 +1194,15 @@ private class IntArrayBuffer(initialCapacity: Int = 256) {
  * 只从整张原图像素建立文字行和字符格。OCR 坐标不会传入此函数。
  * 先估计局部背景，再按墨迹连通组件聚合文字行，最后用行内真实空白分割字符。
  */
-private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
+private fun scanWholeImageForGlyphs(
+    source: Bitmap,
+    diagnostics: MutableList<String>,
+): List<ScannedImageGlyph> {
     val width = source.width
     val height = source.height
     val pixelCountLong = width.toLong() * height
     if (width < 3 || height < 3 || pixelCountLong !in 1..Int.MAX_VALUE.toLong()) {
+        diagnostics += "输入图像尺寸无效：${width}×${height}px。"
         return emptyList()
     }
     val pixelCount = pixelCountLong.toInt()
@@ -1233,6 +1241,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         var veryWideKernelSize = (shortSide * 0.06f).roundToInt().coerceIn(21, 255)
         if (veryWideKernelSize % 2 == 0) veryWideKernelSize++
         if (veryWideKernelSize <= broadKernelSize) veryWideKernelSize = broadKernelSize + 2
+        diagnostics += "背景估计核尺寸：细尺度 ${fineKernelSize}px，宽尺度 ${broadKernelSize}px，超宽尺度 ${veryWideKernelSize}px。"
 
         Imgproc.GaussianBlur(
             rgba,
@@ -1408,6 +1417,8 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             val threshold = localThresholdMap[index].toInt() and 0xFF
             if (contrast >= threshold) 0xFF.toByte() else 0
         }
+        val foregroundPixelCount = foregroundPixels.count { (it.toInt() and 0xFF) > 0 }
+        diagnostics += "前景分割：全局 Otsu ${globalContrastFloor}；局部网格 ${thresholdColumns}×${thresholdRows}；前景像素 ${foregroundPixelCount}/${pixelCount}（${(foregroundPixelCount * 100f / pixelCount).formatDiagnostic(2)}%）。"
 
         // 生成单通道二值掩码供连通组件分析；原图与颜色对比数据不被改写。
         binaryMask.create(height, width, CvType.CV_8UC1)
@@ -1427,6 +1438,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             CvType.CV_32S,
         )
         val labelCount = stats.rows()
+        diagnostics += "连通组件：${(labelCount - 1).coerceAtLeast(0)} 个前景组件。"
         if (labelCount <= 1) return emptyList()
 
         val components = ArrayList<PixelTextComponent>(labelCount - 1)
@@ -1468,7 +1480,10 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 maxCross = 0f,
             )
         }
-        if (components.isEmpty()) return emptyList()
+        if (components.isEmpty()) {
+            diagnostics += "背景/透明像素过滤后没有可用前景组件。"
+            return emptyList()
+        }
 
         // 方向候选只使用有一定面积的主体组件；小数点、标点仍保留在 components，
         // 但不让单像素噪点参与方向估计。
@@ -1501,6 +1516,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
         val directionComponents = initialDirectionComponents.filter {
             it.label !in decorativeLineLabels
         }
+        diagnostics += "组件筛选：主体组件 ${initialDirectionComponents.size}；装饰线/边框排除 ${decorativeLineLabels.size}；方向估计组件 ${directionComponents.size}。"
 
         // 允许任意倾斜角度，而不是只在“横向 ±38° / 纵向 ±38°”之间二选一。
         // 同时把两张相互独立的文字方向分开处理，例如横排正文旁边的竖排注释。
@@ -1696,6 +1712,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             }
         }
 
+        diagnostics += "方向主峰：${selectedDirectionAngles.joinToString { "${it.formatDiagnostic(1)}°" }.ifBlank { "无（水平保守回退）" }}。"
         val orientationModes = selectedDirectionAngles.mapIndexedNotNull { index, angle ->
             val modeComponents = modeComponentLists[index]
             if (modeComponents.size < 2 && modeComponentLists.size > 1) {
@@ -2018,6 +2035,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             .filter { line ->
                 line.components.size >= 2 || line.components.sumOf { it.area } >= 8
             }
+        diagnostics += "文字行/列：候选带 ${lineDrafts.size} 个，有效带 ${usableLines.size} 个；方向模式 ${orientationModes.size} 组。"
         if (usableLines.isEmpty()) return emptyList()
 
         val lineByLabel = IntArray(labelCount) { -1 }
@@ -2317,8 +2335,21 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 )
             }
         }
-        result.sortedWith(compareBy<ScannedImageGlyph> { it.lineId }.thenBy { it.inkStart })
+        val sortedResult = result.sortedWith(
+            compareBy<ScannedImageGlyph> { it.lineId }.thenBy { it.inkStart }
+        )
+        val lineGlyphCounts = sortedResult.groupingBy { it.lineId }.eachCount().values
+        val medianGlyphsPerLine = if (lineGlyphCounts.isEmpty()) 0f else median(
+            lineGlyphCounts.map { it.toFloat() },
+            0f,
+        )
+        val copiedInkPixels = sortedResult.sumOf { it.cell.sourceInkPixelIndices.size }
+        val averageInkPixels = if (sortedResult.isEmpty()) 0f
+            else copiedInkPixels.toFloat() / sortedResult.size
+        diagnostics += "字符像素格：${sortedResult.size} 个；原图墨迹像素 ${copiedInkPixels} 个；平均 ${averageInkPixels.formatDiagnostic(1)} 像素/格；每行字符格中位数 ${medianGlyphsPerLine.formatDiagnostic(1)}。"
+        sortedResult
     } catch (failure: Exception) {
+        diagnostics += "整图扫描异常：${failure.message ?: failure.javaClass.simpleName}。"
         throw IllegalStateException(
             "整张原图像素扫描失败：${failure.message ?: failure.javaClass.simpleName}",
             failure,
