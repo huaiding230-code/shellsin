@@ -9,6 +9,7 @@ import java.net.URL
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    id("com.chaquo.python")
 }
 
 val releaseStorePath = providers.gradleProperty("release.storeFile").orNull
@@ -77,6 +78,23 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+    }
+}
+
+
+chaquopy {
+    defaultConfig {
+        version = "3.10"
+        pip {
+            install("numpy")
+            install("opencv-python-headless==4.5.1.48")
+        }
+    }
+    sourceSets {
+        getByName("main") {
+            // Use the same Python source file as the local reference script.
+            srcDir("../scripts")
+        }
     }
 }
 

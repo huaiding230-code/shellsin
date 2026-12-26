@@ -111,6 +111,11 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Set up Python runtime for Chaquopy
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10.22"
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -292,6 +297,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+
+      - name: Set up Python runtime for Chaquopy
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10.22"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4

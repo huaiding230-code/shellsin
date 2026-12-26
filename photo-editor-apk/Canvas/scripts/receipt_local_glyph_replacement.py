@@ -279,5 +279,38 @@ def main():
     print(rendered)
 
 
+def replace_from_bytes(
+    encoded_image,
+    target_x,
+    target_y,
+    sample_x,
+    sample_y,
+    threshold_block=25,
+    threshold_c=11,
+    inpaint_radius=2.0,
+):
+    """Android/Chaquopy entry point using the exact reference implementation."""
+    encoded = np.frombuffer(bytes(encoded_image), dtype=np.uint8)
+    source = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    if source is None:
+        raise RuntimeError("INPUT_DECODE_FAILED")
+    output, report = replace_receipt_character(
+        source,
+        target_anchor=(float(target_x), float(target_y)),
+        sample_anchor=(float(sample_x), float(sample_y)),
+        threshold_block=int(threshold_block),
+        threshold_c=int(threshold_c),
+        anchor_radius=8.0,
+        inpaint_radius=float(inpaint_radius),
+    )
+    ok, output_png = cv2.imencode(".png", output)
+    if not ok:
+        raise RuntimeError("OUTPUT_ENCODE_FAILED")
+    return {
+        "output_png": output_png.tobytes(),
+        "report_json": json.dumps(report, ensure_ascii=False),
+    }
+
+
 if __name__ == "__main__":
     main()

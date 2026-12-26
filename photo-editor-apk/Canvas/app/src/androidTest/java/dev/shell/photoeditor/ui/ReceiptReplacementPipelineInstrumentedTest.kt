@@ -6,9 +6,12 @@ package dev.shell.photoeditor.ui
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import java.io.ByteArrayOutputStream
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
 import androidx.test.platform.app.InstrumentationRegistry
 import com.paddle.ocr.EngineConfig
 import com.paddle.ocr.PaddleOCR
@@ -99,6 +102,66 @@ class ReceiptReplacementPipelineInstrumentedTest {
             )
         } finally {
             bitmap.recycle()
+        }
+    }
+
+
+    @Test
+    fun bundledPythonReferenceRunsOpenCvPixelReplacementOnAndroid() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        if (!Python.isStarted()) {
+            Python.start(AndroidPlatform(context))
+        }
+
+        val source = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888)
+        try {
+            source.eraseColor(android.graphics.Color.WHITE)
+            for (y in 15 until 31) {
+                for (x in 20 until 24) source.setPixel(x, y, android.graphics.Color.BLACK)
+                for (x in 42 until 46) source.setPixel(x, y, android.graphics.Color.BLACK)
+            }
+            val encoded = ByteArrayOutputStream().use { stream ->
+                check(source.compress(Bitmap.CompressFormat.PNG, 100, stream))
+                stream.toByteArray()
+            }
+
+            val result = Python.getInstance()
+                .getModule("receipt_local_glyph_replacement")
+                .callAttr(
+                    "replace_from_bytes",
+                    encoded,
+                    22.0,
+                    23.0,
+                    44.0,
+                    23.0,
+                    25,
+                    11,
+                    2.0,
+                )
+            val outputBytes = result.callAttr("__getitem__", "output_png")
+                .toJava(ByteArray::class.java)
+            val report = result.callAttr("__getitem__", "report_json").toString()
+            val output = BitmapFactory.decodeByteArray(outputBytes, 0, outputBytes.size)
+                ?: error("Python reference did not return a decodable output PNG")
+            try {
+                assertEquals(source.width, output.width)
+                assertEquals(source.height, output.height)
+                assertTrue("Python OpenCV/NumPy did not report a passing pixel audit: $report",
+                    report.contains("\"pass\": true") || report.contains("\"pass\":true"))
+                assertTrue(
+                    "The target 5 component was not replaced by the Python implementation",
+                    output.getPixel(21, 20) != source.getPixel(21, 20),
+                )
+                assertEquals(
+                    "The same-row sample 6 must remain untouched",
+                    source.getPixel(43, 20),
+                    output.getPixel(43, 20),
+                )
+            } finally {
+                output.recycle()
+            }
+        } finally {
+            source.recycle()
         }
     }
 
