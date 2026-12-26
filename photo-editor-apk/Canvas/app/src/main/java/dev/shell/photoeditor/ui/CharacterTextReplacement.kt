@@ -786,12 +786,8 @@ internal fun captureTextCharacterSnapshots(
             val center = inkCenter(stats)
             center.x * advanceAxis.x + center.y * advanceAxis.y
         }
-        val absoluteInkBounds = Rect(
-            left = target.bounds.left + target.inkBounds.left,
-            top = target.bounds.top + target.inkBounds.top,
-            right = target.bounds.left + target.inkBounds.right,
-            bottom = target.bounds.top + target.inkBounds.bottom,
-        )
+        val actualInkAlongBounds = visibleInkProjectionBounds(target, advanceAxis)
+        val actualInkCrossBounds = visibleInkProjectionBounds(target, baselineAxis)
         val eraseBounds = replacementEraseBoundsFromBaseline(
             targetCenter = targetCenter,
             advanceAxis = advanceAxis,
@@ -801,7 +797,8 @@ internal fun captureTextCharacterSnapshots(
             cellMinAdvance = targetCell.minAdvance,
             cellMaxAdvance = targetCell.maxAdvance,
             glyphHeight = referenceInkHeight,
-            actualInkBounds = absoluteInkBounds,
+            actualInkAlongBounds = actualInkAlongBounds,
+            actualInkCrossBounds = actualInkCrossBounds,
             imageWidth = source.width,
             imageHeight = source.height,
         )
@@ -912,6 +909,67 @@ internal fun captureTextCharacterSnapshots(
  * 根据相邻字符测得的基线，计算横排字符的背景清理区域。
  * 清理区域左右边缘限制在目标字符与未修改相邻字符的中点之前。
  */
+private fun visibleInkProjectionBounds(
+    stats: CharacterInkStats,
+    axis: Offset,
+): Pair<Float, Float> {
+    val width = stats.bounds.width
+    val height = stats.bounds.height
+    val expectedPixels = width.toLong() * height
+    if (width <= 0 || height <= 0 ||
+        expectedPixels != stats.inkMask.size.toLong() ||
+        expectedPixels != stats.edgeCoverage.size.toLong()
+    ) {
+        val bounds = stats.inkBounds
+        val corners = arrayOf(
+            Offset(stats.bounds.left + bounds.left, stats.bounds.top + bounds.top),
+            Offset(stats.bounds.left + bounds.right, stats.bounds.top + bounds.top),
+            Offset(stats.bounds.left + bounds.right, stats.bounds.top + bounds.bottom),
+            Offset(stats.bounds.left + bounds.left, stats.bounds.top + bounds.bottom),
+        )
+        val extent = pixelHalfExtentOnAxis(axis)
+        return (corners.minOf { it.x * axis.x + it.y * axis.y } - extent) to
+            (corners.maxOf { it.x * axis.x + it.y * axis.y } + extent)
+    }
+
+    var minimum = Float.POSITIVE_INFINITY
+    var maximum = Float.NEGATIVE_INFINITY
+    for (y in 0 until height) {
+        for (x in 0 until width) {
+            val index = y * width + x
+            val solid = (stats.inkMask[index].toInt() and 0xFF) >= 128
+            val edge = (stats.edgeCoverage[index].toInt() and 0xFF) >= 128
+            if (!solid && !edge) continue
+            val globalX = stats.bounds.left + x + 0.5f
+            val globalY = stats.bounds.top + y + 0.5f
+            val projection = globalX * axis.x + globalY * axis.y
+            minimum = min(minimum, projection)
+            maximum = max(maximum, projection)
+        }
+    }
+
+    if (!minimum.isFinite() || !maximum.isFinite()) {
+        val bounds = stats.inkBounds
+        val corners = arrayOf(
+            Offset(stats.bounds.left + bounds.left, stats.bounds.top + bounds.top),
+            Offset(stats.bounds.left + bounds.right, stats.bounds.top + bounds.top),
+            Offset(stats.bounds.left + bounds.right, stats.bounds.top + bounds.bottom),
+            Offset(stats.bounds.left + bounds.left, stats.bounds.top + bounds.bottom),
+        )
+        val extent = pixelHalfExtentOnAxis(axis)
+        return (corners.minOf { it.x * axis.x + it.y * axis.y } - extent) to
+            (corners.maxOf { it.x * axis.x + it.y * axis.y } + extent)
+    }
+
+    val halfExtent = pixelHalfExtentOnAxis(axis)
+    return (minimum - halfExtent) to (maximum + halfExtent)
+}
+
+/**
+ * 根据相邻字符测得的字格间隔计算局部背景清理区域。
+ * 左右边缘受相邻字符中点保护；上下边界直接来自真实墨迹/抗锯齿像素投影，
+ * 避免倾斜字符的轴对齐包围框把清理范围扩展到相邻文字行。
+ */
 private fun replacementEraseBoundsFromBaseline(
     targetCenter: Offset,
     advanceAxis: Offset,
@@ -921,7 +979,8 @@ private fun replacementEraseBoundsFromBaseline(
     cellMinAdvance: Float,
     cellMaxAdvance: Float,
     glyphHeight: Float,
-    actualInkBounds: Rect,
+    actualInkAlongBounds: Pair<Float, Float>,
+    actualInkCrossBounds: Pair<Float, Float>,
     imageWidth: Int,
     imageHeight: Int,
 ): IntRect {
@@ -939,28 +998,20 @@ private fun replacementEraseBoundsFromBaseline(
         ?: cellMinAdvance
     val rightLimit = nextPosition?.let { (it + targetPosition) * 0.5f - 0.75f }
         ?: cellMaxAdvance
-    val inkCorners = listOf(
-        Offset(actualInkBounds.left, actualInkBounds.top),
-        Offset(actualInkBounds.right, actualInkBounds.top),
-        Offset(actualInkBounds.right, actualInkBounds.bottom),
-        Offset(actualInkBounds.left, actualInkBounds.bottom),
-    )
-    val inkAlong = inkCorners.map {
-        it.x * advanceAxis.x + it.y * advanceAxis.y
-    }
-    val inkCross = inkCorners.map {
-        it.x * baselineAxis.x + it.y * baselineAxis.y
-    }
     val eraseMargin = max(2f, min(4f, glyphHeight.coerceAtLeast(1f) * 0.10f))
-    val eraseLeft = min(cellMinAdvance, inkAlong.minOrNull() ?: cellMinAdvance) - eraseMargin
-    val eraseRight = max(cellMaxAdvance, inkAlong.maxOrNull() ?: cellMaxAdvance) + eraseMargin
-    val finalLeft = eraseLeft.coerceAtLeast(leftLimit)
-    val finalRight = eraseRight.coerceAtMost(rightLimit)
+    val eraseLeft = min(cellMinAdvance, actualInkAlongBounds.first) - eraseMargin
+    val eraseRight = max(cellMaxAdvance, actualInkAlongBounds.second) + eraseMargin
+    val intervalIsValid = leftLimit < rightLimit
+    val finalLeft = if (intervalIsValid) eraseLeft.coerceAtLeast(leftLimit) else cellMinAdvance
+    val finalRight = if (intervalIsValid) eraseRight.coerceAtMost(rightLimit) else cellMaxAdvance
+
     val crossPadding = max(2f, min(3f, glyphHeight.coerceAtLeast(1f) * 0.08f))
     val fallbackTop = baselineProjection - glyphHeight.coerceAtLeast(1f)
     val fallbackBottom = baselineProjection
-    val crossTop = (inkCross.minOrNull() ?: fallbackTop) - crossPadding
-    val crossBottom = (inkCross.maxOrNull() ?: fallbackBottom) + crossPadding
+    val crossTop = (actualInkCrossBounds.first.takeIf { it.isFinite() } ?: fallbackTop) -
+        crossPadding
+    val crossBottom = (actualInkCrossBounds.second.takeIf { it.isFinite() } ?: fallbackBottom) +
+        crossPadding
 
     val corners = listOf(
         Offset(finalLeft, crossTop),
