@@ -639,6 +639,9 @@ private fun captureTextCharacterSnapshotsImpl(
         diagnostics += "字形抗锯齿覆盖率恢复：${values.size} 个字符；${method}"
     }
 
+    // 颜色投票独立读取该视觉行的全部像素字格，包含 OCR 未识别的组件；
+    // 字体/字形复制仍只接受有 OCR 语义标签的真实样本。
+    val pixelRowColorStatsCache = mutableMapOf<Int, List<CharacterInkStats>>()
     val capturedSnapshots = selectedPixelCharacters.mapIndexed { characterIndex, character ->
         val target = statsById[character.id]
             ?: error("Pixel-derived target character statistics are missing")
@@ -817,8 +820,26 @@ private fun captureTextCharacterSnapshotsImpl(
 
         // 基础高度按目标类别取值；之后若左右同类字符都存在，会用两侧上下边线的中值修正。
         var referenceInkHeight = median(styleMetrics.map { it.inkHeight }, target.inkHeight)
-        // 精确复制同行真实墨迹像素的众数；不按字符一票、不做RGB容差聚类、不合成颜色。
-        val exactRowColorVote = voteExactRowInkColor(source, target, rowCharacters)
+        val targetPixelLineId = lineIdByCharacterId.getValue(target.character.id)
+        val pixelRowColorStats = pixelRowColorStatsCache.getOrPut(targetPixelLineId) {
+            scannedGlyphs.indices.asSequence()
+                .filter { scannedGlyphs[it].lineId == targetPixelLineId }
+                .mapNotNull { glyphIndex ->
+                    val label = ocrLabelsByGlyphIndex[glyphIndex]
+                    val glyphId = label?.id ?: (Int.MIN_VALUE + glyphIndex)
+                    statsById[glyphId] ?: runCatching {
+                        // 未识别标签的字格只参与真实像素颜色票选，不参与语义匹配或字形复制。
+                        analyzeCharacter(
+                            source = source,
+                            character = target.character,
+                            glyphSampleCell = scannedGlyphs[glyphIndex].cell,
+                        )
+                    }.getOrNull()
+                }
+                .toList()
+        }
+        // 精确复制同行全部真实墨迹像素的众数；不按OCR标签一票、不做RGB容差聚类、不合成颜色。
+        val exactRowColorVote = voteExactRowInkColor(source, target, pixelRowColorStats)
         val textColor = Color(exactRowColorVote.argb)
         diagnostics += "同行真实像素颜色投票：${exactRowColorVote.components} 个有效字符组件；" +
             "深色墨迹像素 ${exactRowColorVote.darkPixels} 个；真实RGB候选 ${exactRowColorVote.uniqueColors} 种；" +
