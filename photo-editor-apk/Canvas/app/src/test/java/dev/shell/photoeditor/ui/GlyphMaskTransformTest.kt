@@ -1,8 +1,18 @@
 package dev.shell.photoeditor.ui
 
 import org.junit.Assert.assertEquals
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [37])
 class GlyphMaskTransformTest {
     @Test
     fun largeReceiptCropOriginMapsIntoTheDestinationPatch() {
@@ -39,6 +49,61 @@ class GlyphMaskTransformTest {
         // A source glyph pixel at local (6,26) lands at the intended patch point.
         assertEquals(19f, values[0] * 6f + values[1] * 26f + values[2], 0.0001f)
         assertEquals(26f, values[3] * 6f + values[4] * 26f + values[5], 0.0001f)
+    }
+
+
+    @Test
+    fun androidBitmapCanvasDrawsCroppedGlyphAtPatchCoordinates() {
+        val values = buildCroppedGlyphMaskTransformValues(
+            GlyphMaskTransformSpec(
+                scaleAdvance = 1f,
+                scaleCross = 1f,
+                targetAdvanceX = 1f,
+                targetAdvanceY = 0f,
+                targetCrossX = 0f,
+                targetCrossY = 1f,
+                sourceAdvanceX = 1f,
+                sourceAdvanceY = 0f,
+                sourceCrossX = 0f,
+                sourceCrossY = 1f,
+                cropOriginX = 731f,
+                cropOriginY = 1525f,
+                sourceCenterAdvance = 737f,
+                sourceAnchorCross = 1551f,
+                targetCenterAdvance = 19f,
+                targetAnchorCross = 26f,
+            )
+        )
+
+        val source = Bitmap.createBitmap(13, 26, Bitmap.Config.ARGB_8888)
+        val sourcePixels = IntArray(13 * 26)
+        // A solid, asymmetric test glyph gives the canvas a distinctive shape to copy.
+        for (y in 4..21) {
+            for (x in 3..9) {
+                if (x <= 5 || y <= 7 || y >= 18 || (x == 9 && y in 12..15)) {
+                    sourcePixels[y * 13 + x] = 0xFFFFFFFF.toInt()
+                }
+            }
+        }
+        source.setPixels(sourcePixels, 0, 13, 0, 0, 13, 26)
+
+        val output = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        val matrix = Matrix().apply { setValues(values) }
+        Canvas(output).drawBitmap(source, matrix, Paint())
+
+        // Verify the actual Android Bitmap/Canvas path, not only the matrix numbers.
+        for (y in 0 until 26) {
+            for (x in 0 until 13) {
+                assertEquals(
+                    source.getPixel(x, y),
+                    output.getPixel(x + 13, y),
+                )
+            }
+        }
+        assertTrue(output.getPixel(16, 10) ushr 24 > 0)
+        assertEquals(0, output.getPixel(3, 10) ushr 24)
+        source.recycle()
+        output.recycle()
     }
 
     @Test
