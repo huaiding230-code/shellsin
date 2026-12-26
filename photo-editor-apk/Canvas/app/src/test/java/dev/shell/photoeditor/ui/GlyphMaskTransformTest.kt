@@ -17,6 +17,34 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [37])
 class GlyphMaskTransformTest {
     @Test
+    fun globalTargetAdvanceIsConvertedToPatchLocalCoordinates() {
+        val patchLocal = globalAdvanceProjectionToPatchLocal(
+            globalProjection = 715f,
+            patchOffsetX = 702f,
+            patchOffsetY = 1520f,
+            advanceAxisX = 1f,
+            advanceAxisY = 0f,
+        )
+        assertEquals(13f, patchLocal, 0.0001f)
+    }
+
+    @Test
+    fun rotatedGlobalTargetAdvanceUsesPatchOriginProjection() {
+        val radians = Math.toRadians(2.0)
+        val axisX = kotlin.math.cos(radians).toFloat()
+        val axisY = kotlin.math.sin(radians).toFloat()
+        val patchX = 702f
+        val patchY = 1520f
+        val expectedLocal = 23f
+        val global = patchX * axisX + patchY * axisY + expectedLocal
+        assertEquals(
+            expectedLocal,
+            globalAdvanceProjectionToPatchLocal(global, patchX, patchY, axisX, axisY),
+            0.0001f,
+        )
+    }
+
+    @Test
     fun largeReceiptCropOriginMapsIntoTheDestinationPatch() {
         val values = buildCroppedGlyphMaskTransformValues(
             GlyphMaskTransformSpec(

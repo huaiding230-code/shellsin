@@ -25,6 +25,19 @@ internal data class GlyphMaskTransformSpec(
 )
 
 /**
+ * Converts a projection measured in original-image coordinates to the
+ * corresponding coordinate in a cropped destination patch.
+ */
+internal fun globalAdvanceProjectionToPatchLocal(
+    globalProjection: Float,
+    patchOffsetX: Float,
+    patchOffsetY: Float,
+    advanceAxisX: Float,
+    advanceAxisY: Float,
+): Float = globalProjection -
+    (patchOffsetX * advanceAxisX + patchOffsetY * advanceAxisY)
+
+/**
  * Returns the Android Matrix 3x3 values for a cropped source bitmap.
  *
  * The source Bitmap starts at local (0,0), even though its crop origin is

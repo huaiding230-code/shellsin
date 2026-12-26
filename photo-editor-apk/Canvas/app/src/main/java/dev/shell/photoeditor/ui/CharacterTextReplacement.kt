@@ -3994,6 +3994,7 @@ private data class LocalGlyphRenderMetrics(
     val edgeCompactnessErrorRatio: Float = 0f,
     val edgeMeanAlphaError: Float = 0f,
     val edgeQualityPassed: Boolean = true,
+    val renderDiagnostics: List<String> = emptyList(),
 )
 
 private data class ImageGlyphTargetGeometry(
@@ -4772,8 +4773,10 @@ private fun drawImageGlyphReferenceMask(
     replacement: String,
     centerX: Float,
     centerY: Float,
+    patchOffset: IntOffset,
 ): LocalGlyphRenderMetrics? {
     val reference = matchingImageGlyphReference(snapshot, replacement) ?: return null
+    val renderDiagnostics = mutableListOf<String>()
     val geometry = imageGlyphTargetGeometry(snapshot, reference)
     val source = projectImageGlyph(reference)
     val pixelCount = reference.cropWidthPx.toLong() * reference.cropHeightPx
@@ -4787,14 +4790,30 @@ private fun drawImageGlyphReferenceMask(
 
     // 只复制真实墨迹核心和原始抗锯齿覆盖率；源样本没有的颜色/边缘不在这里合成。
     val sourcePixels = IntArray(pixelCount.toInt())
+    var sourceCorePixels = 0
+    var sourceEdgePixels = 0
+    var sourceNonZeroAlphaPixels = 0
+    var sourceSolidAlphaPixels = 0
+    var sourceMaximumAlpha = 0
     for (index in sourcePixels.indices) {
         val core = (reference.inkMask[index].toInt() and 0xFF) >= 128
         val edge = reference.edgeCoverage[index].toInt() and 0xFF
         val sourceAlpha = reference.sourceAlphaCoverage[index].toInt() and 0xFF
+        if (core) sourceCorePixels++
+        if (edge >= 128) sourceEdgePixels++
         val coverage = if (core) 255 else edge
         val effectiveAlpha = (coverage * sourceAlpha + 127) / 255
+        if (effectiveAlpha > 0) sourceNonZeroAlphaPixels++
+        if (effectiveAlpha >= 128) sourceSolidAlphaPixels++
+        sourceMaximumAlpha = max(sourceMaximumAlpha, effectiveAlpha)
         sourcePixels[index] = (effectiveAlpha shl 24) or 0x00FFFFFF
     }
+    renderDiagnostics += "真实样本：文字=${reference.text}；OCR置信度=${reference.confidence}；" +
+        "原图裁剪原点=${reference.cropOffset}；裁剪尺寸=${reference.cropWidthPx}×${reference.cropHeightPx}px；" +
+        "实心核心像素=${sourceCorePixels}；有效边缘像素=${sourceEdgePixels}；" +
+        "源遮罩非透明像素=${sourceNonZeroAlphaPixels}；源遮罩实心像素=${sourceSolidAlphaPixels}；" +
+        "最大Alpha=${sourceMaximumAlpha}；墨迹尺寸=${reference.inkWidthPx}×${reference.inkHeightPx}px；" +
+        "样本角度=${reference.angleDegrees}°。";
 
     val sourceMask = Bitmap.createBitmap(
         reference.cropWidthPx,
@@ -4827,6 +4846,10 @@ private fun drawImageGlyphReferenceMask(
 
         var targetCenterAdvance = centerX * targetAdvance.x + centerY * targetAdvance.y
         val patchCenterCross = centerX * targetCross.x + centerY * targetCross.y
+        var targetMinimumAdvanceGlobal = Float.NaN
+        var targetMinimumAdvancePatchLocal = Float.NaN
+        val patchOriginAdvanceProjection =
+            patchOffset.x * targetAdvance.x + patchOffset.y * targetAdvance.y
 
         // 同行同类字形优先按真实墨迹起始边界对齐，而不是按不同宽度的字符中心对齐。
         // 这会让源裁剪框映射到整数像素平移，避免 0.5px 位移触发滤波重采样。
@@ -4856,11 +4879,20 @@ private fun drawImageGlyphReferenceMask(
                 )
             }
             if (targetMinimumAdvance.isFinite()) {
-                targetMinimumAdvance -= pixelHalfExtentOnAxis(targetAdvance)
+                targetMinimumAdvanceGlobal =
+                    targetMinimumAdvance - pixelHalfExtentOnAxis(targetAdvance)
                 val sourceCenterInTargetAxis =
                     source.center.x * targetAdvance.x + source.center.y * targetAdvance.y
-                targetCenterAdvance = targetMinimumAdvance +
-                    sourceCenterInTargetAxis - source.minAdvance
+                // 此值来自原图全局坐标，而目标画布是局部修复块；先减去修复块原点投影。
+                targetMinimumAdvancePatchLocal = globalAdvanceProjectionToPatchLocal(
+                    globalProjection = targetMinimumAdvanceGlobal +
+                        sourceCenterInTargetAxis - source.minAdvance,
+                    patchOffsetX = patchOffset.x.toFloat(),
+                    patchOffsetY = patchOffset.y.toFloat(),
+                    advanceAxisX = targetAdvance.x,
+                    advanceAxisY = targetAdvance.y,
+                )
+                targetCenterAdvance = targetMinimumAdvancePatchLocal
             }
         }
         val originalCenterCross = snapshot.sourceCenter.x * targetCross.x +
@@ -4952,6 +4984,18 @@ private fun drawImageGlyphReferenceMask(
         val firstMatrix = createMappingMatrix()
         val firstValues = FloatArray(9)
         firstMatrix.getValues(firstValues)
+        renderDiagnostics += "目标画布：尺寸=${maskBitmap.width}×${maskBitmap.height}px；修复块原点=${patchOffset}；" +
+            "目标中心局部=(${centerX.formatDiagnostic()},${centerY.formatDiagnostic()})；" +
+            "目标中心原图=(${snapshot.sourceCenter.x.formatDiagnostic()},${snapshot.sourceCenter.y.formatDiagnostic()})；" +
+            "目标前进轴=(${targetAdvance.x.formatDiagnostic()},${targetAdvance.y.formatDiagnostic()})。"
+        renderDiagnostics += "坐标投影：同类像素复制=${sameNativePixelClass}；" +
+            "目标最小前进坐标全局=${targetMinimumAdvanceGlobal.formatDiagnostic()}；" +
+            "修复块原点前进投影=${patchOriginAdvanceProjection.formatDiagnostic()}；" +
+            "换算后目标最小前进坐标局部=${targetMinimumAdvancePatchLocal.formatDiagnostic()}；" +
+            "最终目标中心前进投影=${targetCenterAdvance.formatDiagnostic()}；" +
+            "目标横截锚点=${activeAnchorCross.formatDiagnostic()}。"
+        renderDiagnostics += "初始Android Matrix=[${firstValues.joinToString(",") { it.formatDiagnostic(4) }}]；" +
+            "裁剪位图原点映射=(${firstValues[2].formatDiagnostic()},${firstValues[5].formatDiagnostic()})。"
         val exactPixelCopy =
             abs(firstValues[0] - 1f) <= 0.001f &&
                 abs(firstValues[1]) <= 0.001f &&
@@ -5093,6 +5137,22 @@ private fun drawImageGlyphReferenceMask(
         }
         val finalMatrixValues = FloatArray(9)
         createMappingMatrix().getValues(finalMatrixValues)
+        var renderedNonZeroAlphaPixels = 0
+        var renderedSolidAlphaPixels = 0
+        var renderedMaximumAlpha = 0
+        val renderedRow = IntArray(maskBitmap.width)
+        for (row in 0 until maskBitmap.height) {
+            maskBitmap.getPixels(renderedRow, 0, maskBitmap.width, 0, row, maskBitmap.width, 1)
+            renderedRow.forEach { pixel ->
+                val alpha = (pixel ushr 24) and 0xFF
+                if (alpha > 0) renderedNonZeroAlphaPixels++
+                if (alpha >= 128) renderedSolidAlphaPixels++
+                renderedMaximumAlpha = max(renderedMaximumAlpha, alpha)
+            }
+        }
+        renderDiagnostics += "绘制后遮罩：非透明像素=${renderedNonZeroAlphaPixels}；" +
+            "实心像素Alpha≥128=${renderedSolidAlphaPixels}；最大Alpha=${renderedMaximumAlpha}；" +
+            "最终Matrix=[${finalMatrixValues.joinToString(",") { it.formatDiagnostic(4) }}]。"
         val edgeFidelity = compareGlyphMaskFidelity(
             source = sourceShape,
             rendered = renderedShape,
@@ -5137,6 +5197,7 @@ private fun drawImageGlyphReferenceMask(
             edgeCompactnessErrorRatio = edgeFidelity.compactnessErrorRatio,
             edgeMeanAlphaError = edgeFidelity.meanEdgeAlphaError,
             edgeQualityPassed = edgeFidelity.passed,
+            renderDiagnostics = renderDiagnostics.toList(),
         )
     } finally {
         sourceMask.recycle()
@@ -5509,6 +5570,7 @@ internal fun renderTextReplacementPatch(
                         replacement = replacement,
                         centerX = centerX,
                         centerY = centerY,
+                        patchOffset = repaired.offset,
                     ) ?: throw IllegalStateException(
                         "已选中的 OCR 同字符样本无法生成像素遮罩；已停止合成，未回退到矢量生成。"
                     )
@@ -5538,7 +5600,44 @@ internal fun renderTextReplacementPatch(
                         centerX = centerX,
                         centerY = centerY,
                         advanceAxis = snapshot.sourceAdvanceAxis,
-                    ) ?: throw IllegalStateException("新字形没有实心像素，已中止合成")
+                    ) ?: run {
+                        val sourceDetails = snapshot.sourceImageGlyphReferences.mapIndexed { referenceIndex, reference ->
+                            val core = reference.inkMask.count { (it.toInt() and 0xFF) >= 128 }
+                            val edge = reference.edgeCoverage.count { (it.toInt() and 0xFF) >= 128 }
+                            "候选#$referenceIndex：字符=${reference.text}；裁剪原点=${reference.cropOffset}；" +
+                                "尺寸=${reference.cropWidthPx}×${reference.cropHeightPx}px；核心像素=$core；" +
+                                "边缘像素=$edge；角度=${reference.angleDegrees}°；" +
+                                "评分=${imageGlyphReferenceScore(snapshot, reference).formatDiagnostic(4)}。"
+                        }
+                        val alphaNonZero = maskPixels.count { ((it ushr 24) and 0xFF) > 0 }
+                        val alphaSolid = maskPixels.count { ((it ushr 24) and 0xFF) >= 128 }
+                        val maxAlpha = maskPixels.maxOfOrNull { (it ushr 24) and 0xFF } ?: 0
+                        val details = (
+                            reportChecks +
+                                listOf(
+                                    "$label：修复画布=${output.width}×${output.height}px；偏移=${repaired.offset}；" +
+                                        "目标局部中心=(${centerX.formatDiagnostic()},${centerY.formatDiagnostic()})；" +
+                                        "路径=${drawnGlyphMetrics?.renderMethod ?: "未知"}；" +
+                                        "选中样本=${drawnGlyphMetrics?.copiedReferenceText ?: "无"}；" +
+                                        "候选数=${snapshot.sourceImageGlyphReferences.size}。",
+                                    "$label：最终遮罩Alpha统计：非透明=$alphaNonZero；Alpha≥128实心=$alphaSolid；最大Alpha=$maxAlpha。",
+                                ) +
+                                sourceDetails.map { "$label：$it" } +
+                                drawnGlyphMetrics?.renderDiagnostics.orEmpty().map { "$label：$it" }
+                            ).distinct().toMutableList()
+                        TextReplacementStageTrace.record(
+                            details,
+                            TextReplacementStage.GLYPH_RENDERING,
+                            TextReplacementStageState.FAIL,
+                            "画布=${output.width}×${output.height}px；修复块偏移=${repaired.offset}",
+                            "没有Alpha≥128的实心像素；非透明=$alphaNonZero；最大Alpha=$maxAlpha",
+                            "已记录样本像素、裁剪坐标、全局/局部投影、Android Matrix及输出Alpha统计。",
+                        )
+                        throw TextReplacementStageException(
+                            "第9阶段绘制失败：目标画布内没有Alpha≥128的实心像素。已附上样本、矩阵和坐标诊断。",
+                            details,
+                        )
+                    }
                     val maximumCenterError = max(1f, snapshot.slotWidth * 0.5f)
                     if (abs(measuredCenterOffset) > maximumCenterError) {
                         throw IllegalStateException(

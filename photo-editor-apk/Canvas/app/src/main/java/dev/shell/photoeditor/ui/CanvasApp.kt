@@ -486,12 +486,32 @@ fun CanvasApp(
 
                 replacementStage = "绘制替换数字"
                 // 第二步：根据清理前保存的字符档案，绘制替换文字并记录最终实际使用的参数。
-                val renderedReplacement = withContext(Dispatchers.Default) {
-                    renderTextReplacementPatch(
-                        repaired = cleanBackground,
-                        snapshots = replacementPlan,
-                        replacements = replacements,
-                        captureDiagnostics = completeCaptureDiagnostics,
+                val renderedReplacement = try {
+                    withContext(Dispatchers.Default) {
+                        renderTextReplacementPatch(
+                            repaired = cleanBackground,
+                            snapshots = replacementPlan,
+                            replacements = replacements,
+                            captureDiagnostics = completeCaptureDiagnostics,
+                        )
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    val renderFailureDiagnostics = (
+                        completeCaptureDiagnostics +
+                            (failure as? TextReplacementStageException)?.stageDiagnostics.orEmpty() +
+                            listOf(
+                                "第9阶段绘制入口：修复块尺寸=${cleanBackground.bitmap.width}×" +
+                                    "${cleanBackground.bitmap.height}px；偏移=${cleanBackground.offset}；" +
+                                    "目标数=${replacementPlan.size}；替换字符=${replacements.joinToString("")}。",
+                                "第9阶段完整异常堆栈：\n" + failure.stackTraceToString(),
+                            )
+                        ).distinct()
+                    throw TextReplacementStageException(
+                        "第9阶段绘制替换数字失败：${failure.message ?: failure.javaClass.simpleName}",
+                        renderFailureDiagnostics,
+                        failure,
                     )
                 }
 
