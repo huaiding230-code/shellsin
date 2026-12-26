@@ -7032,6 +7032,27 @@ internal fun renderTextReplacementPatch(
                 }
             }
 
+            val renderedSolidPixels = maskPixels.count {
+                ((it ushr 24) and 0xFF) >= 128
+            }
+            val renderStagePassed = isEmptyGlyph || renderedSolidPixels > 0
+            TextReplacementStageTrace.record(
+                reportChecks,
+                TextReplacementStage.GLYPH_RENDERING,
+                if (renderStagePassed) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
+                "目标字符「${snapshot.originalText}→${replacement}」；真实像素样本优先",
+                "方法=${drawnGlyphMetrics?.renderMethod ?: if (isOriginalGlyph) "原字形遮罩恢复" else "空白字符"}；实心像素=${renderedSolidPixels}",
+                drawnGlyphMetrics?.let {
+                    "校准迭代=${it.calibrationIterations}；校准收敛=${it.calibrationConverged}；实际尺寸=${it.actualInkWidthPx}×${it.actualInkHeightPx}px；样本=${it.copiedReferenceText ?: "无"}"
+                } ?: "没有需要绘制的非空新字形",
+            )
+            if (!renderStagePassed) {
+                throw TextReplacementStageException(
+                    "第9阶段替换字形绘制失败：没有生成可靠的实心像素。",
+                    reportChecks.toList(),
+                )
+            }
+
             val edgeProfile = if (isOriginalGlyph) {
                 buildSourceEdgeCoverageProfile(snapshot)
             } else {
@@ -7114,9 +7135,19 @@ internal fun renderTextReplacementPatch(
                         reportIssues += "$label：真实样本经过绘制变换后边缘保真度未通过，已记录覆盖面积/实心面积/轮廓/抗锯齿偏差；不能将本次绘制视为质量合格。"
                     }
                 }
-                if (!isOriginalGlyph && !isEmptyGlyph && audit.issues.isNotEmpty()) {
-                    throw IllegalStateException(
-                        "新字符未通过目标行统一样式与最终像素校验，已取消合成：${audit.issues.joinToString("；")}"
+                val pixelAuditPassed = audit.issues.isEmpty()
+                TextReplacementStageTrace.record(
+                    reportChecks,
+                    TextReplacementStage.PIXEL_AUDIT,
+                    if (pixelAuditPassed) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
+                    "最终输出覆盖率、透明度、颜色、几何边界、笔画和边缘",
+                    if (pixelAuditPassed) "PASS：全部像素审计项目通过" else "FAIL：" + audit.issues.joinToString("；"),
+                    audit.summary,
+                )
+                if (!isOriginalGlyph && !isEmptyGlyph && !pixelAuditPassed) {
+                    throw TextReplacementStageException(
+                        "第10阶段最终像素验收失败，已取消合成：${audit.issues.joinToString("；")}",
+                        reportChecks.toList(),
                     )
                 }
                 audit.issues.forEach { reportIssues += "$label：$it" }
