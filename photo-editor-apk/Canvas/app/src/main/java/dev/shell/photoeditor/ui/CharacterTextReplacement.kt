@@ -2490,23 +2490,23 @@ private fun splitMergedPixelGlyphByDensity(
         (prefixInk.last() * 0.035f / characterCount).roundToInt(),
     )
 
-    fun valleyRatio(boundary: Int): Float {
-        val radius = max(3, (expectedWidth * 0.42f * projectionScale).roundToInt())
+    val radius = max(3, (expectedWidth * 0.42f * projectionScale).roundToInt())
+    // 每个候选边界的谷值只计算一次；不能在 DP 的每个转移中重复扫描邻域。
+    val valleyRatios = FloatArray(activeBins + 1) { 1f }
+    for (boundary in 1 until activeBins) {
         var leftPeak = 0
         var rightPeak = 0
         for (i in max(0, boundary - radius) until max(0, boundary - 1)) {
-            leftPeak = max(leftPeak, activeProfile.getOrElse(i) { 0 })
+            leftPeak = max(leftPeak, activeProfile[i])
         }
         for (i in min(activeBins, boundary + 1) until min(activeBins, boundary + radius)) {
-            rightPeak = max(rightPeak, activeProfile.getOrElse(i) { 0 })
+            rightPeak = max(rightPeak, activeProfile[i])
         }
         val weakerPeak = min(leftPeak, rightPeak)
-        if (weakerPeak <= 0) return 1f
-        val valley = min(
-            activeProfile.getOrElse(boundary - 1) { 0 },
-            activeProfile.getOrElse(boundary) { 0 },
-        )
-        return valley.toFloat() / weakerPeak
+        if (weakerPeak > 0) {
+            val valley = min(activeProfile[boundary - 1], activeProfile[boundary])
+            valleyRatios[boundary] = valley.toFloat() / weakerPeak
+        }
     }
 
     val infinity = Float.POSITIVE_INFINITY
@@ -2534,7 +2534,7 @@ private fun splitMergedPixelGlyphByDensity(
                 val cutPenalty = if (segmentCount == 1) {
                     0f
                 } else {
-                    valleyRatio(startBin) * 1.65f
+                    valleyRatios[startBin] * 1.65f
                 }
                 val score = priorCost + widthPenalty + cutPenalty
                 if (score < costs[segmentCount][endBin]) {
@@ -2558,8 +2558,9 @@ private fun splitMergedPixelGlyphByDensity(
     val orderedCuts = cutBins.sorted()
     if (orderedCuts.size != characterCount - 1) return null
 
-    val cutRatios = orderedCuts.map(::valleyRatio)
-    if (cutRatios.any { it > 0.78f } || cutRatios.average() > 0.48) return null
+    val cutRatios = orderedCuts.map { valleyRatios[it] }
+    // 允许抗锯齿/轻微粘连形成的浅谷，但不接受没有任何谷形证据的任意等分。
+    if (cutRatios.any { it > 0.95f } || cutRatios.average() > 0.70) return null
 
     val boundaries = listOf(0) + orderedCuts + activeBins
     val pixelBuffers = Array(characterCount) { IntArrayBuffer() }
