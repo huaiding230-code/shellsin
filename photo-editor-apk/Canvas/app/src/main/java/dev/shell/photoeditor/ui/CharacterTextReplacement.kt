@@ -2438,11 +2438,9 @@ private fun analyzeCharacter(
                 cornerSamples += pixels[(height - 1 - y) * width + (width - 1 - x)]
             }
         }
-        val border = if (localBackgroundSamples.size >= 4) {
-            localBackgroundSamples
-        } else {
-            cornerSamples
-        }
+        // 只要字格内有真实背景像素，就优先使用它们；即使只有 1–3 个，
+        // 也比倾斜裁切框外、可能属于邻行文字的角点更可靠。
+        val border = localBackgroundSamples.ifEmpty { cornerSamples }
 
         fun medianChannel(selector: (Int) -> Int): Int {
             val values = border.map(selector)
