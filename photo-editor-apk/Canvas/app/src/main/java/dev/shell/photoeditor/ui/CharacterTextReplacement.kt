@@ -2283,10 +2283,11 @@ private fun applyPixelGapVotes(
             val secondClass = labelsByGlyphIndex[secondIndex]?.text?.let(::spacingClass) ?: -1
             if (firstClass < 0 || firstClass != secondClass) return@forEach
             val gap = glyphs[secondIndex].inkStart - glyphs[firstIndex].inkEnd
-            if (!gap.isFinite() || gap < 0.75f || gap > max(2f, rowHeight * 2f)) {
+            if (!gap.isFinite() || gap < 0.25f || gap > max(2f, rowHeight * 2f)) {
                 return@forEach
             }
-            val vote = gap.roundToInt()
+            // 与整图投影分辨率一致，按 0.25px 票箱保存真实空白，不提前压成整数像素。
+            val vote = (gap * 4f).roundToInt()
             if (vote > 0) gapSamplesByClass.getOrPut(firstClass) { mutableListOf() }.add(vote)
         }
 
@@ -2294,7 +2295,7 @@ private fun applyPixelGapVotes(
             val votes = samples.groupingBy { it }.eachCount()
             val top = votes.entries.maxByOrNull { it.value }
             val tied = top?.let { candidate -> votes.values.count { it == candidate.value } > 1 } ?: true
-            if (top != null && top.value >= 2 && !tied) top.key.toFloat() else 0f
+            if (top != null && top.value >= 2 && !tied) top.key.toFloat() / 4f else 0f
         }
 
         ordered.forEachIndexed { position, glyphIndex ->
