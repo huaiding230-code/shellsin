@@ -1867,15 +1867,39 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 if (orderedCuts.isEmpty()) {
                     runs += run
                 } else {
+                    val proposedSegments = ArrayList<PixelRun>()
                     var segmentStart = run.firstBin
                     orderedCuts.forEach { cut ->
                         if (cut + 1 - segmentStart >= minimumCutSeparation) {
-                            runs += PixelRun(segmentStart, cut + 1)
+                            proposedSegments += PixelRun(segmentStart, cut + 1)
                             segmentStart = cut + 1
                         }
                     }
                     if (run.endBin - segmentStart > 0) {
-                        runs += PixelRun(segmentStart, run.endBin)
+                        proposedSegments += PixelRun(segmentStart, run.endBin)
+                    }
+
+                    val runInkCount = columnInkCounts
+                        .slice(run.firstBin until run.endBin)
+                        .sum()
+                    val minimumSegmentInk = max(2, (runInkCount * 0.15f).roundToInt())
+                    val minimumSegmentWidth = max(1.5f, typicalAdvance * 0.30f)
+                    val splitHasEnoughEvidence = proposedSegments.size >= 2 &&
+                        proposedSegments.all { segment ->
+                            val segmentInk = columnInkCounts
+                                .slice(segment.firstBin until segment.endBin)
+                                .sum()
+                            val segmentWidth = (segment.endBin - segment.firstBin) / projectionScale
+                            segmentInk >= minimumSegmentInk &&
+                                segmentWidth >= minimumSegmentWidth
+                        }
+
+                    // 防止把 M、W、8 等单个宽字形内部的细腰误判成字符边界；
+                    // 每一段都必须有足够的真实墨迹和合理宽度，否则保留原始连通段。
+                    if (splitHasEnoughEvidence) {
+                        runs += proposedSegments
+                    } else {
+                        runs += run
                     }
                 }
             }
@@ -1899,7 +1923,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 val sourceInkIndices = inkIndices.toIntArray()
                 if (sourceInkIndices.isEmpty() || !inkStartCenter.isFinite() ||
                     !inkEndCenter.isFinite()
-                ) return@forEachIndexed
+                ) return@forEach
 
                 val inkStart = inkStartCenter - halfAdvanceExtent
                 val inkEnd = inkEndCenter + halfAdvanceExtent
