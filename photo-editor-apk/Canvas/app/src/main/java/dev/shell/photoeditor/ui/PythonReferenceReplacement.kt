@@ -1,0 +1,205 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package dev.shell.photoeditor.ui
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.unit.IntOffset
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
+import java.io.ByteArrayOutputStream
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+
+internal data class PythonReferencePatch(
+    val bitmap: ImageBitmap,
+    val offset: IntOffset,
+    val reports: List<String>,
+    val changedPixels: Int,
+)
+
+internal object PythonReferenceReplacement {
+    private data class Candidate(
+        val region: OcrCharacterRegion,
+        val alongDistance: Float,
+        val crossDistance: Float,
+    )
+
+    private fun center(region: OcrCharacterRegion): Offset = Offset(
+        region.quadrilateral.sumOf { it.x.toDouble() }.toFloat() / region.quadrilateral.size,
+        region.quadrilateral.sumOf { it.y.toDouble() }.toFloat() / region.quadrilateral.size,
+    )
+
+    private fun advanceAxis(region: OcrCharacterRegion): Offset {
+        val start = region.quadrilateral[0]
+        val end = if (region.isVertical) region.quadrilateral[3] else region.quadrilateral[1]
+        val dx = end.x - start.x
+        val dy = end.y - start.y
+        val length = hypot(dx, dy)
+        require(length.isFinite() && length >= 1f) {
+            "PYTHON_REFERENCE_INVALID_OCR_DIRECTION: character=${region.text}; id=${region.id}"
+        }
+        return Offset(dx / length, dy / length)
+    }
+
+    private fun chooseSample(
+        target: OcrCharacterRegion,
+        replacement: String,
+        references: List<OcrCharacterRegion>,
+        selectedIds: Set<Int>,
+    ): OcrCharacterRegion {
+        val targetCenter = center(target)
+        val axis = advanceAxis(target)
+        val cross = Offset(-axis.y, axis.x)
+        val sameRowTolerance = max(4f, target.bounds.height * 0.12f)
+        val candidates = references.asSequence()
+            .filter {
+                it.id !in selectedIds && it.id != target.id && it.text == replacement &&
+                    it.isVertical == target.isVertical && it.quadrilateral.size == 4
+            }
+            .map { candidate ->
+                val point = center(candidate)
+                val dx = point.x - targetCenter.x
+                val dy = point.y - targetCenter.y
+                Candidate(
+                    region = candidate,
+                    alongDistance = dx * axis.x + dy * axis.y,
+                    crossDistance = abs(dx * cross.x + dy * cross.y),
+                )
+            }
+            .filter { it.crossDistance <= sameRowTolerance }
+            .sortedWith(
+                compareBy<Candidate> { if (it.alongDistance >= 0f) 0 else 1 }
+                    .thenBy { abs(it.alongDistance) }
+                    .thenBy { it.crossDistance },
+            )
+            .toList()
+
+        return candidates.firstOrNull()?.region
+            ?: throw IllegalStateException(
+                "PYTHON_REFERENCE_SAMPLE_NOT_FOUND: target=${target.text}#${target.id}; " +
+                    "replacement=$replacement; same-row OCR reference glyph not found",
+            )
+    }
+
+    private fun ensurePythonStarted(context: Context) {
+        synchronized(PythonReferenceReplacement::class.java) {
+            if (!Python.isStarted()) Python.start(AndroidPlatform(context.applicationContext))
+        }
+    }
+
+    private fun encodePng(bitmap: Bitmap): ByteArray =
+        ByteArrayOutputStream().use { output ->
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                "PYTHON_REFERENCE_INPUT_ENCODE_FAILED"
+            }
+            output.toByteArray()
+        }
+
+    fun replace(
+        context: Context,
+        source: Bitmap,
+        selectedCharacters: List<OcrCharacterRegion>,
+        referenceCharacters: List<OcrCharacterRegion>,
+        replacements: List<String>,
+    ): PythonReferencePatch {
+        require(!source.isRecycled && selectedCharacters.isNotEmpty()) {
+            "PYTHON_REFERENCE_INVALID_SOURCE"
+        }
+        require(selectedCharacters.size == replacements.size) {
+            "PYTHON_REFERENCE_SELECTION_COUNT_MISMATCH"
+        }
+        val selectedIds = selectedCharacters.mapTo(mutableSetOf()) { it.id }
+        var current = source.copy(Bitmap.Config.ARGB_8888, false)
+            ?: throw IllegalStateException("PYTHON_REFERENCE_SOURCE_COPY_FAILED")
+        val reports = ArrayList<String>(selectedCharacters.size)
+
+        try {
+            ensurePythonStarted(context)
+            val module = Python.getInstance().getModule("receipt_local_glyph_replacement")
+            selectedCharacters.forEachIndexed { index, target ->
+                val replacement = replacements[index]
+                require(replacement.isNotBlank()) { "PYTHON_REFERENCE_EMPTY_REPLACEMENT" }
+                val sample = chooseSample(target, replacement, referenceCharacters, selectedIds)
+                val targetAnchor = center(target)
+                val sampleAnchor = center(sample)
+                val result = module.callAttr(
+                    "replace_from_bytes",
+                    encodePng(current),
+                    targetAnchor.x.toDouble(),
+                    targetAnchor.y.toDouble(),
+                    sampleAnchor.x.toDouble(),
+                    sampleAnchor.y.toDouble(),
+                    25,
+                    11,
+                    2.0,
+                )
+                val outputBytes = result.callAttr("__getitem__", "output_png")
+                    .toJava(ByteArray::class.java)
+                val reportJson = result.callAttr("__getitem__", "report_json").toString()
+                val next = BitmapFactory.decodeByteArray(outputBytes, 0, outputBytes.size)
+                    ?: throw IllegalStateException(
+                        "PYTHON_REFERENCE_OUTPUT_DECODE_FAILED: ${target.text}->${replacement}"
+                    )
+                require(next.width == source.width && next.height == source.height) {
+                    "PYTHON_REFERENCE_OUTPUT_SIZE_MISMATCH: ${next.width}x${next.height}; " +
+                        "expected=${source.width}x${source.height}"
+                }
+                if (!current.isRecycled) current.recycle()
+                current = next
+                reports += "替换 ${target.text}->${replacement}；目标锚点=(${targetAnchor.x},${targetAnchor.y})；" +
+                    "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；Python报告=$reportJson"
+            }
+
+            val sourcePixels = IntArray(source.width * source.height)
+            val outputPixels = IntArray(source.width * source.height)
+            source.getPixels(sourcePixels, 0, source.width, 0, 0, source.width, source.height)
+            current.getPixels(outputPixels, 0, current.width, 0, 0, current.width, current.height)
+            var left = source.width
+            var top = source.height
+            var right = -1
+            var bottom = -1
+            var changedPixels = 0
+            for (index in sourcePixels.indices) {
+                if (sourcePixels[index] == outputPixels[index]) continue
+                val x = index % source.width
+                val y = index / source.width
+                left = minOf(left, x)
+                top = minOf(top, y)
+                right = max(right, x + 1)
+                bottom = max(bottom, y + 1)
+                changedPixels++
+            }
+            require(changedPixels > 0 && right > left && bottom > top) {
+                "PYTHON_REFERENCE_NO_PIXELS_CHANGED"
+            }
+
+            val patchWidth = right - left
+            val patchHeight = bottom - top
+            val patchPixels = IntArray(patchWidth * patchHeight)
+            for (y in 0 until patchHeight) {
+                for (x in 0 until patchWidth) {
+                    val sourceIndex = (top + y) * source.width + left + x
+                    patchPixels[y * patchWidth + x] =
+                        if (sourcePixels[sourceIndex] != outputPixels[sourceIndex]) outputPixels[sourceIndex]
+                        else android.graphics.Color.TRANSPARENT
+                }
+            }
+            val patch = Bitmap.createBitmap(patchWidth, patchHeight, Bitmap.Config.ARGB_8888)
+            patch.setPixels(patchPixels, 0, patchWidth, 0, 0, patchWidth, patchHeight)
+            return PythonReferencePatch(
+                bitmap = patch.asImageBitmap(),
+                offset = IntOffset(left, top),
+                reports = reports,
+                changedPixels = changedPixels,
+            )
+        } finally {
+            if (!current.isRecycled) current.recycle()
+        }
+    }
+}
