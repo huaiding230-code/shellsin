@@ -1261,8 +1261,16 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                     (veryWideRed * veryWideRed + veryWideGreen * veryWideGreen +
                         veryWideBlue * veryWideBlue).toFloat()
                 ).roundToInt()
-                val rawContrast = max(max(fineDistance, broadDistance), veryWideDistance)
-                val contrast = (rawContrast * sourceAlpha / 255f)
+                // 细尺度是主要前景证据；宽尺度只补偿粗笔画与渐变背景，
+                // 不再直接取三尺度最大值，否则纸纹、虚线和边框会被放大成整片前景。
+                val multiscaleContrast = max(
+                    fineDistance,
+                    max(
+                        (broadDistance * 0.35f).roundToInt(),
+                        (veryWideDistance * 0.15f).roundToInt(),
+                    ),
+                )
+                val contrast = (multiscaleContrast * sourceAlpha / 255f)
                     .roundToInt()
                     .coerceIn(0, 442)
                 contrastByPixel[rowOffset + x] = contrast.toShort()
@@ -1391,10 +1399,14 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
 
             // 不用固定最大字宽/面积直接删除组件：大字号字符、连笔和粘连字符
             // 可能形成较大的真实前景组件。只排除几乎覆盖整张图片的背景连通区域。
+            val componentDensity = area.toFloat() /
+                (componentWidth.toLong() * componentHeight).coerceAtLeast(1L)
+            // 页面边框可能只有很少像素，却在连通分析中包住整张图片；
+            // 不能再要求它占全图 35% 面积才排除。
             val coversWholeImage =
-                componentWidth >= (width * 0.96f) &&
-                componentHeight >= (height * 0.96f) &&
-                area >= (pixelCount * 0.35f)
+                componentWidth >= (width * 0.90f) &&
+                componentHeight >= (height * 0.90f) &&
+                componentDensity < 0.12f
             if (coversWholeImage) continue
 
             val center = centroids.get(label, 0) ?: continue
@@ -1436,10 +1448,9 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 val major = max(component.width, component.height).toFloat()
                 val minor = min(component.width, component.height).toFloat()
                 val aspectRatio = major / minor.coerceAtLeast(1f)
-                major >= componentScale * 8f &&
-                    minor <= max(2f, componentScale * 0.16f) &&
-                    aspectRatio >= 8f &&
-                    component.area >= major * 0.55f
+                major >= max(componentScale * 8f, width * 0.24f) &&
+                    minor <= max(3f, componentScale * 1.05f) &&
+                    aspectRatio >= 12f
             }
             .mapTo(mutableSetOf()) { it.label }
         val textComponents = components.filter { it.label !in decorativeLineLabels }
@@ -2002,12 +2013,22 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             }
             if (!minimumAlong.isFinite() || !maximumAlong.isFinite()) return@forEachIndexed
 
-            val axisOrigin = kotlin.math.floor(minimumAlong * projectionScale) / projectionScale
-            val binCount = (kotlin.math.ceil((maximumAlong - axisOrigin) * projectionScale)
-                .toInt() + 2).coerceAtLeast(1)
+            // 每个像素是一个有面积的方格，不是 0.25px 的单点。
+            // 投影到前进轴后，它会覆盖 pixelHalfExtentOnAxis 个像素长度。
+            // 原逻辑只点亮像素中心所在的一个 0.25px bin，相邻像素之间因此被人为
+            // 制造出三个空 bin，导致笔画被拆成大量碎片。
+            val halfAdvanceExtent = pixelHalfExtentOnAxis(advanceAxis)
+            val axisOrigin = kotlin.math.floor(
+                (minimumAlong - halfAdvanceExtent) * projectionScale
+            ) / projectionScale
+            val maximumAlongEdge = maximumAlong + halfAdvanceExtent
+            val binCount = (
+                kotlin.math.ceil((maximumAlongEdge - axisOrigin) * projectionScale).toInt() + 1
+            ).coerceAtLeast(1)
             if (binCount > max(width, height) * 8) return@forEachIndexed
             val occupied = BooleanArray(binCount)
             val columnInkCounts = IntArray(binCount)
+            // pixelBins 保存真实像素中心所在 bin；用于分段结束后回收原始像素。
             val pixelBins = IntArray(indices.size) { -1 }
             for (position in indices.indices) {
                 val index = indices[position]
@@ -2015,12 +2036,23 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 val y = index / width + 0.5f
                 val cross = across(x, y)
                 if (cross < lineMinCross || cross >= lineMaxCross) continue
-                val bin = kotlin.math.floor((along(x, y) - axisOrigin) * projectionScale).toInt()
-                if (bin in occupied.indices) {
+
+                val centerAlong = along(x, y)
+                val centerBin = kotlin.math.floor(
+                    (centerAlong - axisOrigin) * projectionScale
+                ).toInt()
+                val firstCoveredBin = kotlin.math.floor(
+                    (centerAlong - halfAdvanceExtent - axisOrigin) * projectionScale
+                ).toInt().coerceAtLeast(0)
+                val endCoveredBin = kotlin.math.ceil(
+                    (centerAlong + halfAdvanceExtent - axisOrigin) * projectionScale
+                ).toInt().coerceAtMost(binCount)
+                if (firstCoveredBin >= endCoveredBin) continue
+                for (bin in firstCoveredBin until endCoveredBin) {
                     occupied[bin] = true
                     columnInkCounts[bin]++
-                    pixelBins[position] = bin
                 }
+                if (centerBin in occupied.indices) pixelBins[position] = centerBin
             }
 
             data class PixelRun(val firstBin: Int, val endBin: Int)
@@ -2180,7 +2212,6 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
                 }
             }
 
-            val halfAdvanceExtent = pixelHalfExtentOnAxis(advanceAxis)
             runs.forEach { run ->
                 val inkIndices = IntArrayBuffer()
                 var inkStartCenter = Float.POSITIVE_INFINITY
