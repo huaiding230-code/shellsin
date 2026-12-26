@@ -383,6 +383,7 @@ fun CanvasApp(
         textReplacementError = false
         textReplacementErrorMessage = ""
         textReplacementReport = ""
+        textReplacementDebugLog = ""
         textReplacementReportVisible = false
         ocrScope.launch {
             var engine: GaRNetInpaintingEngine? = null
