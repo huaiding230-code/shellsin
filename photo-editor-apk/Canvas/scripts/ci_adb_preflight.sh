@@ -4,6 +4,27 @@ set -euo pipefail
 : "${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is not set}"
 : "${RUNNER_TEMP:?RUNNER_TEMP is not set}"
 
+PROJECT_DIR="$GITHUB_WORKSPACE/photo-editor-apk/Canvas"
+REQUIRED_FILES=(
+  "$PROJECT_DIR/gradlew"
+  "$PROJECT_DIR/scripts/ci_android_e2e.sh"
+  "$PROJECT_DIR/app/src/androidTest/assets/models/ocr_det.onnx"
+  "$PROJECT_DIR/app/src/androidTest/assets/models/ocr_rec.onnx"
+  "$PROJECT_DIR/app/src/androidTest/assets/models/ocr_rec.yml"
+  "$PROJECT_DIR/app/src/androidTest/assets/models/garnet_512.onnx"
+  "$PROJECT_DIR/app/src/androidTest/assets/regression/receipt_monospace.png"
+)
+
+# Validate every input before the emulator spends time booting.
+for required_file in "${REQUIRED_FILES[@]}"; do
+  if [[ ! -s "$required_file" ]]; then
+    printf 'Android E2E preflight failed: required file is missing or empty: %s\n' "$required_file" >&2
+    exit 1
+  fi
+done
+chmod +x "$PROJECT_DIR/gradlew"
+printf 'Android E2E preflight passed: %s; %s required files present.\n' "$PROJECT_DIR" "${#REQUIRED_FILES[@]}"
+
 LOG="$RUNNER_TEMP/photo-editor-adb-recovery.log"
 MONITOR="$RUNNER_TEMP/photo-editor-adb-monitor.sh"
 PID_FILE="$RUNNER_TEMP/photo-editor-adb-monitor.pid"
