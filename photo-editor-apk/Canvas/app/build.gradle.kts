@@ -41,7 +41,11 @@ android {
         targetSdk = 37
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            if (providers.gradleProperty("includeX86TestAbi").orNull == "true") {
+                abiFilters += "x86_64"
+            }
         }
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         versionCode = appVersionCode
         versionName = appVersionName
     }
@@ -96,6 +100,9 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.18")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core:1.6.1")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
 
 val downloadLaMaLicense = tasks.register("downloadLaMaLicense") {
