@@ -435,6 +435,7 @@ internal data class TextReplacementRenderResult(
 internal data class TextReplacementCaptureResult(
     val snapshots: List<TextCharacterSnapshot>,
     val diagnostics: List<String>,
+    val approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
 )
 
 internal class TextReplacementCaptureException(
@@ -1395,6 +1396,9 @@ private fun captureTextCharacterSnapshotsImpl(
     return TextReplacementCaptureResult(
         snapshots = capturedSnapshots,
         diagnostics = diagnostics,
+        approvedImageGlyphSampleIdsByTargetId = imageGlyphCandidatesByTargetId.mapValues { (_, candidates) ->
+            candidates.map { it.id }
+        },
     )
 }
 

@@ -27,6 +27,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import kotlin.math.roundToInt
+import org.junit.Assume.assumeTrue
 
 /**
  * Runs the same OCR -> pixel capture -> Telea/GaRNet -> render -> pixel-audit
@@ -91,9 +93,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
             }
         }
         // Main row contains three independent same-row replacement pairs.
-        drawRow("37495068", top = 16, scale = 2, firstId = 3001, regionId = 1)
+        drawRow("374950682", top = 16, scale = 2, firstId = 3001, regionId = 1)
         // Smaller duplicates on another row must never become replacement samples.
-        drawRow("790", top = 66, scale = 1, firstId = 4001, regionId = 2)
+        drawRow("79860", top = 66, scale = 1, firstId = 4001, regionId = 2)
         return bitmap to labels
     }
 
@@ -331,7 +333,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
 
     @Test
-    fun syntheticReceiptReplacesThreeDifferentDigitPairsOnAndroid() {
+    fun syntheticReceiptReplacesSevenDifferentDigitPairsOnAndroid() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         PythonReferenceReplacement.prepareRuntime(context)
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
@@ -341,7 +343,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
         val report = StringBuilder()
         try {
             val scanDiagnostics = mutableListOf<String>()
-            val targetIds = setOf(3001, 3003, 3005)
+            val targetIds = setOf(3001, 3003, 3005, 3007, 3002, 3009)
             val scan = scanPythonReferenceGlyphs(
                 source = source,
                 ocrCharacters = labels,
@@ -353,6 +355,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 Triple(3001, "3", "7"),
                 Triple(3003, "4", "9"),
                 Triple(3005, "5", "0"),
+                Triple(3007, "6", "8"),
+                Triple(3002, "7", "8"),
+                Triple(3009, "2", "9"),
+                Triple(3005, "5", "6"),
             ).forEach { (targetId, original, replacement) ->
                 val target = labels.first { it.id == targetId }
                 val sameRowSample = labels.first {
@@ -375,17 +381,30 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 )
                 assertEquals("Expected exactly one captured glyph for $original->$replacement", 1, capture.snapshots.size)
                 assertEquals("The 79-field archive must remain complete", 79, capture.snapshots.single().rendererReadbackFieldHashes.size)
+                assertTrue(
+                    "Pixel scanner did not approve the same-row donor for $original->$replacement",
+                    capture.approvedImageGlyphSampleIdsByTargetId[targetId]?.contains(sameRowSample.id) == true,
+                )
                 val patch = PythonReferenceReplacement.replace(
                     context = context,
                     source = source,
                     selectedCharacters = listOf(target),
                     referenceCharacters = labels,
                     replacements = listOf(replacement),
+approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 )
                 val pythonReport = patch.reports.joinToString("\n")
                 assertTrue("Python pixel audit failed for $original->$replacement: $pythonReport",
                     pythonReport.contains("\"pass\": true") || pythonReport.contains("\"pass\":true"))
                 assertTrue("No pixels changed for $original->$replacement", patch.changedPixels > 0)
+                assertTrue(
+                    "Neighbor overlap audit missing or nonzero for $original->$replacement: $pythonReport",
+                    pythonReport.contains("\"donor_alpha_overlap_neighbor_pixels\": 0"),
+                )
+                assertTrue(
+                    "Source donor pixel audit missing or nonzero for $original->$replacement: $pythonReport",
+                    pythonReport.contains("\"sample_source_changed_pixels\": 0"),
+                )
 
                 val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
                 val patchBitmap = patch.bitmap.asAndroidBitmap()
@@ -427,9 +446,14 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
     @Test
     fun realUserReceiptReplacesMultipleDigitPairsThroughProductionAndroidPipeline() = runBlocking {
+        val testContext = InstrumentationRegistry.getInstrumentation().context
+        assumeTrue(
+            "The original user receipt is private and is not committed to this public repository. " +
+                "Provide regression/user_receipt_5618.png locally to run this exact-photo test.",
+            testContext.assets.list("regression").orEmpty().contains("user_receipt_5618.png"),
+        )
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
-        val testContext = instrumentation.context
         val outputDirectory = checkNotNull(appContext.getExternalFilesDir(null))
         val report = StringBuilder()
         val modelDirectory = ModelStorage.directory(appContext)
@@ -455,7 +479,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             assertEquals("Original receipt height changed", 1615, sourceBitmap.height)
             report.appendLine("package=" + appContext.packageName)
             report.appendLine("externalFiles=" + outputDirectory.absolutePath)
-            report.appendLine("image=user_receipt_5618.jpg; size=" +
+            report.appendLine("image=user_receipt_5618.png; size=" +
                 sourceBitmap.width + "x" + sourceBitmap.height)
 
             recognizer = PaddleOCR.create(
@@ -579,6 +603,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         selectedCharacters = listOf(target),
                         referenceCharacters = allCharacters,
                         replacements = listOf(digitCase.to),
+approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                     )
                     val patchReport = patch.reports.joinToString("\n")
                     assertTrue(
@@ -778,6 +803,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 selectedCharacters = listOf(selectedTarget),
                 referenceCharacters = allCharacters,
                 replacements = listOf("6"),
+approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
             )
             patchBitmap = pythonPatch.bitmap.asAndroidBitmap()
             outputBitmap = Bitmap.createBitmap(
@@ -832,8 +858,6 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
             val reportText = buildString {
                 appendLine("Engine: bundled Python reference via Chaquopy")
-                appendLine("Additional digit cases: " + extraCases.joinToString { "${it.second}->${it.third}" })
-                appendLine(extraOutput.toString())
                 appendLine("OCR row: " + selectedLine.regions.joinToString(" ") { it.text })
                 appendLine("Target: 5 -> 6")
                 appendLine("OCR total: ${ocrResult.totalTimeMs} ms")

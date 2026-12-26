@@ -410,6 +410,8 @@ fun CanvasApp(
                         selectedCharacters = selectedCharacters,
                         referenceCharacters = referenceCharacters,
                         replacements = replacements,
+                        approvedImageGlyphSampleIdsByTargetId =
+                            captureResult.approvedImageGlyphSampleIdsByTargetId,
                     )
                 }
                 val pythonReportText = buildString {

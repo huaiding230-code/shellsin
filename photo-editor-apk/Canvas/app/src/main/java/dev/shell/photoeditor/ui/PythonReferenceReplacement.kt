@@ -52,7 +52,13 @@ internal object PythonReferenceReplacement {
         replacement: String,
         references: List<OcrCharacterRegion>,
         selectedIds: Set<Int>,
+        approvedSampleIds: Set<Int>?,
     ): OcrCharacterRegion {
+        if (approvedSampleIds != null) {
+            require(approvedSampleIds.isNotEmpty()) {
+                "PYTHON_REFERENCE_NO_PIXEL_APPROVED_SAMPLE: target=${target.text}#${target.id}; replacement=$replacement"
+            }
+        }
         val targetCenter = center(target)
         val axis = advanceAxis(target)
         val cross = Offset(-axis.y, axis.x)
@@ -72,7 +78,13 @@ internal object PythonReferenceReplacement {
                     crossDistance = abs(dx * cross.x + dy * cross.y),
                 )
             }
-            .filter { it.crossDistance <= sameRowTolerance }
+            .filter { candidate ->
+                if (approvedSampleIds != null) {
+                    candidate.region.id in approvedSampleIds
+                } else {
+                    candidate.crossDistance <= sameRowTolerance
+                }
+            }
             .sortedWith(
                 compareBy<Candidate> { if (it.alongDistance >= 0f) 0 else 1 }
                     .thenBy { abs(it.alongDistance) }
@@ -118,6 +130,7 @@ internal object PythonReferenceReplacement {
         selectedCharacters: List<OcrCharacterRegion>,
         referenceCharacters: List<OcrCharacterRegion>,
         replacements: List<String>,
+        approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
     ): PythonReferencePatch {
         require(!source.isRecycled && selectedCharacters.isNotEmpty()) {
             "PYTHON_REFERENCE_INVALID_SOURCE"
@@ -136,7 +149,24 @@ internal object PythonReferenceReplacement {
             selectedCharacters.forEachIndexed { index, target ->
                 val replacement = replacements[index]
                 require(replacement.isNotBlank()) { "PYTHON_REFERENCE_EMPTY_REPLACEMENT" }
-                val sample = chooseSample(target, replacement, referenceCharacters, selectedIds)
+                val isSingleDigit: (String) -> Boolean = { value ->
+                    value.codePointCount(0, value.length) == 1 &&
+                        Character.isDigit(value.codePointAt(0))
+                }
+                val digitToDigit = !target.isVertical &&
+                    isSingleDigit(target.text) && isSingleDigit(replacement)
+                val approvedSampleIds = if (digitToDigit) {
+                    approvedImageGlyphSampleIdsByTargetId[target.id]?.toSet().orEmpty()
+                } else {
+                    null
+                }
+                val sample = chooseSample(
+                    target,
+                    replacement,
+                    referenceCharacters,
+                    selectedIds,
+                    approvedSampleIds,
+                )
                 val targetAnchor = center(target)
                 val sampleAnchor = center(sample)
                 val result = module.callAttr(
@@ -164,7 +194,7 @@ internal object PythonReferenceReplacement {
                 if (!current.isRecycled) current.recycle()
                 current = next
                 reports += "替换 ${target.text}->${replacement}；目标锚点=(${targetAnchor.x},${targetAnchor.y})；" +
-                    "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；Python报告=$reportJson"
+                    "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=${approvedSampleIds.sorted().joinToString(",")}；Python报告=$reportJson"
             }
 
             val sourcePixels = IntArray(source.width * source.height)

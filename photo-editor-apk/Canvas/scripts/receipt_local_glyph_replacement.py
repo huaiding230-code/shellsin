@@ -39,8 +39,9 @@ def component_near(mask, anchor, radius):
     return labels, candidates[0]
 
 
-def vote_exact_row_color(image, labels, stats, center_y, x_range, target_label):
-    """Choose a same-row majority color from real glyph pixels; never synthesize RGB."""
+def vote_exact_row_color(image, labels, stats, target_box, x_range, target_label):
+    """Choose same-row majority color from real glyph pixels; never synthesize RGB."""
+    _, target_y, _, target_height, _ = map(int, target_box)
     glyph_cores = []
 
     def luminance(pixels):
@@ -72,7 +73,9 @@ def vote_exact_row_color(image, labels, stats, center_y, x_range, target_label):
             continue
         ys = local_y + y
         xs = local_x + x
-        if abs(float(ys.mean()) - center_y) > 4:
+        # A neighbor contributes only when its true pixel bbox shares the row:
+        # same top edge (within 2 px) and near-identical digit height.
+        if abs(y - target_y) > 2 or abs(h - target_height) > 2:
             continue
 
         pixels = image[ys, xs]
@@ -235,6 +238,8 @@ def replace_receipt_character(
     _, sample_match = component_near(binary, sample_anchor, anchor_radius)
     _, target_label, target_box, target_center = target_match
     _, sample_label, sample_box, sample_center = sample_match
+    if target_label == sample_label:
+        raise RuntimeError("TARGET_AND_SAMPLE_ARE_SAME_CONNECTED_COMPONENT")
     tx, ty, tw, th, target_area = target_box
     sx, sy, sw, sh, sample_area = sample_box
 
@@ -252,13 +257,28 @@ def replace_receipt_character(
         source,
         all_labels,
         all_stats,
-        target_center[1],
+        target_box,
         (max(0, tx - 12 * th), min(source.shape[1], tx + 12 * th)),
         target_label,
     )
     alpha, sample_diag = recover_sample_alpha(
         source, all_labels, sample_label, sample_box, inpaint_radius
     )
+
+    # Align the native sample alpha at the target's pixel-cell origin.
+    # Never resize or clip the original glyph; reject any overlap with a
+    # different connected component before painting.
+    alpha_h, alpha_w = alpha.shape
+    dx0, dy0 = tx - 1, ty - 1
+    if dx0 < 0 or dy0 < 0 or dx0 + alpha_w > source.shape[1] or dy0 + alpha_h > source.shape[0]:
+        raise RuntimeError("DESTINATION_SUPPORT_OUT_OF_BOUNDS")
+    destination_labels = all_labels[dy0:dy0 + alpha_h, dx0:dx0 + alpha_w]
+    overlap = (alpha > 0) & (destination_labels > 0) & (destination_labels != target_label)
+    overlap_count = int(np.count_nonzero(overlap))
+    if overlap_count:
+        raise RuntimeError(
+            "SAMPLE_ALPHA_OVERLAPS_NEIGHBOR_GLYPH_PIXELS: count={}".format(overlap_count)
+        )
 
     # Remove only the old character's component plus a one-pixel edge support.
     target_component = (all_labels == target_label).astype(np.uint8) * 255
@@ -274,11 +294,7 @@ def replace_receipt_character(
         repair_crop, repair_mask, inpaint_radius, cv2.INPAINT_TELEA
     )
 
-    # Keep the same-row sample's native 13x26 px ink; do not squeeze into 12x26.
-    alpha_h, alpha_w = alpha.shape
-    dx0, dy0 = tx - 1, ty - 1
-    if dx0 < 0 or dy0 < 0 or dx0 + alpha_w > width or dy0 + alpha_h > height:
-        raise RuntimeError("DESTINATION_SUPPORT_OUT_OF_BOUNDS")
+    # Keep the sample's native width and height; no resizing or squeezing.
 
     output = source.copy()
     target_view = output[ty0:ty1, tx0:tx1]
@@ -300,6 +316,7 @@ def replace_receipt_character(
     source_sample_changes = int(np.count_nonzero(
         np.any(output[sy:sy + sh, sx:sx + sw] != source[sy:sy + sh, sx:sx + sw], axis=2)
     ))
+    target_region_changes = int(np.count_nonzero(changed[ty0:ty1, tx0:tx1]))
 
     report = {
         "image_size": [width, height],
@@ -337,7 +354,11 @@ def replace_receipt_character(
             ),
             "changes_outside_allowed_masks": collateral,
             "sample_source_changed_pixels": source_sample_changes,
-            "pass": collateral == 0 and source_sample_changes == 0,
+            "donor_alpha_overlap_neighbor_pixels": overlap_count,
+            "target_region_changed_pixels": target_region_changes,
+            "sample_native_size_preserved": True,
+            "pass": collateral == 0 and source_sample_changes == 0 and
+                    overlap_count == 0 and target_region_changes > 0,
             "human_visual_review_still_required": True,
         },
     }
