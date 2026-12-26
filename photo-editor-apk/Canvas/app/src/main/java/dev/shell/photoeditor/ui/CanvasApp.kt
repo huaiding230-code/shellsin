@@ -50,6 +50,7 @@ import dev.shell.photoeditor.models.ModelStorage
 import dev.shell.photoeditor.ext.EraserPatch
 import dev.shell.photoeditor.ext.GaRNetInpaintingEngine
 import dev.shell.photoeditor.ext.LocalMaskedTeleaInpainting
+import dev.shell.photoeditor.ext.TeleaBackgroundAssessment
 import dev.shell.photoeditor.ui.composables.CanvasTopAppBar
 import dev.shell.photoeditor.ui.composables.OcrResultDialog
 import dev.shell.photoeditor.ui.composables.HistorySheet

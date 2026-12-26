@@ -1121,7 +1121,7 @@ private fun captureTextCharacterSnapshotsImpl(
     }
 
     val mappedCharacters = ocrLabelsByGlyphIndex.size
-    val mappedSelectedCharacters = characters.size - missingSelectedOcr.size
+    val mappedSelectedCharacters = characters.size - semanticMissingSelected.size
     val lineCount = scannedGlyphs.map { it.lineId }.distinct().size
     val diagnostics = scanDiagnostics + listOf(
         "扫描源图：${source.width}×${source.height}px；原始 OCR 字素标签：${originalOcrCharacters.size}；选中：${characters.size}。",
