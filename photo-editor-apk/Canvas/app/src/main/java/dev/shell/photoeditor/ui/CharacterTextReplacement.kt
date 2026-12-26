@@ -2230,16 +2230,61 @@ private fun analyzeCharacter(
         val sourceAlphaMin = sourceAlphaValues.minOrNull() ?: 255
         val sourceAlphaMax = sourceAlphaValues.maxOrNull() ?: 255
 
+        // 先建立全图扫描阶段已经确认的真实前景像素位置。
+        // 背景样本只从当前倾斜字格内部、且离墨迹/抗锯齿边缘至少 2px 的区域取，
+        // 避免旋转字符的轴对齐裁切角落采到邻行文字或相邻字符。
+        val sourceInkMask = BooleanArray(pixels.size)
+        for (sourcePixelIndex in glyphSampleCell.sourceInkPixelIndices) {
+            val globalY = sourcePixelIndex / source.width
+            val globalX = sourcePixelIndex - globalY * source.width
+            if (globalX !in left until right || globalY !in top until bottom) continue
+            if (!glyphSampleCell.contains(globalX + 0.5f, globalY + 0.5f)) continue
+            sourceInkMask[(globalY - top) * width + (globalX - left)] = true
+        }
+        val inkSafetyMargin = BooleanArray(pixels.size)
+        for (index in sourceInkMask.indices) {
+            if (!sourceInkMask[index]) continue
+            val centerX = index % width
+            val centerY = index / width
+            for (dy in -2..2) {
+                val y = centerY + dy
+                if (y !in 0 until height) continue
+                for (dx in -2..2) {
+                    val x = centerX + dx
+                    if (x in 0 until width) inkSafetyMargin[y * width + x] = true
+                }
+            }
+        }
+
+        val localBackgroundSamples = ArrayList<Int>()
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val index = y * width + x
+                if (inkSafetyMargin[index]) continue
+                val globalX = left + x + 0.5f
+                val globalY = top + y + 0.5f
+                if (!glyphSampleCell.contains(globalX, globalY)) continue
+                if (((pixels[index] ushr 24) and 0xFF) == 0) continue
+                localBackgroundSamples += pixels[index]
+            }
+        }
+
+        // 极小标点可能没有足够宽的内部背景环；样本不足时才使用外围四角回退。
         val cornerWidth = min(2, max(1, width / 6))
         val cornerHeight = min(2, max(1, height / 6))
-        val border = ArrayList<Int>(cornerWidth * cornerHeight * 4)
+        val cornerSamples = ArrayList<Int>(cornerWidth * cornerHeight * 4)
         for (y in 0 until cornerHeight) {
             for (x in 0 until cornerWidth) {
-                border += pixels[y * width + x]
-                border += pixels[y * width + (width - 1 - x)]
-                border += pixels[(height - 1 - y) * width + x]
-                border += pixels[(height - 1 - y) * width + (width - 1 - x)]
+                cornerSamples += pixels[y * width + x]
+                cornerSamples += pixels[y * width + (width - 1 - x)]
+                cornerSamples += pixels[(height - 1 - y) * width + x]
+                cornerSamples += pixels[(height - 1 - y) * width + (width - 1 - x)]
             }
+        }
+        val border = if (localBackgroundSamples.size >= 4) {
+            localBackgroundSamples
+        } else {
+            cornerSamples
         }
 
         fun medianChannel(selector: (Int) -> Int): Int {
@@ -2304,20 +2349,8 @@ private fun analyzeCharacter(
         val thresholdDistance = max(18f, max(otsuThreshold.toFloat(), backgroundNoiseFloor))
         val threshold = (thresholdDistance * thresholdDistance).roundToInt()
 
-        val rawInkMask = BooleanArray(contrasts.size) { contrasts[it] >= threshold }
-        val filteredInkMask = BooleanArray(rawInkMask.size)
-
-        // 只复用首次定位阶段从原图确认的真实墨迹像素。
-        // 特别是小数点等极小符号，不能因本地裁切角点背景采样差异而在第二次阈值计算中消失。
-        for (sourcePixelIndex in glyphSampleCell.sourceInkPixelIndices) {
-            val globalY = sourcePixelIndex / source.width
-            val globalX = sourcePixelIndex - globalY * source.width
-            if (globalX !in left until right || globalY !in top until bottom) continue
-            val localIndex = (globalY - top) * width + (globalX - left)
-            if (glyphSampleCell.contains(globalX + 0.5f, globalY + 0.5f)) {
-                filteredInkMask[localIndex] = true
-            }
-        }
+        // 墨迹定位以整图扫描结果为准；局部阈值只用于背景/边缘统计，不重新删改源字形。
+        val filteredInkMask = sourceInkMask.copyOf()
 
         var inkLeft = width
         var inkTop = height
