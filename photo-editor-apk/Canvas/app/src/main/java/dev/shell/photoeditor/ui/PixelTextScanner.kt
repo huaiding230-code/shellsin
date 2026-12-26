@@ -1045,6 +1045,10 @@ internal fun scanWholeImageForGlyphs(
             var isVertical: Boolean,
         )
         val lineDrafts = ArrayList<PixelLineDraft>()
+        var baselineEdgeFitCount = 0
+        var correctedBaselineLineCount = 0
+        var maxBaselineEdgeCorrectionDegrees = 0f
+        val baselineEdgeFitExamples = ArrayList<String>(8)
 
         fun appendDirectionLines(mode: DirectionMode) {
             val advanceAxis = mode.advanceAxis
@@ -1232,8 +1236,8 @@ internal fun scanWholeImageForGlyphs(
             lineDrafts += markOnlyLines
 
             // 不同文字行可能有轻微透视或拍摄倾斜差异；每条行带再用主体组件中心 PCA
-            // 做一次局部方向拟合。小数点、标点和细碎组件只参与行归属，不参与角度估计。
-            modeLines.forEach { line ->
+            // 做一次初始局部方向拟合。之后另用同行字符下边缘稳健校正，避免字形墨迹重心偏移方向。
+            modeLines.forEachIndexed { lineIndex, line ->
                 val bodyComponents = line.components.filter {
                     it.area >= 3 && max(it.width, it.height) >= 3
                 }
@@ -1324,6 +1328,173 @@ internal fun scanWholeImageForGlyphs(
                     }
                 }
             }
+
+            // 使用同一行主体字符的真实下边缘估计基线方向。
+            // 字形墨迹中心会因 1/2/3/6 等形状不同而上下偏移，直接做中心 PCA 会把形状差异误当成行倾斜。
+            // 横排取包围盒下边缘中心；竖排取包围盒横截中心。只有足够样本且拟合残差低时才校正。
+            val baselineBodyComponents = line.components.filter {
+                it.area >= 4 && max(it.width, it.height) >= 3
+            }
+            val baselineCrossSpans = baselineBodyComponents.map {
+                if (line.isVertical) it.width.toFloat() else it.height.toFloat()
+            }
+            val typicalBaselineCrossSpan = median(baselineCrossSpans, 0f)
+            val stableBaselineComponents = baselineBodyComponents.filter { component ->
+                val span = if (line.isVertical) component.width.toFloat()
+                    else component.height.toFloat()
+                typicalBaselineCrossSpan > 0f &&
+                    span >= typicalBaselineCrossSpan * 0.55f &&
+                    span <= typicalBaselineCrossSpan * 1.45f
+            }
+            if (stableBaselineComponents.size >= 6) {
+                val fitAxis = line.advanceAxis
+                val fitCross = line.crossAxis
+                val baselineSamples = stableBaselineComponents.map { component ->
+                    val corners = arrayOf(
+                        Offset(component.left.toFloat(), component.top.toFloat()),
+                        Offset((component.left + component.width).toFloat(), component.top.toFloat()),
+                        Offset(
+                            (component.left + component.width).toFloat(),
+                            (component.top + component.height).toFloat(),
+                        ),
+                        Offset(
+                            component.left.toFloat(),
+                            (component.top + component.height).toFloat(),
+                        ),
+                    )
+                    val crossValues = corners.map {
+                        it.x * fitCross.x + it.y * fitCross.y
+                    }
+                    val minCross = crossValues.minOrNull() ?: 0f
+                    val maxCross = crossValues.maxOrNull() ?: 0f
+                    // maxCross 含有包围盒沿 cross 轴的宽度投影；减掉半个横向宽度后，
+                    // 得到包围盒下边缘（横排）或中心（竖排）的投影。
+                    val baselineAnchor = if (line.isVertical) {
+                        (minCross + maxCross) * 0.5f
+                    } else {
+                        maxCross - abs(fitCross.x) * component.width * 0.5f
+                    }
+                    val centerX = component.left + component.width * 0.5f
+                    val centerY = component.top + component.height * 0.5f
+                    val along = centerX * fitAxis.x + centerY * fitAxis.y
+                    along to baselineAnchor
+                }
+                val minimumPairDistance = max(4f, typicalBaselineCrossSpan * 0.5f)
+                val baselineSlopes = ArrayList<Float>()
+                for (firstIndex in baselineSamples.indices) {
+                    val first = baselineSamples[firstIndex]
+                    for (secondIndex in firstIndex + 1 until baselineSamples.size) {
+                        val second = baselineSamples[secondIndex]
+                        val alongDelta = second.first - first.first
+                        if (abs(alongDelta) < minimumPairDistance) continue
+                        val slope = (second.second - first.second) / alongDelta
+                        if (slope.isFinite() && abs(slope) <= 0.25f) {
+                            baselineSlopes += slope
+                        }
+                    }
+                }
+                val minimumSlopeVotes = stableBaselineComponents.size * 2
+                if (baselineSlopes.size >= minimumSlopeVotes) {
+                    val medianSlope = median(baselineSlopes, 0f)
+                    val correctionRadians = Math.asin(medianSlope.toDouble())
+                    val correctionDegrees = Math.toDegrees(correctionRadians).toFloat()
+                    val alongValues = baselineSamples.map { it.first }
+                    val alongSpan = (alongValues.maxOrNull() ?: 0f) -
+                        (alongValues.minOrNull() ?: 0f)
+                    val intercept = median(
+                        baselineSamples.map { it.second - medianSlope * it.first },
+                        0f,
+                    )
+                    val residuals = baselineSamples.map { sample ->
+                        abs(sample.second - (medianSlope * sample.first + intercept))
+                    }
+                    val medianResidual = median(residuals, Float.POSITIVE_INFINITY)
+                    val maximumResidual = residuals.maxOrNull() ?: Float.POSITIVE_INFINITY
+                    val fitAccepted = alongSpan >= typicalBaselineCrossSpan * 3f &&
+                        correctionDegrees.isFinite() &&
+                        abs(correctionDegrees) <= 2f &&
+                        medianResidual <= max(0.75f, typicalBaselineCrossSpan * 0.045f) &&
+                        maximumResidual <= max(4f, typicalBaselineCrossSpan * 0.16f)
+                    if (fitAccepted) {
+                        baselineEdgeFitCount++
+                        val oldAngle = atan2(
+                            line.advanceAxis.y.toDouble(),
+                            line.advanceAxis.x.toDouble(),
+                        )
+                        val refinedAngle = oldAngle + correctionRadians
+                        var refinedAxis = Offset(
+                            cos(refinedAngle).toFloat(),
+                            sin(refinedAngle).toFloat(),
+                        )
+                        if (
+                            refinedAxis.x * line.advanceAxis.x +
+                                refinedAxis.y * line.advanceAxis.y < 0f
+                        ) {
+                            refinedAxis = Offset(-refinedAxis.x, -refinedAxis.y)
+                        }
+                        if (abs(correctionDegrees) >= 0.025f) {
+                            correctedBaselineLineCount++
+                            maxBaselineEdgeCorrectionDegrees = max(
+                                maxBaselineEdgeCorrectionDegrees,
+                                abs(correctionDegrees),
+                            )
+                            if (baselineEdgeFitExamples.size < 8) {
+                                val newAngleDegrees = Math.toDegrees(
+                                    atan2(refinedAxis.y.toDouble(), refinedAxis.x.toDouble()),
+                                ).toFloat()
+                                baselineEdgeFitExamples +=
+                                    "行带 ${lineIndex + 1}：${line.components.size} 个组件，" +
+                                        "${Math.toDegrees(oldAngle)}°→${newAngleDegrees}°，残差 ${medianResidual}px"
+                            }
+                        }
+                        line.advanceAxis = refinedAxis
+                        line.crossAxis = Offset(-refinedAxis.y, refinedAxis.x)
+                        line.isVertical = abs(refinedAxis.y) > abs(refinedAxis.x)
+
+                        var refinedMinCross = Float.POSITIVE_INFINITY
+                        var refinedMaxCross = Float.NEGATIVE_INFINITY
+                        line.components.indices.forEach { componentIndex ->
+                            val component = line.components[componentIndex]
+                            val corners = arrayOf(
+                                Offset(component.left.toFloat(), component.top.toFloat()),
+                                Offset((component.left + component.width).toFloat(), component.top.toFloat()),
+                                Offset(
+                                    (component.left + component.width).toFloat(),
+                                    (component.top + component.height).toFloat(),
+                                ),
+                                Offset(
+                                    component.left.toFloat(),
+                                    (component.top + component.height).toFloat(),
+                                ),
+                            )
+                            val crossValues = corners.map {
+                                it.x * line.crossAxis.x + it.y * line.crossAxis.y
+                            }
+                            val minimum = crossValues.minOrNull() ?: 0f
+                            val maximum = crossValues.maxOrNull() ?: 0f
+                            line.components[componentIndex] = component.copy(
+                                minCross = minimum,
+                                maxCross = maximum,
+                            )
+                            refinedMinCross = min(refinedMinCross, minimum)
+                            refinedMaxCross = max(refinedMaxCross, maximum)
+                        }
+                        line.minCross = refinedMinCross
+                        line.maxCross = refinedMaxCross
+                        line.anchorCross = median(
+                            line.components.map { component ->
+                                if (line.isVertical) {
+                                    (component.minCross + component.maxCross) * 0.5f
+                                } else {
+                                    component.maxCross -
+                                        abs(line.crossAxis.x) * component.width * 0.5f
+                                }
+                            },
+                            line.anchorCross,
+                        )
+                    }
+                }
+            }
             lineDrafts += modeLines
         }
 
@@ -1333,12 +1504,15 @@ internal fun scanWholeImageForGlyphs(
                 line.components.size >= 2 || line.components.sumOf { it.area } >= 8
             }
         diagnostics += "文字行/列：候选带 ${lineDrafts.size} 个，有效带 ${usableLines.size} 个；方向模式 ${orientationModes.size} 组；候选组件 ${lineDrafts.sumOf { it.components.size }} 个。"
+        diagnostics += "同行边缘基线拟合：通过 ${baselineEdgeFitCount} 条；实际校正 ${correctedBaselineLineCount} 条；最大修正 ${maxBaselineEdgeCorrectionDegrees.formatDiagnostic(3)}°" +
+            (if (baselineEdgeFitExamples.isEmpty()) "。" else "；示例：" + baselineEdgeFitExamples.joinToString("；"))
         TextReplacementStageTrace.record(
             diagnostics,
             TextReplacementStage.ORIENTATION_AND_LINES,
             if (usableLines.isNotEmpty()) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
             "真实连通组件中心、尺寸与相邻方向证据",
             "方向模式 ${orientationModes.size}；候选行列 ${lineDrafts.size}；有效行列 ${usableLines.size}",
+            "同行边缘拟合通过=${baselineEdgeFitCount}；方向校正=${correctedBaselineLineCount}；最大校正=${maxBaselineEdgeCorrectionDegrees.formatDiagnostic(3)}°",
         )
         if (usableLines.isEmpty()) {
             diagnostics += "行分组失败：没有任何方向带满足最少字符/像素面积条件。"
