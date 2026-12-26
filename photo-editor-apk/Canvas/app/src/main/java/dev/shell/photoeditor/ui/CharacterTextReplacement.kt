@@ -2430,7 +2430,7 @@ private fun splitMergedPixelGlyphByDensity(
 
     var minCenter = Float.POSITIVE_INFINITY
     var maxCenter = Float.NEGATIVE_INFINITY
-    val pixelAdvance = FloatArray(sourceIndices.size)
+    val pixelAdvance = FloatArray(sourceIndices.size) { Float.NaN }
     for (position in sourceIndices.indices) {
         val index = sourceIndices[position]
         if (index !in 0 until sourceWidth * sourceHeight) return null
@@ -2457,7 +2457,7 @@ private fun splitMergedPixelGlyphByDensity(
     val profile = IntArray(binCount)
     for (position in sourceIndices.indices) {
         val along = pixelAdvance[position]
-        if (along == 0f && sourceIndices[position] != 0) continue
+        if (!along.isFinite()) continue
         val first = kotlin.math.floor(
             (along - halfExtent - axisOrigin) * projectionScale
         ).toInt().coerceAtLeast(0)
@@ -2565,6 +2565,7 @@ private fun splitMergedPixelGlyphByDensity(
     val pixelBuffers = Array(characterCount) { IntArrayBuffer() }
     for (position in sourceIndices.indices) {
         val along = pixelAdvance[position]
+        if (!along.isFinite()) continue
         val bin = kotlin.math.floor((along - axisOrigin) * projectionScale).toInt()
         val activeBin = bin - firstOccupied
         val segment = (0 until characterCount).firstOrNull { segmentIndex ->
@@ -2698,8 +2699,13 @@ private fun associateOcrLabelsWithPixelGlyphs(
 
     val splitByOriginalGlyph = LinkedHashMap<Int, Pair<List<OcrCharacterRegion>, List<ScannedImageGlyph>>>()
     val splitLabelIds = mutableSetOf<Int>()
+    val blockedOriginalGlyphs = mutableSetOf<Int>()
     nearestPlanByGlyph.forEach { (glyphIndex, group) ->
         if (group.size < 2) return@forEach
+
+        // 多个字素共同落在一个像素段上，若不能可靠拆分，必须整体标为歧义；
+        // 不能让其中一个标签抢占整段，再把整词误当成单字绘制。
+        blockedOriginalGlyphs += glyphIndex
         val regionIds = group.map { it.ocr.regionId }.distinct()
         if (regionIds.size != 1) return@forEach
         val orderedLabels = group.map { it.ocr }.sortedBy { it.id }
@@ -2736,6 +2742,7 @@ private fun associateOcrLabelsWithPixelGlyphs(
         .filter { it.ocr.id !in splitLabelIds }
         .flatMap { plan ->
             plan.candidates.mapNotNull { candidate ->
+                if (candidate.glyphIndex in blockedOriginalGlyphs) return@mapNotNull null
                 val newIndex = newIndexByOriginalIndex[candidate.glyphIndex]
                     ?: return@mapNotNull null
                 candidate.copy(glyphIndex = newIndex)
@@ -2750,7 +2757,10 @@ private fun associateOcrLabelsWithPixelGlyphs(
         }
 
     val orderedPlans = plans
-        .filter { it.ocr.id !in splitLabelIds }
+        .filter { plan ->
+            plan.ocr.id !in splitLabelIds &&
+                plan.candidates.first().glyphIndex !in blockedOriginalGlyphs
+        }
         .sortedWith(
             compareByDescending<OcrLabelPlan> { it.selected }
                 .thenBy { it.candidates.first().distance }
