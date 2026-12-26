@@ -60,3 +60,9 @@ internal object TextReplacementStageTrace {
         }
     }
 }
+
+internal class TextReplacementStageException(
+    message: String,
+    val stageDiagnostics: List<String>,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
