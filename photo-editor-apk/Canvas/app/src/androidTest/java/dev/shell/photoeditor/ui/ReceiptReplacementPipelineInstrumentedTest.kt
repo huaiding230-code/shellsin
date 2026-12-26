@@ -385,7 +385,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 )
                 val pythonReport = patch.reports.joinToString("\n")
                 assertTrue("Python pixel audit failed for $original->$replacement: $pythonReport",
-                    pythonReport.contains("\\\"pass\\\": true") || pythonReport.contains("\\\"pass\\\":true"))
+                    pythonReport.contains("\\"pass\\": true") || pythonReport.contains("\\"pass\\":true"))
                 assertTrue("No pixels changed for $original->$replacement", patch.changedPixels > 0)
 
                 val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
