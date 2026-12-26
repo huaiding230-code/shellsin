@@ -90,39 +90,80 @@ internal fun copyBitmapPixelsExact(
     destination: Bitmap,
     destinationLeft: Int,
     destinationTop: Int,
-) {
+): Int {
     require(!source.isRecycled && !destination.isRecycled) {
         "Cannot copy a recycled glyph bitmap"
     }
     require(source.width > 0 && source.height > 0) {
         "Source glyph bitmap must not be empty"
     }
-    require(
-        destinationLeft >= 0 &&
-            destinationTop >= 0 &&
-            destinationLeft + source.width <= destination.width &&
-            destinationTop + source.height <= destination.height
-    ) {
-        "Source glyph bitmap does not fit inside the destination patch"
+
+    // Intersect the source crop with the destination patch. OCR glyph crops can
+    // include transparent padding, so only that padding may be clipped.
+    val sourceLeft = maxOf(0, -destinationLeft)
+    val sourceTop = maxOf(0, -destinationTop)
+    val targetLeft = maxOf(0, destinationLeft)
+    val targetTop = maxOf(0, destinationTop)
+    val copyWidth = minOf(source.width - sourceLeft, destination.width - targetLeft)
+    val copyHeight = minOf(source.height - sourceTop, destination.height - targetTop)
+    require(copyWidth > 0 && copyHeight > 0) {
+        "Source glyph bitmap has no overlap with destination patch: " +
+            "source=${source.width}x${source.height}, " +
+            "destination=${destination.width}x${destination.height}, " +
+            "offset=($destinationLeft,$destinationTop)"
     }
 
-    val pixels = IntArray(source.width * source.height)
+    val sourcePixels = IntArray(source.width * source.height)
     source.getPixels(
-        pixels,
+        sourcePixels,
         0,
         source.width,
         0,
         0,
         source.width,
         source.height,
+    )
+    var clippedVisiblePixels = 0
+    for (y in 0 until source.height) {
+        val destinationY = destinationTop + y
+        for (x in 0 until source.width) {
+            val destinationX = destinationLeft + x
+            if (
+                destinationX !in 0 until destination.width ||
+                destinationY !in 0 until destination.height
+            ) {
+                if ((sourcePixels[y * source.width + x] ushr 24) != 0) {
+                    clippedVisiblePixels++
+                }
+            }
+        }
+    }
+    require(clippedVisiblePixels == 0) {
+        "Glyph ink would be clipped by destination patch: " +
+            "${clippedVisiblePixels} non-transparent source pixels outside; " +
+            "source=${source.width}x${source.height}, " +
+            "destination=${destination.width}x${destination.height}, " +
+            "offset=($destinationLeft,$destinationTop)"
+    }
+
+    val copyPixels = IntArray(copyWidth * copyHeight)
+    source.getPixels(
+        copyPixels,
+        0,
+        copyWidth,
+        sourceLeft,
+        sourceTop,
+        copyWidth,
+        copyHeight,
     )
     destination.setPixels(
-        pixels,
+        copyPixels,
         0,
-        source.width,
-        destinationLeft,
-        destinationTop,
-        source.width,
-        source.height,
+        copyWidth,
+        targetLeft,
+        targetTop,
+        copyWidth,
+        copyHeight,
     )
+    return (source.width * source.height) - (copyWidth * copyHeight)
 }

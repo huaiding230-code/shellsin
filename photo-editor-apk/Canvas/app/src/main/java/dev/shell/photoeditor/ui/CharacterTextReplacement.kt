@@ -5013,7 +5013,7 @@ private fun drawImageGlyphReferenceMask(
             val destinationTop = firstValues[5].roundToInt()
             // 同行同类真实字形不经过 Canvas 栅格化；直接写入 Bitmap，防止边缘 alpha 被重采样。
             canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR)
-            copyBitmapPixelsExact(
+            val clippedTransparentPaddingPixels = copyBitmapPixelsExact(
                 source = sourceMask,
                 destination = maskBitmap,
                 destinationLeft = destinationLeft,
@@ -5049,7 +5049,8 @@ private fun drawImageGlyphReferenceMask(
             }
             nativePixelCopyMismatchPixels = mismatches
             renderDiagnostics += "原样像素写入：Bitmap.getPixels/setPixels直接复制；" +
-                "目标位置=($destinationLeft,$destinationTop)；alpha差异=$mismatches。"
+                "目标位置=($destinationLeft,$destinationTop)；" +
+                "仅裁去透明留白=$clippedTransparentPaddingPixels 像素；alpha差异=$mismatches。"
             measurement = measureLocalGlyphMask(maskBitmap, centerX, centerY, snapshot)
             calibrationIterations = 1
         } else {

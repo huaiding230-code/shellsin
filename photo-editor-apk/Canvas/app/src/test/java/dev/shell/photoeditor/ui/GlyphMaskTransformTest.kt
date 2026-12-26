@@ -144,6 +144,64 @@ class GlyphMaskTransformTest {
     }
 
     @Test
+    fun directBitmapPixelCopyClipsOnlyTransparentPadding() {
+        val sourceWidth = 20
+        val sourceHeight = 12
+        val source = Bitmap.createBitmap(
+            sourceWidth,
+            sourceHeight,
+            Bitmap.Config.ARGB_8888,
+        )
+        val sourcePixels = IntArray(sourceWidth * sourceHeight)
+        for (y in 2..9) {
+            for (x in 3..17) {
+                val alpha = ((x * 13 + y * 17) % 255) + 1
+                sourcePixels[y * sourceWidth + x] = (alpha shl 24) or 0x00FFFFFF
+            }
+        }
+        source.setPixels(sourcePixels, 0, sourceWidth, 0, 0, sourceWidth, sourceHeight)
+
+        val destination = Bitmap.createBitmap(16, 10, Bitmap.Config.ARGB_8888)
+        val clipped = copyBitmapPixelsExact(
+            source = source,
+            destination = destination,
+            destinationLeft = -2,
+            destinationTop = -1,
+        )
+        assertEquals(20 * 12 - 16 * 10, clipped)
+
+        for (y in 0 until destination.height) {
+            for (x in 0 until destination.width) {
+                val sourceX = x + 2
+                val sourceY = y + 1
+                val expected = source.getPixel(sourceX, sourceY)
+                assertEquals(
+                    "Unexpected pixel at destination ($x,$y)",
+                    expected,
+                    destination.getPixel(x, y),
+                )
+            }
+        }
+        source.recycle()
+        destination.recycle()
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun directBitmapPixelCopyRejectsVisibleInkOutsideDestination() {
+        val source = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        source.setPixel(0, 0, 0x80FFFFFF.toInt())
+        val destination = Bitmap.createBitmap(6, 6, Bitmap.Config.ARGB_8888)
+        copyBitmapPixelsExact(
+            source = source,
+            destination = destination,
+            destinationLeft = -1,
+            destinationTop = 0,
+        )
+        source.recycle()
+        destination.recycle()
+    }
+
+    @Test
     fun directBitmapPixelCopyPreservesEveryAntialiasAlphaValue() {
         val sourceWidth = 16
         val sourceHeight = 30
