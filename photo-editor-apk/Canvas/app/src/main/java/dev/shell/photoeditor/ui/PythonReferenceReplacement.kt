@@ -193,8 +193,12 @@ internal object PythonReferenceReplacement {
                 }
                 if (!current.isRecycled) current.recycle()
                 current = next
+                val approvedSampleSummary = approvedSampleIds
+                    ?.sorted()
+                    ?.joinToString(",")
+                    ?: "非数字OCR同行候选"
                 reports += "替换 ${target.text}->${replacement}；目标锚点=(${targetAnchor.x},${targetAnchor.y})；" +
-                    "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=${approvedSampleIds.sorted().joinToString(",")}；Python报告=$reportJson"
+                    "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=$approvedSampleSummary；Python报告=$reportJson"
             }
 
             val sourcePixels = IntArray(source.width * source.height)
