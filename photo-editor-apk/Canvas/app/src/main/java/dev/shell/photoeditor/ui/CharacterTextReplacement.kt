@@ -1750,6 +1750,13 @@ private fun scanWholeImageForGlyphs(
         }
 
         val globalContrastFloor = otsuThreshold(contrastHistogram, pixelCount).coerceIn(8, 28)
+        TextReplacementStageTrace.record(
+            diagnostics,
+            TextReplacementStage.IMAGE_ANALYSIS,
+            TextReplacementStageState.PASS,
+            "原图 ${width}×${height}px；RGB 通道 ${channels}；三尺度局部背景模型",
+            "全局 Otsu=${globalContrastFloor}；背景细/宽/超宽核=${fineKernelSize}/${broadKernelSize}/${veryWideKernelSize}px",
+        )
         val thresholdTileSize = (shortSide / 10).coerceIn(64, 256)
         val thresholdColumns = (width + thresholdTileSize - 1) / thresholdTileSize
         val thresholdRows = (height + thresholdTileSize - 1) / thresholdTileSize
@@ -1810,6 +1817,13 @@ private fun scanWholeImageForGlyphs(
         }
         val foregroundPixelCount = foregroundPixels.count { (it.toInt() and 0xFF) > 0 }
         diagnostics += "前景分割：全局 Otsu ${globalContrastFloor}；局部网格 ${thresholdColumns}×${thresholdRows}；前景像素 ${foregroundPixelCount}/${pixelCount}（${(foregroundPixelCount * 100f / pixelCount).formatDiagnostic(2)}%）。"
+        TextReplacementStageTrace.record(
+            diagnostics,
+            TextReplacementStage.FOREGROUND_EXTRACTION,
+            if (foregroundPixelCount > 0) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
+            "原图 RGB 对比度与局部阈值图",
+            "前景像素 ${foregroundPixelCount}/${pixelCount}",
+        )
 
         // 生成单通道二值掩码供连通组件分析；原图与颜色对比数据不被改写。
         binaryMask.create(height, width, CvType.CV_8UC1)
@@ -1825,6 +1839,20 @@ private fun scanWholeImageForGlyphs(
             diagnostics += "前景分割：直接使用局部 Adaptive Gaussian 原始掩码；前景像素 " +
                 foregroundCount + "/" + pixelCount + "（" +
                 (foregroundCount * 100f / pixelCount.toFloat()).formatDiagnostic(2) + "%）；未进行二次 RGB 阈值化。"
+            TextReplacementStageTrace.record(
+                diagnostics,
+                TextReplacementStage.IMAGE_ANALYSIS,
+                TextReplacementStageState.PASS,
+                "局部 ROI 原始像素；Adaptive Gaussian block/C 已在前序局部预处理完成",
+                "局部灰度矩阵 ${width}×${height}px",
+            )
+            TextReplacementStageTrace.record(
+                diagnostics,
+                TextReplacementStage.FOREGROUND_EXTRACTION,
+                if (foregroundCount > 0) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
+                "Adaptive Gaussian 原始掩码",
+                "前景像素 ${foregroundCount}/${pixelCount}",
+            )
             binaryMask.create(height, width, CvType.CV_8UC1)
             binaryMask.put(0, 0, foregroundMaskOverride)
         }
@@ -1910,6 +1938,14 @@ private fun scanWholeImageForGlyphs(
             )
         }
         diagnostics += "组件元数据：有效 ${components.size}；统计读取失败 ${unreadableStatsRows}；统计值无效 ${invalidStatsRows}；全图背景组件排除 ${excludedGlobalBackgroundComponents}；包围盒中心回退 ${fallbackComponentCenters}。"
+        TextReplacementStageTrace.record(
+            diagnostics,
+            TextReplacementStage.CONNECTED_COMPONENTS,
+            if (components.isNotEmpty()) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
+            "二值前景掩码；连通性=8 邻域",
+            "有效组件 ${components.size}；标签组件 ${(labelCount - 1).coerceAtLeast(0)}",
+            "统计读取失败=${unreadableStatsRows}；无效统计=${invalidStatsRows}；全图背景排除=${excludedGlobalBackgroundComponents}；质心回退=${fallbackComponentCenters}",
+        )
         if (components.isEmpty()) {
             diagnostics += if (foregroundMaskOverride != null) {
                 "局部掩码已有前景连通标签，但组件统计均无效；保留组件元数据计数用于诊断。"
@@ -2519,6 +2555,13 @@ private fun scanWholeImageForGlyphs(
                 line.components.size >= 2 || line.components.sumOf { it.area } >= 8
             }
         diagnostics += "文字行/列：候选带 ${lineDrafts.size} 个，有效带 ${usableLines.size} 个；方向模式 ${orientationModes.size} 组；候选组件 ${lineDrafts.sumOf { it.components.size }} 个。"
+        TextReplacementStageTrace.record(
+            diagnostics,
+            TextReplacementStage.ORIENTATION_AND_LINES,
+            if (usableLines.isNotEmpty()) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
+            "真实连通组件中心、尺寸与相邻方向证据",
+            "方向模式 ${orientationModes.size}；候选行列 ${lineDrafts.size}；有效行列 ${usableLines.size}",
+        )
         if (usableLines.isEmpty()) {
             diagnostics += "行分组失败：没有任何方向带满足最少字符/像素面积条件。"
             return emptyList()
@@ -2857,6 +2900,13 @@ private fun scanWholeImageForGlyphs(
         val averageInkPixels = if (sortedResult.isEmpty()) 0f
             else copiedInkPixels.toFloat() / sortedResult.size
         diagnostics += "字符像素格：${sortedResult.size} 个；原图墨迹像素 ${copiedInkPixels} 个；平均 ${averageInkPixels.formatDiagnostic(1)} 像素/格；每行字符格中位数 ${medianGlyphsPerLine.formatDiagnostic(1)}。"
+        TextReplacementStageTrace.record(
+            diagnostics,
+            TextReplacementStage.CHARACTER_SEGMENTATION,
+            if (sortedResult.isNotEmpty()) TextReplacementStageState.PASS else TextReplacementStageState.FAIL,
+            "已确认方向与有效文字行列；行列投影及真实空白/谷值",
+            "真实像素字符格 ${sortedResult.size}；墨迹像素 ${copiedInkPixels}",
+        )
         sortedResult
     } catch (failure: Exception) {
         diagnostics += "整图扫描异常：${failure.message ?: failure.javaClass.simpleName}。"
