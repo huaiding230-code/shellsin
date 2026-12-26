@@ -145,7 +145,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
     private fun saveSyntheticReplacement(
         source: Bitmap,
-        patch: dev.shell.photoeditor.ui.PythonReferenceReplacementResult,
+        patch: dev.shell.photoeditor.ui.PythonReferencePatch,
         file: File,
     ) {
         val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
