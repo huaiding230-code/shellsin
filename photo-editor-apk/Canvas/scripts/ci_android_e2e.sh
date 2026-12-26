@@ -73,26 +73,42 @@ with open(output_path, "w", encoding="utf-8") as handle:
 PY
 
 cd "$GITHUB_WORKSPACE"
-# Keep device-side reports when ADB is still usable, but never let a lost
-# emulator block the test artifact upload.
-timeout 10s adb pull /sdcard/Android/data/dev.shell.photoeditor.dev/files/receipt-pipeline-report.txt \
-  "$OUT/" 2>/dev/null || true
-timeout 10s adb pull /sdcard/Android/data/dev.shell.photoeditor.dev/files/receipt-pipeline-output.png \
-  "$OUT/" 2>/dev/null || true
-timeout 10s adb pull /sdcard/Android/data/dev.shell.photoeditor.dev/files/receipt-pipeline-failure.txt \
-  "$OUT/" 2>/dev/null || true
+# Discover the exact debug package and archive its complete external-files
+# directory. This avoids silently losing visual overlays when a package path changes.
+APP_PACKAGE="$(adb shell pm list packages 2>/dev/null | tr -d '\r' | sed -n 's/^package://p' | grep '^dev.shell.photoeditor' | sort | tail -n 1 || true)"
+printf '%s\n' "${APP_PACKAGE:-not-found}" > "$OUT/app-package.txt"
+if [[ -n "$APP_PACKAGE" ]]; then
+  DEVICE_FILES="/sdcard/Android/data/$APP_PACKAGE/files"
+  timeout 15s adb shell ls -la "$DEVICE_FILES" > "$OUT/device-app-files-list.txt" 2>&1 || true
+  mkdir -p "$OUT/device-app-files"
+  timeout 30s adb pull "$DEVICE_FILES/." "$OUT/device-app-files/" > "$OUT/device-app-files-pull.txt" 2>&1 || true
+else
+  echo "No installed dev.shell.photoeditor package was found." > "$OUT/device-app-files-list.txt"
+fi
+
+# Keep the named report files at artifact root for quick inspection as well.
 for file in \
+  receipt-pipeline-report.txt \
+  receipt-pipeline-output.png \
+  receipt-pipeline-failure.txt \
   receipt-additional-digit-cases.txt \
-  receipt-scan-3-to-7.png \
-  receipt-scan-4-to-9.png \
+  receipt-real-multidigit-report.txt \
+  receipt-real-multidigit-failure.txt \
+  receipt-real-3-to-8.png receipt-real-4-to-9.png \
+  receipt-real-5-to-0.png receipt-real-6-to-8.png \
+  receipt-real-7-to-8.png receipt-real-2-to-9.png \
+  receipt-real-5-to-6.png \
+  receipt-real-scan-3-to-8.png receipt-real-scan-4-to-9.png \
+  receipt-real-scan-5-to-0.png receipt-real-scan-6-to-8.png \
+  receipt-real-scan-7-to-8.png receipt-real-scan-2-to-9.png \
+  receipt-real-scan-5-to-6.png \
   synthetic-digit-matrix-report.txt \
-  synthetic-scan-3-to-7.png \
-  synthetic-scan-4-to-9.png \
-  synthetic-scan-5-to-0.png \
-  synthetic-3-to-7.png \
-  synthetic-4-to-9.png \
-  synthetic-5-to-0.png; do
-  timeout 10s adb pull "/sdcard/Android/data/dev.shell.photoeditor.dev/files/$file" "$OUT/" 2>/dev/null || true
+  synthetic-scan-3-to-7.png synthetic-scan-4-to-9.png \
+  synthetic-scan-5-to-0.png synthetic-3-to-7.png \
+  synthetic-4-to-9.png synthetic-5-to-0.png; do
+  if [[ -n "$APP_PACKAGE" ]]; then
+    timeout 10s adb pull "$DEVICE_FILES/$file" "$OUT/" 2>/dev/null || true
+  fi
 done
 
 set +e

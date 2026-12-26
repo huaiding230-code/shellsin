@@ -32,8 +32,7 @@ import java.io.File
  * Runs the same OCR -> pixel capture -> Telea/GaRNet -> render -> pixel-audit
  * production functions used by CanvasApp on a real Android emulator.
  *
- * The image and model files are supplied by the CI job as androidTest assets;
- * no private user image is committed to the repository.
+ * Regression and user-approved receipt images are supplied as androidTest assets.
  */
 @RunWith(AndroidJUnit4::class)
 class ReceiptReplacementPipelineInstrumentedTest {
@@ -427,6 +426,279 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
 
     @Test
+    fun realUserReceiptReplacesMultipleDigitPairsThroughProductionAndroidPipeline() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        val testContext = instrumentation.context
+        val outputDirectory = checkNotNull(appContext.getExternalFilesDir(null))
+        val report = StringBuilder()
+        val modelDirectory = ModelStorage.directory(appContext)
+        listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
+            testContext.assets.open("models/" + name).use { input ->
+                File(modelDirectory, name).outputStream().buffered().use { output ->
+                    input.copyTo(output)
+                }
+            }
+        }
+
+        PythonReferenceReplacement.prepareRuntime(appContext)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+        val sourceBitmap = testContext.assets.open("regression/user_receipt_5618.jpg").use { input ->
+            BitmapFactory.decodeStream(input)
+                ?: error("Could not decode original user receipt")
+        }
+        var recognizer: PaddleOCR? = null
+        var successfulCases = 0
+        val failedCases = mutableListOf<String>()
+        try {
+            assertEquals("Original receipt width changed", 974, sourceBitmap.width)
+            assertEquals("Original receipt height changed", 1615, sourceBitmap.height)
+            report.appendLine("package=" + appContext.packageName)
+            report.appendLine("externalFiles=" + outputDirectory.absolutePath)
+            report.appendLine("image=user_receipt_5618.jpg; size=" +
+                sourceBitmap.width + "x" + sourceBitmap.height)
+
+            recognizer = PaddleOCR.create(
+                appContext,
+                PaddleOCRConfig(
+                    detLimitSideLen = 64,
+                    detLimitType = "min",
+                    detMaxSideLimit = 4000,
+                    recBatchSize = 1,
+                ),
+                EngineConfig(numThreads = 2),
+                File(modelDirectory, "ocr_det.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.yml").absolutePath,
+            )
+            val ocrResult = recognizer.recognize(sourceBitmap)
+            val ocrRegions = buildOcrTextRegions(ocrResult.results)
+            val allCharacters = ocrRegions.flatMap { it.characters }
+            report.appendLine("OCR time=" + ocrResult.totalTimeMs + "ms; regions=" +
+                ocrRegions.size + "; character labels=" + allCharacters.size)
+
+            data class DigitCase(
+                val from: String,
+                val to: String,
+                val targetX: Float,
+                val targetY: Float,
+                val donorX: Float,
+                val donorY: Float,
+            )
+
+            // Coordinates are anchors only. The production pixel scanner still
+            // derives every glyph bbox and mask from original source pixels.
+            val cases = listOf(
+                DigitCase("3", "8", 560f, 1294f, 646f, 1294f),
+                DigitCase("4", "9", 606.5f, 202.5f, 620.5f, 202f),
+                DigitCase("5", "0", 758f, 1293.5f, 817f, 1292.5f),
+                DigitCase("6", "8", 609.5f, 265.5f, 623.5f, 265.5f),
+                DigitCase("7", "8", 623.5f, 297.5f, 638.5f, 297.5f),
+                DigitCase("2", "9", 606.5f, 172f, 619.5f, 172f),
+                DigitCase("5", "6", 721f, 1538f, 737.5f, 1538f),
+            )
+
+            cases.forEach { digitCase ->
+                val caseName = digitCase.from + "->" + digitCase.to
+                report.appendLine("")
+                report.appendLine("CASE " + caseName)
+                try {
+                    fun nearestLabel(character: String, x: Float, y: Float): OcrCharacterRegion {
+                        val match = allCharacters
+                            .filter { it.text == character && it.quadrilateral.size == 4 }
+                            .map { candidate ->
+                                val centerX = candidate.quadrilateral.map { it.x }.average().toFloat()
+                                val centerY = candidate.quadrilateral.map { it.y }.average().toFloat()
+                                candidate to kotlin.math.hypot(centerX - x, centerY - y)
+                            }
+                            .minByOrNull { it.second }
+                            ?: error("OCR did not emit character label " + character)
+                        check(match.second <= 18f) {
+                            "Nearest OCR label " + character + " is " + match.second +
+                                "px from the original-pixel anchor (" + x + "," + y + ")"
+                        }
+                        return match.first
+                    }
+
+                    val target = nearestLabel(digitCase.from, digitCase.targetX, digitCase.targetY)
+                    val donor = nearestLabel(digitCase.to, digitCase.donorX, digitCase.donorY)
+                    check(target.id != donor.id) { "Target and donor resolved to one OCR label" }
+                    report.appendLine("OCR target id=" + target.id + " bounds=" + target.bounds)
+                    report.appendLine("OCR donor id=" + donor.id + " bounds=" + donor.bounds)
+
+                    val scanDiagnostics = mutableListOf<String>()
+                    val scan = scanPythonReferenceGlyphs(
+                        source = sourceBitmap,
+                        ocrCharacters = allCharacters,
+                        diagnostics = scanDiagnostics,
+                        diagnosticOcrIds = setOf(target.id, donor.id),
+                    )
+                    val targetIndex = scan.labelsByGlyphIndex.entries
+                        .firstOrNull { it.value.id == target.id }?.key
+                        ?: error("Pixel scanner did not uniquely map target OCR id=" + target.id)
+                    val donorIndex = scan.labelsByGlyphIndex.entries
+                        .firstOrNull { it.value.id == donor.id }?.key
+                        ?: error("Pixel scanner did not uniquely map donor OCR id=" + donor.id)
+                    val targetGlyph = scan.glyphs[targetIndex]
+                    val donorGlyph = scan.glyphs[donorIndex]
+                    val targetBox = targetGlyph.cell.cropBounds
+                    val donorBox = donorGlyph.cell.cropBounds
+                    val heightTolerance = maxOf(1, (targetBox.height * 0.08f).roundToInt())
+                    assertTrue(
+                        "Different pixel-derived visual rows: target=" + targetGlyph.lineId +
+                            " donor=" + donorGlyph.lineId,
+                        targetGlyph.lineId == donorGlyph.lineId,
+                    )
+                    assertTrue(
+                        "Donor height mismatch: target=" + targetBox.height +
+                            " donor=" + donorBox.height + " tolerance=" + heightTolerance,
+                        kotlin.math.abs(targetBox.height - donorBox.height) <= heightTolerance,
+                    )
+                    assertTrue(
+                        "Donor top edge mismatch: target=" + targetBox.top +
+                            " donor=" + donorBox.top,
+                        kotlin.math.abs(targetBox.top - donorBox.top) <= 1,
+                    )
+
+                    val capture = captureTextCharacterSnapshots(
+                        image = sourceBitmap.asImageBitmap(),
+                        characters = listOf(target),
+                        referenceCharacters = allCharacters,
+                        replacements = listOf(digitCase.to),
+                    )
+                    assertEquals("Unexpected captured snapshot count", 1, capture.snapshots.size)
+                    assertEquals(
+                        "Original character archive must stay complete",
+                        79,
+                        capture.snapshots.single().rendererReadbackFieldHashes.size,
+                    )
+
+                    val patch = PythonReferenceReplacement.replace(
+                        context = appContext,
+                        source = sourceBitmap,
+                        selectedCharacters = listOf(target),
+                        referenceCharacters = allCharacters,
+                        replacements = listOf(digitCase.to),
+                    )
+                    val patchReport = patch.reports.joinToString("\n")
+                    assertTrue(
+                        "Python pixel audit failed: " + patchReport,
+                        patchReport.contains("\"pass\": true") ||
+                            patchReport.contains("\"pass\":true"),
+                    )
+                    assertTrue("Production pipeline changed no pixels", patch.changedPixels > 0)
+
+                    val output = Bitmap.createBitmap(
+                        sourceBitmap.width,
+                        sourceBitmap.height,
+                        Bitmap.Config.ARGB_8888,
+                    )
+                    val patchBitmap = patch.bitmap.asAndroidBitmap()
+                    try {
+                        val canvas = android.graphics.Canvas(output)
+                        canvas.drawBitmap(sourceBitmap, 0f, 0f, null)
+                        canvas.drawBitmap(
+                            patchBitmap,
+                            patch.offset.x.toFloat(),
+                            patch.offset.y.toFloat(),
+                            android.graphics.Paint().apply {
+                                isFilterBitmap = false
+                                isAntiAlias = false
+                            },
+                        )
+                        val sourcePixels = IntArray(sourceBitmap.width * sourceBitmap.height)
+                        val outputPixels = IntArray(output.width * output.height)
+                        sourceBitmap.getPixels(
+                            sourcePixels, 0, sourceBitmap.width, 0, 0,
+                            sourceBitmap.width, sourceBitmap.height,
+                        )
+                        output.getPixels(
+                            outputPixels, 0, output.width, 0, 0,
+                            output.width, output.height,
+                        )
+                        val changedPixels = sourcePixels.indices.count {
+                            sourcePixels[it] != outputPixels[it]
+                        }
+                        assertEquals("Android patch reconstruction changed pixel count",
+                            patch.changedPixels, changedPixels)
+
+                        var targetChanged = false
+                        for (y in targetBox.top until targetBox.bottom) {
+                            for (x in targetBox.left until targetBox.right) {
+                                if (sourceBitmap.getPixel(x, y) != output.getPixel(x, y)) {
+                                    targetChanged = true
+                                }
+                            }
+                        }
+                        assertTrue("Target source glyph remained unchanged", targetChanged)
+
+                        for (y in donorBox.top until donorBox.bottom) {
+                            for (x in donorBox.left until donorBox.right) {
+                                assertEquals(
+                                    "Donor source glyph changed",
+                                    sourceBitmap.getPixel(x, y),
+                                    output.getPixel(x, y),
+                                )
+                            }
+                        }
+
+                        File(outputDirectory, "receipt-real-" + digitCase.from +
+                            "-to-" + digitCase.to + ".png").outputStream().buffered().use {
+                            check(output.compress(Bitmap.CompressFormat.PNG, 100, it))
+                        }
+                        saveDigitScanOverlay(
+                            sourceBitmap,
+                            scan,
+                            target.id,
+                            digitCase.to,
+                            File(outputDirectory, "receipt-real-scan-" + digitCase.from +
+                                "-to-" + digitCase.to + ".png"),
+                        )
+                        report.appendLine(
+                            "PASS; pixelRow=" + targetGlyph.lineId +
+                                "; target=" + targetBox + "; donor=" + donorBox +
+                                "; changedPixels=" + changedPixels +
+                                "; donorChangedPixels=0; archive=79/79"
+                        )
+                        report.appendLine("PIXEL SCAN:")
+                        report.append(scanDiagnostics.joinToString("\n")).appendLine()
+                        report.appendLine("CAPTURE:")
+                        report.append(capture.diagnostics.joinToString("\n")).appendLine()
+                        report.appendLine("REPLACEMENT:")
+                        report.append(patchReport).appendLine()
+                        successfulCases++
+                    } finally {
+                        patchBitmap.recycle()
+                        output.recycle()
+                    }
+                } catch (failure: Throwable) {
+                    failedCases += caseName + ": " + failure.javaClass.simpleName +
+                        ": " + (failure.message ?: "(no message)")
+                    report.appendLine("FAIL: " + failure.stackTraceToString())
+                }
+            }
+
+            report.insert(0,
+                "Android original-photo test: " + successfulCases + "/" + cases.size + " passed\n" +
+                    "Failures: " + failedCases.joinToString(" | ") + "\n\n")
+            File(outputDirectory, "receipt-real-multidigit-report.txt").writeText(report.toString())
+            android.util.Log.i("ReceiptMultiDigit", report.toString())
+            assertEquals(
+                "Real receipt cases failed: " + failedCases.joinToString(" | "),
+                cases.size,
+                successfulCases,
+            )
+        } catch (failure: Throwable) {
+            File(outputDirectory, "receipt-real-multidigit-failure.txt")
+                .writeText(report.toString() + "\n" + failure.stackTraceToString())
+            throw failure
+        } finally {
+            runCatching { recognizer?.release() }
+            sourceBitmap.recycle()
+        }
+    }
+
+    @Test
     fun replacesFiveWithSixThroughTheProductionAndroidPipeline() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
@@ -557,66 +829,6 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 pythonPatch.reports.single().contains("\"pass\": true") ||
                     pythonPatch.reports.single().contains("\"pass\":true"),
             )
-
-            // Re-run the two digit pairs which failed on the user's 974x1615 receipt.
-            // Preserve strict same-row/same-height/top-edge rules; capture the exact rejection evidence.
-            val extraCases = listOf(
-                Triple(1021, "3", "7"),
-                Triple(835, "4", "9"),
-            )
-            val extraOutput = StringBuilder()
-            val visualScanDiagnostics = mutableListOf<String>()
-            val visualScan = scanPythonReferenceGlyphs(
-                source = sourceBitmap,
-                ocrCharacters = allCharacters,
-                diagnostics = visualScanDiagnostics,
-                diagnosticOcrIds = extraCases.mapTo(mutableSetOf()) { it.first } + selectedTarget.id,
-            )
-            extraCases.forEach { (targetId, original, replacement) ->
-                val target = allCharacters.firstOrNull { it.id == targetId && it.text == original }
-                if (target == null) {
-                    extraOutput.appendLine("CASE $original->$replacement: OCR target id=$targetId not found.")
-                } else {
-                    saveDigitScanOverlay(
-                        sourceBitmap,
-                        visualScan,
-                        targetId,
-                        replacement,
-                        File(checkNotNull(appContext.getExternalFilesDir(null)), "receipt-scan-$original-to-$replacement.png"),
-                    )
-                    try {
-                        val extraCapture = captureTextCharacterSnapshots(
-                            image = sourceBitmap.asImageBitmap(),
-                            characters = listOf(target),
-                            referenceCharacters = allCharacters,
-                            replacements = listOf(replacement),
-                        )
-                        extraOutput.appendLine("CASE $original->$replacement: capture PASS; archive=${extraCapture.snapshots.single().rendererReadbackFieldHashes.size}/79")
-                        extraOutput.appendLine(extraCapture.diagnostics.joinToString("\n"))
-                        val extraPatch = PythonReferenceReplacement.replace(
-                            context = appContext,
-                            source = sourceBitmap,
-                            selectedCharacters = listOf(target),
-                            referenceCharacters = allCharacters,
-                            replacements = listOf(replacement),
-                        )
-                        extraOutput.appendLine("CASE $original->$replacement: replacement PASS; changedPixels=${extraPatch.changedPixels}")
-                        extraOutput.appendLine(extraPatch.reports.joinToString("\n"))
-                        extraPatch.bitmap.asAndroidBitmap().recycle()
-                    } catch (failure: TextReplacementCaptureException) {
-                        extraOutput.appendLine("CASE $original->$replacement: capture BLOCKED by strict sample validation.")
-                        extraOutput.appendLine(failure.message ?: failure.javaClass.name)
-                        extraOutput.appendLine(failure.diagnostics.joinToString("\n"))
-                        assertTrue(
-                            "Candidate filter details are missing for $original->$replacement",
-                            failure.diagnostics.any { it.contains("样本候选逐级过滤") },
-                        )
-                    }
-                }
-            }
-            extraOutput.insert(0, visualScanDiagnostics.joinToString("\n") + "\n")
-            File(checkNotNull(appContext.getExternalFilesDir(null)), "receipt-additional-digit-cases.txt")
-                .writeText(extraOutput.toString())
 
             val reportText = buildString {
                 appendLine("Engine: bundled Python reference via Chaquopy")
