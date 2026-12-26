@@ -1330,6 +1330,83 @@ private data class TargetLocalPixelScan(
  * OCR 四边形只用于确定局部搜索邻域；ROI 内的真实字符格仍由原始像素建立。
  * 全图扫描失败时，此路径能独立定位目标所在行/列，不用 OCR 框伪造字形边界。
  */
+/**
+ * The receipt reference uses adaptive Gaussian foreground extraction (block=25, C=11).
+ * Android applies the same local preprocessing, then reuses the common geometric
+ * projection/blank-gap segmenter on a binary view. Returned pixel indices still
+ * address the original-resolution ROI; later glyph sampling reads the original image.
+ */
+private fun scanTargetRoiWithAdaptiveGaussianMask(
+    source: Bitmap,
+    left: Int,
+    top: Int,
+    width: Int,
+    height: Int,
+    diagnostics: MutableList<String>,
+): List<ScannedImageGlyph> {
+    require(width >= 3 && height >= 3) {
+        "LOCAL_ADAPTIVE_ROI_TOO_SMALL: " + width + "x" + height
+    }
+    var sourceRoi: Bitmap? = null
+    var binaryBitmap: Bitmap? = null
+    val rgba = Mat()
+    val gray = Mat()
+    val foreground = Mat()
+    try {
+        sourceRoi = Bitmap.createBitmap(source, left, top, width, height)
+        Utils.bitmapToMat(sourceRoi, rgba)
+        check(rgba.channels() >= 3) {
+            "LOCAL_ADAPTIVE_RGBA_CHANNELS_INVALID: " + rgba.channels()
+        }
+        Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+        var blockSize = min(25, min(width, height))
+        if (blockSize % 2 == 0) blockSize--
+        blockSize = blockSize.coerceAtLeast(3)
+        Imgproc.adaptiveThreshold(
+            gray,
+            foreground,
+            255.0,
+            Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
+            Imgproc.THRESH_BINARY_INV,
+            blockSize,
+            11.0,
+        )
+        val foregroundCount = Core.countNonZero(foreground)
+        val totalPixels = width.toLong() * height
+        val foregroundBytes = ByteArray(width * height)
+        val bytesRead = foreground.get(0, 0, foregroundBytes)
+        check(bytesRead == foregroundBytes.size) {
+            "LOCAL_ADAPTIVE_MASK_READ_SHORT: expected " + foregroundBytes.size +
+                " bytes, got " + bytesRead
+        }
+        diagnostics += "局部前景提取：Adaptive Gaussian；blockSize=" + blockSize +
+            "；C=11；前景像素=" + foregroundCount + "/" + totalPixels +
+            "（" + (foregroundCount * 100f / totalPixels.toFloat()).formatDiagnostic(2) + "%）。"
+        if (foregroundCount == 0) {
+            diagnostics += "局部前景提取失败：自适应阈值没有任何前景像素。"
+            return emptyList()
+        }
+
+        val binaryPixels = IntArray(width * height) { index ->
+            if ((foregroundBytes[index].toInt() and 0xFF) > 0) {
+                android.graphics.Color.BLACK
+            } else {
+                android.graphics.Color.WHITE
+            }
+        }
+        binaryBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        binaryBitmap.setPixels(binaryPixels, 0, width, 0, 0, width, height)
+        diagnostics += "局部几何分割：在原尺寸二值前景上执行连通组件、阅读方向、行列投影与真实空白段分析。"
+        return scanWholeImageForGlyphs(binaryBitmap, diagnostics)
+    } finally {
+        sourceRoi?.takeIf { !it.isRecycled }?.recycle()
+        binaryBitmap?.takeIf { !it.isRecycled }?.recycle()
+        rgba.release()
+        gray.release()
+        foreground.release()
+    }
+}
+
 private fun scanTargetLocalRoisForGlyphs(
     source: Bitmap,
     selectedCharacters: List<OcrCharacterRegion>,
@@ -1400,20 +1477,20 @@ private fun scanTargetLocalRoisForGlyphs(
         }
 
         val localDiagnostics = mutableListOf<String>()
-        val roiBitmap = try {
-            Bitmap.createBitmap(source, left, top, roiWidth, roiHeight)
-        } catch (failure: Throwable) {
-            diagnostics += "局部 ROI 创建失败：" + failure.javaClass.name + ": " + failure.message
-            return@forEachIndexed
-        }
         val localGlyphs = try {
-            scanWholeImageForGlyphs(roiBitmap, localDiagnostics)
+            scanTargetRoiWithAdaptiveGaussianMask(
+                source = source,
+                left = left,
+                top = top,
+                width = roiWidth,
+                height = roiHeight,
+                diagnostics = localDiagnostics,
+            )
         } catch (failure: Throwable) {
-            diagnostics += "局部 ROI 扫描异常：" + failure.javaClass.name + ": " + failure.message
-            diagnostics += localDiagnostics.map { "  " + it }
+            diagnostics += "局部 ROI 自适应阈值/扫描异常：" +
+                failure.javaClass.name + ": " + failure.message
+            diagnostics += "局部异常堆栈：\\n" + failure.stackTraceToString()
             emptyList()
-        } finally {
-            if (!roiBitmap.isRecycled) roiBitmap.recycle()
         }
         diagnostics += localDiagnostics.map { "局部扫描：" + it }
         if (localGlyphs.isEmpty()) {

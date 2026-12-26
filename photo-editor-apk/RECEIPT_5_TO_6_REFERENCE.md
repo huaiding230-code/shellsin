@@ -60,8 +60,9 @@ These are the reference prototype's pixel-audit results, not a universal promise
 
 The same design is now represented in the application by:
 
-- `Canvas/app/src/main/java/dev/shell/photoeditor/ui/CharacterTextReplacement.kt`: target-local full-resolution pixel scan fallback. OCR determines only the search neighborhood; local pixels determine glyph cells.
-- `Canvas/app/src/main/java/dev/shell/photoeditor/ext/LocalMaskedTeleaInpainting.kt`: local background-complexity assessment and one-pixel-expanded source-ink/edge mask repair using OpenCV Telea. It is selected only when all target ROIs pass the background simplicity checks; otherwise the edit uses the existing GaRNet path.
-- `Canvas/app/src/main/java/dev/shell/photoeditor/ui/CanvasApp.kt`: routes simple local backgrounds to masked Telea and complex backgrounds to GaRNet, then uses the existing archived glyph rendering and final pixel audit.
+- `Canvas/app/src/main/java/dev/shell/photoeditor/ui/CharacterTextReplacement.kt`: target-local full-resolution fallback. The ROI now uses the same adaptive Gaussian foreground preprocessing as this reference (block size 25, C=11), then reuses the shared connected-component, direction, projection and real-blank-gap geometry scanner. OCR determines only the search neighborhood; original pixels determine glyph cells and source appearance.
+- `Canvas/app/src/main/java/dev/shell/photoeditor/ext/LocalMaskedTeleaInpainting.kt`: local background-complexity assessment and precise source-ink/antialiased-edge mask repair using OpenCV Telea (radius 2 px, one-pixel mask dilation). The output patch preserves original pixels outside the repair mask and reserves the target character slot for the replacement. It is selected only when all target ROIs pass the background simplicity checks; otherwise the edit uses the existing GaRNet path.
+- `Canvas/app/src/main/java/dev/shell/photoeditor/ui/CanvasApp.kt`: routes simple local backgrounds to masked Telea and complex backgrounds to GaRNet; a Telea failure is logged with its stack trace and falls back to GaRNet. Both paths then use the existing archived real-glyph rendering and final pixel audit.
+- `Canvas/scripts/receipt_local_glyph_replacement.py`: standalone executable reference for the exact private 5→6 receipt case; the original image is not included in the public repository.
 
 The Android port still needs APK execution against the same private receipt and the regression corpus. A successful compile alone does not prove the on-device result matches the Python reference.
