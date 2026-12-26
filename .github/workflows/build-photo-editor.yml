@@ -348,6 +348,25 @@ jobs:
 
           APK="app/build/outputs/apk/release/app-release.apk"
           test -s "$APK"
+          python - "$APK" <<'PY'
+          import io
+          import sys
+          import zipfile
+
+          apk_path = sys.argv[1]
+          with zipfile.ZipFile(apk_path) as apk:
+              for abi in ("arm64-v8a", "armeabi-v7a"):
+                  app_lib = apk.read(f"lib/{abi}/libc++_shared.so")
+                  requirements = apk.read(f"assets/chaquopy/requirements-{abi}.imy")
+                  with zipfile.ZipFile(io.BytesIO(requirements)) as wheel_assets:
+                      chaquopy_lib = wheel_assets.read("chaquopy/lib/libc++_shared.so")
+                  if app_lib != chaquopy_lib:
+                      raise SystemExit(
+                          f"Wrong libc++_shared.so packaged for {abi}: "
+                          "APK runtime does not match Chaquopy cv2 requirement"
+                      )
+                  print(f"Verified Chaquopy libc++ runtime for {abi}")
+          PY
           VERIFY_OUTPUT="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$APK")"
           printf '%s\n' "$VERIFY_OUTPUT"
           printf '%s\n' "$VERIFY_OUTPUT" | grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true"

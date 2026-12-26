@@ -1,5 +1,34 @@
 import java.io.File
 import java.net.URL
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.TaskAction
+
+abstract class PrepareChaquopyLibcxxTask : DefaultTask() {
+    @get:InputDirectory
+    abstract val requirementsDir: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copyRuntime() {
+        val requirements = requirementsDir.get().asFile
+        val output = outputDir.get().asFile
+        output.deleteRecursively()
+        for (abi in listOf("arm64-v8a", "armeabi-v7a")) {
+            val source = requirements.resolve("$abi/chaquopy/lib/libc++_shared.so")
+            check(source.isFile && source.length() > 0L) {
+                "Chaquopy libc++ runtime is missing for $abi: $source"
+            }
+            val destination = output.resolve("$abi/libc++_shared.so")
+            check(destination.parentFile.mkdirs() || destination.parentFile.isDirectory)
+            source.copyTo(destination, overwrite = true)
+        }
+    }
+}
 
 /*
  * SPDX-FileCopyrightText: The LineageOS Project
@@ -76,6 +105,13 @@ android {
         compose = true
     }
 
+    packaging {
+        jniLibs {
+            // The generated Chaquopy runtime copy must win over the older OpenCV AAR copy.
+            pickFirsts += "**/libc++_shared.so"
+        }
+    }
+
     testOptions {
         unitTests.isIncludeAndroidResources = true
     }
@@ -96,6 +132,24 @@ chaquopy {
             srcDir("../scripts")
         }
     }
+}
+
+// The OpenCV AAR bundles an older libc++_shared.so which lacks symbols required by
+// Chaquopy's cv2 wheel. Package Chaquopy's matching runtime as the app-level copy.
+androidComponents.onVariants { variant ->
+    val variantName = variant.name
+    val capitalizedVariant = variantName.replaceFirstChar { it.uppercase() }
+    val copyChaquopyLibcxx = tasks.register<PrepareChaquopyLibcxxTask>(
+        "prepare${capitalizedVariant}ChaquopyLibcxx",
+    ) {
+        dependsOn("install${capitalizedVariant}PythonRequirements")
+        requirementsDir.set(layout.buildDirectory.dir("python/pip/$variantName"))
+        outputDir.set(layout.buildDirectory.dir("generated/chaquopy-libcxx/$variantName"))
+    }
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(
+        copyChaquopyLibcxx,
+        PrepareChaquopyLibcxxTask::outputDir,
+    )
 }
 
 dependencies {

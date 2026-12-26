@@ -69,9 +69,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     regionId = 0,
                 )
 
-            // Match production startup order: prepare Chaquopy before OpenCV's JNI library.
-            PythonReferenceReplacement.prepareRuntime(
-                InstrumentationRegistry.getInstrumentation().targetContext,
+            // Load the Android OpenCV AAR first, matching the production OCR flow.
+            assertTrue(
+                "OpenCV native runtime did not load",
+                OpenCVUtils.init(InstrumentationRegistry.getInstrumentation().targetContext),
             )
             val diagnostics = mutableListOf<String>()
             val scan = scanPythonReferenceGlyphs(
@@ -113,11 +114,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
     @Test
     fun bundledPythonReferenceRunsOpenCvPixelReplacementOnAndroid() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        // Production OCR loads the Android OpenCV AAR before the replacement action.
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
         PythonReferenceReplacement.prepareRuntime(context)
         assertTrue("Chaquopy Python runtime failed to start", Python.isStarted())
-
-        // Loading OpenCV after Chaquopy verifies the shared C++ runtime order.
-        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
 
         val source = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888)
         try {
@@ -210,8 +210,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             }
         }
 
-        // This is the same order as CanvasApp.extractText: Chaquopy before OpenCV.
-        PythonReferenceReplacement.prepareRuntime(appContext)
+        // Match the real app: OCR initializes OpenCV before the user taps Replace.
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
         val sourceBitmap = testContext.assets.open("regression/receipt_monospace.png").use { input ->
             BitmapFactory.decodeStream(input)
@@ -268,7 +267,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 capture.snapshots.single().rendererReadbackFieldHashes.size,
             )
 
-            // This is the same runner used by the actual Replace button.
+            // OpenCV is already loaded; Chaquopy must now import cv2 against the
+            // app-packaged Chaquopy libc++ runtime without relying on startup order.
             val pythonPatch = PythonReferenceReplacement.replace(
                 context = appContext,
                 source = sourceBitmap,
