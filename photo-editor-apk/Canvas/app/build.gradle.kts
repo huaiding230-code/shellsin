@@ -90,6 +90,7 @@ dependencies {
     implementation(libs.androidx.navigation3.ui)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
+    testImplementation("junit:junit:4.13.2")
 }
 
 val downloadLaMaLicense = tasks.register("downloadLaMaLicense") {
