@@ -1327,8 +1327,6 @@ internal fun scanWholeImageForGlyphs(
                         }
                     }
                 }
-            }
-
             // 使用同一行主体字符的真实下边缘估计基线方向。
             // 字形墨迹中心会因 1/2/3/6 等形状不同而上下偏移，直接做中心 PCA 会把形状差异误当成行倾斜。
             // 横排取包围盒下边缘中心；竖排取包围盒横截中心。只有足够样本且拟合残差低时才校正。
@@ -1396,7 +1394,7 @@ internal fun scanWholeImageForGlyphs(
                 val minimumSlopeVotes = stableBaselineComponents.size * 2
                 if (baselineSlopes.size >= minimumSlopeVotes) {
                     val medianSlope = median(baselineSlopes, 0f)
-                    val correctionRadians = Math.asin(medianSlope.toDouble())
+                    val correctionRadians = kotlin.math.atan(medianSlope.toDouble())
                     val correctionDegrees = Math.toDegrees(correctionRadians).toFloat()
                     val alongValues = baselineSamples.map { it.first }
                     val alongSpan = (alongValues.maxOrNull() ?: 0f) -
@@ -1494,6 +1492,7 @@ internal fun scanWholeImageForGlyphs(
                         )
                     }
                 }
+            }
             }
             lineDrafts += modeLines
         }
