@@ -185,6 +185,11 @@ internal data class TextReplacementRenderResult(
     val report: TextReplacementRenderReport,
 )
 
+internal data class TextReplacementCaptureResult(
+    val snapshots: List<TextCharacterSnapshot>,
+    val diagnostics: List<String>,
+)
+
 /**
  * 先从整张原图像素发现文字行、字符格和真实字形，再把 OCR 标签关联到像素字符。
  * OCR 仅提供用户选中的目标文字和字符类别，不决定行、边界、尺寸、方向或间距。
@@ -194,7 +199,7 @@ internal fun captureTextCharacterSnapshots(
     characters: List<OcrCharacterRegion>,
     referenceCharacters: List<OcrCharacterRegion>,
     replacements: List<String>,
-): List<TextCharacterSnapshot> {
+): TextReplacementCaptureResult {
     require(characters.isNotEmpty()) { "No characters selected" }
     require(characters.size == replacements.size) {
         "Replacement character count does not match the selection"
@@ -310,7 +315,7 @@ internal fun captureTextCharacterSnapshots(
             )
         }
 
-    return selectedPixelCharacters.mapIndexed { characterIndex, character ->
+    val capturedSnapshots = selectedPixelCharacters.mapIndexed { characterIndex, character ->
         val target = statsById[character.id]
             ?: error("Pixel-derived target character statistics are missing")
         val targetCell = checkNotNull(pixelCellsById[character.id])
@@ -964,6 +969,21 @@ internal fun captureTextCharacterSnapshots(
         // 清理背景之前逐字段封存档案指纹，后续重绘逐项核对。
         sealOriginalCharacterArchive(snapshot)
     }
+
+    val mappedCharacters = ocrLabelsByGlyphIndex.size
+    val mappedSelectedCharacters = characters.size - missingSelectedOcr.size
+    val lineCount = scannedGlyphs.map { it.lineId }.distinct().size
+    val diagnostics = listOf(
+        "扫描源图：${source.width}×${source.height}px；原始 OCR 字素标签：${originalOcrCharacters.size}；选中：${characters.size}。",
+        "全图像素字符段：${initiallyScannedGlyphs.size}；连通词段动态拆分：${semanticAssociation.splitMergedPixelRuns}；拆分恢复字素标签：${semanticAssociation.recoveredCharacterLabels}。",
+        "像素行/列：${lineCount}；最终唯一匹配字素：${mappedCharacters}/${originalOcrCharacters.size}；选中字素关联：${mappedSelectedCharacters}/${characters.size}；未唯一匹配：${semanticAssociation.ambiguousCharacterLabels}。",
+        "字符间距：只使用同一行/列、同类别字符的真实空白投票；至少两票且唯一最高票才生效。",
+        "像素几何来源：整图 RGB 前景扫描、连通墨迹、方向投影与像素谷值；OCR 框只用于文字标签匹配和歧义校验。",
+    )
+    return TextReplacementCaptureResult(
+        snapshots = capturedSnapshots,
+        diagnostics = diagnostics,
+    )
 }
 
 /**
