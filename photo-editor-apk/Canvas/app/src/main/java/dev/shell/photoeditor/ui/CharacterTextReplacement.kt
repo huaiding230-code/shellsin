@@ -1969,64 +1969,77 @@ private fun associateOcrLabelsWithPixelGlyphs(
         val glyphIndex: Int,
         val distance: Float,
         val tolerance: Float,
+    )
+    data class OcrLabelPlan(
+        val ocr: OcrCharacterRegion,
+        val candidates: List<LabelCandidate>,
         val selected: Boolean,
     )
 
     // 这里只用 OCR 四边形中心给已经由像素扫描找到的字符贴语义标签；
     // OCR 的宽高、旋转框边线和尺寸不参与像素格的生成或修正。
-    val orderedOcr = ocrCharacters
+    val plans = ocrCharacters
         .filter { it.quadrilateral.size == 4 && it.text.singleOrNull() != null }
         .distinctBy { it.id }
-    val candidatesByOcr = orderedOcr.mapNotNull { ocr ->
-        val anchor = centerOf(ocr.quadrilateral)
-        val candidates = glyphs.indices.mapNotNull { index ->
-            val cell = glyphs[index].cell
-            val distance = ocrAnchorDistanceToPixelCell(anchor, cell)
-            val tolerance = max(
-                16f,
-                max(
-                    (cell.maxCross - cell.minCross) * 1.15f,
-                    (cell.maxAdvance - cell.minAdvance) * 0.85f,
-                ),
-            )
-            if (distance <= tolerance) {
-                LabelCandidate(
-                    ocr = ocr,
-                    glyphIndex = index,
-                    distance = distance,
-                    tolerance = tolerance,
-                    selected = ocr.id in selectedIds,
+        .mapNotNull { ocr ->
+            val anchor = centerOf(ocr.quadrilateral)
+            val candidates = glyphs.indices.mapNotNull { index ->
+                val cell = glyphs[index].cell
+                val distance = ocrAnchorDistanceToPixelCell(anchor, cell)
+                val tolerance = max(
+                    16f,
+                    max(
+                        (cell.maxCross - cell.minCross) * 1.15f,
+                        (cell.maxAdvance - cell.minAdvance) * 0.85f,
+                    ),
                 )
-            } else {
-                null
-            }
-        }.sortedBy { it.distance }
-
-        val nearest = candidates.firstOrNull() ?: return@mapNotNull null
-        // 两个像素格几乎同样接近 OCR 锚点时不猜；选中字符会在上游触发安全停止。
-        val second = candidates.getOrNull(1)
-        if (second != null && second.distance - nearest.distance < 0.75f) {
-            return@mapNotNull null
+                val character = ocr.text.single()
+                val pixelArea = cell.sourceInkPixelIndices.size
+                // 单像素孤点不作为数字或字母的真实字形；符号仍允许极小墨迹候选。
+                val implausiblySmallAlphanumeric =
+                    character.isLetterOrDigit() && pixelArea < 2
+                if (distance <= tolerance && !implausiblySmallAlphanumeric) {
+                    LabelCandidate(ocr, index, distance, tolerance)
+                } else {
+                    null
+                }
+            }.sortedBy { it.distance }
+            if (candidates.isEmpty()) null else OcrLabelPlan(
+                ocr = ocr,
+                candidates = candidates,
+                selected = ocr.id in selectedIds,
+            )
         }
-        nearest
-    }.sortedWith(
-        compareByDescending<LabelCandidate> { it.selected }
-            .thenBy { it.distance }
-            .thenByDescending { it.ocr.confidence }
-    )
+        .sortedWith(
+            compareByDescending<OcrLabelPlan> { it.selected }
+                .thenBy { it.candidates.first().distance }
+                .thenByDescending { it.ocr.confidence }
+        )
 
     val availableGlyphs = glyphs.indices.toMutableSet()
     val assignedOcrIds = mutableSetOf<Int>()
     val assignments = LinkedHashMap<Int, OcrCharacterRegion>()
 
-    // 先给有唯一近邻、像素距离最短的标签分配位置，避免仅因 OCR 置信度
-    // 较高就让一个不够贴合的标签抢占另一个更准确的字符格。
-    for (candidate in candidatesByOcr) {
-        if (candidate.ocr.id in assignedOcrIds) continue
-        if (candidate.glyphIndex !in availableGlyphs) continue
-        assignments[candidate.glyphIndex] = candidate.ocr
-        assignedOcrIds += candidate.ocr.id
-        availableGlyphs.remove(candidate.glyphIndex)
+    // 全局按最近且确定性最高的标签先分配。若其首选格已被占用，只允许
+    // 在距离增加很小的前提下换到下一个空闲格；不能把标签硬塞给远处字符。
+    for (plan in plans) {
+        if (plan.ocr.id in assignedOcrIds) continue
+        val available = plan.candidates.filter { it.glyphIndex in availableGlyphs }
+        val chosen = available.firstOrNull() ?: continue
+        val originalBestDistance = plan.candidates.first().distance
+        val maximumAssignmentDrift = max(2f, chosen.tolerance * 0.15f)
+        if (chosen.distance - originalBestDistance > maximumAssignmentDrift) continue
+
+        val secondAvailable = available.getOrNull(1)
+        if (secondAvailable != null &&
+            secondAvailable.distance - chosen.distance < 0.75f
+        ) {
+            continue
+        }
+
+        assignments[chosen.glyphIndex] = plan.ocr
+        assignedOcrIds += plan.ocr.id
+        availableGlyphs.remove(chosen.glyphIndex)
     }
     return assignments
 }
