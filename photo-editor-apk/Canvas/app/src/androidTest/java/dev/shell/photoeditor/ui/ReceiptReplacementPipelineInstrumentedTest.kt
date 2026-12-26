@@ -116,10 +116,24 @@ class ReceiptReplacementPipelineInstrumentedTest {
         val source = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888)
         try {
             source.eraseColor(android.graphics.Color.WHITE)
+
+            // A printed 5 and 6 with identical height/baseline but different real ink geometry.
             for (y in 15 until 31) {
-                for (x in 20 until 24) source.setPixel(x, y, android.graphics.Color.BLACK)
-                for (x in 42 until 46) source.setPixel(x, y, android.graphics.Color.BLACK)
+                for (x in 20 until 27) {
+                    val inFive =
+                        y in 15..16 || y in 22..23 || y in 29..30 ||
+                            (x in 20..21 && y in 15..21) ||
+                            (x in 25..26 && y in 22..30)
+                    if (inFive) source.setPixel(x, y, android.graphics.Color.BLACK)
+
+                    val inSix =
+                        y in 15..16 || y in 22..23 || y in 29..30 ||
+                            (x in 20..21 && y in 15..30) ||
+                            (x in 25..26 && y in 22..30)
+                    if (inSix) source.setPixel(x + 22, y, android.graphics.Color.BLACK)
+                }
             }
+
             val encoded = ByteArrayOutputStream().use { stream ->
                 check(source.compress(Bitmap.CompressFormat.PNG, 100, stream))
                 stream.toByteArray()
@@ -130,9 +144,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 .callAttr(
                     "replace_from_bytes",
                     encoded,
-                    22.0,
+                    23.5,
                     23.0,
-                    44.0,
+                    45.5,
                     23.0,
                     25,
                     11,
@@ -146,17 +160,28 @@ class ReceiptReplacementPipelineInstrumentedTest {
             try {
                 assertEquals(source.width, output.width)
                 assertEquals(source.height, output.height)
-                assertTrue("Python OpenCV/NumPy did not report a passing pixel audit: $report",
-                    report.contains("\"pass\": true") || report.contains("\"pass\":true"))
                 assertTrue(
-                    "The target 5 component was not replaced by the Python implementation",
-                    output.getPixel(21, 20) != source.getPixel(21, 20),
+                    "Python OpenCV/NumPy did not report a passing pixel audit: $report",
+                    report.contains("\\"pass\\": true") || report.contains("\\"pass\\":true"),
                 )
-                assertEquals(
-                    "The same-row sample 6 must remain untouched",
-                    source.getPixel(43, 20),
-                    output.getPixel(43, 20),
+                val targetChanged = (15 until 31).any { y ->
+                    (20 until 27).any { x ->
+                        output.getPixel(x, y) != source.getPixel(x, y)
+                    }
+                }
+                assertTrue(
+                    "The source 5 and sample 6 fixtures must differ after Python replacement",
+                    targetChanged,
                 )
+                for (y in 15 until 31) {
+                    for (x in 42 until 49) {
+                        assertEquals(
+                            "The same-row sample 6 must remain untouched",
+                            source.getPixel(x, y),
+                            output.getPixel(x, y),
+                        )
+                    }
+                }
             } finally {
                 output.recycle()
             }
