@@ -1524,7 +1524,7 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             } else {
                 max(4, (directionPairs.count {
                     axialAngleDistance(it.angleDegrees, selectedDirectionAngles.first()) <= 12f
-                } * 0.35f).roundToInt())
+                } * 0.60f).roundToInt())
             }
             if (inliers.size < minimumSupport) break
 
