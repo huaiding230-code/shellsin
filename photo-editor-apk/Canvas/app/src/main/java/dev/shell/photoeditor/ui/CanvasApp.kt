@@ -475,6 +475,9 @@ fun CanvasApp(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
+                (failure as? TextReplacementCaptureException)?.let { captureFailure ->
+                    captureDiagnosticsForLog = captureFailure.diagnostics.joinToString("\n")
+                }
                 val failureMessage =
                     "$replacementStage：${failure.message ?: failure.javaClass.simpleName}"
                 val failureLogText = buildString {

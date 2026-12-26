@@ -1770,7 +1770,7 @@ private fun scanWholeImageForGlyphs(
                 .filter { it.isFinite() && it > 0f }
             median(samples, 0f)
         }
-        val minimumModeElongation = 0.62f
+        val minimumModeElongation = 0.85f
         val geometricallyValidModes = selectedDirectionAngles.indices.filter { index ->
             modeComponentLists[index].size >= 2 &&
                 modeElongation[index] >= minimumModeElongation
