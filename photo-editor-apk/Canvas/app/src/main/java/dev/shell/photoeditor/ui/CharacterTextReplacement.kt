@@ -1661,11 +1661,15 @@ private fun scanWholeImageForGlyphs(source: Bitmap): List<ScannedImageGlyph> {
             if (blankSeparatedRuns.isEmpty()) return@forEachIndexed
 
             val typicalCrossSpan = (lineMaxCross - lineMinCross).coerceAtLeast(1f)
-            val typicalAdvance = median(
-                blankSeparatedRuns.map { (it.endBin - it.firstBin) / projectionScale }
-                    .filter { it >= typicalCrossSpan * 0.28f },
-                typicalCrossSpan * 0.82f,
-            ).coerceIn(1.5f, typicalCrossSpan * 2.5f)
+            val separatedAdvanceWidths = blankSeparatedRuns
+                .map { (it.endBin - it.firstBin) / projectionScale }
+                .filter { it >= typicalCrossSpan * 0.28f }
+            // 只有一个连续长段时，它可能已经包含多个粘连字符，不能把整段宽度当作单字宽度。
+            val typicalAdvance = if (separatedAdvanceWidths.size >= 2) {
+                median(separatedAdvanceWidths, typicalCrossSpan * 0.82f)
+            } else {
+                typicalCrossSpan * 0.82f
+            }.coerceIn(1.5f, typicalCrossSpan * 2.5f)
             val minimumCutSeparation = max(2, (typicalAdvance * 0.42f * projectionScale).roundToInt())
             val valleySearchRadius = max(
                 minimumCutSeparation * 2,
