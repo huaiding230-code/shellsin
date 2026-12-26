@@ -160,6 +160,13 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     it.contains("[阶段 10/10 PASS]") || it.contains("第10阶段") && it.contains("PASS")
                 },
             )
+        } catch (failure: Throwable) {
+            appContext.getExternalFilesDir(null)?.let { directory ->
+                File(directory, "receipt-pipeline-failure.txt").writeText(
+                    failure.stackTraceToString(),
+                )
+            }
+            throw failure
         } finally {
             runCatching { recognizer?.release() }
             runCatching { garnet?.close() }
