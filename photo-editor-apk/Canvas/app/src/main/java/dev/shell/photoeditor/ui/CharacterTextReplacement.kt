@@ -472,7 +472,7 @@ internal fun captureTextCharacterSnapshots(
         val referenceStrokeWidth = median(styleMetrics.map { it.strokeWidthPx }, target.strokeWidthPx)
         val referenceInkWidth = median(
             styleMetrics.map { it.inkWidth },
-            target.inkBounds.width,
+            target.inkWidth,
         ).coerceAtLeast(1f)
         val normalizedReferenceWidths = styleReferences.mapNotNull { reference ->
             val sourceCharacter = reference.character.text.singleOrNull()
@@ -830,7 +830,7 @@ internal fun captureTextCharacterSnapshots(
             inkBounds = target.inkBounds,
             sourceInkCentroid = target.inkCentroid,
             sourceInkWidthPx = target.inkWidth,
-            sourceInkHeightPx = target.inkBounds.height,
+            sourceInkHeightPx = target.inkHeight,
             sourceInkPixelCount = target.inkPixelCount,
             sourceEdgePixelCount = target.edgePixelCount,
             sourceInkCoverage = target.density,
@@ -839,8 +839,8 @@ internal fun captureTextCharacterSnapshots(
             sourceMeanEdgeCoverage = target.meanEdgeCoverage,
             sourceInkPerimeterPx = target.inkPerimeterPx,
             sourceStrokeWidthPx = target.strokeWidthPx,
-            sourceInkAspectRatio = target.inkBounds.width /
-                target.inkBounds.height.coerceAtLeast(1f),
+            sourceInkAspectRatio = target.inkWidth /
+                target.inkHeight.coerceAtLeast(1f),
             sourceTextColor = target.color,
             sourceBackgroundColor = target.backgroundColor,
             textColor = textColor,
