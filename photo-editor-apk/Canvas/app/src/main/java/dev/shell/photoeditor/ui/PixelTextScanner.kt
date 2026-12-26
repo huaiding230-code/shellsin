@@ -74,7 +74,6 @@ internal data class GlyphSampleCell(
     }
 }
 
-
 internal data class ScannedImageGlyph(
     val cell: GlyphSampleCell,
     val lineId: Int,
@@ -353,26 +352,6 @@ internal fun scanTargetLocalRoisForGlyphs(
         glyphs = uniqueGlyphs.sortedWith(compareBy<ScannedImageGlyph> { it.lineId }.thenBy { it.inkStart }),
         ocrCharacters = collectedLabels.values.toList(),
     )
-}
-
-internal fun needsTargetLocalPixelScan(
-    selectedCharacters: List<OcrCharacterRegion>,
-    replacements: List<String>,
-    association: PixelSemanticAssociationResult?,
-): Boolean {
-    if (association == null) return true
-    val matchedIds = association.labelsByGlyphIndex.values.mapTo(mutableSetOf()) { it.id }
-    if (selectedCharacters.any { it.id !in matchedIds }) return true
-    return selectedCharacters.zip(replacements).any { (target, replacement) ->
-        if (replacement.isBlank() || replacement == target.text) {
-            false
-        } else {
-            association.labelsByGlyphIndex.any { (glyphIndex, label) ->
-                glyphIndex in association.glyphs.indices &&
-                    label.text == replacement && label.id != target.id
-            }.not()
-        }
-    }
 }
 
 internal fun scanWholeImageForGlyphs(
