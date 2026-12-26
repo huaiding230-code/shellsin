@@ -5134,9 +5134,6 @@ private fun auditReplacementPixelLayer(
     val colorDeltaBlue = abs(
         (actualCoreColor and 0xFF) - (expectedCoreColor and 0xFF)
     )
-    // Matrix transform and raster edge projections use floating-point coordinates.
-    // Ignore numerical noise below 1/8 px without accepting a real pixel-edge shift.
-    val subpixelEdgeAlignmentTolerancePx = 0.125f
     if (!isOriginalGlyph && expectedGlyphHeightPx != null &&
         abs(actualInkHeight - expectedGlyphHeightPx) > 1.5f
     ) {
@@ -5148,11 +5145,11 @@ private fun auditReplacementPixelLayer(
         issues += "实际墨迹宽度没有达到保存的参考宽度：目标 ${expectedGlyphWidthPx}px，像素实测 ${actualInkWidth}px。"
     }
     if (!isOriginalGlyph && !snapshot.isVertical && expectedGlyphTopOffsetPx != null &&
-        abs(topEdgeDelta) > subpixelEdgeAlignmentTolerancePx
+        abs(topEdgeDelta) > 0.001f
     ) {
         issues += "实际字形顶部没有对齐同行同类别字符的上边线：目标投影 ${expectedGlyphTopProjection}px，像素外沿实测 ${actualTopEdgeProjection}px，偏差 ${topEdgeDelta}px。"
     }
-    if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > subpixelEdgeAlignmentTolerancePx) {
+    if (!isOriginalGlyph && !snapshot.isVertical && abs(baselineDelta) > 0.001f) {
         issues += "实际字形底部没有对齐同行同类别字符的下边线（已计入该字形下伸笔画）：目标投影 ${expectedGlyphBottomProjection}px，像素外沿实测 ${actualBottomEdgeProjection}px，偏差 ${baselineDelta}px。"
     }
     if (nativePixelCopyMismatchPixels != null && nativePixelCopyMismatchPixels > 0) {
