@@ -256,17 +256,19 @@ private fun voteExactRowInkColor(
     var darkPixelCount = 0
     var componentCount = 0
     candidates.forEach { candidate ->
-        val luminanceByPixel: List<Pair<Int, Float>> = candidate.indices.mapNotNull { globalIndex ->
-            val pixel = source.getPixel(
-                globalIndex % source.width,
-                globalIndex / source.width,
-            )
-            if (((pixel ushr 24) and 0xFF) == 0) return@mapNotNull null
-            val red = (pixel ushr 16) and 0xFF
-            val green = (pixel ushr 8) and 0xFF
-            val blue = pixel and 0xFF
-            pixel to (0.299f * red + 0.587f * green + 0.114f * blue)
-        }
+        val luminanceByPixel: List<Pair<Int, Float>> = candidate.indices.asSequence()
+            .mapNotNull { globalIndex ->
+                val pixel = source.getPixel(
+                    globalIndex % source.width,
+                    globalIndex / source.width,
+                )
+                if (((pixel ushr 24) and 0xFF) == 0) return@mapNotNull null
+                val red = (pixel ushr 16) and 0xFF
+                val green = (pixel ushr 8) and 0xFF
+                val blue = pixel and 0xFF
+                pixel to (0.299f * red + 0.587f * green + 0.114f * blue)
+            }
+            .toList()
         if (luminanceByPixel.isEmpty()) return@forEach
         val sortedLuminance = luminanceByPixel.map { it.second }.sorted()
         val position = (sortedLuminance.size - 1) * 0.30f
