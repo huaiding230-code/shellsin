@@ -2190,10 +2190,25 @@ private fun applyPixelGapVotes(
             val glyph = glyphs[glyphIndex]
             val textClass = labelsByGlyphIndex[glyphIndex]?.text?.let(::spacingClass) ?: -1
             val votedGap = votedMinimumGap[textClass] ?: 0f
-            val previous = ordered.getOrNull(position - 1)?.let(glyphs::get)
-            val next = ordered.getOrNull(position + 1)?.let(glyphs::get)
-            val leftGap = previous?.let { glyph.inkStart - it.inkEnd } ?: 0f
-            val rightGap = next?.let { it.inkStart - glyph.inkEnd } ?: 0f
+            val previousIndex = ordered.getOrNull(position - 1)
+            val nextIndex = ordered.getOrNull(position + 1)
+            val previous = previousIndex?.let(glyphs::get)
+            val next = nextIndex?.let(glyphs::get)
+            val previousClass = previousIndex?.let { labelsByGlyphIndex[it]?.text }
+                ?.let(::spacingClass) ?: -1
+            val nextClass = nextIndex?.let { labelsByGlyphIndex[it]?.text }
+                ?.let(::spacingClass) ?: -1
+            // 数字间距只能影响数字—数字边界，字母/符号边界不得借用该投票结果。
+            val leftGap = if (previousClass == textClass) {
+                previous?.let { glyph.inkStart - it.inkEnd } ?: 0f
+            } else {
+                0f
+            }
+            val rightGap = if (nextClass == textClass) {
+                next?.let { it.inkStart - glyph.inkEnd } ?: 0f
+            } else {
+                0f
+            }
             val minAdvance = glyph.inkStart -
                 if (votedGap > 0f && leftGap > 0f) min(leftGap * 0.5f, votedGap * 0.5f) else 0f
             val maxAdvance = glyph.inkEnd +
