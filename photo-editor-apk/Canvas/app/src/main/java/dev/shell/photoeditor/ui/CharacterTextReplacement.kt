@@ -2275,6 +2275,9 @@ private fun analyzeCharacter(
             }
             ?: "Telea逐像素恢复没有形成可靠的非零边缘alpha，保留原有局部颜色向量投影。"
         if (teleaAlphaRecovery != null) {
+            check(teleaAlphaRecovery.edgeCoverage.size == inkMask.size) {
+                "Telea逐像素边缘覆盖率尺寸与原始字符档案不一致"
+            }
             edgeCoverage = teleaAlphaRecovery.edgeCoverage
         }
         val edgePixelCount = edgeCoverage.count { (it.toInt() and 0xFF) in 1..254 }
