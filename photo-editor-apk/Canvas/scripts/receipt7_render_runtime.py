@@ -239,6 +239,14 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         raise RuntimeError('DESTINATION_OUT_OF_BOUNDS')
     old_core=(labels[ty:ty+th,tx:tx+tw]==target_label).astype(np.uint8)*255
     support=cv2.dilate(old_core,np.ones((3,3),np.uint8),iterations=1)
+    repair_neighbor_overlap=int(np.count_nonzero(
+        (support>0)&(labels[ty:ty+th,tx:tx+tw]>0)&
+        (labels[ty:ty+th,tx:tx+tw]!=target_label)
+    ))
+    if repair_neighbor_overlap:
+        raise RuntimeError(
+            f'TARGET_BACKGROUND_REPAIR_OVERLAPS_NEIGHBOR_GLYPH_PIXELS: count={repair_neighbor_overlap}; target={target_box}'
+        )
     repair=np.zeros((image_h,image_w),np.uint8)
     repair[ty:ty+th,tx:tx+tw]=support
     cleaned=cv2.inpaint(source,repair,inpaint_radius,cv2.INPAINT_TELEA)
@@ -279,5 +287,7 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         'final_pixel_audit':{'changed_pixels':int(np.count_nonzero(changed)),
             'target_region_changed_pixels':int(np.count_nonzero(changed[top:top+dh,left:left+dw])),
             'outside_allowed_mask_pixels':outside,'neighbor_foreground_overlap_pixels':neighbour_overlap,
-            'pass':outside==0 and neighbour_overlap==0,'visual_review_required':True}}
+            'target_repair_neighbor_overlap_pixels':repair_neighbor_overlap,
+            'pass':outside==0 and neighbour_overlap==0 and repair_neighbor_overlap==0,
+            'visual_review_required':True}}
     return output,report
