@@ -100,7 +100,7 @@ internal fun ReplacementScreen(
     ) {
         Text("输入要修改的内容", style = MaterialTheme.typography.titleMedium)
         Text(
-            "例如：把合计金额里的5改成7，只修改这处，其他位置的5不变。",
+            "例如：把460000.00改成123456.78，或把合计金额里的5改成7。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -114,7 +114,7 @@ internal fun ReplacementScreen(
             },
             modifier = Modifier.fillMaxWidth(),
             label = { Text("修改指令") },
-            placeholder = { Text("把合计金额里的5改成7") },
+            placeholder = { Text("把460000.00改成123456.78") },
             enabled = !isSearching && !isProcessing,
             minLines = 1,
             maxLines = 3,
@@ -242,7 +242,11 @@ internal fun ReplacementScreen(
                 )
             }
             Text(
-                text = if (candidates.size > 1) {
+                text = if (instruction != null &&
+                    dev.shell.photoeditor.ui.ReplacementInstructionParser.graphemes(instruction.sourceText).size > 1
+                ) {
+                    "找到 ${currentResult.matchCount} 组连续字符，每组 ${dev.shell.photoeditor.ui.ReplacementInstructionParser.graphemes(instruction.sourceText).size} 个字格；默认选中唯一匹配组，可逐字确认。"
+                } else if (candidates.size > 1) {
                     "找到 ${candidates.size} 个候选。点选图片中的字符或下方条目，确认实际要修改的位置。"
                 } else {
                     "已定位到一个候选，请确认后执行。"

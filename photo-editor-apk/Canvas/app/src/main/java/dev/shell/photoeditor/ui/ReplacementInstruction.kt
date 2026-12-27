@@ -70,10 +70,20 @@ internal object ReplacementInstructionParser {
         }
 
         source = cleanToken(source)
-        val sourceGrapheme = singleGrapheme(source)
-            ?: return InstructionParseResult.Error("请明确指出一个要替换的字符，例如“5”。")
-        val replacementGrapheme = singleGrapheme(replacement)
-            ?: return InstructionParseResult.Error("当前版本一次替换一个字符，请把新字符写成单个字素。")
+        val sourceGraphemes = graphemes(source)
+        val replacementGraphemes = graphemes(replacement)
+        if (sourceGraphemes.isEmpty()) {
+            return InstructionParseResult.Error("请明确指出要替换的原文字。")
+        }
+        if (replacementGraphemes.isEmpty()) {
+            return InstructionParseResult.Error("请明确写出要替换成的新文字。")
+        }
+        if (sourceGraphemes.size != replacementGraphemes.size) {
+            return InstructionParseResult.Error(
+                "原文字有 ${sourceGraphemes.size} 个字符，新文字有 ${replacementGraphemes.size} 个字符；" +
+                    "当前像素替换按字格一对一对应，请保持新旧字符数量一致。"
+            )
+        }
 
         val occurrenceIndex = indexMatch?.groupValues?.get(1)?.toIntOrNull()
         if (occurrence == ReplacementOccurrence.INDEX &&
@@ -84,8 +94,8 @@ internal object ReplacementInstructionParser {
 
         return InstructionParseResult.Success(
             ReplacementInstruction(
-                sourceText = sourceGrapheme,
-                replacementText = replacementGrapheme,
+                sourceText = sourceGraphemes.joinToString(""),
+                replacementText = replacementGraphemes.joinToString(""),
                 contextText = context?.let(::cleanContext)?.takeIf(String::isNotBlank),
                 occurrence = occurrence,
                 occurrenceIndex = occurrenceIndex,
@@ -124,15 +134,24 @@ internal object ReplacementInstructionParser {
         return result
     }
 
-    internal fun singleGrapheme(value: String): String? {
-        if (value.isBlank()) return null
+    internal fun graphemes(value: String): List<String> {
+        if (value.isBlank()) return emptyList()
         val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
         iterator.setText(value)
-        val start = iterator.first()
-        val end = iterator.next()
-        if (end == BreakIterator.DONE || iterator.next() != BreakIterator.DONE) return null
-        return value.substring(start, end)
+        val result = mutableListOf<String>()
+        var start = iterator.first()
+        var end = iterator.next()
+        while (end != BreakIterator.DONE) {
+            val item = value.substring(start, end)
+            if (item.isNotBlank()) result += item
+            start = end
+            end = iterator.next()
+        }
+        return result
     }
+
+    internal fun singleGrapheme(value: String): String? =
+        graphemes(value).singleOrNull()
 }
 
 /** OCR provides semantic text and center anchors only; it never supplies pixel glyph geometry. */
@@ -152,8 +171,10 @@ internal data class ReplacementSearchResult(
     val references: List<VisualCharacterHint>,
     val initialSelectionIds: Set<Int>,
     val error: String? = null,
+    val matchCount: Int = candidates.size,
 )
 
+/** Find either a single glyph or a complete, consecutive source string on one visual row. */
 internal fun resolveReplacementInstruction(
     instruction: ReplacementInstruction,
     hints: List<VisualCharacterHint>,
@@ -162,51 +183,117 @@ internal fun resolveReplacementInstruction(
         .lowercase(Locale.ROOT)
         .filterNot { it.isWhitespace() || it in "：:，,。.;；、()（）[]【】" }
 
-    val matchingText = hints.filter {
-        it.text == instruction.sourceText &&
-            it.normalizedCenterX in 0f..1f &&
-            it.normalizedCenterY in 0f..1f
+    val sourceGraphemes = ReplacementInstructionParser.graphemes(instruction.sourceText)
+    val validHints = hints.filter {
+        it.normalizedCenterX in 0f..1f && it.normalizedCenterY in 0f..1f
     }
     val contextual = instruction.contextText?.let { context ->
         val expected = normalize(context)
-        matchingText.filter { hint -> normalize(hint.context).contains(expected) }
-    } ?: matchingText
+        validHints.filter { normalize(it.context).contains(expected) }
+    } ?: validHints
+
     if (contextual.isEmpty()) {
-        val reason = if (matchingText.isNotEmpty() && instruction.contextText != null) {
-            "找到 ${matchingText.size} 个“${instruction.sourceText}”，但没有一个位于“${instruction.contextText}”对应的文字区域。"
+        return ReplacementSearchResult(
+            instruction = instruction,
+            candidates = emptyList(),
+            references = hints,
+            initialSelectionIds = emptySet(),
+            error = "没有找到位于“${instruction.contextText}”对应区域的目标文字。",
+            matchCount = 0,
+        )
+    }
+
+    val matchedGroups: List<List<VisualCharacterHint>> = if (sourceGraphemes.size == 1) {
+        contextual.filter { it.text == sourceGraphemes.single() }
+            .sortedWith(compareBy<VisualCharacterHint> { it.normalizedCenterY }.thenBy { it.normalizedCenterX })
+            .map { listOf(it) }
+    } else {
+        val rowTolerance = 0.014f
+        val rows = contextual.groupBy { normalize(it.context) }.values.flatMap { contextHints ->
+            val clusters = mutableListOf<MutableList<VisualCharacterHint>>()
+            contextHints.sortedBy { it.normalizedCenterY }.forEach { hint ->
+                val matchingRow = clusters.mapIndexedNotNull { index, row ->
+                    val centerY = row.map { it.normalizedCenterY }.average().toFloat()
+                    val delta = kotlin.math.abs(hint.normalizedCenterY - centerY)
+                    if (delta <= rowTolerance) index to delta else null
+                }.minByOrNull { it.second }?.first
+                if (matchingRow == null) clusters += mutableListOf(hint)
+                else clusters[matchingRow] += hint
+            }
+            clusters
+        }
+
+        val sequences = mutableListOf<List<VisualCharacterHint>>()
+        rows.forEach { row ->
+            val ordered = row.sortedWith(
+                compareBy<VisualCharacterHint> { it.normalizedCenterX }
+                    .thenBy { it.normalizedCenterY }
+                    .thenBy { it.id },
+            )
+            var start = 0
+            while (start <= ordered.size - sourceGraphemes.size) {
+                val candidate = ordered.subList(start, start + sourceGraphemes.size)
+                val textMatches = candidate.map { it.text } == sourceGraphemes
+                val ySpan = candidate.maxOf { it.normalizedCenterY } -
+                    candidate.minOf { it.normalizedCenterY }
+                if (textMatches && ySpan <= rowTolerance) {
+                    sequences += candidate.toList()
+                    // Matches are non-overlapping so "ALL" can never select a glyph twice.
+                    start += sourceGraphemes.size
+                } else {
+                    start += 1
+                }
+            }
+        }
+        sequences.distinctBy { group -> group.joinToString(",") { it.id.toString() } }
+            .sortedWith(
+                compareBy<List<VisualCharacterHint>> { group ->
+                    group.map { it.normalizedCenterY }.average()
+                }.thenBy { group -> group.minOf { it.normalizedCenterX } },
+            )
+    }
+
+    if (matchedGroups.isEmpty()) {
+        val target = instruction.sourceText
+        val message = if (sourceGraphemes.size == 1) {
+            "图片中没有识别到字符“$target”。"
         } else {
-            "图片中没有识别到字符“${instruction.sourceText}”。"
+            "没有找到完整、连续的“$target”字符序列；请核对原图文字或补充位置。"
         }
         return ReplacementSearchResult(
             instruction = instruction,
             candidates = emptyList(),
             references = hints,
             initialSelectionIds = emptySet(),
-            error = reason,
+            error = message,
+            matchCount = 0,
         )
     }
 
-    val selectedCandidates = when (instruction.occurrence) {
-        ReplacementOccurrence.FIRST -> listOf(contextual.first())
-        ReplacementOccurrence.LAST -> listOf(contextual.last())
-        ReplacementOccurrence.ALL -> contextual
+    val selectedGroups = when (instruction.occurrence) {
+        ReplacementOccurrence.FIRST -> listOf(matchedGroups.first())
+        ReplacementOccurrence.LAST -> listOf(matchedGroups.last())
+        ReplacementOccurrence.ALL -> matchedGroups
         ReplacementOccurrence.INDEX -> listOfNotNull(
-            contextual.getOrNull((instruction.occurrenceIndex ?: 1) - 1)
+            matchedGroups.getOrNull((instruction.occurrenceIndex ?: 1) - 1)
         )
-        ReplacementOccurrence.UNSPECIFIED -> contextual
+        ReplacementOccurrence.UNSPECIFIED -> matchedGroups
     }
-    if (selectedCandidates.isEmpty()) {
+    if (selectedGroups.isEmpty()) {
         return ReplacementSearchResult(
             instruction = instruction,
             candidates = emptyList(),
             references = hints,
             initialSelectionIds = emptySet(),
-            error = "符合条件的字符不足，无法定位指定序号。",
+            error = "符合条件的字符序列不足，无法定位指定序号。",
+            matchCount = 0,
         )
     }
+
+    val selectedCandidates = selectedGroups.flatten().distinctBy { it.id }
     val initial = when {
         instruction.occurrence == ReplacementOccurrence.ALL -> selectedCandidates.map { it.id }.toSet()
-        selectedCandidates.size == 1 -> setOf(selectedCandidates.single().id)
+        selectedGroups.size == 1 -> selectedCandidates.map { it.id }.toSet()
         else -> emptySet()
     }
     return ReplacementSearchResult(
@@ -214,7 +301,44 @@ internal fun resolveReplacementInstruction(
         candidates = selectedCandidates,
         references = hints,
         initialSelectionIds = initial,
+        matchCount = selectedGroups.size,
     )
+}
+
+/** Map each selected source glyph to its corresponding replacement grapheme in reading order. */
+internal fun mapReplacementTextToSelection(
+    instruction: ReplacementInstruction,
+    selectedCharacters: List<VisualCharacterHint>,
+): List<String> {
+    val sourceGraphemes = ReplacementInstructionParser.graphemes(instruction.sourceText)
+    val replacementGraphemes = ReplacementInstructionParser.graphemes(instruction.replacementText)
+    require(sourceGraphemes.isNotEmpty() && sourceGraphemes.size == replacementGraphemes.size) {
+        "原文字与新文字的字符数量不一致，无法逐字对应。"
+    }
+    require(selectedCharacters.isNotEmpty() &&
+        selectedCharacters.size % sourceGraphemes.size == 0
+    ) {
+        "请选择完整的一组“${instruction.sourceText}”字符，不要只选其中一部分。"
+    }
+
+    val ordered = selectedCharacters.sortedWith(
+        compareBy<VisualCharacterHint> { it.normalizedCenterY }
+            .thenBy { it.normalizedCenterX }
+            .thenBy { it.id },
+    )
+    val groups = ordered.chunked(sourceGraphemes.size)
+    groups.forEach { group ->
+        require(group.map { it.text } == sourceGraphemes) {
+            "所选字符与“${instruction.sourceText}”不连续或顺序不正确，请重新选择完整字符序列。"
+        }
+        val ySpan = group.maxOf { it.normalizedCenterY } - group.minOf { it.normalizedCenterY }
+        require(ySpan <= 0.014f) {
+            "所选字符不在同一文字行，请按完整行内字符序列选择。"
+        }
+    }
+    return buildList {
+        repeat(groups.size) { addAll(replacementGraphemes) }
+    }
 }
 
 internal fun buildVisualCharacterHints(

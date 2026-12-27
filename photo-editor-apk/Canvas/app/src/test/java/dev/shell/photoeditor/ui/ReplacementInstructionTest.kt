@@ -80,15 +80,52 @@ class ReplacementInstructionTest {
     }
 
     @Test
-    fun rejectsAmbiguousMultiCharacterSourceOrReplacement() {
+    fun acceptsEqualLengthMultiCharacterReceiptAmountReplacement() {
+        val instruction = successful("把460000.00改成123456.78")
+        assertEquals("460000.00", instruction.sourceText)
+        assertEquals("123456.78", instruction.replacementText)
+        assertEquals(9, ReplacementInstructionParser.graphemes(instruction.sourceText).size)
+        assertEquals(9, ReplacementInstructionParser.graphemes(instruction.replacementText).size)
+    }
+
+    @Test
+    fun resolvesAndMapsAnEntireContinuousReceiptAmount() {
+        val source = listOf("4", "6", "0", "0", "0", "0", ".", "0", "0")
+        val hints = source.mapIndexed { index, glyph ->
+            hint(100 + index, glyph, "应付金额460000.00", 0.20f + index * 0.012f)
+        } + hint(200, "0", "商品编号：0", 0.90f).copy(normalizedCenterY = 0.65f)
+
+        val instruction = successful("把460000.00改成123456.78")
+        val resolved = resolveReplacementInstruction(instruction, hints)
+        assertEquals(1, resolved.matchCount)
+        assertEquals(source, resolved.candidates.map { it.text })
+        assertEquals((100..108).toSet(), resolved.initialSelectionIds)
+        assertEquals(
+            listOf("1", "2", "3", "4", "5", "6", ".", "7", "8"),
+            mapReplacementTextToSelection(instruction, resolved.candidates),
+        )
+    }
+
+    @Test
+    fun rejectsDifferentSourceAndReplacementCharacterCounts() {
         assertTrue(
-            ReplacementInstructionParser.parse("把金额中的55改成7")
+            ReplacementInstructionParser.parse("把金额中的460000.00改成1234567.89")
                 is InstructionParseResult.Error
         )
-        assertTrue(
-            ReplacementInstructionParser.parse("把金额中的5改成77")
-                is InstructionParseResult.Error
+    }
+
+    @Test
+    fun rejectsPartialOrOutOfOrderMultiCharacterSelection() {
+        val instruction = successful("把460000.00改成123456.78")
+        val hints = listOf(
+            hint(1, "4", "金额460000.00", 0.20f),
+            hint(2, "6", "金额460000.00", 0.22f),
+            hint(3, "0", "金额460000.00", 0.24f),
         )
+        val failure = runCatching {
+            mapReplacementTextToSelection(instruction, hints)
+        }.exceptionOrNull()
+        assertTrue(failure is IllegalArgumentException)
     }
 
     private fun successful(command: String): ReplacementInstruction =

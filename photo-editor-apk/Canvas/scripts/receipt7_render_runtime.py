@@ -614,11 +614,30 @@ def render_gpt_vector_path_replacement(
         unselected_core, np.ones((3, 3), np.uint8), iterations=1
     ) > 0
     unselected_halo = unselected_halo_full[top:bottom, left:right]
-    alpha_blocked = int(np.count_nonzero((alpha > 0) & unselected_halo))
+    glyph_offset_x = ink_left - left
+    glyph_offset_y = ink_top - top
+    glyph_halo = unselected_halo[
+        glyph_offset_y:glyph_offset_y + ink_height,
+        glyph_offset_x:glyph_offset_x + ink_width,
+    ]
+    if glyph_halo.shape != alpha.shape:
+        raise RuntimeError(
+            "GPT_VECTOR_PATH_GLYPH_HALO_SIZE_MISMATCH: " +
+            str(glyph_halo.shape) + " vs " + str(alpha.shape)
+        )
+    alpha_blocked = int(np.count_nonzero((alpha > 0) & glyph_halo))
     alpha = alpha.copy()
-    alpha[unselected_halo] = 0
+    alpha[glyph_halo] = 0
     if not np.any(alpha > 0):
         raise RuntimeError("GPT_VECTOR_PATH_FULLY_BLOCKED_BY_NEIGHBOURS")
+
+    # The output patch contains a one-pixel safety border around the glyph.
+    # Pad alpha into patch coordinates before compositing and pixel audits.
+    alpha_patch = np.zeros(unselected_halo.shape, dtype=np.uint8)
+    alpha_patch[
+        glyph_offset_y:glyph_offset_y + ink_height,
+        glyph_offset_x:glyph_offset_x + ink_width,
+    ] = alpha
 
     target_core = (
         labels[ty:ty + th, tx:tx + tw] == int(target_label)
@@ -662,15 +681,15 @@ def render_gpt_vector_path_replacement(
         )
 
     foreground = np.asarray(row_color, dtype=np.float32).reshape(1, 1, 3)
-    alpha_f = alpha.astype(np.float32)[:, :, None] / 255.0
+    alpha_f = alpha_patch.astype(np.float32)[:, :, None] / 255.0
     composite = alpha_f * foreground + (1.0 - alpha_f) * output.astype(np.float32)
     output[:] = np.rint(composite).clip(0, 255).astype(np.uint8)
 
     source_patch = source[top:bottom, left:right]
     changed = np.any(output != source_patch, axis=2)
-    allowed = repair_patch | (alpha > 0)
+    allowed = repair_patch | (alpha_patch > 0)
     outside = int(np.count_nonzero(changed & ~allowed))
-    neighbor_overlap = int(np.count_nonzero((alpha > 0) & unselected_halo))
+    neighbor_overlap = int(np.count_nonzero((alpha_patch > 0) & unselected_halo))
     overlay_pixels = int(np.count_nonzero(
         np.any(output != (
             prepared_background[top:bottom, left:right]

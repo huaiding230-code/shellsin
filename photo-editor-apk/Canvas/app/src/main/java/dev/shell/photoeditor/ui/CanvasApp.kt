@@ -380,8 +380,19 @@ fun CanvasApp(
         selectedCharacters: List<VisualCharacterHint>,
         referenceCharacters: List<VisualCharacterHint>,
     ) {
-        val replacements = List(selectedCharacters.size) { instruction.replacementText }
         if (textReplacementLoading || selectedCharacters.isEmpty()) return
+        val orderedSelectedCharacters = selectedCharacters.sortedWith(
+            compareBy<VisualCharacterHint> { it.normalizedCenterY }
+                .thenBy { it.normalizedCenterX }
+                .thenBy { it.id },
+        )
+        val replacements = try {
+            mapReplacementTextToSelection(instruction, orderedSelectedCharacters)
+        } catch (failure: IllegalArgumentException) {
+            textReplacementErrorMessage = failure.message ?: "所选字符与替换指令不匹配。"
+            textReplacementError = true
+            return
+        }
 
         textReplacementLoading = true
         textReplacementError = false
@@ -397,7 +408,7 @@ fun CanvasApp(
                 val captureResult = withContext(Dispatchers.Default) {
                     captureTextCharacterSnapshots(
                         image = sourceImage,
-                        characters = selectedCharacters,
+                        characters = orderedSelectedCharacters,
                         referenceCharacters = referenceCharacters,
                         replacements = replacements,
                     )
