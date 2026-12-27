@@ -68,6 +68,10 @@ internal fun ReplacementScreen(
 
     BackHandler(enabled = !isProcessing, onBack = onCancel)
 
+    val currentResult = result
+    val candidates = currentResult?.candidates.orEmpty()
+    val selected = candidates.filter { it.id in selectedIds }
+
     fun toggleCandidateAt(viewPosition: Offset, info: ImageInformation) {
         if (!info.imageViewRect.contains(viewPosition)) return
         val imagePoint = info.viewOffsetToOriginalBitmap(viewPosition)
@@ -89,10 +93,6 @@ internal fun ReplacementScreen(
             }
         }
     }
-
-    val currentResult = result
-    val candidates = currentResult?.candidates.orEmpty()
-    val selected = candidates.filter { it.id in selectedIds }
 
     Column(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp),
