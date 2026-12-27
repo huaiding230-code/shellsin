@@ -207,6 +207,7 @@ def _resolve_captured_glyph_observations(labels, stats, observations, excluded_i
             "area": area,
             "mask": tight,
             "label": label,
+            "pixel_label": label,
         })
     return resolved
 
