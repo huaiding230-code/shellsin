@@ -25,8 +25,18 @@ import kotlin.math.roundToInt
  * full-resolution image. OCR quadrilaterals are anchors only: they never define
  * a glyph crop or manufacture a character mask.
  */
+internal data class PythonReferenceBatchScan(
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val labels: IntArray,
+    val componentStats: IntArray,
+    val componentCenters: FloatArray,
+    val componentRows: Int,
+)
+
 internal data class PythonReferencePixelScan(
     val glyphs: List<ScannedImageGlyph>,
+    val batchScan: PythonReferenceBatchScan,
     val labelsByGlyphIndex: Map<Int, OcrCharacterRegion>,
     val componentCount: Int,
     val validLabelCount: Int,
@@ -359,6 +369,36 @@ internal fun scanPythonReferenceGlyphs(
         check(labels.get(0, 0, labelPixels) > 0) {
             "PYTHON_SCAN_COMPONENT_LABEL_READ_FAILED"
         }
+
+        // Retain the exact raw scan arrays until this one edit finishes. The
+        // batch renderer consumes them directly instead of repeating adaptive
+        // thresholding and connectedComponentsWithStats on the same image.
+        val componentRows = stats.rows()
+        val batchStats = IntArray(componentRows * 5)
+        val batchCenters = FloatArray(componentRows * 2)
+        val batchStatValues = IntArray(5)
+        val batchCenterValues = DoubleArray(2)
+        for (label in 0 until componentRows) {
+            check(stats.get(label, 0, batchStatValues) >= 5) {
+                "PYTHON_SCAN_BATCH_STATS_READ_FAILED: label=$label"
+            }
+            System.arraycopy(batchStatValues, 0, batchStats, label * 5, 5)
+            check(centroids.get(label, 0, batchCenterValues) >= 2 &&
+                batchCenterValues[0].isFinite() && batchCenterValues[1].isFinite()
+            ) {
+                "PYTHON_SCAN_BATCH_CENTROID_READ_FAILED: label=$label"
+            }
+            batchCenters[label * 2] = batchCenterValues[0].toFloat()
+            batchCenters[label * 2 + 1] = batchCenterValues[1].toFloat()
+        }
+        val retainedBatchScan = PythonReferenceBatchScan(
+            imageWidth = width,
+            imageHeight = height,
+            labels = labelPixels,
+            componentStats = batchStats,
+            componentCenters = batchCenters,
+            componentRows = componentRows,
+        )
 
         val components = ArrayList<PythonReferenceComponent>(componentCount)
         val statValues = IntArray(5)
@@ -783,6 +823,7 @@ internal fun scanPythonReferenceGlyphs(
 
         return PythonReferencePixelScan(
             glyphs = glyphs,
+            batchScan = retainedBatchScan,
             labelsByGlyphIndex = labelsByGlyphIndex,
             componentCount = componentCount,
             validLabelCount = validLabels.size,
