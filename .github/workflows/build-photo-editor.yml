@@ -126,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install Pillow==12.3.0
-          python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \\
+          python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
             --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
           test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
           test "$(stat -c '%s' photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz)" -lt 250000
@@ -331,7 +331,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install Pillow==12.3.0
-          python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \\
+          python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
             --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
           test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
           test "$(stat -c '%s' photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz)" -lt 250000
