@@ -429,7 +429,11 @@ internal object PythonReferenceReplacement {
                         } else {
                             region.bounds
                         }
-                        if (bounds.width < 2 || bounds.height < 5) return@forEach
+                        // Selected targets still need their captured component metadata,
+                        // even when their small bounds are unsuitable as font samples.
+                        if ((bounds.width < 2 || bounds.height < 5) && region.id !in selectedIds) {
+                            return@forEach
+                        }
                         if (batchScan != null && capturedLabel == null) return@forEach
                         val observation = JSONObject()
                             .put("id", region.id)

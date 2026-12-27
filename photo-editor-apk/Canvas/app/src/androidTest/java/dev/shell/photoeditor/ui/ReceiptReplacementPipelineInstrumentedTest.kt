@@ -1527,6 +1527,24 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     entry.contains("\"pass\": true") || entry.contains("\"pass\":true"),
                 )
             }
+            val batchReport = forward!!.reports.first()
+                .substringAfter("批量总审计=")
+                .substringBefore("；替换 ")
+            val blockedNeighbourPixels = Regex(
+                "\"unselected_neighbor_repair_blocked_pixels\"\\s*:\\s*(\\d+)",
+            ).find(batchReport)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+            assertTrue(
+                "The real ten-target receipt must exercise neighbour-mask clipping",
+                blockedNeighbourPixels > 0,
+            )
+            assertTrue(
+                "The union repair mask must not overlap unselected glyph halos",
+                batchReport.contains("\"unselected_neighbor_repair_overlap_pixels\": 0"),
+            )
+            assertTrue(
+                "No unselected glyph or antialias halo pixel may be modified",
+                batchReport.contains("\"unselected_neighbor_modified_pixels\": 0"),
+            )
             reverse = PythonReferenceReplacement.replace(
                 context = appContext,
                 source = source,

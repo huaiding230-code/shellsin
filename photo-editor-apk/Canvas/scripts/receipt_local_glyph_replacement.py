@@ -1306,14 +1306,27 @@ def replace_batch_from_bytes(
         )
 
     selected_mask = np.isin(labels, np.asarray(target_labels, dtype=np.int32))
+    unselected_glyph_mask = ((labels > 0) & ~selected_mask).astype(np.uint8)
+    unselected_glyph_protection = cv2.dilate(
+        unselected_glyph_mask,
+        np.ones((3, 3), dtype=np.uint8),
+        iterations=1,
+    ) > 0
     neighbor_collision = (
-        (repair_mask > 0) & (labels > 0) & ~selected_mask
+        (repair_mask > 0) & unselected_glyph_protection & ~selected_mask
     )
+    # Preserve unselected glyph pixels and their immediate antialias halo.
+    # Clip only the part of the candidate repair region that reaches this
+    # protected area; selected original glyph ink remains in the repair mask.
     neighbor_collision_count = int(np.count_nonzero(neighbor_collision))
-    if neighbor_collision_count:
+    repair_mask[neighbor_collision] = 0
+    remaining_neighbor_overlap_count = int(np.count_nonzero(
+        (repair_mask > 0) & unselected_glyph_protection & ~selected_mask
+    ))
+    if remaining_neighbor_overlap_count:
         raise RuntimeError(
-            "BATCH_UNION_REPAIR_TOUCHES_UNSELECTED_GLYPH_PIXELS: " +
-            f"count={neighbor_collision_count}"
+            "BATCH_UNION_REPAIR_PROTECTION_MASK_FAILED: " +
+            f"remaining={remaining_neighbor_overlap_count}"
         )
 
     # Exactly one Telea pass removes all selected original glyphs together.
@@ -1545,6 +1558,9 @@ def replace_batch_from_bytes(
             "BATCH_FINAL_PIXEL_AUDIT_FAILED_OUTSIDE_ALLOWED_MASK: " +
             f"outside={outside_allowed}"
         )
+    unselected_neighbor_modified_pixels = int(np.count_nonzero(
+        changed & unselected_glyph_protection & ~selected_mask
+    ))
 
     donor_changed_pixels = 0
     for x, y, w, h in donor_boxes:
@@ -1584,14 +1600,17 @@ def replace_batch_from_bytes(
         "glyph_overlay_pixels": total_glyph_overlay_pixels,
         "changed_pixels": changed_pixels,
         "outside_allowed_mask_pixels": outside_allowed,
-        "unselected_neighbor_repair_overlap_pixels": neighbor_collision_count,
+        "unselected_neighbor_repair_blocked_pixels": neighbor_collision_count,
+        "unselected_neighbor_repair_overlap_pixels": remaining_neighbor_overlap_count,
+        "unselected_neighbor_modified_pixels": unselected_neighbor_modified_pixels,
         "donor_source_changed_pixels": donor_changed_pixels,
         "target_component_ids": target_labels,
         "processing_order_independent_design": True,
         "pass": (
             len(reports) == len(requests) and changed_pixels > 0 and
-            outside_allowed == 0 and neighbor_collision_count == 0 and
-            donor_changed_pixels == 0 and total_glyph_overlay_pixels > 0
+            outside_allowed == 0 and remaining_neighbor_overlap_count == 0 and
+            unselected_neighbor_modified_pixels == 0 and donor_changed_pixels == 0 and
+            total_glyph_overlay_pixels > 0
         ),
     }
     if not batch_report["pass"]:
