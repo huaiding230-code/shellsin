@@ -331,17 +331,36 @@ internal object PythonReferenceReplacement {
                         if (region.isVertical || !isSingleDigit(region.text) ||
                             region.quadrilateral.size != 4
                         ) return@forEach
-                        val bounds = region.bounds
+                        val capturedLabel = batchScan?.componentLabelByOcrId?.get(region.id)
+                        val capturedOffset = capturedLabel?.times(5)
+                        val bounds = if (capturedOffset != null) {
+                            IntRect(
+                                batchScan.componentStats[capturedOffset],
+                                batchScan.componentStats[capturedOffset + 1],
+                                batchScan.componentStats[capturedOffset] +
+                                    batchScan.componentStats[capturedOffset + 2],
+                                batchScan.componentStats[capturedOffset + 1] +
+                                    batchScan.componentStats[capturedOffset + 3],
+                            )
+                        } else {
+                            region.bounds
+                        }
                         if (bounds.width < 2 || bounds.height < 5) return@forEach
-                        put(
-                            JSONObject()
-                                .put("id", region.id)
-                                .put("text", region.text)
-                                .put("x", bounds.left)
-                                .put("y", bounds.top)
-                                .put("w", bounds.width)
-                                .put("h", bounds.height),
-                        )
+                        if (batchScan != null && capturedLabel == null) return@forEach
+                        val observation = JSONObject()
+                            .put("id", region.id)
+                            .put("text", region.text)
+                            .put("x", bounds.left)
+                            .put("y", bounds.top)
+                            .put("w", bounds.width)
+                            .put("h", bounds.height)
+                        if (batchScan != null && capturedLabel != null) {
+                            observation
+                                .put("pixel_label", capturedLabel)
+                                .put("image_width", batchScan.imageWidth)
+                                .put("image_height", batchScan.imageHeight)
+                        }
+                        put(observation)
                     }
                 }.toString()
             } else {
@@ -366,6 +385,11 @@ internal object PythonReferenceReplacement {
                 }
                 val digitToDigit = plannedDigitToDigit[index]
                 val targetAnchor = center(target)
+                val targetComponentLabel = batchScan?.componentLabelByOcrId?.get(target.id)
+                require(batchScan == null || targetComponentLabel != null) {
+                    "PYTHON_REFERENCE_CAPTURE_SCAN_MISSING_SELECTED_GLYPH_ID: " +
+                        "target=" + target.text + "#" + target.id
+                }
                 val sample = plannedSamples[index]
                 val redrawWithoutDonor = sample == null
                 require(!redrawWithoutDonor || digitToDigit) {
@@ -396,6 +420,11 @@ internal object PythonReferenceReplacement {
                             excludedObservationIdsJson,
                             canonicalModelAnchor.x.toDouble(),
                             canonicalModelAnchor.y.toDouble(),
+                            precomputedLabelBytes,
+                            precomputedStatsBytes,
+                            precomputedCenterBytes,
+                            batchScan?.componentRows ?: 0,
+                            targetComponentLabel ?: JSONObject.NULL,
                         )
                         val registered = module.callAttr(
                             "register_batch_font_model",
@@ -406,11 +435,6 @@ internal object PythonReferenceReplacement {
                     }
                 }
 
-                val targetComponentLabel = batchScan?.componentLabelByOcrId?.get(target.id)
-                require(batchScan == null || targetComponentLabel != null) {
-                    "PYTHON_REFERENCE_CAPTURE_SCAN_MISSING_SELECTED_GLYPH_ID: " +
-                        "target=" + target.text + "#" + target.id
-                }
                 val donorComponentLabel = sample?.let { batchScan?.componentLabelByOcrId?.get(it.id) }
                 require(batchScan == null || sample == null || donorComponentLabel != null) {
                     "PYTHON_REFERENCE_CAPTURE_SCAN_MISSING_DONOR_GLYPH_ID: " +
