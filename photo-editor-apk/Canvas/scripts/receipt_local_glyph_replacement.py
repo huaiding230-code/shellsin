@@ -1278,8 +1278,8 @@ def replace_batch_from_bytes(
     row_color_by_index = {}
     row_color_report_by_index = {}
     row_style_by_index = {}
-    row_groups = _group_batch_targets(digit_targets) if digit_targets else []
-    if digit_targets:
+    row_groups = _group_batch_targets(digit_targets) if len(digit_targets) > 1 else []
+    if row_groups:
         for group in row_groups:
             color, color_report = _choose_batch_group_color(source, labels, stats, group)
             for item in group:
