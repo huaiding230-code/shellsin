@@ -612,11 +612,12 @@ def replace_one(
             "centers": all_centers,
         }
     else:
-        binary = scan_context["binary"]
+        binary = scan_context.get("binary")
         all_labels = scan_context["labels"]
         all_stats = scan_context["stats"]
         all_centers = scan_context["centers"]
-        if binary.shape != source.shape[:2] or all_labels.shape != source.shape[:2]:
+        scan_shape = tuple(scan_context.get("shape", all_labels.shape))
+        if scan_shape != source.shape[:2] or all_labels.shape != source.shape[:2]:
             raise RuntimeError("PREPARED_SCAN_CONTEXT_IMAGE_SIZE_MISMATCH")
 
     _, target_match = find_component_from_components(
@@ -1060,6 +1061,10 @@ def replace_batch_from_bytes(
     threshold_block=25,
     threshold_c=11,
     inpaint_radius=2.0,
+    precomputed_labels_bytes=None,
+    precomputed_stats_bytes=None,
+    precomputed_centers_bytes=None,
+    precomputed_component_rows=None,
 ):
     """Replace an entire selection against one immutable scan and one repair pass."""
     encoded = np.frombuffer(bytes(encoded_image), dtype=np.uint8)
@@ -1075,19 +1080,67 @@ def replace_batch_from_bytes(
         raise RuntimeError("BATCH_INPAINT_RADIUS_INVALID")
 
     height, width = source.shape[:2]
-    gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
-    binary = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY_INV, int(threshold_block), int(threshold_c),
+    precomputed_items = (
+        precomputed_labels_bytes,
+        precomputed_stats_bytes,
+        precomputed_centers_bytes,
+        precomputed_component_rows,
     )
-    _, labels, stats, centers = cv2.connectedComponentsWithStats(binary, 8)
-    scan_context = {
-        "binary": binary,
-        "labels": labels,
-        "stats": stats,
-        "centers": centers,
-        "batch_shared_scan": True,
-    }
+    has_precomputed_scan = any(item is not None for item in precomputed_items)
+    if has_precomputed_scan and not all(item is not None for item in precomputed_items):
+        raise RuntimeError("BATCH_PRECOMPUTED_SCAN_INCOMPLETE")
+    if has_precomputed_scan:
+        rows = int(precomputed_component_rows)
+        if rows < 2:
+            raise RuntimeError("BATCH_PRECOMPUTED_SCAN_COMPONENT_ROWS_INVALID")
+        labels = np.frombuffer(
+            bytes(precomputed_labels_bytes), dtype="<i4"
+        )
+        if labels.size != width * height:
+            raise RuntimeError(
+                f"BATCH_PRECOMPUTED_LABEL_SIZE_MISMATCH expected={width * height} actual={labels.size}"
+            )
+        labels = labels.reshape((height, width))
+        stats = np.frombuffer(
+            bytes(precomputed_stats_bytes), dtype="<i4"
+        )
+        if stats.size != rows * 5:
+            raise RuntimeError(
+                f"BATCH_PRECOMPUTED_STATS_SIZE_MISMATCH expected={rows * 5} actual={stats.size}"
+            )
+        stats = stats.reshape((rows, 5))
+        centers = np.frombuffer(
+            bytes(precomputed_centers_bytes), dtype="<f4"
+        )
+        if centers.size != rows * 2:
+            raise RuntimeError(
+                f"BATCH_PRECOMPUTED_CENTERS_SIZE_MISMATCH expected={rows * 2} actual={centers.size}"
+            )
+        centers = centers.reshape((rows, 2))
+        scan_context = {
+            "shape": (height, width),
+            "labels": labels,
+            "stats": stats,
+            "centers": centers,
+            "batch_shared_scan": True,
+            "scan_reused_from_capture": True,
+        }
+    else:
+        gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+        binary = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV, int(threshold_block), int(threshold_c),
+        )
+        _, labels, stats, centers = cv2.connectedComponentsWithStats(binary, 8)
+        scan_context = {
+            "shape": (height, width),
+            "binary": binary,
+            "labels": labels,
+            "stats": stats,
+            "centers": centers,
+            "batch_shared_scan": True,
+            "scan_reused_from_capture": False,
+        }
 
     resolved = []
     for index, request in enumerate(requests):
@@ -1313,6 +1366,8 @@ def replace_batch_from_bytes(
         "target_count": len(resolved),
         "image_size": [width, height],
         "full_image_segmentation_passes": 1,
+        "additional_full_image_segmentation_passes": 0,
+        "segmentation_reused_from_capture": bool(scan_context.get("scan_reused_from_capture", False)),
         "union_background_repair_passes": 1,
         "union_repair_pixels": int(np.count_nonzero(repair_mask)),
         "glyph_overlay_pixels": total_glyph_overlay_pixels,
