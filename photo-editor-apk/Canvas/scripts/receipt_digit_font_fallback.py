@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Document-first digit SDF atlas with a fitted 49-style font fallback.
+"""Document-first digit SDF atlas with a fitted multi-style font fallback.
 
 The original native-pixel donor algorithm remains the preferred path. This
 module is called only when that path has no approved donor. It first builds a
 shape model from untouched glyphs in the same source document; only when the
 document has too few examples of the requested digit does it fit the bundled
-49-style 0-9 library against the remaining visible digits.
+multi-style 0-9 library against the remaining visible digits.
 """
 from __future__ import annotations
 
