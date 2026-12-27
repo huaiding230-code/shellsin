@@ -217,6 +217,17 @@ internal object PythonReferenceReplacement {
                 .map { index ->
                     val target = selectedCharacters[index]
                     val quad = target.quadrilateral
+                    val capturedGlyphLabel = batchScan?.componentLabelByOcrId?.get(target.id)
+                    val capturedStatsOffset = capturedGlyphLabel?.times(5)
+                    val capturedPixelHeight = capturedStatsOffset?.let {
+                        batchScan?.componentStats?.get(it + 3)
+                    }
+                    val capturedPixelLeft = capturedStatsOffset?.let {
+                        batchScan?.componentStats?.get(it)
+                    }
+                    val capturedPixelWidth = capturedStatsOffset?.let {
+                        batchScan?.componentStats?.get(it + 2)
+                    }
                     val baselinePoint = if (quad.size == 4) {
                         Offset(
                             (quad[2].x + quad[3].x) * 0.5f,
@@ -235,8 +246,12 @@ internal object PythonReferenceReplacement {
                         index = index,
                         projection = baselinePoint.x * normalX + baselinePoint.y * normalY,
                         angle = angle,
-                        height = target.bounds.height,
-                        centerX = center(target).x,
+                        height = capturedPixelHeight ?: target.bounds.height,
+                        centerX = if (capturedPixelLeft != null && capturedPixelWidth != null) {
+                            capturedPixelLeft + capturedPixelWidth * 0.5f
+                        } else {
+                            center(target).x
+                        },
                     )
                 }
                 .sortedWith(
@@ -244,12 +259,21 @@ internal object PythonReferenceReplacement {
                         .thenBy { it.height }
                         .thenBy { it.centerX },
                 )
+            fun median(values: List<Float>): Float {
+                val sorted = values.sorted()
+                val middle = sorted.size / 2
+                return if (sorted.size % 2 == 0) {
+                    (sorted[middle - 1] + sorted[middle]) * 0.5f
+                } else {
+                    sorted[middle]
+                }
+            }
             val fontRowGroups = mutableListOf<MutableList<FontRowTarget>>()
             sortedFontRowTargets.forEach { target ->
                 val matchingGroup = fontRowGroups.firstOrNull { group ->
-                    val medianProjection = group.map { it.projection }.sorted()[group.size / 2]
-                    val medianAngle = group.map { it.angle }.sorted()[group.size / 2]
-                    val medianHeight = group.map { it.height }.sorted()[group.size / 2]
+                    val medianProjection = median(group.map { it.projection })
+                    val medianAngle = median(group.map { it.angle })
+                    val medianHeight = median(group.map { it.height.toFloat() })
                     kotlin.math.abs(target.projection - medianProjection) <= 3f &&
                         kotlin.math.abs(target.angle - medianAngle) <= 2f &&
                         kotlin.math.abs(target.height - medianHeight) <= 2
