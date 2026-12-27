@@ -135,6 +135,14 @@ internal object PythonReferenceReplacement {
             "PYTHON_REFERENCE_SELECTION_COUNT_MISMATCH"
         }
         val selectedIds = selectedCharacters.mapTo(mutableSetOf()) { it.id }
+        require(selectedIds.size == selectedCharacters.size) {
+            "PYTHON_REFERENCE_DUPLICATE_SELECTED_CHARACTER_ID"
+        }
+        val sourcePixels = IntArray(source.width * source.height)
+        source.getPixels(sourcePixels, 0, source.width, 0, 0, source.width, source.height)
+        val mergedPixels = sourcePixels.copyOf()
+        val claimedChangePixels = BooleanArray(sourcePixels.size)
+        val originalSourcePng = encodePng(source)
         var current = source.copy(Bitmap.Config.ARGB_8888, false)
             ?: throw IllegalStateException("PYTHON_REFERENCE_SOURCE_COPY_FAILED")
         val reports = ArrayList<String>(selectedCharacters.size)
@@ -262,7 +270,7 @@ internal object PythonReferenceReplacement {
                 } ?: false
                 val result = module.callAttr(
                     "replace_from_bytes",
-                    encodePng(current),
+                    originalSourcePng,
                     targetAnchor.x.toDouble(),
                     targetAnchor.y.toDouble(),
                     sampleAnchor.x.toDouble(),
@@ -282,12 +290,31 @@ internal object PythonReferenceReplacement {
                     ?: throw IllegalStateException(
                         "PYTHON_REFERENCE_OUTPUT_DECODE_FAILED: ${target.text}->${replacement}"
                     )
-                require(next.width == source.width && next.height == source.height) {
-                    "PYTHON_REFERENCE_OUTPUT_SIZE_MISMATCH: ${next.width}x${next.height}; " +
-                        "expected=${source.width}x${source.height}"
+                try {
+                    require(next.width == source.width && next.height == source.height) {
+                        "PYTHON_REFERENCE_OUTPUT_SIZE_MISMATCH: ${next.width}x${next.height}; " +
+                            "expected=${source.width}x${source.height}"
+                    }
+                    val nextPixels = IntArray(source.width * source.height)
+                    next.getPixels(nextPixels, 0, source.width, 0, 0, source.width, source.height)
+                    var targetChangedPixels = 0
+                    for (pixelIndex in sourcePixels.indices) {
+                        if (nextPixels[pixelIndex] == sourcePixels[pixelIndex]) continue
+                        check(!claimedChangePixels[pixelIndex]) {
+                            "PYTHON_REFERENCE_MULTI_TARGET_PATCH_OVERLAP: " +
+                                "target=${target.text}#${target.id}; pixelIndex=$pixelIndex"
+                        }
+                        claimedChangePixels[pixelIndex] = true
+                        mergedPixels[pixelIndex] = nextPixels[pixelIndex]
+                        targetChangedPixels++
+                    }
+                    check(targetChangedPixels > 0) {
+                        "PYTHON_REFERENCE_TARGET_PATCH_CHANGED_NO_PIXELS: " +
+                            "target=${target.text}#${target.id}; replacement=$replacement"
+                    }
+                } finally {
+                    if (!next.isRecycled) next.recycle()
                 }
-                if (!current.isRecycled) current.recycle()
-                current = next
                 val approvedSampleSummary = approvedSampleIds
                     ?.sorted()
                     ?.joinToString(",")
@@ -297,9 +324,8 @@ internal object PythonReferenceReplacement {
                     "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=$approvedSampleSummary；跨行供体=$allowCrossRowDonor；Python报告=$reportJson"
             }
 
-            val sourcePixels = IntArray(source.width * source.height)
+            current.setPixels(mergedPixels, 0, source.width, 0, 0, source.width, source.height)
             val outputPixels = IntArray(source.width * source.height)
-            source.getPixels(sourcePixels, 0, source.width, 0, 0, source.width, source.height)
             current.getPixels(outputPixels, 0, current.width, 0, 0, current.width, current.height)
             var left = source.width
             var top = source.height
