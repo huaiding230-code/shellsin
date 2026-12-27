@@ -1586,6 +1586,134 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
     }
 
     @Test
+    fun oneHundredOriginalGlyphsUseOneScanOneRepairAndOrderIndependentMerge() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        PythonReferenceReplacement.prepareRuntime(appContext)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+
+        val (source, allCharacters) = createSyntheticHundredDigitReceipt()
+        val selected = allCharacters.filterIndexed { index, _ -> index % 11 != 10 }
+        val replacements = selected.map { it.text }
+        assertEquals("The stress fixture must contain exactly 100 selected targets", 100, selected.size)
+        assertEquals("The fixture must retain ten unselected original donors", 10, allCharacters.size - selected.size)
+
+        var forward: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var reverse: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var forwardOutput: Bitmap? = null
+        var reverseOutput: Bitmap? = null
+        try {
+            val capture = captureTextCharacterSnapshots(
+                image = source.asImageBitmap(),
+                characters = selected,
+                referenceCharacters = allCharacters,
+                replacements = replacements,
+            )
+            assertEquals("Every one of the 100 targets must have an original glyph archive", 100, capture.snapshots.size)
+            assertTrue(
+                "Every target must have at least one approved original donor",
+                selected.all {
+                    capture.approvedImageGlyphSampleIdsByTargetId[it.id].orEmpty().isNotEmpty()
+                },
+            )
+            assertTrue(
+                "All 100 glyph archives must retain their complete source records",
+                capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
+            )
+
+            forward = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = source,
+                selectedCharacters = selected,
+                referenceCharacters = allCharacters,
+                replacements = replacements,
+                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+            )
+            assertEquals("The atomic batch must return 100 target reports", 100, forward!!.reports.size)
+            forward!!.reports.forEachIndexed { index, report ->
+                assertTrue(
+                    "100-target glyph " + selected[index].id + " failed its per-target audit: " + report,
+                    report.contains("\"pass\": true") || report.contains("\"pass\":true"),
+                )
+            }
+            val batchReport = forward!!.reports.first().substringAfter("批量总审计=")
+                .substringBefore("；替换 ")
+            assertTrue("The batch report must record exactly one global image scan",
+                batchReport.contains("\"full_image_segmentation_passes\": 1"))
+            assertTrue("The batch report must record exactly one union Telea repair",
+                batchReport.contains("\"union_background_repair_passes\": 1"))
+            assertTrue("The batch report must record all 100 targets",
+                batchReport.contains("\"target_count\": 100"))
+            assertTrue("The global batch pixel audit must pass",
+                batchReport.contains("\"pass\": true"))
+
+            reverse = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = source,
+                selectedCharacters = selected.reversed(),
+                referenceCharacters = allCharacters,
+                replacements = replacements.reversed(),
+                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+            )
+            assertEquals("Reverse-order batch must also return 100 reports", 100, reverse!!.reports.size)
+
+            fun renderPatch(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
+                val output = source.copy(Bitmap.Config.ARGB_8888, true)
+                    ?: error("Could not allocate 100-target output bitmap")
+                val overlay = patch.bitmap.asAndroidBitmap()
+                try {
+                    android.graphics.Canvas(output).drawBitmap(
+                        overlay,
+                        patch.offset.x.toFloat(),
+                        patch.offset.y.toFloat(),
+                        android.graphics.Paint().apply {
+                            isFilterBitmap = false
+                            isAntiAlias = false
+                        },
+                    )
+                } finally {
+                    overlay.recycle()
+                }
+                return output
+            }
+
+            forwardOutput = renderPatch(forward!!)
+            reverseOutput = renderPatch(reverse!!)
+            val forwardPixels = IntArray(source.width * source.height)
+            val reversePixels = IntArray(source.width * source.height)
+            forwardOutput!!.getPixels(forwardPixels, 0, source.width, 0, 0, source.width, source.height)
+            reverseOutput!!.getPixels(reversePixels, 0, source.width, 0, 0, source.width, source.height)
+            assertTrue(
+                "A 100-target result must be byte-identical when the selection order is reversed",
+                forwardPixels.contentEquals(reversePixels),
+            )
+
+            persistBitmapToSharedPictures(appContext, "receipt-synthetic-100-target-batch.png", forwardOutput!!)
+            persistTextToSharedDownloads(
+                appContext,
+                "receipt-synthetic-100-target-batch-report.txt",
+                buildString {
+                    appendLine("100-target batch: PASS")
+                    appendLine("Targets: " + selected.size)
+                    appendLine("Output changed pixels: " + forward!!.changedPixels)
+                    appendLine("One full-image segmentation: true")
+                    appendLine("One union background repair: true")
+                    appendLine("Forward/reverse pixels identical: true")
+                    appendLine(batchReport)
+                },
+            )
+        } finally {
+            forward?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            reverse?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            forwardOutput?.takeIf { !it.isRecycled }?.recycle()
+            reverseOutput?.takeIf { !it.isRecycled }?.recycle()
+            source.recycle()
+        }
+    }
+
+    @Test
     fun replacesFiveWithSixThroughTheProductionAndroidPipeline() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
