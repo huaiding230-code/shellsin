@@ -168,6 +168,49 @@ def _build_document_digit_model(samples: list[dict[str, Any]], target_height: in
     return model, model_height, report
 
 
+def _resolve_captured_glyph_observations(labels, stats, observations, excluded_ids):
+    height, width = labels.shape[:2]
+    resolved = []
+    used_labels = set()
+    for item in observations:
+        character = str(item.get("text", ""))
+        if len(character) != 1 or character not in DIGITS:
+            continue
+        try:
+            item_id = int(item.get("id", -1))
+            label = int(item.get("pixel_label", 0))
+            x, y, w, h = (int(item[k]) for k in ("x", "y", "w", "h"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if item_id in excluded_ids or label <= 0 or label >= len(stats) or label in used_labels:
+            continue
+        sx, sy, sw, sh, area = map(int, stats[label])
+        if (x, y, w, h) != (sx, sy, sw, sh):
+            raise RuntimeError(
+                f"FONT_CAPTURE_GLYPH_BOUNDS_MISMATCH: id={item_id}; "
+                f"observation={(x, y, w, h)}; captured={(sx, sy, sw, sh)}"
+            )
+        if area < 5 or w < 2 or h < 5 or x < 0 or y < 0 or x + w > width or y + h > height:
+            continue
+        mask = (labels[y:y + h, x:x + w] == label).astype(np.uint8)
+        tight = _tight_binary(mask)
+        if tight is None:
+            continue
+        used_labels.add(label)
+        resolved.append({
+            "id": item_id,
+            "text": character,
+            "x": x,
+            "y": y,
+            "w": w,
+            "h": h,
+            "area": area,
+            "mask": tight,
+            "label": label,
+        })
+    return resolved
+
+
 def build_digit_model_from_bytes(
     encoded_image: bytes,
     font_library_bytes: bytes,
@@ -176,31 +219,121 @@ def build_digit_model_from_bytes(
     excluded_ids_json: str,
     target_x: float,
     target_y: float,
+    precomputed_labels_bytes=None,
+    precomputed_stats_bytes=None,
+    precomputed_centers_bytes=None,
+    precomputed_component_rows=None,
+    target_component_label=None,
 ):
-    """Build one ephemeral model for a missing same-row donor digit."""
+    """Build an ephemeral model using the same captured glyph scan as painting."""
     target_character = str(target_character)
     if target_character not in DIGITS:
         raise RuntimeError(f"FONT_FALLBACK_DIGIT_UNSUPPORTED: {target_character!r}")
-    source = cv2.imdecode(np.frombuffer(bytes(encoded_image), dtype=np.uint8), cv2.IMREAD_COLOR)
-    if source is None:
-        raise RuntimeError("FONT_FALLBACK_INPUT_DECODE_FAILED")
-    gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
-    binary = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY_INV, BLOCK_SIZE, THRESHOLD_C,
-    )
-    _, target_match = _find_component(binary, (float(target_x), float(target_y)))
-    _, target_label, target_box, _ = target_match
-    target_height = int(target_box[3])
     observations = json.loads(str(observations_json))
     excluded_ids = {int(value) for value in json.loads(str(excluded_ids_json))}
-    resolved, _, _, _ = _resolve_observation_components(binary, observations, excluded_ids)
-    document_samples = [entry for entry in resolved if entry["text"] == target_character]
 
+    label_payload = bytes(precomputed_labels_bytes or b"")
+    stats_payload = bytes(precomputed_stats_bytes or b"")
+    center_payload = bytes(precomputed_centers_bytes or b"")
+    rows = int(precomputed_component_rows or 0)
+    has_precomputed_scan = bool(label_payload or stats_payload or center_payload or rows)
+    if has_precomputed_scan and not (
+        label_payload and stats_payload and center_payload and rows >= 2 and
+        target_component_label is not None
+    ):
+        raise RuntimeError("FONT_FALLBACK_PRECOMPUTED_SCAN_INCOMPLETE")
+
+    if has_precomputed_scan:
+        source_shape = None
+        target_observation = next(
+            (
+                item for item in observations
+                if int(item.get("pixel_label", -1)) == int(target_component_label)
+            ),
+            None,
+        )
+        if target_observation is None:
+            raise RuntimeError(
+                f"FONT_FALLBACK_TARGET_LABEL_NOT_IN_CAPTURE: label={target_component_label}"
+            )
+        target_x0 = int(target_observation["x"])
+        target_y0 = int(target_observation["y"])
+        target_width = int(target_observation["w"])
+        target_height = int(target_observation["h"])
+        # The exact image width/height are carried on each captured observation.
+        image_width = int(target_observation.get("image_width", 0))
+        image_height = int(target_observation.get("image_height", 0))
+        if image_width <= 0 or image_height <= 0:
+            raise RuntimeError("FONT_FALLBACK_CAPTURE_IMAGE_SIZE_MISSING")
+        labels_flat = np.frombuffer(label_payload, dtype="<i4")
+        if labels_flat.size != image_width * image_height:
+            raise RuntimeError(
+                f"FONT_FALLBACK_LABEL_SIZE_MISMATCH expected={image_width * image_height} actual={labels_flat.size}"
+            )
+        labels = labels_flat.reshape((image_height, image_width))
+        stats = np.frombuffer(stats_payload, dtype="<i4")
+        if stats.size != rows * 5:
+            raise RuntimeError(f"FONT_FALLBACK_STATS_SIZE_MISMATCH rows={rows} values={stats.size}")
+        stats = stats.reshape((rows, 5))
+        centers = np.frombuffer(center_payload, dtype="<f4")
+        if centers.size != rows * 2:
+            raise RuntimeError(f"FONT_FALLBACK_CENTERS_SIZE_MISMATCH rows={rows} values={centers.size}")
+        centers = centers.reshape((rows, 2))
+
+        target_label = int(target_component_label)
+        if target_label <= 0 or target_label >= rows:
+            raise RuntimeError(
+                f"FONT_FALLBACK_TARGET_LABEL_OUT_OF_RANGE label={target_label}; rows={rows}"
+            )
+        target_box = tuple(map(int, stats[target_label]))
+        if target_box[:4] != (target_x0, target_y0, target_width, target_height):
+            raise RuntimeError(
+                f"FONT_FALLBACK_TARGET_BOUNDS_MISMATCH label={target_label}; stats={target_box}"
+            )
+        target_pixels = np.argwhere(labels[target_y0:target_y0 + target_height,
+                                          target_x0:target_x0 + target_width] == target_label)
+        if len(target_pixels) != target_box[4] or len(target_pixels) == 0:
+            raise RuntimeError(
+                f"FONT_FALLBACK_TARGET_PIXEL_COUNT_MISMATCH label={target_label}; "
+                f"stats={target_box[4]}; actual={len(target_pixels)}"
+            )
+        nearest = np.hypot(
+            target_pixels[:, 1] + target_x0 + 0.5 - float(target_x),
+            target_pixels[:, 0] + target_y0 + 0.5 - float(target_y),
+        )
+        if float(nearest.min()) > 8.0:
+            raise RuntimeError(
+                f"FONT_FALLBACK_CAPTURE_TARGET_ANCHOR_TOO_FAR label={target_label}; "
+                f"distance={float(nearest.min()):.3f}"
+            )
+        target_height = int(target_box[3])
+        binary = (labels > 0).astype(np.uint8) * 255
+        resolved = _resolve_captured_glyph_observations(
+            labels, stats, observations, excluded_ids
+        )
+        scan_method = "reused_final_capture_glyph_labels"
+    else:
+        source = cv2.imdecode(np.frombuffer(bytes(encoded_image), dtype=np.uint8), cv2.IMREAD_COLOR)
+        if source is None:
+            raise RuntimeError("FONT_FALLBACK_INPUT_DECODE_FAILED")
+        gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+        binary = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV, BLOCK_SIZE, THRESHOLD_C,
+        )
+        _, target_match = _find_component(binary, (float(target_x), float(target_y)))
+        _, target_label, target_box, _ = target_match
+        target_height = int(target_box[3])
+        resolved, _, _, _ = _resolve_observation_components(binary, observations, excluded_ids)
+        labels = None
+        scan_method = "font_fallback_internal_scan"
+
+    document_samples = [entry for entry in resolved if entry["text"] == target_character]
     document_model = _build_document_digit_model(document_samples, target_height)
     if document_model is not None:
         model, model_height, report = document_model
         report["target_character"] = target_character
+        report["segmentation_source"] = scan_method
         return {
             "model_sdf": model,
             "model_height_px": model_height,
@@ -220,6 +353,7 @@ def build_digit_model_from_bytes(
         top_count=font_runtime.TOP_FONTS,
         target_class="digit",
         target_character=target_character,
+        labels=labels,
     )
     best_score = max(
         (float(item["train_iou"]) for item in font_report.get("candidate_scores", [])),
@@ -232,6 +366,7 @@ def build_digit_model_from_bytes(
         )
     font_report["best_font_fit_iou"] = best_score
     font_report["fallback_reason"] = "insufficient_same_document_digit_samples"
+    font_report["segmentation_source"] = scan_method
     return {
         "model_sdf": model,
         "model_height_px": float(font_runtime.MODEL_HEIGHT),
