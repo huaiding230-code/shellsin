@@ -634,6 +634,7 @@ def replace_one(
     prepared_repair_mask: np.ndarray | None = None,
     donor_alpha_cache: dict | None = None,
     prepared_row_style: dict | None = None,
+    prepared_repair_pixel_count: int | None = None,
     target_component_label_override: int | None = None,
     donor_component_label_override: int | None = None,
     row_color_override_verified: bool = False,
@@ -820,7 +821,11 @@ def replace_one(
             patch_top:patch_bottom,
             patch_left:patch_right,
         ] > 0
-        background_repair_pixels = int(np.count_nonzero(prepared_repair_mask))
+        background_repair_pixels = (
+            int(prepared_repair_pixel_count)
+            if prepared_repair_pixel_count is not None
+            else int(np.count_nonzero(prepared_repair_mask))
+        )
         destination = output[:alpha_height, :alpha_width]
 
     if row_color_override is not None:
@@ -1397,6 +1402,7 @@ def replace_batch_from_bytes(
         verified_row_colors.add(color)
         manual_override_verifications += 1
 
+    union_repair_pixel_count = int(np.count_nonzero(repair_mask))
     output = prepared_background.copy()
     glyph_claimed = np.zeros((height, width), dtype=bool)
     donor_alpha_cache = {}
@@ -1455,6 +1461,7 @@ def replace_batch_from_bytes(
             prepared_repair_mask=repair_mask,
             donor_alpha_cache=donor_alpha_cache,
             prepared_row_style=row_style_by_index.get(item["index"]),
+            prepared_repair_pixel_count=union_repair_pixel_count,
         )
 
         # Each renderer returns only its local target patch. This avoids
@@ -1515,7 +1522,7 @@ def replace_batch_from_bytes(
             "target_count": len(resolved),
             "shared_full_image_scan": True,
             "shared_background_repair": True,
-            "union_repair_pixels": int(np.count_nonzero(repair_mask)),
+            "union_repair_pixels": union_repair_pixel_count,
             "glyph_overlay_pixels": overlay_pixels,
             "row_color_shared": item["index"] in row_color_by_index,
             "row_color_group": row_color_report_by_index.get(item["index"]),
