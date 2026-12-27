@@ -619,8 +619,10 @@ private fun captureTextCharacterSnapshotsImpl(
             val inkBounds = cell.sourceInkBounds(source.width, source.height) ?: return@filter false
             !digitToDigit || abs(inkBounds.top - targetInkBounds.top) <= 1
         }
-        // 同行原尺寸样本优先；找不到时优先跨行同高样本；仍找不到则允许有限范围内等比例缩放真实像素。
-        // 宽高始终使用同一个比例，禁止分别拉伸字形。
+        // Same-row glyphs remain the first choice. If that row does not contain
+        // a usable replacement, allow an original glyph from another visual row
+        // only when its direction and pixel height still match. Its source pixels
+        // are placed at the target anchor; no OCR box crop or font rendering is used.
         val crossLineSameHeightCandidates = if (
             digitToDigit && sameLinePixelCandidates.isEmpty()
         ) {
@@ -633,27 +635,10 @@ private fun captureTextCharacterSnapshotsImpl(
         } else {
             emptyList()
         }
-        val crossLineScaledCandidates = if (
-            digitToDigit && sameLinePixelCandidates.isEmpty() &&
-            crossLineSameHeightCandidates.isEmpty()
-        ) {
-            sameDirectionCandidates.filter { candidate ->
-                if (lineIdByCharacterId[candidate.id] == targetLineId) return@filter false
-                val inkBounds = pixelCellsById[candidate.id]
-                    ?.sourceInkBounds(source.width, source.height) ?: return@filter false
-                val uniformScale = targetInkBounds.height.toFloat() /
-                    inkBounds.height.coerceAtLeast(1)
-                val scaledWidth = inkBounds.width * uniformScale
-                uniformScale in 0.80f..1.25f &&
-                    scaledWidth <= max(targetInkBounds.height * 0.95f, targetInkBounds.width * 1.75f)
-            }
+        val candidates = if (sameLinePixelCandidates.isNotEmpty()) {
+            sameLinePixelCandidates
         } else {
-            emptyList()
-        }
-        val candidates = when {
-            sameLinePixelCandidates.isNotEmpty() -> sameLinePixelCandidates
-            crossLineSameHeightCandidates.isNotEmpty() -> crossLineSameHeightCandidates
-            else -> crossLineScaledCandidates
+            crossLineSameHeightCandidates
         }
         val targetLinePreview = pixelCharactersByLineId[targetLineId].orEmpty()
             .sortedBy { it.quadrilateral.minOf { point -> point.x } }
@@ -684,8 +669,8 @@ private fun captureTextCharacterSnapshotsImpl(
             "${targetInkBounds.width},${targetInkBounds.height})；" +
             "全图同字候选=${replacementTextCandidates.size}；同方向=${sameDirectionCandidates.size}；" +
             "同行=${sameLineCandidates.size}；同行同高=${sameHeightCandidates.size}；" +
-            "同行顶边合格=${sameLinePixelCandidates.size}；跨行同方向同高=${crossLineSameHeightCandidates.size}；跨行等比例缩放候选=${crossLineScaledCandidates.size}；" +
-            "最终合格=${candidates.size}；原生同高容差=${heightTolerance}px；等比例缩放范围=0.80–1.25；同行顶边容差=1px。"
+            "同行顶边合格=${sameLinePixelCandidates.size}；跨行同方向同高回退=${crossLineSameHeightCandidates.size}；" +
+            "最终合格=${candidates.size}；同高容差=${heightTolerance}px；同行顶边容差=1px。"
         diagnostics += "目标视觉行OCR序列：L${targetLineId ?: "?"}：$targetLinePreview"
         diagnostics += "全图替换字候选明细（最多40个；bbox为原图真实像素格）：$rejectedCandidatePreview" +
             if (replacementTextCandidates.size > 40) " ……（其余省略）" else ""
