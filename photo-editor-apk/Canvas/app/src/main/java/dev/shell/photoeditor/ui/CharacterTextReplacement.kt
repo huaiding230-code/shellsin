@@ -689,12 +689,9 @@ private fun captureTextCharacterSnapshotsImpl(
         ) target else null
     }
     if (missingDigitSamples.isNotEmpty()) {
-        throw TextReplacementCaptureException(
-            message = "未找到可安全复制的真实数字样本：先查找同行字形；同行无合格样本时，仅允许从全图复制同方向、同字高的原始像素字形：" +
-                missingDigitSamples.joinToString { "「" + it.text + "」#" + it.id } +
-                "；未找到符合尺寸条件的真实字形，已停止，不缩放、不使用矢量字体。",
-            diagnostics = diagnostics.toList(),
-        )
+        diagnostics += "原生数字供体缺失：" +
+            missingDigitSamples.joinToString { "「" + it.text + "」#" + it.id } +
+            "；未找到同方向、同字高的原始像素供体。将保留原始档案，并由主替换管线使用目标行真实墨色、笔画和抗锯齿剖面进行矢量重绘；不复制、不缩放不合格供体。"
     }
     val imageGlyphCandidateIds = imageGlyphCandidatesByTargetId.values
         .flatten()
