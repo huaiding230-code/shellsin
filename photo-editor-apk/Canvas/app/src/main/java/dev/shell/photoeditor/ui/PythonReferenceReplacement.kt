@@ -437,7 +437,7 @@ internal object PythonReferenceReplacement {
                     fontModelKey = fontModelCache.getOrPut(fontModelCacheKey) {
                         val modelData = fallbackModule.callAttr(
                             "build_digit_model_from_bytes",
-                            sourceBytes,
+                            if (fontFallbackScanKey != null) ByteArray(0) else sourceBytes,
                             libraryBytes,
                             fontObservationJson,
                             replacement,
