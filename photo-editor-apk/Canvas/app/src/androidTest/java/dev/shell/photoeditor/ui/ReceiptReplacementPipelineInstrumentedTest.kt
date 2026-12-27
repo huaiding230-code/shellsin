@@ -96,7 +96,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             }
         }
         // Main row contains three independent same-row replacement pairs.
-        drawRow("374950682", top = 16, scale = 2, firstId = 3001, regionId = 1)
+        drawRow("3749506821", top = 16, scale = 2, firstId = 3001, regionId = 1)
         // Smaller duplicates on another row must never become replacement samples.
         drawRow("79860", top = 66, scale = 1, firstId = 4001, regionId = 2)
         return bitmap to labels
@@ -108,8 +108,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
             .filter { it.regionId == 1 }
             .distinctBy { it.text }
             .associateBy { it.text }
-        val rowTargets = "3749506823"
-        val rowDonors = "3749506823"
+        val rowTargets = "3749506821"
+        val rowDonors = "0123456789"
         val cellWidth = 16
         val cellHeight = 18
         val horizontalPitch = 21
@@ -1594,7 +1594,9 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
 
         val (source, allCharacters) = createSyntheticHundredDigitReceipt()
         val selected = allCharacters.filterIndexed { index, _ -> index % 11 != 10 }
-        val replacements = selected.map { it.text }
+        val replacements = selected.map { character ->
+            ((character.text.single().digitToInt() + 1) % 10).toString()
+        }
         assertEquals("The stress fixture must contain exactly 100 selected targets", 100, selected.size)
         assertEquals("The fixture must retain ten unselected original donors", 10, allCharacters.size - selected.size)
 
@@ -1697,6 +1699,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 buildString {
                     appendLine("100-target batch: PASS")
                     appendLine("Targets: " + selected.size)
+                    appendLine("Replacement operation: every digit advances by one modulo 10")
+                    appendLine("Replacements: " + replacements.joinToString(""))
                     appendLine("Output changed pixels: " + forward!!.changedPixels)
                     appendLine("One full-image segmentation: true")
                     appendLine("One union background repair: true")
