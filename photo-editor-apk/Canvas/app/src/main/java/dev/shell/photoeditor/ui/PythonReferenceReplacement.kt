@@ -65,12 +65,80 @@ internal object PythonReferenceReplacement {
         return Offset(dx / length, dy / length)
     }
 
+    /**
+     * Reject a native donor before rendering when its antialias support would
+     * land on another original glyph at the target position. The donor alpha
+     * support is the donor's original component dilated by one source pixel,
+     * matching recover_source_alpha() in the Python renderer.
+     */
+    private fun nativeDonorFitsTargetWithoutNeighbourOverlap(
+        target: OcrCharacterRegion,
+        donor: OcrCharacterRegion,
+        scan: PythonReferenceBatchScan,
+    ): Boolean {
+        val targetLabel = scan.componentLabelByOcrId[target.id] ?: return false
+        val donorLabel = scan.componentLabelByOcrId[donor.id] ?: return false
+        val targetOffset = targetLabel * 5
+        val donorOffset = donorLabel * 5
+        if (targetOffset + 4 >= scan.componentStats.size ||
+            donorOffset + 4 >= scan.componentStats.size
+        ) return false
+
+        val tx = scan.componentStats[targetOffset]
+        val ty = scan.componentStats[targetOffset + 1]
+        val tw = scan.componentStats[targetOffset + 2]
+        val th = scan.componentStats[targetOffset + 3]
+        val dx = scan.componentStats[donorOffset]
+        val dy = scan.componentStats[donorOffset + 1]
+        val dw = scan.componentStats[donorOffset + 2]
+        val dh = scan.componentStats[donorOffset + 3]
+        if (tw <= 0 || th <= 0 || dw <= 0 || dh <= 0) return false
+
+        val donorLeft = (dx - 1).coerceAtLeast(0)
+        val donorTop = (dy - 1).coerceAtLeast(0)
+        val donorRight = (dx + dw + 1).coerceAtMost(scan.imageWidth)
+        val donorBottom = (dy + dh + 1).coerceAtMost(scan.imageHeight)
+        val targetLeft = (tx - 1).coerceAtLeast(0)
+        val targetTop = (ty - 1).coerceAtLeast(0)
+        val supportWidth = donorRight - donorLeft
+        val supportHeight = donorBottom - donorTop
+        if (supportWidth <= 0 || supportHeight <= 0 ||
+            targetLeft + supportWidth > scan.imageWidth ||
+            targetTop + supportHeight > scan.imageHeight
+        ) return false
+
+        for (localY in 0 until supportHeight) {
+            val sourceY = donorTop + localY
+            val destinationY = targetTop + localY
+            for (localX in 0 until supportWidth) {
+                val sourceX = donorLeft + localX
+                var donorSupport = false
+                for (neighbourY in (sourceY - 1).coerceAtLeast(dy)..(sourceY + 1).coerceAtMost(dy + dh - 1)) {
+                    for (neighbourX in (sourceX - 1).coerceAtLeast(dx)..(sourceX + 1).coerceAtMost(dx + dw - 1)) {
+                        if (scan.labels[neighbourY * scan.imageWidth + neighbourX] == donorLabel) {
+                            donorSupport = true
+                            break
+                        }
+                    }
+                    if (donorSupport) break
+                }
+                if (!donorSupport) continue
+
+                val destinationX = targetLeft + localX
+                val destinationLabel = scan.labels[destinationY * scan.imageWidth + destinationX]
+                if (destinationLabel > 0 && destinationLabel != targetLabel) return false
+            }
+        }
+        return true
+    }
+
     private fun chooseSample(
         target: OcrCharacterRegion,
         replacement: String,
         references: List<OcrCharacterRegion>,
         selectedIds: Set<Int>,
         approvedSampleIds: Set<Int>?,
+        batchScan: PythonReferenceBatchScan?,
     ): OcrCharacterRegion? {
         if (approvedSampleIds != null && approvedSampleIds.isEmpty()) return null
         val targetCenter = center(target)
@@ -93,11 +161,15 @@ internal object PythonReferenceReplacement {
                 )
             }
             .filter { candidate ->
-                if (approvedSampleIds != null) {
+                val approved = if (approvedSampleIds != null) {
                     candidate.region.id in approvedSampleIds
                 } else {
                     candidate.crossDistance <= sameRowTolerance
                 }
+                approved && (
+                    batchScan == null ||
+                        nativeDonorFitsTargetWithoutNeighbourOverlap(target, candidate.region, batchScan)
+                    )
             }
             .sortedWith(
                 compareBy<Candidate> { if (it.alongDistance >= 0f) 0 else 1 }
@@ -203,6 +275,7 @@ internal object PythonReferenceReplacement {
                     referenceCharacters,
                     selectedIds,
                     approvedIds,
+                    batchScan,
                 )
             }
             val plannedFontFallback = selectedCharacters.indices.map { index ->

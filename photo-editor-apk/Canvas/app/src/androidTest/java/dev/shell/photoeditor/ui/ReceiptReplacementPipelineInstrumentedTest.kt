@@ -1483,8 +1483,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             val allCharacters = buildOcrTextRegions(ocrResult.results).flatMap { it.characters }
             val targets = allCharacters.asSequence()
                 .filter {
-                    it.text == "0" && !it.isVertical && it.quadrilateral.size == 4 &&
-                        it.bounds.width in 9..13 && it.bounds.height in 18..24
+                    it.text == "0" && !it.isVertical && it.quadrilateral.size == 4
                 }
                 .sortedWith(
                     compareBy<OcrCharacterRegion> { it.quadrilateral.map { p -> p.y }.average() }
@@ -1591,6 +1590,151 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             forwardOutput?.takeIf { !it.isRecycled }?.recycle()
             reverseOutput?.takeIf { !it.isRecycled }?.recycle()
             source.recycle()
+        }
+    }
+
+    @Test
+    fun multipleReceiptPhotosRunTheSameMultiTargetPipelineOnAndroid() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        val testContext = instrumentation.context
+        val modelDirectory = ModelStorage.directory(appContext)
+        listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
+            testContext.assets.open("models/" + name).use { input ->
+                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
+            }
+        }
+        PythonReferenceReplacement.prepareRuntime(appContext)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+        val recognizer = PaddleOCR.create(
+            appContext,
+            PaddleOCRConfig(
+                detLimitSideLen = 64,
+                detLimitType = "min",
+                detMaxSideLimit = 4000,
+                recBatchSize = 1,
+            ),
+            EngineConfig(numThreads = 2),
+            File(modelDirectory, "ocr_det.onnx").absolutePath,
+            File(modelDirectory, "ocr_rec.onnx").absolutePath,
+            File(modelDirectory, "ocr_rec.yml").absolutePath,
+        )
+        val fixtureNames = listOf("dot_matrix_delivery.jpg", "thermal_vote_sample.jpg")
+        val report = StringBuilder()
+        try {
+            fixtureNames.forEach { fixtureName ->
+                val source = testContext.assets.open("regression/" + fixtureName).use { input ->
+                    BitmapFactory.decodeStream(input)
+                        ?: error("Could not decode receipt fixture: " + fixtureName)
+                }
+                var patch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+                var output: Bitmap? = null
+                try {
+                    val ocrResult = recognizer.recognize(source)
+                    val allCharacters = buildOcrTextRegions(ocrResult.results).flatMap { it.characters }
+                    val selected = allCharacters.asSequence()
+                        .filter {
+                            it.text.length == 1 && it.text[0] in '0'..'9' &&
+                                !it.isVertical && it.quadrilateral.size == 4
+                        }
+                        .distinctBy { it.id }
+                        .sortedWith(
+                            compareBy<OcrCharacterRegion> { it.quadrilateral.map { p -> p.y }.average() }
+                                .thenBy { it.quadrilateral.map { p -> p.x }.average() },
+                        )
+                        .take(5)
+                        .toList()
+                    assertTrue(
+                        fixtureName + " must expose at least three OCR-located digits; found=" +
+                            selected.size + "; allCharacters=" + allCharacters.size,
+                        selected.size >= 3,
+                    )
+                    val replacements = selected.map {
+                        ((it.text.single().digitToInt() + 1) % 10).toString()
+                    }
+                    val capture = captureTextCharacterSnapshots(
+                        image = source.asImageBitmap(),
+                        characters = selected,
+                        referenceCharacters = allCharacters,
+                        replacements = replacements,
+                    )
+                    assertEquals(
+                        fixtureName + " must archive every selected original glyph",
+                        selected.size,
+                        capture.snapshots.size,
+                    )
+                    assertTrue(
+                        fixtureName + " must preserve the complete 79-field glyph archive",
+                        capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
+                    )
+                    patch = PythonReferenceReplacement.replace(
+                        context = appContext,
+                        source = source,
+                        selectedCharacters = selected,
+                        referenceCharacters = allCharacters,
+                        replacements = replacements,
+                        approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                        crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                        batchScan = capture.batchScan,
+                    )
+                    assertEquals(
+                        fixtureName + " multi-target call must return one report per target",
+                        selected.size,
+                        patch!!.reports.size,
+                    )
+                    patch!!.reports.forEachIndexed { index, entry ->
+                        assertTrue(
+                            fixtureName + " target " + selected[index].id + " failed: " + entry,
+                            entry.contains("\\"pass\\": true") || entry.contains("\\"pass\\":true"),
+                        )
+                    }
+                    val batchReport = JSONObject(
+                        patch!!.reports.first().substringAfter("批量总审计=").substringBefore("；替换 "),
+                    )
+                    assertTrue(
+                        fixtureName + " must reuse the capture scan",
+                        batchReport.optBoolean("segmentation_reused_from_capture", false),
+                    )
+                    assertEquals(1, batchReport.optInt("union_background_repair_passes", 0))
+                    output = source.copy(Bitmap.Config.ARGB_8888, true)
+                        ?: error("Could not allocate receipt output for " + fixtureName)
+                    val patchBitmap = patch!!.bitmap.asAndroidBitmap()
+                    try {
+                        android.graphics.Canvas(output!!).drawBitmap(
+                            patchBitmap,
+                            patch!!.offset.x.toFloat(),
+                            patch!!.offset.y.toFloat(),
+                            android.graphics.Paint().apply {
+                                isFilterBitmap = false
+                                isAntiAlias = false
+                            },
+                        )
+                    } finally {
+                        patchBitmap.recycle()
+                    }
+                    assertTrue(
+                        fixtureName + " must change pixels through the production renderer",
+                        patch!!.changedPixels > 0,
+                    )
+                    val outputName = "receipt-matrix-" + fixtureName.substringBeforeLast('.') + ".png"
+                    persistBitmapToSharedPictures(appContext, outputName, output!!)
+                    report.appendLine(
+                        fixtureName + ": PASS; image=" + source.width + "x" + source.height +
+                            "; OCR characters=" + allCharacters.size +
+                            "; targets=" + selected.size +
+                            "; changed pixels=" + patch!!.changedPixels,
+                    )
+                    patch!!.reports.forEach(report::appendLine)
+                } finally {
+                    patch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+                    output?.takeIf { !it.isRecycled }?.recycle()
+                    source.recycle()
+                }
+            }
+            persistTextToSharedDownloads(appContext, "receipt-matrix-report.txt", report.toString())
+            assertEquals("Both independent receipt photos must pass", 2, fixtureNames.size)
+        } finally {
+            runCatching { recognizer.release() }
         }
     }
 

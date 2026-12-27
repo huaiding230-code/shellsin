@@ -210,6 +210,10 @@ jobs:
             "$TEST_ASSETS/regression/receipt_monospace.png"
           cp photo-editor-apk/Canvas/testdata/regression/images/user_receipt_5618.png \
             "$TEST_ASSETS/regression/user_receipt_5618.png"
+          cp photo-editor-apk/Canvas/testdata/regression/images/dot_matrix_delivery.jpg \
+            "$TEST_ASSETS/regression/dot_matrix_delivery.jpg"
+          cp photo-editor-apk/Canvas/testdata/regression/images/thermal_vote_sample.jpg \
+            "$TEST_ASSETS/regression/thermal_vote_sample.jpg"
 
       - name: Enable Android emulator KVM access
         run: |
@@ -235,7 +239,7 @@ jobs:
         env:
           ANDROID_I_WANT_MY_TCG: "yes"
         with:
-          api-level: 36
+          api-level: 37
           target: google_apis
           arch: x86_64
           profile: pixel_2
