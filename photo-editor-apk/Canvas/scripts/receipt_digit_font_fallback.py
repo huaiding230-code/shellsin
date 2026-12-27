@@ -386,7 +386,7 @@ def build_digit_model_from_bytes(
         # intentionally be several glyph-widths from this particular target.
         target_height = int(target_box[3])
         observation_cache_key = (
-            json.dumps(observations, sort_keys=True, ensure_ascii=False),
+            str(observations_json),
             tuple(sorted(excluded_ids)),
         )
         resolved_cache = captured_scan.get("resolved_observation_cache")
