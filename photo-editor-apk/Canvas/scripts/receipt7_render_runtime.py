@@ -210,7 +210,8 @@ def render_alpha_with_offset(model_sdf,dw,dh,profile,offset_px,model_height):
 
 def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,target_match,
                            model_sdf,model_height,model_report,source_method,inpaint_radius=2.0,
-                           target_character="7",row_color_override=None):
+                           target_character="7",row_color_override=None,
+                           prepared_background=None,prepared_repair_mask=None):
     tx,ty,tw,th,target_area=target_box
     if row_color_override is None:
         row_color,color_report=choose_row_color(source,labels,stats,target_label,target_box)
@@ -239,18 +240,27 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         raise RuntimeError('DESTINATION_OUT_OF_BOUNDS')
     old_core=(labels[ty:ty+th,tx:tx+tw]==target_label).astype(np.uint8)*255
     support=cv2.dilate(old_core,np.ones((3,3),np.uint8),iterations=1)
-    repair_neighbor_overlap=int(np.count_nonzero(
-        (support>0)&(labels[ty:ty+th,tx:tx+tw]>0)&
-        (labels[ty:ty+th,tx:tx+tw]!=target_label)
-    ))
-    if repair_neighbor_overlap:
-        raise RuntimeError(
-            f'TARGET_BACKGROUND_REPAIR_OVERLAPS_NEIGHBOR_GLYPH_PIXELS: count={repair_neighbor_overlap}; target={target_box}'
-        )
-    repair=np.zeros((image_h,image_w),np.uint8)
-    repair[ty:ty+th,tx:tx+tw]=support
-    cleaned=cv2.inpaint(source,repair,inpaint_radius,cv2.INPAINT_TELEA)
-    output=cleaned.copy()
+    if prepared_background is None:
+        repair_neighbor_overlap=int(np.count_nonzero(
+            (support>0)&(labels[ty:ty+th,tx:tx+tw]>0)&
+            (labels[ty:ty+th,tx:tx+tw]!=target_label)
+        ))
+        if repair_neighbor_overlap:
+            raise RuntimeError(
+                f'TARGET_BACKGROUND_REPAIR_OVERLAPS_NEIGHBOR_GLYPH_PIXELS: count={repair_neighbor_overlap}; target={target_box}'
+            )
+        repair=np.zeros((image_h,image_w),np.uint8)
+        repair[ty:ty+th,tx:tx+tw]=support
+        cleaned=cv2.inpaint(source,repair,inpaint_radius,cv2.INPAINT_TELEA)
+        output=cleaned.copy()
+    else:
+        if prepared_background.shape!=source.shape:
+            raise RuntimeError('PREPARED_BACKGROUND_IMAGE_SIZE_MISMATCH')
+        if prepared_repair_mask is None or prepared_repair_mask.shape!=source.shape[:2]:
+            raise RuntimeError('PREPARED_REPAIR_MASK_MISSING_OR_INVALID')
+        repair_neighbor_overlap=0
+        repair=prepared_repair_mask
+        output=prepared_background.copy()
     bg=output[top:top+dh,left:left+dw].astype(np.float32)
     fg=np.asarray(row_color,np.float32).reshape(1,1,3)
     composite=alpha[:,:,None]*fg+(1-alpha[:,:,None])*bg
@@ -288,6 +298,7 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
             'target_region_changed_pixels':int(np.count_nonzero(changed[top:top+dh,left:left+dw])),
             'outside_allowed_mask_pixels':outside,'neighbor_foreground_overlap_pixels':neighbour_overlap,
             'target_repair_neighbor_overlap_pixels':repair_neighbor_overlap,
-            'pass':outside==0 and neighbour_overlap==0 and repair_neighbor_overlap==0,
+            'pass':outside==0 and neighbour_overlap==0 and repair_neighbor_overlap==0
+                and int(np.count_nonzero(output_alpha))>0,
             'visual_review_required':True}}
     return output,report
