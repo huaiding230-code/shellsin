@@ -181,13 +181,22 @@ def _morphological_skeleton(mask):
 
 def stroke_stats(mask):
     solid=(mask>0).astype(np.uint8)
-    if int(solid.sum())<5: return None
+    if int(solid.sum())<1: return None
     sk=_morphological_skeleton(solid)
     dt=cv2.distanceTransform(solid,cv2.DIST_L2,cv2.DIST_MASK_PRECISE)
-    widths=2.0*dt[sk]
+    if np.any(sk):
+        widths=2.0*dt[sk]
+        sample_method='morphological_skeleton'
+    else:
+        # Very thin or fragmented glyphs can disappear during cross-kernel
+        # skeletonization. Their original foreground distance samples still
+        # provide a measured stroke-width estimate without borrowing a font.
+        widths=2.0*dt[solid>0]
+        sample_method='original_foreground_distance_fallback'
     if len(widths)==0: return None
     return {'median':float(np.median(widths)),'mean':float(np.mean(widths)),
-        'p90':float(np.percentile(widths,90)),'samples':int(len(widths))}
+        'p90':float(np.percentile(widths,90)),'samples':int(len(widths)),
+        'sample_method':sample_method}
 
 
 def measure_target_row_width(labels,stats,target_label,target_box):

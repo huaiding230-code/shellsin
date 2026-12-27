@@ -1419,10 +1419,13 @@ def replace_batch_from_bytes(
     union_repair_pixel_count = int(np.count_nonzero(repair_mask))
     output = prepared_background.copy()
     glyph_claimed = np.zeros((height, width), dtype=bool)
+    glyph_owner_distance = np.full((height, width), np.inf, dtype=np.float32)
+    glyph_owner_label = np.full((height, width), np.iinfo(np.int32).max, dtype=np.int32)
     donor_alpha_cache = {}
     reports = []
     donor_boxes = []
     total_glyph_overlay_pixels = 0
+    total_glyph_overlay_overlap_candidates = 0
 
     for item in resolved:
         request = item["request"]
@@ -1507,22 +1510,54 @@ def replace_batch_from_bytes(
         claimed_patch = glyph_claimed[
             patch_top:patch_bottom, patch_left:patch_right
         ]
+        owner_distance_patch = glyph_owner_distance[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
+        owner_label_patch = glyph_owner_label[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
         output_patch = output[
             patch_top:patch_bottom, patch_left:patch_right
         ]
-        conflict = claimed_patch & overlay
-        if np.any(conflict):
-            conflicting_pixels = int(np.count_nonzero(conflict))
-            different = conflict & np.any(patch_image != output_patch, axis=2)
-            if np.any(different):
-                raise RuntimeError(
-                    "BATCH_GLYPH_OVERLAY_CONFLICT: " +
-                    f"target_index={item['index']} pixels={conflicting_pixels}"
-                )
-        output_patch[overlay] = patch_image[overlay]
-        claimed_patch |= overlay
-        total_glyph_overlay_pixels += overlay_pixels
 
+        # Rarely, independently rendered replacement glyphs can overlap even
+        # though each renderer protects every original neighbouring glyph.
+        # Resolve only those contested overlay pixels using the nearest
+        # original target centroid. Stable component-label tie-breaking makes
+        # the merge identical regardless of the input/processing order.
+        conflicting_pixels = int(np.count_nonzero(claimed_patch & overlay))
+        total_glyph_overlay_overlap_candidates += conflicting_pixels
+        patch_y, patch_x = np.ogrid[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
+        center_x, center_y = item["center"]
+        current_distance = (
+            (patch_x - float(center_x)) ** 2 +
+            (patch_y - float(center_y)) ** 2
+        ).astype(np.float32)
+        wins = overlay & (
+            ~claimed_patch |
+            (current_distance < owner_distance_patch - 1e-6) |
+            (
+                (np.abs(current_distance - owner_distance_patch) <= 1e-6) &
+                (int(item["label"]) < owner_label_patch)
+            )
+        )
+        effective_overlay_pixels = int(np.count_nonzero(wins))
+        if effective_overlay_pixels <= 0:
+            raise RuntimeError(
+                "BATCH_TARGET_GLYPH_FULLY_OCCLUDED: " +
+                f"target_index={item['index']} candidates={overlay_pixels} " +
+                f"overlap={conflicting_pixels}"
+            )
+        output_patch[wins] = patch_image[wins]
+        claimed_patch[wins] = True
+        owner_distance_patch[wins] = current_distance[wins]
+        owner_label_patch[wins] = int(item["label"])
+        total_glyph_overlay_pixels += effective_overlay_pixels
+
+        report.setdefault("final_pixel_audit", {})["batch_overlap_candidates"] = conflicting_pixels
+        report["final_pixel_audit"]["batch_claimed_glyph_overlay_pixels"] = effective_overlay_pixels
         report["batch"] = {
             "target_index": item["index"],
             "target_component_label": item["target_component_label"],
@@ -1537,7 +1572,10 @@ def replace_batch_from_bytes(
             "shared_full_image_scan": True,
             "shared_background_repair": True,
             "union_repair_pixels": union_repair_pixel_count,
-            "glyph_overlay_pixels": overlay_pixels,
+            "glyph_overlay_pixels": effective_overlay_pixels,
+            "glyph_overlay_candidate_pixels": overlay_pixels,
+            "glyph_overlay_overlap_candidates": conflicting_pixels,
+            "glyph_overlay_ownership": "nearest_original_component_centroid; tie=lower_component_label",
             "row_color_shared": item["index"] in row_color_by_index,
             "row_color_group": row_color_report_by_index.get(item["index"]),
             "row_style_shared": item["index"] in row_style_by_index,
@@ -1549,6 +1587,24 @@ def replace_batch_from_bytes(
         if donor_anchor is not None and "donor" in report:
             donor_boxes.append(tuple(map(int, report["donor"]["bbox_xywh"])))
         reports.append(report)
+
+    # Later candidates may win a contested pixel by having the nearer
+    # original target centroid. Recount final ownership after every target
+    # has rendered so all per-target and batch totals describe final pixels,
+    # not transient processing-order assignments.
+    total_glyph_overlay_pixels = int(np.count_nonzero(glyph_claimed))
+    for item, report in zip(resolved, reports):
+        final_owned_pixels = int(np.count_nonzero(glyph_owner_label == item["label"]))
+        if final_owned_pixels <= 0:
+            raise RuntimeError(
+                "BATCH_TARGET_GLYPH_FULLY_OCCLUDED_AFTER_MERGE: " +
+                f"target_index={item['index']} label={item['label']}"
+            )
+        report.setdefault("final_pixel_audit", {})[
+            "batch_claimed_glyph_overlay_pixels"
+        ] = final_owned_pixels
+        report.setdefault("batch", {})["glyph_overlay_pixels"] = final_owned_pixels
+        report["batch"]["glyph_overlay_final_pixels"] = final_owned_pixels
 
     changed = np.any(output != source, axis=2)
     allowed = (repair_mask > 0) | glyph_claimed
@@ -1598,6 +1654,8 @@ def replace_batch_from_bytes(
         "union_repair_pixels": int(np.count_nonzero(repair_mask)),
         "row_color_full_image_verifications": manual_override_verifications,
         "glyph_overlay_pixels": total_glyph_overlay_pixels,
+        "glyph_overlay_overlap_candidate_pixels": total_glyph_overlay_overlap_candidates,
+        "glyph_overlay_conflict_resolution": "nearest_original_component_centroid; tie=lower_component_label",
         "changed_pixels": changed_pixels,
         "outside_allowed_mask_pixels": outside_allowed,
         "unselected_neighbor_repair_blocked_pixels": neighbor_collision_count,
