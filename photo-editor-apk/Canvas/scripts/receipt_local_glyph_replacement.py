@@ -593,6 +593,7 @@ def replace_one(
     prepared_background: np.ndarray | None = None,
     prepared_repair_mask: np.ndarray | None = None,
     donor_alpha_cache: dict | None = None,
+    prepared_row_style: dict | None = None,
 ):
     if block_size < 3 or block_size % 2 == 0:
         raise ValueError("ADAPTIVE_THRESHOLD_BLOCK_SIZE_MUST_BE_ODD_AND_GE_3")
@@ -664,6 +665,7 @@ def replace_one(
             row_color_override=row_color_override,
             prepared_background=prepared_background,
             prepared_repair_mask=prepared_repair_mask,
+            prepared_row_style=prepared_row_style,
         )
 
     if donor_anchor is None:
@@ -1149,12 +1151,50 @@ def replace_batch_from_bytes(
     )
     row_color_by_index = {}
     row_color_report_by_index = {}
-    if all_digit_targets and len(resolved) > 1:
-        for group in _group_batch_targets(resolved):
+    row_style_by_index = {}
+    row_groups = _group_batch_targets(resolved) if all_digit_targets else []
+    if all_digit_targets:
+        for group in row_groups:
             color, color_report = _choose_batch_group_color(source, labels, stats, group)
             for item in group:
                 row_color_by_index[item["index"]] = color
                 row_color_report_by_index[item["index"]] = color_report
+
+        # Build the measured antialias coverage and stroke profile once per
+        # visual row. Every missing-glyph SDF on this row reuses the same
+        # original-source measurements, not per-target recalculated curves.
+        import receipt7_render_runtime as render_runtime
+        for group in row_groups:
+            if not any(bool(item["request"].get("force_redraw", False)) for item in group):
+                continue
+            median_x = float(np.median([
+                item["box"][0] + item["box"][2] / 2.0 for item in group
+            ]))
+            representative = min(
+                group,
+                key=lambda item: abs(
+                    (item["box"][0] + item["box"][2] / 2.0) - median_x
+                ),
+            )
+            row_color = row_color_by_index[representative["index"]]
+            edge_profile, edge_report = render_runtime.build_edge_profile(
+                source, labels, stats, representative["label"], representative["box"], row_color
+            )
+            reference_median, reference_mean, row_strokes = (
+                render_runtime.measure_target_row_width(
+                    labels, stats, representative["label"], representative["box"]
+                )
+            )
+            row_style = {
+                "edge_profile": edge_profile,
+                "edge_report": edge_report,
+                "reference_row_median_px": reference_median,
+                "reference_row_mean_px": reference_mean,
+                "row_strokes": row_strokes,
+                "shared_visual_row_targets": len(group),
+            }
+            for item in group:
+                row_style_by_index[item["index"]] = row_style
 
     output = prepared_background.copy()
     glyph_claimed = np.zeros((height, width), dtype=bool)
@@ -1205,6 +1245,7 @@ def replace_batch_from_bytes(
             prepared_background=prepared_background,
             prepared_repair_mask=repair_mask,
             donor_alpha_cache=donor_alpha_cache,
+            prepared_row_style=row_style_by_index.get(item["index"]),
         )
 
         # Extract only this target's glyph overlay relative to the shared,
@@ -1238,6 +1279,11 @@ def replace_batch_from_bytes(
             "glyph_overlay_pixels": overlay_pixels,
             "row_color_shared": item["index"] in row_color_by_index,
             "row_color_group": row_color_report_by_index.get(item["index"]),
+            "row_style_shared": item["index"] in row_style_by_index,
+            "row_style_group_target_count": (
+                row_style_by_index[item["index"]]["shared_visual_row_targets"]
+                if item["index"] in row_style_by_index else 0
+            ),
         }
         if donor_anchor is not None and "donor" in report:
             donor_boxes.append(tuple(map(int, report["donor"]["bbox_xywh"])))
