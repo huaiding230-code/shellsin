@@ -1080,21 +1080,20 @@ def replace_batch_from_bytes(
         raise RuntimeError("BATCH_INPAINT_RADIUS_INVALID")
 
     height, width = source.shape[:2]
-    precomputed_items = (
-        precomputed_labels_bytes,
-        precomputed_stats_bytes,
-        precomputed_centers_bytes,
-        precomputed_component_rows,
+    label_payload = bytes(precomputed_labels_bytes or b"")
+    stats_payload = bytes(precomputed_stats_bytes or b"")
+    centers_payload = bytes(precomputed_centers_bytes or b"")
+    rows = int(precomputed_component_rows or 0)
+    has_precomputed_scan = bool(
+        label_payload or stats_payload or centers_payload or rows
     )
-    has_precomputed_scan = any(item is not None for item in precomputed_items)
-    if has_precomputed_scan and not all(item is not None for item in precomputed_items):
+    if has_precomputed_scan and not (
+        label_payload and stats_payload and centers_payload and rows >= 2
+    ):
         raise RuntimeError("BATCH_PRECOMPUTED_SCAN_INCOMPLETE")
     if has_precomputed_scan:
-        rows = int(precomputed_component_rows)
-        if rows < 2:
-            raise RuntimeError("BATCH_PRECOMPUTED_SCAN_COMPONENT_ROWS_INVALID")
         labels = np.frombuffer(
-            bytes(precomputed_labels_bytes), dtype="<i4"
+            label_payload, dtype="<i4"
         )
         if labels.size != width * height:
             raise RuntimeError(
@@ -1102,7 +1101,7 @@ def replace_batch_from_bytes(
             )
         labels = labels.reshape((height, width))
         stats = np.frombuffer(
-            bytes(precomputed_stats_bytes), dtype="<i4"
+            stats_payload, dtype="<i4"
         )
         if stats.size != rows * 5:
             raise RuntimeError(
@@ -1110,7 +1109,7 @@ def replace_batch_from_bytes(
             )
         stats = stats.reshape((rows, 5))
         centers = np.frombuffer(
-            bytes(precomputed_centers_bytes), dtype="<f4"
+            centers_payload, dtype="<f4"
         )
         if centers.size != rows * 2:
             raise RuntimeError(
