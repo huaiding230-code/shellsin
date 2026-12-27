@@ -210,9 +210,18 @@ def render_alpha_with_offset(model_sdf,dw,dh,profile,offset_px,model_height):
 
 def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,target_match,
                            model_sdf,model_height,model_report,source_method,inpaint_radius=2.0,
-                           target_character="7"):
+                           target_character="7",row_color_override=None):
     tx,ty,tw,th,target_area=target_box
-    row_color,color_report=choose_row_color(source,labels,stats,target_label,target_box)
+    if row_color_override is None:
+        row_color,color_report=choose_row_color(source,labels,stats,target_label,target_box)
+    else:
+        row_color=tuple(map(int,row_color_override))
+        if len(row_color)!=3 or any(value<0 or value>255 for value in row_color):
+            raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_INVALID")
+        if not np.any(np.all(source==np.asarray(row_color,dtype=np.uint8),axis=2)):
+            raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE")
+        color_report={'method':'batch_shared_same_row_color_actual_source_color',
+            'chosen_bgr':list(row_color),'all_candidates_are_source_colors':True,'batch_shared':True}
     profile,edge_report=build_edge_profile(source,labels,stats,target_label,target_box,row_color)
     (dw,dh,left,top),geometry_report=row_geometry(stats,centers,target_label,target_box)
     ref_median,ref_mean,row_strokes=measure_target_row_width(labels,stats,target_label,target_box)
