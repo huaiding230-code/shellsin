@@ -178,16 +178,25 @@ internal object PythonReferenceReplacement {
             }
             fun fontModelCacheKey(target: OcrCharacterRegion, replacement: String): String {
                 val quad = target.quadrilateral
-                val baselineY = if (quad.size == 4) {
-                    (quad[2].y + quad[3].y) * 0.5f
+                val baselinePoint = if (quad.size == 4) {
+                    Offset(
+                        (quad[2].x + quad[3].x) * 0.5f,
+                        (quad[2].y + quad[3].y) * 0.5f,
+                    )
                 } else {
-                    target.bounds.bottom.toFloat()
+                    Offset(target.bounds.center.x, target.bounds.bottom.toFloat())
                 }
                 val axisDx = if (quad.size == 4) quad[1].x - quad[0].x else 1f
                 val axisDy = if (quad.size == 4) quad[1].y - quad[0].y else 0f
-                val rowBucket = Math.round(baselineY / 8f)
+                val axisLength = hypot(axisDx, axisDy).coerceAtLeast(1f)
+                val axisX = axisDx / axisLength
+                val axisY = axisDy / axisLength
+                val normalX = -axisY
+                val normalY = axisX
+                val rowProjection = baselinePoint.x * normalX + baselinePoint.y * normalY
+                val rowBucket = Math.round(rowProjection / 8f)
                 val angleBucket = Math.round(
-                    Math.toDegrees(kotlin.math.atan2(axisDy, axisDx).toDouble()) / 2.0,
+                    Math.toDegrees(kotlin.math.atan2(axisY, axisX).toDouble()) / 2.0,
                 )
                 return replacement + ":" +
                     target.bounds.width + "x" + target.bounds.height +
