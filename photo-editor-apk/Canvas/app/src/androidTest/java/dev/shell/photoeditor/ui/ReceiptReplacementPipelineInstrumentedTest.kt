@@ -1355,7 +1355,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
     }
 
     @Test
-    fun realReceiptSupportsNineTargetsInOneBatchWithoutOrderDependence() = runBlocking {
+    fun realReceiptSupportsTenTargetsInOneBatchWithoutOrderDependence() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
@@ -1401,22 +1401,22 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                         .thenBy { it.quadrilateral.map { p -> p.x }.average() },
                 )
                 .distinctBy { it.id }
-                .take(9)
+                .take(10)
                 .toList()
             assertEquals(
-                "The real receipt must provide nine distinct original zero glyphs for the batch-size regression",
-                9,
+                "The real receipt must provide ten distinct original zero glyphs for the batch-size regression",
+                10,
                 targets.size,
             )
-            val replacements = "123456789".map(Char::toString)
-            assertEquals(9, replacements.size)
+            val replacements = "1234567890".map(Char::toString)
+            assertEquals(10, replacements.size)
             val capture = captureTextCharacterSnapshots(
                 image = source.asImageBitmap(),
                 characters = targets,
                 referenceCharacters = allCharacters,
                 replacements = replacements,
             )
-            assertEquals("Nine selected characters must produce nine archives", 9, capture.snapshots.size)
+            assertEquals("Ten selected characters must produce ten archives", 10, capture.snapshots.size)
             assertTrue(
                 "Every selected character must preserve the full original archive",
                 capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
@@ -1430,10 +1430,10 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
             )
-            assertEquals("The nine-target call must return nine per-target reports", 9, forward!!.reports.size)
+            assertEquals("The ten-target call must return ten per-target reports", 10, forward!!.reports.size)
             forward!!.reports.forEachIndexed { index, entry ->
                 assertTrue(
-                    "Nine-target batch case " + targets[index].id + " failed: " + entry,
+                    "Ten-target batch case " + targets[index].id + " failed: " + entry,
                     entry.contains("\"pass\": true") || entry.contains("\"pass\":true"),
                 )
             }
@@ -1446,11 +1446,11 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
             )
-            assertEquals("The reverse-order call must return nine per-target reports", 9, reverse!!.reports.size)
+            assertEquals("The reverse-order call must return ten per-target reports", 10, reverse!!.reports.size)
 
             fun compose(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
                 val output = source.copy(Bitmap.Config.ARGB_8888, true)
-                    ?: error("Could not allocate nine-target comparison image")
+                    ?: error("Could not allocate ten-target comparison image")
                 val patchBitmap = patch.bitmap.asAndroidBitmap()
                 try {
                     android.graphics.Canvas(output).drawBitmap(
@@ -1474,17 +1474,17 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             forwardOutput!!.getPixels(forwardPixels, 0, source.width, 0, 0, source.width, source.height)
             reverseOutput!!.getPixels(reversePixels, 0, source.width, 0, 0, source.width, source.height)
             assertTrue(
-                "Nine-target output must not depend on selected-character order",
+                "Ten-target output must not depend on selected-character order",
                 forwardPixels.contentEquals(reversePixels),
             )
-            assertTrue("A nine-target batch must produce actual pixel changes", forward!!.changedPixels > 0)
-            persistBitmapToSharedPictures(appContext, "receipt-real-nine-target-batch.png", forwardOutput!!)
+            assertTrue("A ten-target batch must produce actual pixel changes", forward!!.changedPixels > 0)
+            persistBitmapToSharedPictures(appContext, "receipt-real-ten-target-batch.png", forwardOutput!!)
             persistTextToSharedDownloads(
                 appContext,
-                "receipt-real-nine-target-batch-report.txt",
+                "receipt-real-ten-target-batch-report.txt",
                 buildString {
-                    appendLine("Real receipt nine-target batch: PASS")
-                    appendLine("Target count: 9")
+                    appendLine("Real receipt ten-target batch: PASS")
+                    appendLine("Target count: 10")
                     appendLine("Original target IDs: " + targets.map { it.id })
                     appendLine("Replacements: " + replacements.joinToString(""))
                     appendLine("Changed pixels: " + forward!!.changedPixels)
