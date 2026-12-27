@@ -636,6 +636,7 @@ def replace_one(
     prepared_row_style: dict | None = None,
     target_component_label_override: int | None = None,
     donor_component_label_override: int | None = None,
+    row_color_override_verified: bool = False,
 ):
     if block_size < 3 or block_size % 2 == 0:
         raise ValueError("ADAPTIVE_THRESHOLD_BLOCK_SIZE_MUST_BE_ODD_AND_GE_3")
@@ -681,11 +682,12 @@ def replace_one(
         row_color_override = tuple(map(int, row_color_override))
         if len(row_color_override) != 3 or any(value < 0 or value > 255 for value in row_color_override):
             raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_INVALID")
-        exact_color_present = np.any(
-            np.all(source == np.asarray(row_color_override, dtype=np.uint8), axis=2)
-        )
-        if not exact_color_present:
-            raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE")
+        if not row_color_override_verified:
+            exact_color_present = np.any(
+                np.all(source == np.asarray(row_color_override, dtype=np.uint8), axis=2)
+            )
+            if not exact_color_present:
+                raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE")
 
     if force_redraw:
         if replacement_text not in "0123456789" or len(replacement_text) != 1:
@@ -716,6 +718,7 @@ def replace_one(
             inpaint_radius=inpaint_radius,
             target_character=replacement_text,
             row_color_override=row_color_override,
+            row_color_override_verified=row_color_override_verified,
             prepared_background=prepared_background,
             prepared_repair_mask=prepared_repair_mask,
             prepared_row_style=prepared_row_style,
@@ -1319,6 +1322,25 @@ def replace_batch_from_bytes(
             for item in group:
                 row_style_by_index[item["index"]] = row_style
 
+    # Verify every exact source color once per batch. Individual glyph
+    # painters then trust this immutable original-image decision instead of
+    # scanning the entire image again for every selected character.
+    verified_row_colors = set()
+    candidate_row_colors = set(tuple(map(int, color)) for color in row_color_by_index.values())
+    for item in resolved:
+        override = item["request"].get("row_color_override")
+        if override is not None:
+            candidate_row_colors.add(tuple(map(int, override)))
+    for color in candidate_row_colors:
+        if len(color) != 3 or any(value < 0 or value > 255 for value in color):
+            raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_INVALID")
+        if not np.any(np.all(source == np.asarray(color, dtype=np.uint8), axis=2)):
+            raise RuntimeError(
+                "BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE: " +
+                str(color)
+            )
+        verified_row_colors.add(color)
+
     output = prepared_background.copy()
     glyph_claimed = np.zeros((height, width), dtype=bool)
     donor_alpha_cache = {}
@@ -1358,6 +1380,9 @@ def replace_batch_from_bytes(
             target_component_label_override=item["target_component_label"],
             donor_component_label_override=(
                 int(donor_label_override) if donor_label_override is not None else None
+            ),
+            row_color_override_verified=(
+                row_color is not None and tuple(map(int, row_color)) in verified_row_colors
             ),
             donor_anchor=donor_anchor,
             block_size=int(threshold_block),
@@ -1449,6 +1474,7 @@ def replace_batch_from_bytes(
         "segmentation_reused_from_capture": bool(scan_context.get("scan_reused_from_capture", False)),
         "union_background_repair_passes": 1,
         "union_repair_pixels": int(np.count_nonzero(repair_mask)),
+        "row_color_full_image_verifications": len(verified_row_colors),
         "glyph_overlay_pixels": total_glyph_overlay_pixels,
         "changed_pixels": changed_pixels,
         "outside_allowed_mask_pixels": outside_allowed,
