@@ -24,6 +24,58 @@ MAX_DOCUMENT_SAMPLES = 4
 MIN_DOCUMENT_SAMPLES = 2
 MIN_FONT_FIT_SCORE = 0.55
 
+_MIN_FONT_FALLBACK_SCANS: dict[int, dict] = {}
+_NEXT_FONT_FALLBACK_SCAN_ID = 1
+
+
+def register_capture_scan(
+    labels_bytes,
+    stats_bytes,
+    centers_bytes,
+    component_rows,
+    image_width,
+    image_height,
+):
+    """Register immutable captured glyph arrays once for all SDF models in this edit."""
+    global _NEXT_FONT_FALLBACK_SCAN_ID
+    width, height, rows = int(image_width), int(image_height), int(component_rows)
+    if width <= 0 or height <= 0 or rows < 2:
+        raise RuntimeError("FONT_FALLBACK_CAPTURE_SCAN_DIMENSIONS_INVALID")
+    label_payload = bytes(labels_bytes)
+    stats_payload = bytes(stats_bytes)
+    center_payload = bytes(centers_bytes)
+    labels = np.frombuffer(label_payload, dtype="<i4")
+    stats = np.frombuffer(stats_payload, dtype="<i4")
+    centers = np.frombuffer(center_payload, dtype="<f4")
+    if labels.size != width * height:
+        raise RuntimeError(
+            f"FONT_FALLBACK_CAPTURE_LABEL_SIZE_MISMATCH expected={width * height} actual={labels.size}"
+        )
+    if stats.size != rows * 5 or centers.size != rows * 2:
+        raise RuntimeError(
+            f"FONT_FALLBACK_CAPTURE_COMPONENT_ARRAY_SIZE_MISMATCH rows={rows}"
+        )
+    scan_id = _NEXT_FONT_FALLBACK_SCAN_ID
+    _NEXT_FONT_FALLBACK_SCAN_ID += 1
+    _MIN_FONT_FALLBACK_SCANS[scan_id] = {
+        "labels_payload": label_payload,
+        "stats_payload": stats_payload,
+        "centers_payload": center_payload,
+        "labels": labels.reshape((height, width)),
+        "stats": stats.reshape((rows, 5)),
+        "centers": centers.reshape((rows, 2)),
+        "image_width": width,
+        "image_height": height,
+        "component_rows": rows,
+    }
+    return scan_id
+
+
+def release_capture_scan(scan_id):
+    _MIN_FONT_FALLBACK_SCANS.pop(int(scan_id), None)
+    return True
+
+
 
 def _tight_binary(mask: np.ndarray) -> np.ndarray | None:
     yy, xx = np.where(mask > 0)
@@ -225,6 +277,7 @@ def build_digit_model_from_bytes(
     precomputed_centers_bytes=None,
     precomputed_component_rows=None,
     target_component_label=None,
+    captured_scan_key=None,
 ):
     """Build an ephemeral model using the same captured glyph scan as painting."""
     target_character = str(target_character)
@@ -237,15 +290,28 @@ def build_digit_model_from_bytes(
     stats_payload = bytes(precomputed_stats_bytes or b"")
     center_payload = bytes(precomputed_centers_bytes or b"")
     rows = int(precomputed_component_rows or 0)
-    has_precomputed_scan = bool(label_payload or stats_payload or center_payload or rows)
-    if has_precomputed_scan and not (
-        label_payload and stats_payload and center_payload and rows >= 2 and
-        target_component_label is not None
+    captured_scan = (
+        _MIN_FONT_FALLBACK_SCANS.get(int(captured_scan_key))
+        if captured_scan_key is not None else None
+    )
+    has_precomputed_scan = captured_scan is not None or bool(
+        label_payload or stats_payload or center_payload or rows
+    )
+    if has_precomputed_scan and (
+        target_component_label is None
     ):
         raise RuntimeError("FONT_FALLBACK_PRECOMPUTED_SCAN_INCOMPLETE")
 
-    if has_precomputed_scan:
-        source_shape = None
+    if captured_scan is not None:
+        labels = captured_scan["labels"]
+        stats = captured_scan["stats"]
+        centers = captured_scan["centers"]
+        image_width = int(captured_scan["image_width"])
+        image_height = int(captured_scan["image_height"])
+        rows = int(captured_scan["component_rows"])
+    elif has_precomputed_scan:
+        if not (label_payload and stats_payload and center_payload and rows >= 2):
+            raise RuntimeError("FONT_FALLBACK_PRECOMPUTED_SCAN_INCOMPLETE")
         target_observation = next(
             (
                 item for item in observations
@@ -266,20 +332,21 @@ def build_digit_model_from_bytes(
         image_height = int(target_observation.get("image_height", 0))
         if image_width <= 0 or image_height <= 0:
             raise RuntimeError("FONT_FALLBACK_CAPTURE_IMAGE_SIZE_MISSING")
-        labels_flat = np.frombuffer(label_payload, dtype="<i4")
-        if labels_flat.size != image_width * image_height:
-            raise RuntimeError(
-                f"FONT_FALLBACK_LABEL_SIZE_MISMATCH expected={image_width * image_height} actual={labels_flat.size}"
-            )
-        labels = labels_flat.reshape((image_height, image_width))
-        stats = np.frombuffer(stats_payload, dtype="<i4")
-        if stats.size != rows * 5:
-            raise RuntimeError(f"FONT_FALLBACK_STATS_SIZE_MISMATCH rows={rows} values={stats.size}")
-        stats = stats.reshape((rows, 5))
-        centers = np.frombuffer(center_payload, dtype="<f4")
-        if centers.size != rows * 2:
-            raise RuntimeError(f"FONT_FALLBACK_CENTERS_SIZE_MISMATCH rows={rows} values={centers.size}")
-        centers = centers.reshape((rows, 2))
+        if captured_scan is None:
+            labels_flat = np.frombuffer(label_payload, dtype="<i4")
+            if labels_flat.size != image_width * image_height:
+                raise RuntimeError(
+                    f"FONT_FALLBACK_LABEL_SIZE_MISMATCH expected={image_width * image_height} actual={labels_flat.size}"
+                )
+            labels = labels_flat.reshape((image_height, image_width))
+            stats = np.frombuffer(stats_payload, dtype="<i4")
+            if stats.size != rows * 5:
+                raise RuntimeError(f"FONT_FALLBACK_STATS_SIZE_MISMATCH rows={rows} values={stats.size}")
+            stats = stats.reshape((rows, 5))
+            centers = np.frombuffer(center_payload, dtype="<f4")
+            if centers.size != rows * 2:
+                raise RuntimeError(f"FONT_FALLBACK_CENTERS_SIZE_MISMATCH rows={rows} values={centers.size}")
+            centers = centers.reshape((rows, 2))
 
         target_label = int(target_component_label)
         if target_label <= 0 or target_label >= rows:
