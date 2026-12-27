@@ -264,7 +264,7 @@ internal object PythonReferenceReplacement {
                 val digitToDigit = plannedDigitToDigit[index]
                 val targetAnchor = center(target)
                 val sample = plannedSamples[index]
-                val redrawWithoutDonor = plannedFontFallback[index]
+                val redrawWithoutDonor = sample == null
                 require(!redrawWithoutDonor || digitToDigit) {
                     "PYTHON_REFERENCE_NO_SAFE_NATIVE_DONOR_AND_NO_DIGIT_FONT_FALLBACK: " +
                         "target=${target.text}#${target.id}; replacement=$replacement"
