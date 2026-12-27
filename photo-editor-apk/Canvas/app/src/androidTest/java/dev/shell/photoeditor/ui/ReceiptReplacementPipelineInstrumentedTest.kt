@@ -1214,8 +1214,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                     batchScan = capture.batchScan,
             )
-            assertEquals("Production batch must return six per-target reports", 6, batchPatch!!.reports.size)
-            batchPatch!!.reports.forEachIndexed { index, text ->
+            assertEquals("Production batch must return six per-target reports", 6, batchPatch.reports.size)
+            batchPatch.reports.forEachIndexed { index, text ->
                 assertTrue("Batch target " + targets[index].text + "->" + replacements[index] + " failed: " + text,
                     text.contains("\"pass\": true") || text.contains("\"pass\":true"))
                 assertTrue("A batch patch changed pixels outside its permitted mask: " + text,
@@ -1236,7 +1236,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                     batchScan = capture.batchScan,
             )
-            assertEquals("Reverse-order batch must return six reports", 6, reversePatch!!.reports.size)
+            assertEquals("Reverse-order batch must return six reports", 6, reversePatch.reports.size)
 
             targets.forEachIndexed { index, target ->
                 individualPatches += PythonReferenceReplacement.replace(
@@ -1250,14 +1250,14 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     batchScan = capture.batchScan,
                 )
             }
-            batchOutput = compose(source, listOf(batchPatch!!))
-            reverseOutput = compose(source, listOf(reversePatch!!))
-            val batchPixels = pixels(batchOutput!!)
+            batchOutput = compose(source, listOf(batchPatch))
+            reverseOutput = compose(source, listOf(reversePatch))
+            val batchPixels = pixels(batchOutput)
             assertTrue(
                 "Changing the processing order changed the final receipt pixels",
-                batchPixels.contentEquals(pixels(reverseOutput!!)),
+                batchPixels.contentEquals(pixels(reverseOutput)),
             )
-            val batchColors = batchPatch!!.reports.map { entry ->
+            val batchColors = batchPatch.reports.map { entry ->
                 entry.substringAfter("批量同行统一颜色=").substringBefore("；")
             }.toSet()
             assertEquals(
@@ -1278,7 +1278,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 val box = scan.glyphs[glyphIndex].cell.cropBounds
                 val changedInTarget = (box.top until box.bottom).any { y ->
                     (box.left until box.right).any { x ->
-                        source.getPixel(x, y) != batchOutput!!.getPixel(x, y)
+                        source.getPixel(x, y) != batchOutput.getPixel(x, y)
                     }
                 }
                 assertTrue("Selected source digit " + target.text + "#" + target.id + " was not changed", changedInTarget)
@@ -1291,14 +1291,14 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     appendLine("Operation: " + requested.joinToString(" ") { it.first + "->" + it.third })
                     appendLine("OCR time: " + ocrResult.totalTimeMs + "ms")
                     appendLine("Targets: " + targets.map { it.id })
-                    appendLine("Batch changed pixels: " + batchPatch!!.changedPixels)
+                    appendLine("Batch changed pixels: " + batchPatch.changedPixels)
                     appendLine("Independent single-target checks passed: " + individualPatches.size)
                     appendLine("Shared row colors: " + batchColors)
                     appendLine("Forward/reverse order identical: true")
-                    batchPatch!!.reports.forEach(::appendLine)
+                    batchPatch.reports.forEach(::appendLine)
                 },
             )
-            persistBitmapToSharedPictures(appContext, "receipt-real-six-digit-batch.png", batchOutput!!)
+            persistBitmapToSharedPictures(appContext, "receipt-real-six-digit-batch.png", batchOutput)
             persistTextToSharedDownloads(
                 appContext,
                 "receipt-real-six-digit-batch-report.txt",
@@ -1393,8 +1393,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                     batchScan = capture.batchScan,
             )
-            assertEquals(2, forward!!.reports.size)
-            forward!!.reports.forEach { entry ->
+            assertEquals(2, forward.reports.size)
+            forward.reports.forEach { entry ->
                 assertTrue("Missing seven must be rendered from the multi-style font library: " + entry,
                     entry.contains("font_library_fitted_sdf") && entry.contains("best_font_fit_iou"))
                 assertTrue("Font fallback did not pass the target pixel audit: " + entry,
@@ -1410,7 +1410,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                     batchScan = capture.batchScan,
             )
-            assertEquals(2, reverse!!.reports.size)
+            assertEquals(2, reverse.reports.size)
             fun compose(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
                 val output = source.copy(Bitmap.Config.ARGB_8888, true)
                     ?: error("Could not allocate fallback comparison image")
@@ -1423,8 +1423,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 )
                 return output
             }
-            val forwardBitmap = compose(forward!!)
-            val reverseBitmap = compose(reverse!!)
+            val forwardBitmap = compose(forward)
+            val reverseBitmap = compose(reverse)
             try {
                 val a = IntArray(source.width * source.height)
                 val b = IntArray(source.width * source.height)
@@ -1520,14 +1520,14 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                     batchScan = capture.batchScan,
             )
-            assertEquals("The ten-target call must return ten per-target reports", 10, forward!!.reports.size)
-            forward!!.reports.forEachIndexed { index, entry ->
+            assertEquals("The ten-target call must return ten per-target reports", 10, forward.reports.size)
+            forward.reports.forEachIndexed { index, entry ->
                 assertTrue(
                     "Ten-target batch case " + targets[index].id + " failed: " + entry,
                     entry.contains("\"pass\": true") || entry.contains("\"pass\":true"),
                 )
             }
-            val batchReport = forward!!.reports.first()
+            val batchReport = forward.reports.first()
                 .substringAfter("批量总审计=")
                 .substringBefore("；替换 ")
             val blockedNeighbourPixels = Regex(
@@ -1555,7 +1555,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                     batchScan = capture.batchScan,
             )
-            assertEquals("The reverse-order call must return ten per-target reports", 10, reverse!!.reports.size)
+            assertEquals("The reverse-order call must return ten per-target reports", 10, reverse.reports.size)
 
             fun compose(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
                 val output = source.copy(Bitmap.Config.ARGB_8888, true)
@@ -1576,18 +1576,18 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 }
                 return output
             }
-            forwardOutput = compose(forward!!)
-            reverseOutput = compose(reverse!!)
+            forwardOutput = compose(forward)
+            reverseOutput = compose(reverse)
             val forwardPixels = IntArray(source.width * source.height)
             val reversePixels = IntArray(source.width * source.height)
-            forwardOutput!!.getPixels(forwardPixels, 0, source.width, 0, 0, source.width, source.height)
-            reverseOutput!!.getPixels(reversePixels, 0, source.width, 0, 0, source.width, source.height)
+            forwardOutput.getPixels(forwardPixels, 0, source.width, 0, 0, source.width, source.height)
+            reverseOutput.getPixels(reversePixels, 0, source.width, 0, 0, source.width, source.height)
             assertTrue(
                 "Ten-target output must not depend on selected-character order",
                 forwardPixels.contentEquals(reversePixels),
             )
-            assertTrue("A ten-target batch must produce actual pixel changes", forward!!.changedPixels > 0)
-            persistBitmapToSharedPictures(appContext, "receipt-real-ten-target-batch.png", forwardOutput!!)
+            assertTrue("A ten-target batch must produce actual pixel changes", forward.changedPixels > 0)
+            persistBitmapToSharedPictures(appContext, "receipt-real-ten-target-batch.png", forwardOutput)
             persistTextToSharedDownloads(
                 appContext,
                 "receipt-real-ten-target-batch-report.txt",
@@ -1596,9 +1596,9 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     appendLine("Target count: 10")
                     appendLine("Original target IDs: " + targets.map { it.id })
                     appendLine("Replacements: " + replacements.joinToString(""))
-                    appendLine("Changed pixels: " + forward!!.changedPixels)
+                    appendLine("Changed pixels: " + forward.changedPixels)
                     appendLine("Forward/reverse identical: true")
-                    forward!!.reports.forEach(::appendLine)
+                    forward.reports.forEach(::appendLine)
                 },
             )
         } finally {
@@ -1706,15 +1706,15 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     assertEquals(
                         fixtureName + " multi-target call must return one report per target",
                         selected.size,
-                        patch!!.reports.size,
+                        patch.reports.size,
                     )
-                    patch!!.reports.forEachIndexed { index, entry ->
+                    patch.reports.forEachIndexed { index, entry ->
                         assertTrue(
                             fixtureName + " target " + selected[index].id + " failed: " + entry,
                             entry.contains("\"pass\": true") || entry.contains("\"pass\":true"),
                         )
                     }
-                    val batchReport = patch!!.reports.first()
+                    val batchReport = patch.reports.first()
                         .substringAfter("批量总审计=")
                         .substringBefore("；替换 ")
                     assertTrue(
@@ -1727,12 +1727,12 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     )
                     output = source.copy(Bitmap.Config.ARGB_8888, true)
                         ?: error("Could not allocate receipt output for " + fixtureName)
-                    val patchBitmap = patch!!.bitmap.asAndroidBitmap()
+                    val patchBitmap = patch.bitmap.asAndroidBitmap()
                     try {
-                        android.graphics.Canvas(output!!).drawBitmap(
+                        android.graphics.Canvas(output).drawBitmap(
                             patchBitmap,
-                            patch!!.offset.x.toFloat(),
-                            patch!!.offset.y.toFloat(),
+                            patch.offset.x.toFloat(),
+                            patch.offset.y.toFloat(),
                             android.graphics.Paint().apply {
                                 isFilterBitmap = false
                                 isAntiAlias = false
@@ -1743,18 +1743,18 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     }
                     assertTrue(
                         fixtureName + " must change pixels through the production renderer",
-                        patch!!.changedPixels > 0,
+                        patch.changedPixels > 0,
                     )
                     val outputName = "receipt-matrix-" + fixtureName.substringBeforeLast('.') + ".png"
-                    persistBitmapToSharedPictures(appContext, outputName, output!!)
+                    persistBitmapToSharedPictures(appContext, outputName, output)
                     report.appendLine(
                         fixtureName + ": PASS; image=" + source.width + "x" + source.height +
                             "; OCR input=" + detectionWidth + "x" + detectionHeight +
                             "; OCR characters=" + allCharacters.size +
                             "; targets=" + selected.size +
-                            "; changed pixels=" + patch!!.changedPixels,
+                            "; changed pixels=" + patch.changedPixels,
                     )
-                    patch!!.reports.forEach(report::appendLine)
+                    patch.reports.forEach(report::appendLine)
                 } finally {
                     patch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
                     output?.takeIf { !it.isRecycled }?.recycle()
@@ -1816,14 +1816,14 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                     batchScan = capture.batchScan,
             )
-            assertEquals("The atomic batch must return 100 target reports", 100, forward!!.reports.size)
-            forward!!.reports.forEachIndexed { index, report ->
+            assertEquals("The atomic batch must return 100 target reports", 100, forward.reports.size)
+            forward.reports.forEachIndexed { index, report ->
                 assertTrue(
                     "100-target glyph " + selected[index].id + " failed its per-target audit: " + report,
                     report.contains("\"pass\": true") || report.contains("\"pass\":true"),
                 )
             }
-            val batchReport = forward!!.reports.first().substringAfter("批量总审计=")
+            val batchReport = forward.reports.first().substringAfter("批量总审计=")
                 .substringBefore("；替换 ")
             assertTrue("The batch report must record exactly one global image scan",
                 batchReport.contains("\"full_image_segmentation_passes\": 1"))
@@ -1853,7 +1853,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                     batchScan = capture.batchScan,
             )
-            assertEquals("Reverse-order batch must also return 100 reports", 100, reverse!!.reports.size)
+            assertEquals("Reverse-order batch must also return 100 reports", 100, reverse.reports.size)
 
             fun renderPatch(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
                 val output = source.copy(Bitmap.Config.ARGB_8888, true)
@@ -1875,18 +1875,18 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 return output
             }
 
-            forwardOutput = renderPatch(forward!!)
-            reverseOutput = renderPatch(reverse!!)
+            forwardOutput = renderPatch(forward)
+            reverseOutput = renderPatch(reverse)
             val forwardPixels = IntArray(source.width * source.height)
             val reversePixels = IntArray(source.width * source.height)
-            forwardOutput!!.getPixels(forwardPixels, 0, source.width, 0, 0, source.width, source.height)
-            reverseOutput!!.getPixels(reversePixels, 0, source.width, 0, 0, source.width, source.height)
+            forwardOutput.getPixels(forwardPixels, 0, source.width, 0, 0, source.width, source.height)
+            reverseOutput.getPixels(reversePixels, 0, source.width, 0, 0, source.width, source.height)
             assertTrue(
                 "A 100-target result must be byte-identical when the selection order is reversed",
                 forwardPixels.contentEquals(reversePixels),
             )
 
-            persistBitmapToSharedPictures(appContext, "receipt-synthetic-100-target-batch.png", forwardOutput!!)
+            persistBitmapToSharedPictures(appContext, "receipt-synthetic-100-target-batch.png", forwardOutput)
             persistTextToSharedDownloads(
                 appContext,
                 "receipt-synthetic-100-target-batch-report.txt",
@@ -1895,7 +1895,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     appendLine("Targets: " + selected.size)
                     appendLine("Replacement operation: every digit advances by one modulo 10")
                     appendLine("Replacements: " + replacements.joinToString(""))
-                    appendLine("Output changed pixels: " + forward!!.changedPixels)
+                    appendLine("Output changed pixels: " + forward.changedPixels)
                     appendLine("One full-image segmentation: true")
                     appendLine("One union background repair: true")
                     appendLine("Forward/reverse pixels identical: true")
@@ -1963,8 +1963,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                     batchScan = capture.batchScan,
             )
-            assertEquals("Every target must have a SDF fallback report", 3, forward!!.reports.size)
-            forward!!.reports.forEach { report ->
+            assertEquals("Every target must have a SDF fallback report", 3, forward.reports.size)
+            forward.reports.forEach { report ->
                 assertTrue(
                     "The selected missing glyph did not use multi-style font fallback: " + report,
                     report.contains("font_library_fitted_sdf") &&
@@ -1995,8 +1995,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                     batchScan = capture.batchScan,
             )
-            assertEquals("Reverse fallback batch must also return three reports", 3, reverse!!.reports.size)
-            val fallbackBatchAudit = forward!!.reports.first()
+            assertEquals("Reverse fallback batch must also return three reports", 3, reverse.reports.size)
+            val fallbackBatchAudit = forward.reports.first()
                 .substringAfter("批量总审计=")
                 .substringBefore("；替换 ")
             assertTrue(
@@ -2028,12 +2028,12 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 return output
             }
 
-            forwardOutput = renderPatch(forward!!)
-            reverseOutput = renderPatch(reverse!!)
+            forwardOutput = renderPatch(forward)
+            reverseOutput = renderPatch(reverse)
             val a = IntArray(source.width * source.height)
             val b = IntArray(source.width * source.height)
-            forwardOutput!!.getPixels(a, 0, source.width, 0, 0, source.width, source.height)
-            reverseOutput!!.getPixels(b, 0, source.width, 0, 0, source.width, source.height)
+            forwardOutput.getPixels(a, 0, source.width, 0, 0, source.width, source.height)
+            reverseOutput.getPixels(b, 0, source.width, 0, 0, source.width, source.height)
             assertTrue(
                 "Same-row missing-glyph fallback must not depend on processing order",
                 a.contentEquals(b),
@@ -2041,7 +2041,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             persistBitmapToSharedPictures(
                 appContext,
                 "receipt-synthetic-same-row-font-fallback.png",
-                forwardOutput!!,
+                forwardOutput,
             )
         } finally {
             forward?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
@@ -2142,10 +2142,10 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 sourceBitmap.height,
                 Bitmap.Config.ARGB_8888,
             )
-            val canvas = android.graphics.Canvas(outputBitmap!!)
+            val canvas = android.graphics.Canvas(outputBitmap)
             canvas.drawBitmap(sourceBitmap, 0f, 0f, null)
             canvas.drawBitmap(
-                patchBitmap!!,
+                patchBitmap,
                 pythonPatch.offset.x.toFloat(),
                 pythonPatch.offset.y.toFloat(),
                 android.graphics.Paint().apply {
@@ -2159,8 +2159,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             sourceBitmap.getPixels(
                 originalPixels, 0, sourceBitmap.width, 0, 0, sourceBitmap.width, sourceBitmap.height,
             )
-            outputBitmap!!.getPixels(
-                outputPixels, 0, outputBitmap!!.width, 0, 0, outputBitmap!!.width, outputBitmap!!.height,
+            outputBitmap.getPixels(
+                outputPixels, 0, outputBitmap.width, 0, 0, outputBitmap.width, outputBitmap.height,
             )
             val changed = originalPixels.indices.filter {
                 originalPixels[it] != outputPixels[it]
@@ -2177,7 +2177,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     assertEquals(
                         "Python replacement changed the original sample glyph",
                         sourceBitmap.getPixel(x, y),
-                        outputBitmap!!.getPixel(x, y),
+                        outputBitmap.getPixel(x, y),
                     )
                 }
             }
@@ -2193,7 +2193,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 appendLine("Target: 5 -> 6")
                 appendLine("OCR total: ${ocrResult.totalTimeMs} ms")
                 appendLine("Python changed pixels: ${pythonPatch.changedPixels}")
-                appendLine("Patch: ${patchBitmap!!.width}x${patchBitmap!!.height} at ${pythonPatch.offset}")
+                appendLine("Patch: ${patchBitmap.width}x${patchBitmap.height} at ${pythonPatch.offset}")
                 appendLine("Android patch reconstruction changed pixels: ${changed.size}")
                 appendLine("Archive fields: ${capture.snapshots.single().rendererReadbackFieldHashes.size}/79")
                 capture.diagnostics.forEach(::appendLine)
@@ -2202,7 +2202,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             val outputDirectory = checkNotNull(appContext.getExternalFilesDir(null))
             File(outputDirectory, "receipt-pipeline-report.txt").writeText(reportText)
             File(outputDirectory, "receipt-pipeline-output.png").outputStream().buffered().use {
-                check(outputBitmap!!.compress(Bitmap.CompressFormat.PNG, 100, it))
+                check(outputBitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
             }
         } catch (failure: Throwable) {
             appContext.getExternalFilesDir(null)?.let { directory ->

@@ -86,6 +86,39 @@ private data class PythonReferenceAnchorMatch(
     val seedPixel: Int,
 )
 
+/**
+ * OCR character geometry is only a search cell for disconnected original ink
+ * islands. The resulting glyph bounds and mask are always rebuilt from source
+ * pixels; the OCR quadrilateral is never used as a crop or a painted shape.
+ */
+private data class PythonReferenceOcrCell(
+    val label: OcrCharacterRegion,
+    val advanceAxis: Offset,
+    val crossAxis: Offset,
+    val minAdvance: Float,
+    val maxAdvance: Float,
+    val minCross: Float,
+    val maxCross: Float,
+) {
+    fun normalizedDistance(component: PythonReferenceComponent): Float? {
+        val center = Offset(component.centerX, component.centerY)
+        val along = center.x * advanceAxis.x + center.y * advanceAxis.y
+        val across = center.x * crossAxis.x + center.y * crossAxis.y
+        val centerAlong = (minAdvance + maxAdvance) * 0.5f
+        val centerAcross = (minCross + maxCross) * 0.5f
+        val halfAlong = max(1f, (maxAdvance - minAdvance) * 0.5f)
+        val halfAcross = max(1f, (maxCross - minCross) * 0.5f)
+        val deltaAlong = along - centerAlong
+        val deltaAcross = across - centerAcross
+        val paddingAlong = (halfAlong * 0.04f).coerceIn(1f, 2f)
+        val paddingAcross = (halfAcross * 0.04f).coerceIn(1f, 2f)
+        if (abs(deltaAlong) > halfAlong + paddingAlong ||
+            abs(deltaAcross) > halfAcross + paddingAcross
+        ) return null
+        return hypot(deltaAlong / halfAlong, deltaAcross / halfAcross)
+    }
+}
+
 private data class PythonReferenceQueueNode(
     val cost: Int,
     val owner: Int,
@@ -571,6 +604,151 @@ internal fun scanPythonReferenceGlyphs(
         }
         if (absorbedSatellites.isNotEmpty()) {
             glyphComponents.removeAll { it.label in absorbedSatellites }
+        }
+
+        // Dot-matrix and worn thermal printing can produce a single character
+        // from many similarly sized, disconnected ink islands. A nearest-CC-only
+        // anchor is insufficient there: gather original components inside the
+        // OCR character's local search cell, assign every island to at most one
+        // label, and consolidate only when the source-pixel union spans a
+        // meaningful part of that character cell. The OCR box is never used as
+        // the final glyph boundary.
+        val ocrCells = validLabels.mapNotNull { label ->
+            val advanceAxis = pythonAdvanceAxis(label)
+            val crossAxis = Offset(-advanceAxis.y, advanceAxis.x)
+            val along = label.quadrilateral.map { pythonProjection(it, advanceAxis) }
+            val across = label.quadrilateral.map { pythonProjection(it, crossAxis) }
+            val minAdvance = along.minOrNull() ?: return@mapNotNull null
+            val maxAdvance = along.maxOrNull() ?: return@mapNotNull null
+            val minCross = across.minOrNull() ?: return@mapNotNull null
+            val maxCross = across.maxOrNull() ?: return@mapNotNull null
+            if (maxAdvance - minAdvance < 2f || maxCross - minCross < 2f) {
+                return@mapNotNull null
+            }
+            PythonReferenceOcrCell(
+                label = label,
+                advanceAxis = advanceAxis,
+                crossAxis = crossAxis,
+                minAdvance = minAdvance,
+                maxAdvance = maxAdvance,
+                minCross = minCross,
+                maxCross = maxCross,
+            )
+        }
+        val fragmentsByOcrId = LinkedHashMap<Int, MutableList<PythonReferenceComponent>>()
+        components.forEach { fragment ->
+            if (fragment.label in claimedRawLabels || fragment.label in absorbedSatellites) {
+                return@forEach
+            }
+            val owners = ocrCells.mapNotNull { cell ->
+                cell.normalizedDistance(fragment)?.let { distance -> cell to distance }
+            }.sortedWith(
+                compareBy<Pair<PythonReferenceOcrCell, Float>> { it.second }
+                    .thenBy { it.first.label.id },
+            )
+            val best = owners.firstOrNull() ?: return@forEach
+            val second = owners.getOrNull(1)
+            // Do not force an island into either character when OCR search cells
+            // overlap and their original-pixel distances are effectively tied.
+            if (second != null && second.second - best.second < 0.08f) {
+                return@forEach
+            }
+            fragmentsByOcrId.getOrPut(best.first.label.id) { ArrayList() } += fragment
+        }
+
+        var nextSyntheticComponentLabel =
+            (glyphComponents.maxOfOrNull { it.label } ?: componentCount) + 1
+        var consolidatedOcrCells = 0
+        var consolidatedSourceComponents = 0
+        ocrCells.forEach { cell ->
+            val ocrId = cell.label.id
+            val primaryLabels = matchedByComponent.entries
+                .filter { it.value.id == ocrId }
+                .map { it.key }
+                .toSet()
+            val primaryComponents = glyphComponents.filter { it.label in primaryLabels }
+            val detachedComponents = fragmentsByOcrId[ocrId].orEmpty()
+            if (detachedComponents.isEmpty()) return@forEach
+
+            // An ambiguous anchor is recoverable only from multiple real source
+            // fragments. A uniquely anchored glyph is consolidated only when
+            // detached ink contributes at least 25% of its primary component area.
+            if (primaryComponents.isEmpty()) {
+                if (ocrId !in ambiguousLabels || detachedComponents.size < 2) {
+                    return@forEach
+                }
+            } else {
+                val primaryArea = primaryComponents.sumOf { it.area }
+                val detachedArea = detachedComponents.sumOf { it.area }
+                if (detachedArea < max(6, (primaryArea * 0.25f).roundToInt())) {
+                    return@forEach
+                }
+            }
+
+            val groupComponents = (primaryComponents + detachedComponents)
+                .distinctBy { it.label }
+            if (groupComponents.size < 2) return@forEach
+            val pixelCount = groupComponents.sumOf { it.sourceIndices.size }
+            if (pixelCount < 6) return@forEach
+            val sourcePixels = IntArray(pixelCount)
+            var sourceOffset = 0
+            groupComponents.forEach { component ->
+                component.sourceIndices.copyInto(
+                    destination = sourcePixels,
+                    destinationOffset = sourceOffset,
+                )
+                sourceOffset += component.sourceIndices.size
+            }
+            val merged = pythonComponentFromPixels(
+                label = nextSyntheticComponentLabel,
+                sourceIndices = sourcePixels,
+                imageWidth = width,
+            ) ?: return@forEach
+
+            val boundsAlong = listOf(
+                Offset(merged.left.toFloat(), merged.top.toFloat()),
+                Offset((merged.left + merged.width).toFloat(), merged.top.toFloat()),
+                Offset((merged.left + merged.width).toFloat(), (merged.top + merged.height).toFloat()),
+                Offset(merged.left.toFloat(), (merged.top + merged.height).toFloat()),
+            ).map { pythonProjection(it, cell.advanceAxis) }
+            val boundsAcross = listOf(
+                Offset(merged.left.toFloat(), merged.top.toFloat()),
+                Offset((merged.left + merged.width).toFloat(), merged.top.toFloat()),
+                Offset((merged.left + merged.width).toFloat(), (merged.top + merged.height).toFloat()),
+                Offset(merged.left.toFloat(), (merged.top + merged.height).toFloat()),
+            ).map { pythonProjection(it, cell.crossAxis) }
+            val cellAdvanceSpan = cell.maxAdvance - cell.minAdvance
+            val cellCrossSpan = cell.maxCross - cell.minCross
+            val glyphAdvanceSpan = (boundsAlong.maxOrNull() ?: 0f) -
+                (boundsAlong.minOrNull() ?: 0f)
+            val glyphCrossSpan = (boundsAcross.maxOrNull() ?: 0f) -
+                (boundsAcross.minOrNull() ?: 0f)
+            if (glyphAdvanceSpan < cellAdvanceSpan * 0.30f ||
+                glyphCrossSpan < cellCrossSpan * 0.30f
+            ) {
+                return@forEach
+            }
+
+            val consumedLabels = groupComponents.mapTo(mutableSetOf()) { it.label }
+            glyphComponents.removeAll { it.label in consumedLabels }
+            consumedLabels.forEach { matchedByComponent.remove(it) }
+            glyphComponents += merged
+            matchedByComponent[merged.label] = cell.label
+            ambiguousLabels.remove(ocrId)
+            missingLabels.remove(ocrId)
+            nextSyntheticComponentLabel++
+            consolidatedOcrCells++
+            consolidatedSourceComponents += groupComponents.size
+            diagnostics += "原图分离墨迹合并：" + cell.label.text + "#" + ocrId +
+                "；合并原始像素组件=" + groupComponents.size +
+                "；墨迹像素=" + merged.area +
+                "；真实像素边界=(" + merged.left + "," + merged.top + "," +
+                merged.width + "," + merged.height + ")。"
+        }
+        if (consolidatedOcrCells > 0) {
+            diagnostics += "点阵/断裂字形归组：OCR 字符单元=" + consolidatedOcrCells +
+                "；合并原图连通域=" + consolidatedSourceComponents +
+                "；未缩放、未插值、未生成新墨迹像素。"
         }
 
         validLabels.asSequence()
