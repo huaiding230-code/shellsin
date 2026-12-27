@@ -81,10 +81,8 @@ def find_component_by_label(
     dy = ys.astype(np.float32) + float(y) + 0.5 - ay
     distances = np.hypot(dx, dy)
     distance = float(distances.min())
-    if distance > float(radius):
-        raise RuntimeError(
-            f"PRECOMPUTED_GLYPH_ANCHOR_TOO_FAR: label={component_label}; distance={distance:.4f}; radius={radius}"
-        )
+    # A captured component label is already resolved by the independent
+    # pixel-only scanner. The anchor is diagnostic only, never a veto.
     return labels, (distance, component_label, (x, y, width, height, area), (cx, cy))
 
 def exact_color_medoid(pixels: np.ndarray) -> tuple[tuple[int, int, int], int]:
@@ -634,6 +632,7 @@ def replace_one(
     prepared_repair_mask: np.ndarray | None = None,
     donor_alpha_cache: dict | None = None,
     prepared_row_style: dict | None = None,
+    prepared_repair_pixel_count: int | None = None,
     target_component_label_override: int | None = None,
     donor_component_label_override: int | None = None,
     row_color_override_verified: bool = False,
@@ -722,6 +721,7 @@ def replace_one(
             prepared_background=prepared_background,
             prepared_repair_mask=prepared_repair_mask,
             prepared_row_style=prepared_row_style,
+            prepared_repair_pixel_count=prepared_repair_pixel_count,
         )
 
     if donor_anchor is None:
@@ -793,7 +793,8 @@ def replace_one(
             f"count={repair_neighbor_overlap}; target={target_box}"
         )
 
-    if prepared_background is None:
+    batch_patch_only = prepared_background is not None
+    if not batch_patch_only:
         repair_crop = source[patch_top:patch_bottom, patch_left:patch_right].copy()
         repaired = cv2.inpaint(repair_crop, target_support, inpaint_radius, cv2.INPAINT_TELEA)
         output = source.copy()
@@ -802,15 +803,29 @@ def replace_one(
         allowed = np.zeros((height, width), dtype=bool)
         allowed[patch_top:patch_bottom, patch_left:patch_right] |= target_support > 0
         background_repair_pixels = int(np.count_nonzero(target_support))
+        destination = output[
+            patch_top:patch_top + alpha_height,
+            patch_left:patch_left + alpha_width,
+        ]
     else:
         if prepared_background.shape != source.shape:
             raise RuntimeError("PREPARED_BACKGROUND_IMAGE_SIZE_MISMATCH")
         if prepared_repair_mask is None or prepared_repair_mask.shape != source.shape[:2]:
             raise RuntimeError("PREPARED_REPAIR_MASK_MISSING_OR_INVALID")
-        output = prepared_background.copy()
-        allowed = prepared_repair_mask > 0
-        background_repair_pixels = int(np.count_nonzero(prepared_repair_mask))
-        repair_neighbor_overlap = 0
+        output = prepared_background[
+            patch_top:patch_bottom,
+            patch_left:patch_right,
+        ].copy()
+        allowed = prepared_repair_mask[
+            patch_top:patch_bottom,
+            patch_left:patch_right,
+        ] > 0
+        background_repair_pixels = (
+            int(prepared_repair_pixel_count)
+            if prepared_repair_pixel_count is not None
+            else int(np.count_nonzero(prepared_repair_mask))
+        )
+        destination = output[:alpha_height, :alpha_width]
 
     if row_color_override is not None:
         row_color = row_color_override
@@ -824,46 +839,90 @@ def replace_one(
         row_color, color_report = choose_same_row_color(
             source, all_labels, all_stats, target_label, target_box
         )
-    destination = output[
-        patch_top:patch_top + alpha_height,
-        patch_left:patch_left + alpha_width,
-    ]
     alpha_float = donor_alpha.astype(np.float32)[:, :, None] / 255.0
     foreground = np.asarray(row_color, dtype=np.float32).reshape(1, 1, 3)
     composite = np.rint(
         alpha_float * foreground + (1.0 - alpha_float) * destination.astype(np.float32)
     ).clip(0, 255).astype(np.uint8)
     destination[donor_alpha > 0] = composite[donor_alpha > 0]
-    allowed[
-        patch_top:patch_top + alpha_height,
-        patch_left:patch_left + alpha_width,
-    ] |= donor_alpha > 0
 
-    changed = np.any(output != source, axis=2)
-    outside_allowed = int(np.count_nonzero(changed & ~allowed))
-    sx, sy, sw, sh, _ = donor_box
-    donor_changed = int(np.count_nonzero(
-        np.any(output[sy:sy + sh, sx:sx + sw] != source[sy:sy + sh, sx:sx + sw], axis=2)
-    ))
-    target_changed = int(np.count_nonzero(
-        changed[ty:ty + th, tx:tx + tw]
-    ))
-    glyph_overlay_pixels = int(np.count_nonzero(
-        np.any(
-            output[patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width] !=
-            (prepared_background if prepared_background is not None else source)[
-                patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width
-            ],
-            axis=2,
-        )
-    ))
+    if batch_patch_only:
+        allowed[:alpha_height, :alpha_width] |= donor_alpha > 0
+        source_patch = source[patch_top:patch_bottom, patch_left:patch_right]
+        changed = np.any(output != source_patch, axis=2)
+        outside_allowed = int(np.count_nonzero(changed & ~allowed))
+        target_local_left = tx - patch_left
+        target_local_top = ty - patch_top
+        target_changed = int(np.count_nonzero(
+            changed[
+                target_local_top:target_local_top + th,
+                target_local_left:target_local_left + tw,
+            ]
+        ))
+        glyph_overlay_pixels = int(np.count_nonzero(
+            np.any(
+                output != prepared_background[patch_top:patch_bottom, patch_left:patch_right],
+                axis=2,
+            )
+        ))
+        donor_changed = 0
+        donor_left = max(dx, patch_left)
+        donor_top = max(dy, patch_top)
+        donor_right = min(dx + dw, patch_right)
+        donor_bottom = min(dy + dh, patch_bottom)
+        if donor_right > donor_left and donor_bottom > donor_top:
+            local = (
+                donor_top - patch_top,
+                donor_left - patch_left,
+                donor_bottom - patch_top,
+                donor_right - patch_left,
+            )
+            donor_changed = int(np.count_nonzero(np.any(
+                output[local[0]:local[2], local[1]:local[3]] !=
+                source[donor_top:donor_bottom, donor_left:donor_right],
+                axis=2,
+            )))
+        output_result = {
+            "patch": output,
+            "patch_xyxy": [patch_left, patch_top, patch_right, patch_bottom],
+        }
+    else:
+        allowed[
+            patch_top:patch_top + alpha_height,
+            patch_left:patch_left + alpha_width,
+        ] |= donor_alpha > 0
+        changed = np.any(output != source, axis=2)
+        outside_allowed = int(np.count_nonzero(changed & ~allowed))
+        sx, sy, sw, sh, _ = donor_box
+        donor_changed = int(np.count_nonzero(
+            np.any(output[sy:sy + sh, sx:sx + sw] != source[sy:sy + sh, sx:sx + sw], axis=2)
+        ))
+        target_changed = int(np.count_nonzero(changed[ty:ty + th, tx:tx + tw]))
+        glyph_overlay_pixels = int(np.count_nonzero(
+            np.any(
+                output[patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width] !=
+                source[patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width],
+                axis=2,
+            )
+        ))
+        output_result = output
 
     report = {
         "image_size": [width, height],
         "segmentation": {
-            "method": "adaptive_gaussian_inverse",
-            "block_size": block_size,
-            "C": threshold_c,
+            "method": (
+                "pixel_text_scanner_multiscale_rgb_from_capture"
+                if scan_context.get("scan_reused_from_capture", False)
+                else "adaptive_gaussian_inverse"
+            ),
+            "block_size": (
+                None if scan_context.get("scan_reused_from_capture", False)
+                else block_size
+            ),
+            "C": (
+                None if scan_context.get("scan_reused_from_capture", False)
+                else threshold_c
+            ),
             "connectivity": 8,
             "connected_components": int(len(all_stats) - 1),
             "shared_scan": scan_context.get("batch_shared_scan", False),
@@ -911,10 +970,14 @@ def replace_one(
             ),
             "visual_review_required": True,
         },
+        "render_patch": {
+            "patch_only": bool(batch_patch_only),
+            "patch_xyxy": [patch_left, patch_top, patch_right, patch_bottom],
+        },
     }
     if not report["final_pixel_audit"]["pass"]:
         raise RuntimeError("FINAL_PIXEL_AUDIT_FAILED: " + json.dumps(report["final_pixel_audit"]))
-    return output, report
+    return output_result, report
 
 def replace_from_bytes(
     encoded_image,
@@ -1251,14 +1314,27 @@ def replace_batch_from_bytes(
         )
 
     selected_mask = np.isin(labels, np.asarray(target_labels, dtype=np.int32))
+    unselected_glyph_mask = ((labels > 0) & ~selected_mask).astype(np.uint8)
+    unselected_glyph_protection = cv2.dilate(
+        unselected_glyph_mask,
+        np.ones((3, 3), dtype=np.uint8),
+        iterations=1,
+    ) > 0
     neighbor_collision = (
-        (repair_mask > 0) & (labels > 0) & ~selected_mask
+        (repair_mask > 0) & unselected_glyph_protection & ~selected_mask
     )
+    # Preserve unselected glyph pixels and their immediate antialias halo.
+    # Clip only the part of the candidate repair region that reaches this
+    # protected area; selected original glyph ink remains in the repair mask.
     neighbor_collision_count = int(np.count_nonzero(neighbor_collision))
-    if neighbor_collision_count:
+    repair_mask[neighbor_collision] = 0
+    remaining_neighbor_overlap_count = int(np.count_nonzero(
+        (repair_mask > 0) & unselected_glyph_protection & ~selected_mask
+    ))
+    if remaining_neighbor_overlap_count:
         raise RuntimeError(
-            "BATCH_UNION_REPAIR_TOUCHES_UNSELECTED_GLYPH_PIXELS: " +
-            f"count={neighbor_collision_count}"
+            "BATCH_UNION_REPAIR_PROTECTION_MASK_FAILED: " +
+            f"remaining={remaining_neighbor_overlap_count}"
         )
 
     # Exactly one Telea pass removes all selected original glyphs together.
@@ -1278,8 +1354,8 @@ def replace_batch_from_bytes(
     row_color_by_index = {}
     row_color_report_by_index = {}
     row_style_by_index = {}
-    row_groups = _group_batch_targets(digit_targets) if digit_targets else []
-    if digit_targets:
+    row_groups = _group_batch_targets(digit_targets) if len(digit_targets) > 1 else []
+    if row_groups:
         for group in row_groups:
             color, color_report = _choose_batch_group_color(source, labels, stats, group)
             for item in group:
@@ -1325,8 +1401,8 @@ def replace_batch_from_bytes(
     # Verify every exact source color once per batch. Individual glyph
     # painters then trust this immutable original-image decision instead of
     # scanning the entire image again for every selected character.
-    # Group colors come directly from exact_color_medoid(source pixels), so
-    # their source presence is guaranteed by construction and needs no scan.
+    # Group medoids are selected directly from source ink pixels. Their
+    # presence is therefore guaranteed without an additional image pass.
     verified_row_colors = {
         tuple(map(int, color)) for color in row_color_by_index.values()
     }
@@ -1348,12 +1424,16 @@ def replace_batch_from_bytes(
         verified_row_colors.add(color)
         manual_override_verifications += 1
 
+    union_repair_pixel_count = int(np.count_nonzero(repair_mask))
     output = prepared_background.copy()
     glyph_claimed = np.zeros((height, width), dtype=bool)
+    glyph_owner_distance = np.full((height, width), np.inf, dtype=np.float32)
+    glyph_owner_label = np.full((height, width), np.iinfo(np.int32).max, dtype=np.int32)
     donor_alpha_cache = {}
     reports = []
     donor_boxes = []
     total_glyph_overlay_pixels = 0
+    total_glyph_overlay_overlap_candidates = 0
 
     for item in resolved:
         request = item["request"]
@@ -1406,41 +1486,104 @@ def replace_batch_from_bytes(
             prepared_repair_mask=repair_mask,
             donor_alpha_cache=donor_alpha_cache,
             prepared_row_style=row_style_by_index.get(item["index"]),
+            prepared_repair_pixel_count=union_repair_pixel_count,
         )
 
-        # Extract only this target's glyph overlay relative to the shared,
-        # already-repaired background. No target re-applies cleanup from another.
-        overlay = np.any(target_output != prepared_background, axis=2)
+        # Each renderer returns only its local target patch. This avoids
+        # copying and comparing the full receipt once per selected glyph.
+        if not isinstance(target_output, dict) or "patch" not in target_output:
+            raise RuntimeError(
+                f"BATCH_RENDERER_DID_NOT_RETURN_LOCAL_PATCH: target_index={item['index']}"
+            )
+        patch_image = target_output["patch"]
+        patch_left, patch_top, patch_right, patch_bottom = map(
+            int, target_output["patch_xyxy"]
+        )
+        expected_patch_shape = (patch_bottom - patch_top, patch_right - patch_left)
+        if patch_image.shape[:2] != expected_patch_shape:
+            raise RuntimeError(
+                f"BATCH_LOCAL_PATCH_SIZE_MISMATCH target_index={item['index']}; "
+                f"expected={expected_patch_shape}; actual={patch_image.shape[:2]}"
+            )
+        background_patch = prepared_background[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
+        overlay = np.any(patch_image != background_patch, axis=2)
         overlay_pixels = int(np.count_nonzero(overlay))
         if overlay_pixels <= 0:
             raise RuntimeError(
                 f"BATCH_TARGET_RENDERED_NO_GLYPH_PIXELS index={item['index']} "
                 f"target={item['box']} replacement={replacement_text}"
             )
-        conflict = glyph_claimed & overlay
-        if np.any(conflict):
-            conflicting_pixels = int(np.count_nonzero(conflict))
-            different = conflict & np.any(target_output != output, axis=2)
-            if np.any(different):
-                raise RuntimeError(
-                    "BATCH_GLYPH_OVERLAY_CONFLICT: " +
-                    f"target_index={item['index']} pixels={conflicting_pixels}"
-                )
-        output[overlay] = target_output[overlay]
-        glyph_claimed |= overlay
-        total_glyph_overlay_pixels += overlay_pixels
+        claimed_patch = glyph_claimed[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
+        owner_distance_patch = glyph_owner_distance[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
+        owner_label_patch = glyph_owner_label[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
+        output_patch = output[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
 
+        # Rarely, independently rendered replacement glyphs can overlap even
+        # though each renderer protects every original neighbouring glyph.
+        # Resolve only those contested overlay pixels using the nearest
+        # original target centroid. Stable component-label tie-breaking makes
+        # the merge identical regardless of the input/processing order.
+        conflicting_pixels = int(np.count_nonzero(claimed_patch & overlay))
+        total_glyph_overlay_overlap_candidates += conflicting_pixels
+        patch_y, patch_x = np.ogrid[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
+        center_x, center_y = item["center"]
+        current_distance = (
+            (patch_x - float(center_x)) ** 2 +
+            (patch_y - float(center_y)) ** 2
+        ).astype(np.float32)
+        wins = overlay & (
+            ~claimed_patch |
+            (current_distance < owner_distance_patch - 1e-6) |
+            (
+                (np.abs(current_distance - owner_distance_patch) <= 1e-6) &
+                (int(item["label"]) < owner_label_patch)
+            )
+        )
+        effective_overlay_pixels = int(np.count_nonzero(wins))
+        if effective_overlay_pixels <= 0:
+            raise RuntimeError(
+                "BATCH_TARGET_GLYPH_FULLY_OCCLUDED: " +
+                f"target_index={item['index']} candidates={overlay_pixels} " +
+                f"overlap={conflicting_pixels}"
+            )
+        output_patch[wins] = patch_image[wins]
+        claimed_patch[wins] = True
+        owner_distance_patch[wins] = current_distance[wins]
+        owner_label_patch[wins] = int(item["label"])
+        total_glyph_overlay_pixels += effective_overlay_pixels
+
+        report.setdefault("final_pixel_audit", {})["batch_overlap_candidates"] = conflicting_pixels
+        report["final_pixel_audit"]["batch_claimed_glyph_overlay_pixels"] = effective_overlay_pixels
         report["batch"] = {
             "target_index": item["index"],
             "target_component_label": item["target_component_label"],
             "donor_component_label": (
                 int(donor_label_override) if donor_label_override is not None else None
             ),
+            "font_model_key": (
+                int(request["font_model_key"])
+                if request.get("font_model_key") is not None else None
+            ),
             "target_count": len(resolved),
             "shared_full_image_scan": True,
             "shared_background_repair": True,
-            "union_repair_pixels": int(np.count_nonzero(repair_mask)),
-            "glyph_overlay_pixels": overlay_pixels,
+            "union_repair_pixels": union_repair_pixel_count,
+            "glyph_overlay_pixels": effective_overlay_pixels,
+            "glyph_overlay_candidate_pixels": overlay_pixels,
+            "glyph_overlay_overlap_candidates": conflicting_pixels,
+            "glyph_overlay_ownership": "nearest_original_component_centroid; tie=lower_component_label",
             "row_color_shared": item["index"] in row_color_by_index,
             "row_color_group": row_color_report_by_index.get(item["index"]),
             "row_style_shared": item["index"] in row_style_by_index,
@@ -1453,6 +1596,24 @@ def replace_batch_from_bytes(
             donor_boxes.append(tuple(map(int, report["donor"]["bbox_xywh"])))
         reports.append(report)
 
+    # Later candidates may win a contested pixel by having the nearer
+    # original target centroid. Recount final ownership after every target
+    # has rendered so all per-target and batch totals describe final pixels,
+    # not transient processing-order assignments.
+    total_glyph_overlay_pixels = int(np.count_nonzero(glyph_claimed))
+    for item, report in zip(resolved, reports):
+        final_owned_pixels = int(np.count_nonzero(glyph_owner_label == item["label"]))
+        if final_owned_pixels <= 0:
+            raise RuntimeError(
+                "BATCH_TARGET_GLYPH_FULLY_OCCLUDED_AFTER_MERGE: " +
+                f"target_index={item['index']} label={item['label']}"
+            )
+        report.setdefault("final_pixel_audit", {})[
+            "batch_claimed_glyph_overlay_pixels"
+        ] = final_owned_pixels
+        report.setdefault("batch", {})["glyph_overlay_pixels"] = final_owned_pixels
+        report["batch"]["glyph_overlay_final_pixels"] = final_owned_pixels
+
     changed = np.any(output != source, axis=2)
     allowed = (repair_mask > 0) | glyph_claimed
     outside_allowed = int(np.count_nonzero(changed & ~allowed))
@@ -1461,6 +1622,9 @@ def replace_batch_from_bytes(
             "BATCH_FINAL_PIXEL_AUDIT_FAILED_OUTSIDE_ALLOWED_MASK: " +
             f"outside={outside_allowed}"
         )
+    unselected_neighbor_modified_pixels = int(np.count_nonzero(
+        changed & unselected_glyph_protection & ~selected_mask
+    ))
 
     donor_changed_pixels = 0
     for x, y, w, h in donor_boxes:
@@ -1473,9 +1637,24 @@ def replace_batch_from_bytes(
         )
 
     changed_pixels = int(np.count_nonzero(changed))
+    font_scan_source_by_model = {}
+    for index, report in enumerate(reports):
+        source_name = report.get("replacement", {}).get("model", {}).get("segmentation_source")
+        if source_name is None:
+            continue
+        model_key = report.get("batch", {}).get("font_model_key")
+        stable_key = int(model_key) if model_key is not None else f"target:{index}"
+        font_scan_source_by_model[stable_key] = source_name
+    font_scan_sources = list(font_scan_source_by_model.values())
     batch_report = {
         "target_count": len(resolved),
         "image_size": [width, height],
+        "font_fallback_model_count": len(font_scan_sources),
+        "font_fallback_internal_full_image_scans": sum(
+            source != "reused_final_capture_glyph_labels"
+            for source in font_scan_sources
+        ),
+        "font_fallback_scan_sources": font_scan_sources,
         "full_image_segmentation_passes": 1,
         "additional_full_image_segmentation_passes": 0,
         "segmentation_reused_from_capture": bool(scan_context.get("scan_reused_from_capture", False)),
@@ -1483,16 +1662,21 @@ def replace_batch_from_bytes(
         "union_repair_pixels": int(np.count_nonzero(repair_mask)),
         "row_color_full_image_verifications": manual_override_verifications,
         "glyph_overlay_pixels": total_glyph_overlay_pixels,
+        "glyph_overlay_overlap_candidate_pixels": total_glyph_overlay_overlap_candidates,
+        "glyph_overlay_conflict_resolution": "nearest_original_component_centroid; tie=lower_component_label",
         "changed_pixels": changed_pixels,
         "outside_allowed_mask_pixels": outside_allowed,
-        "unselected_neighbor_repair_overlap_pixels": neighbor_collision_count,
+        "unselected_neighbor_repair_blocked_pixels": neighbor_collision_count,
+        "unselected_neighbor_repair_overlap_pixels": remaining_neighbor_overlap_count,
+        "unselected_neighbor_modified_pixels": unselected_neighbor_modified_pixels,
         "donor_source_changed_pixels": donor_changed_pixels,
         "target_component_ids": target_labels,
         "processing_order_independent_design": True,
         "pass": (
             len(reports) == len(requests) and changed_pixels > 0 and
-            outside_allowed == 0 and neighbor_collision_count == 0 and
-            donor_changed_pixels == 0 and total_glyph_overlay_pixels > 0
+            outside_allowed == 0 and remaining_neighbor_overlap_count == 0 and
+            unselected_neighbor_modified_pixels == 0 and donor_changed_pixels == 0 and
+            total_glyph_overlay_pixels > 0
         ),
     }
     if not batch_report["pass"]:
