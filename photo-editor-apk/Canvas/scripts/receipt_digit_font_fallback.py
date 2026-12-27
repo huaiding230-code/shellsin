@@ -312,6 +312,37 @@ def build_digit_model_from_bytes(
     elif has_precomputed_scan:
         if not (label_payload and stats_payload and center_payload and rows >= 2):
             raise RuntimeError("FONT_FALLBACK_PRECOMPUTED_SCAN_INCOMPLETE")
+        target_metadata = next(
+            (
+                item for item in observations
+                if int(item.get("pixel_label", -1)) == int(target_component_label)
+            ),
+            None,
+        )
+        if target_metadata is None:
+            raise RuntimeError(
+                f"FONT_FALLBACK_TARGET_LABEL_NOT_IN_CAPTURE: label={target_component_label}"
+            )
+        image_width = int(target_metadata.get("image_width", 0))
+        image_height = int(target_metadata.get("image_height", 0))
+        if image_width <= 0 or image_height <= 0:
+            raise RuntimeError("FONT_FALLBACK_CAPTURE_IMAGE_SIZE_MISSING")
+        labels_flat = np.frombuffer(label_payload, dtype="<i4")
+        if labels_flat.size != image_width * image_height:
+            raise RuntimeError(
+                f"FONT_FALLBACK_LABEL_SIZE_MISMATCH expected={image_width * image_height} actual={labels_flat.size}"
+            )
+        labels = labels_flat.reshape((image_height, image_width))
+        stats = np.frombuffer(stats_payload, dtype="<i4")
+        if stats.size != rows * 5:
+            raise RuntimeError(f"FONT_FALLBACK_STATS_SIZE_MISMATCH rows={rows} values={stats.size}")
+        stats = stats.reshape((rows, 5))
+        centers = np.frombuffer(center_payload, dtype="<f4")
+        if centers.size != rows * 2:
+            raise RuntimeError(f"FONT_FALLBACK_CENTERS_SIZE_MISMATCH rows={rows} values={centers.size}")
+        centers = centers.reshape((rows, 2))
+
+    if has_precomputed_scan:
         target_observation = next(
             (
                 item for item in observations
@@ -327,27 +358,6 @@ def build_digit_model_from_bytes(
         target_y0 = int(target_observation["y"])
         target_width = int(target_observation["w"])
         target_height = int(target_observation["h"])
-        # The exact image width/height are carried on each captured observation.
-        image_width = int(target_observation.get("image_width", 0))
-        image_height = int(target_observation.get("image_height", 0))
-        if image_width <= 0 or image_height <= 0:
-            raise RuntimeError("FONT_FALLBACK_CAPTURE_IMAGE_SIZE_MISSING")
-        if captured_scan is None:
-            labels_flat = np.frombuffer(label_payload, dtype="<i4")
-            if labels_flat.size != image_width * image_height:
-                raise RuntimeError(
-                    f"FONT_FALLBACK_LABEL_SIZE_MISMATCH expected={image_width * image_height} actual={labels_flat.size}"
-                )
-            labels = labels_flat.reshape((image_height, image_width))
-            stats = np.frombuffer(stats_payload, dtype="<i4")
-            if stats.size != rows * 5:
-                raise RuntimeError(f"FONT_FALLBACK_STATS_SIZE_MISMATCH rows={rows} values={stats.size}")
-            stats = stats.reshape((rows, 5))
-            centers = np.frombuffer(center_payload, dtype="<f4")
-            if centers.size != rows * 2:
-                raise RuntimeError(f"FONT_FALLBACK_CENTERS_SIZE_MISMATCH rows={rows} values={centers.size}")
-            centers = centers.reshape((rows, 2))
-
         target_label = int(target_component_label)
         if target_label <= 0 or target_label >= rows:
             raise RuntimeError(
@@ -358,8 +368,10 @@ def build_digit_model_from_bytes(
             raise RuntimeError(
                 f"FONT_FALLBACK_TARGET_BOUNDS_MISMATCH label={target_label}; stats={target_box}"
             )
-        target_pixels = np.argwhere(labels[target_y0:target_y0 + target_height,
-                                          target_x0:target_x0 + target_width] == target_label)
+        target_pixels = np.argwhere(labels[
+            target_y0:target_y0 + target_height,
+            target_x0:target_x0 + target_width,
+        ] == target_label)
         if len(target_pixels) != target_box[4] or len(target_pixels) == 0:
             raise RuntimeError(
                 f"FONT_FALLBACK_TARGET_PIXEL_COUNT_MISMATCH label={target_label}; "
@@ -395,7 +407,6 @@ def build_digit_model_from_bytes(
         resolved, _, _, _ = _resolve_observation_components(binary, observations, excluded_ids)
         labels = None
         scan_method = "font_fallback_internal_scan"
-
     document_samples = [entry for entry in resolved if entry["text"] == target_character]
     document_model = _build_document_digit_model(document_samples, target_height)
     if document_model is not None:
