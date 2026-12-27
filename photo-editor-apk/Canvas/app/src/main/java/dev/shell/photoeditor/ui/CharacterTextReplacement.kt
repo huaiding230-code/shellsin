@@ -1299,7 +1299,7 @@ private fun captureTextCharacterSnapshotsImpl(
             sourceBounds = IntRect(left, top, right, bottom),
             bounds = eraseBounds,
             quadrilateral = character.quadrilateral,
-            // OCR 四边形仅作识别溯源；重绘位置和尺寸均来自原图像素。
+            // 本字段存放的是 PixelTextScanner 生成的像素字格四边形；不使用 OCR 框绘制。
             sourceCenter = targetCenter,
             cropOffset = IntOffset(left, top),
             cropWidthPx = right - left,
@@ -1419,7 +1419,7 @@ private fun captureTextCharacterSnapshotsImpl(
     val diagnostics = scanDiagnostics + listOf(
         "扫描源图：${source.width}×${source.height}px；PixelTextScanner 全图独立像素分割；OCR 标签=${originalOcrCharacters.size}；选中=${characters.size}。",
         "独立像素字格：${pythonScan.componentCount}；边界、方向、行列和间隔全部由原图像素计算；OCR 不参与字形拆分或并字。",
-        "像素行/列：${lineCount}；唯一 OCR/连通域关联：${mappedCharacters}/${pythonScan.validLabelCount} 个有效 OCR 标签（原始标签总数 ${originalOcrCharacters.size}）；选中字素关联：${mappedSelectedCharacters}/${characters.size}；锚点歧义：${finalAssociation.ambiguousCharacterLabels}。",
+        "像素行/列：${lineCount}；唯一 OCR/像素字格关联：${mappedCharacters}/${pythonScan.validLabelCount} 个有效 OCR 标签（原始标签总数 ${originalOcrCharacters.size}）；选中字素关联：${mappedSelectedCharacters}/${characters.size}；锚点歧义：${finalAssociation.ambiguousCharacterLabels}。",
         "像素几何来源：PixelTextScanner 多尺度 RGB 对比、局部阈值、真实像素方向/行列投影；OCR 中心仅在分割完成后用于贴文字标签。",
     )
     return TextReplacementCaptureResult(

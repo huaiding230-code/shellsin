@@ -16,6 +16,8 @@ import kotlin.math.max
 internal data class PixelSemanticAssociationResult(
     val glyphs: List<ScannedImageGlyph>,
     val labelsByGlyphIndex: Map<Int, OcrCharacterRegion>,
+    val splitMergedPixelRuns: Int,
+    val recoveredCharacterLabels: Int,
     val ambiguousCharacterLabels: Int,
 )
 
@@ -115,6 +117,8 @@ internal fun associateOcrLabelsWithPixelGlyphs(
     return PixelSemanticAssociationResult(
         glyphs = glyphs,
         labelsByGlyphIndex = assignments,
+        splitMergedPixelRuns = 0,
+        recoveredCharacterLabels = 0,
         ambiguousCharacterLabels = ambiguous,
     )
 }
@@ -197,9 +201,7 @@ internal fun scanPixelTextAndAssociateOcrLabels(
     }
 
     if (protectedLabel != null) {
-        check(labels.any { it == protectedLabel }) {
-            "PIXEL_TEXT_PROTECTED_COMPONENT_LABEL_MISSING"
-        }
+        require(protectedLabel < rows) { "PIXEL_TEXT_PROTECTED_COMPONENT_LABEL_OUT_OF_RANGE" }
         val offset = protectedLabel * 5
         protectedStats.copyInto(stats, offset)
         protectedCenter.copyInto(centers, protectedLabel * 2)
