@@ -53,12 +53,8 @@ internal object PythonReferenceReplacement {
         references: List<OcrCharacterRegion>,
         selectedIds: Set<Int>,
         approvedSampleIds: Set<Int>?,
-    ): OcrCharacterRegion {
-        if (approvedSampleIds != null) {
-            require(approvedSampleIds.isNotEmpty()) {
-                "PYTHON_REFERENCE_NO_PIXEL_APPROVED_SAMPLE: target=${target.text}#${target.id}; replacement=$replacement"
-            }
-        }
+    ): OcrCharacterRegion? {
+        if (approvedSampleIds != null && approvedSampleIds.isEmpty()) return null
         val targetCenter = center(target)
         val axis = advanceAxis(target)
         val cross = Offset(-axis.y, axis.x)
@@ -93,10 +89,6 @@ internal object PythonReferenceReplacement {
             .toList()
 
         return candidates.firstOrNull()?.region
-            ?: throw IllegalStateException(
-                "PYTHON_REFERENCE_SAMPLE_NOT_FOUND: target=${target.text}#${target.id}; " +
-                    "replacement=$replacement; same-row OCR reference glyph not found",
-            )
     }
 
     private fun ensurePythonStarted(context: Context) {
@@ -161,6 +153,7 @@ internal object PythonReferenceReplacement {
                 } else {
                     null
                 }
+                val targetAnchor = center(target)
                 val sample = chooseSample(
                     target,
                     replacement,
@@ -168,10 +161,15 @@ internal object PythonReferenceReplacement {
                     selectedIds,
                     approvedSampleIds,
                 )
-                val allowCrossRowDonor = crossRowImageGlyphSampleIdsByTargetId[target.id]
-                    ?.contains(sample.id) == true
-                val targetAnchor = center(target)
-                val sampleAnchor = center(sample)
+                val redrawWithoutDonor = sample == null
+                require(!redrawWithoutDonor || (digitToDigit && replacement == "7")) {
+                    "PYTHON_REFERENCE_NO_SAFE_NATIVE_DONOR_AND_NO_REDRAW: " +
+                        "target=${target.text}#${target.id}; replacement=$replacement"
+                }
+                val sampleAnchor = sample?.let(::center) ?: targetAnchor
+                val allowCrossRowDonor = sample?.let {
+                    crossRowImageGlyphSampleIdsByTargetId[target.id]?.contains(it.id) == true
+                } ?: false
                 val result = module.callAttr(
                     "replace_from_bytes",
                     encodePng(current),
@@ -183,6 +181,8 @@ internal object PythonReferenceReplacement {
                     11,
                     2.0,
                     allowCrossRowDonor,
+                    replacement,
+                    redrawWithoutDonor,
                 )
                 val outputBytes = result.callAttr("__getitem__", "output_png")
                     .toJava(ByteArray::class.java)
@@ -201,7 +201,8 @@ internal object PythonReferenceReplacement {
                     ?.sorted()
                     ?.joinToString(",")
                     ?: "非数字OCR同行候选"
-                reports += "替换 ${target.text}->${replacement}；目标锚点=(${targetAnchor.x},${targetAnchor.y})；" +
+                val renderMode = if (redrawWithoutDonor) "同行样式矢量重绘（无供体/无缩放）" else "真实像素供体复制"
+                reports += "替换 ${target.text}->${replacement}；绘制方式=$renderMode；目标锚点=(${targetAnchor.x},${targetAnchor.y})；" +
                     "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=$approvedSampleSummary；跨行供体=$allowCrossRowDonor；Python报告=$reportJson"
             }
 
