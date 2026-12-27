@@ -47,6 +47,46 @@ def find_component(mask: np.ndarray, anchor: tuple[float, float], radius: float 
     _, labels, stats, centers = cv2.connectedComponentsWithStats(mask, 8)
     return find_component_from_components(labels, stats, centers, anchor, radius)
 
+
+def find_component_by_label(
+    labels: np.ndarray,
+    stats: np.ndarray,
+    centers: np.ndarray,
+    component_label: int,
+    anchor: tuple[float, float],
+    radius: float = 8.0,
+):
+    """Resolve a known final pixel-glyph ID from the archive capture scan."""
+    component_label = int(component_label)
+    if component_label <= 0 or component_label >= len(stats):
+        raise RuntimeError(
+            f"PRECOMPUTED_GLYPH_LABEL_OUT_OF_RANGE: label={component_label}; rows={len(stats)}"
+        )
+    x, y, width, height, area = map(int, stats[component_label])
+    if area < 3 or width < 2 or height < 3:
+        raise RuntimeError(
+            f"PRECOMPUTED_GLYPH_STATS_INVALID: label={component_label}; box={(x, y, width, height, area)}"
+        )
+    cx, cy = map(float, centers[component_label])
+    if not np.isfinite(cx) or not np.isfinite(cy):
+        raise RuntimeError(f"PRECOMPUTED_GLYPH_CENTROID_INVALID: label={component_label}")
+    region = labels[y:y + height, x:x + width]
+    ys, xs = np.nonzero(region == component_label)
+    if len(xs) != area:
+        raise RuntimeError(
+            f"PRECOMPUTED_GLYPH_PIXEL_COUNT_MISMATCH: label={component_label}; stats={area}; actual={len(xs)}"
+        )
+    ax, ay = map(float, anchor)
+    dx = xs.astype(np.float32) + float(x) + 0.5 - ax
+    dy = ys.astype(np.float32) + float(y) + 0.5 - ay
+    distances = np.hypot(dx, dy)
+    distance = float(distances.min())
+    if distance > float(radius):
+        raise RuntimeError(
+            f"PRECOMPUTED_GLYPH_ANCHOR_TOO_FAR: label={component_label}; distance={distance:.4f}; radius={radius}"
+        )
+    return labels, (distance, component_label, (x, y, width, height, area), (cx, cy))
+
 def exact_color_medoid(pixels: np.ndarray) -> tuple[tuple[int, int, int], int]:
     """Return a real BGR color from the crop, never an averaged RGB color."""
     if pixels.size == 0:
@@ -594,6 +634,8 @@ def replace_one(
     prepared_repair_mask: np.ndarray | None = None,
     donor_alpha_cache: dict | None = None,
     prepared_row_style: dict | None = None,
+    target_component_label_override: int | None = None,
+    donor_component_label_override: int | None = None,
 ):
     if block_size < 3 or block_size % 2 == 0:
         raise ValueError("ADAPTIVE_THRESHOLD_BLOCK_SIZE_MUST_BE_ODD_AND_GE_3")
@@ -620,9 +662,19 @@ def replace_one(
         if scan_shape != source.shape[:2] or all_labels.shape != source.shape[:2]:
             raise RuntimeError("PREPARED_SCAN_CONTEXT_IMAGE_SIZE_MISMATCH")
 
-    _, target_match = find_component_from_components(
-        all_labels, all_stats, all_centers, target_anchor, anchor_radius
-    )
+    if target_component_label_override is None:
+        _, target_match = find_component_from_components(
+            all_labels, all_stats, all_centers, target_anchor, anchor_radius
+        )
+    else:
+        _, target_match = find_component_by_label(
+            all_labels,
+            all_stats,
+            all_centers,
+            target_component_label_override,
+            target_anchor,
+            anchor_radius,
+        )
     _, target_label, target_box, target_center = target_match
 
     if row_color_override is not None:
@@ -671,9 +723,19 @@ def replace_one(
 
     if donor_anchor is None:
         raise RuntimeError("DONOR_ANCHOR_REQUIRED_WHEN_VECTOR_REDRAW_IS_DISABLED")
-    _, donor_match = find_component_from_components(
-        all_labels, all_stats, all_centers, donor_anchor, anchor_radius
-    )
+    if donor_component_label_override is None:
+        _, donor_match = find_component_from_components(
+            all_labels, all_stats, all_centers, donor_anchor, anchor_radius
+        )
+    else:
+        _, donor_match = find_component_by_label(
+            all_labels,
+            all_stats,
+            all_centers,
+            donor_component_label_override,
+            donor_anchor,
+            anchor_radius,
+        )
     _, donor_label, donor_box, donor_center = donor_match
     if target_label == donor_label:
         raise RuntimeError("TARGET_AND_DONOR_ARE_SAME_CONNECTED_COMPONENT")
@@ -1146,7 +1208,13 @@ def replace_batch_from_bytes(
         if not isinstance(request, dict):
             raise RuntimeError(f"BATCH_REQUEST_INVALID index={index}")
         anchor = tuple(map(float, request["target_anchor"]))
-        _, match = find_component_from_components(labels, stats, centers, anchor, 8.0)
+        target_label_override = request.get("target_component_label")
+        if target_label_override is None:
+            _, match = find_component_from_components(labels, stats, centers, anchor, 8.0)
+        else:
+            _, match = find_component_by_label(
+                labels, stats, centers, int(target_label_override), anchor, 8.0
+            )
         _, label, box, center = match
         resolved.append({
             "index": index,
@@ -1154,6 +1222,7 @@ def replace_batch_from_bytes(
             "target_anchor": anchor,
             "target_match": match,
             "label": int(label),
+            "target_component_label": int(label),
             "box": tuple(map(int, box)),
             "center": tuple(map(float, center)),
             "row_projection": _anchor_row_projection(request)[0],
@@ -1280,9 +1349,14 @@ def replace_batch_from_bytes(
         if row_color is None and request.get("row_color_override") is not None:
             row_color = tuple(map(int, request["row_color_override"]))
 
+        donor_label_override = request.get("donor_component_label")
         target_output, report = replace_one(
             source=source,
             target_anchor=item["target_anchor"],
+            target_component_label_override=item["target_component_label"],
+            donor_component_label_override=(
+                int(donor_label_override) if donor_label_override is not None else None
+            ),
             donor_anchor=donor_anchor,
             block_size=int(threshold_block),
             threshold_c=int(threshold_c),
@@ -1324,6 +1398,10 @@ def replace_batch_from_bytes(
 
         report["batch"] = {
             "target_index": item["index"],
+            "target_component_label": item["target_component_label"],
+            "donor_component_label": (
+                int(donor_label_override) if donor_label_override is not None else None
+            ),
             "target_count": len(resolved),
             "shared_full_image_scan": True,
             "shared_background_repair": True,
