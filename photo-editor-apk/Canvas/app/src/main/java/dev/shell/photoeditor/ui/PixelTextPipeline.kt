@@ -23,21 +23,6 @@ private data class PixelHintCandidate(
     val tolerance: Float,
 )
 
-private fun sourceInkCentroid(cell: GlyphSampleCell, width: Int): Offset {
-    require(cell.sourceInkPixelIndices.isNotEmpty()) { "PIXEL_GLYPH_HAS_NO_INK_PIXELS" }
-    var sumX = 0.0
-    var sumY = 0.0
-    cell.sourceInkPixelIndices.forEach { index ->
-        require(index >= 0) { "PIXEL_GLYPH_HAS_NEGATIVE_SOURCE_INDEX" }
-        sumX += index % width + 0.5
-        sumY += index / width + 0.5
-    }
-    return Offset(
-        (sumX / cell.sourceInkPixelIndices.size).toFloat(),
-        (sumY / cell.sourceInkPixelIndices.size).toFloat(),
-    )
-}
-
 /**
  * Attach visual semantic hints to completed pixel glyphs. The model's normalized
  * center is only a search anchor. It never supplies or modifies a glyph boundary.
@@ -57,40 +42,107 @@ internal fun associateVisualHintsWithPixelGlyphs(
             it.normalizedCenterY in 0f..1f
     }.distinctBy { it.id }
 
+    // Pixel-cell centers are cached once per glyph. Ink centroids are not used:
+    // asymmetric strokes (for example 1, 7 and punctuation) can sit far away from
+    // the character cell's visual center and incorrectly pull labels toward neighbors.
+    data class PixelGlyphAnchor(
+        val glyphIndex: Int,
+        val center: Offset,
+        val tolerance: Float,
+    )
+    val glyphAnchors = glyphs.mapIndexedNotNull { glyphIndex, glyph ->
+        val cell = glyph.cell
+        val inkBounds = cell.sourceInkBounds(sourceWidth, sourceHeight)
+            ?: return@mapIndexedNotNull null
+        if (cell.sourceInkPixelIndices.size < 3 ||
+            inkBounds.width < 2 || inkBounds.height < 3
+        ) return@mapIndexedNotNull null
+
+        val spanAlong = (cell.maxAdvance - cell.minAdvance).coerceAtLeast(1f)
+        val spanCross = (cell.maxCross - cell.minCross).coerceAtLeast(1f)
+        PixelGlyphAnchor(
+            glyphIndex = glyphIndex,
+            center = pixelCellCenter(cell),
+            tolerance = max(14f, max(spanAlong, spanCross) * 1.35f),
+        )
+    }
+
+    // Spatial buckets avoid repeatedly walking every glyph's source pixels for every OCR
+    // label. The OCR center is only a lookup anchor; pixel segmentation stays untouched.
+    val bucketSize = 64f
+    fun bucketKey(x: Int, y: Int): Long =
+        (x.toLong() shl 32) or (y.toLong() and 0xffffffffL)
+    val glyphsByBucket = HashMap<Long, MutableList<PixelGlyphAnchor>>()
+    glyphAnchors.forEach { anchor ->
+        val bucketX = kotlin.math.floor(anchor.center.x / bucketSize).toInt()
+        val bucketY = kotlin.math.floor(anchor.center.y / bucketSize).toInt()
+        glyphsByBucket.getOrPut(bucketKey(bucketX, bucketY)) { mutableListOf() } += anchor
+    }
+    val maximumTolerance = glyphAnchors.maxOfOrNull { it.tolerance } ?: 14f
+    val bucketRadius = kotlin.math.ceil(maximumTolerance / bucketSize).toInt() + 1
+
     val candidatesByHint = validHints.associate { hint ->
         val anchor = Offset(
             hint.normalizedCenterX * sourceWidth,
             hint.normalizedCenterY * sourceHeight,
         )
-        val candidates = glyphs.indices.mapNotNull { glyphIndex ->
-            val cell = glyphs[glyphIndex].cell
-            val inkBounds = cell.sourceInkBounds(sourceWidth, sourceHeight)
-                ?: return@mapNotNull null
-            if (cell.sourceInkPixelIndices.size < 3 ||
-                inkBounds.width < 2 || inkBounds.height < 3
-            ) return@mapNotNull null
-
-            val center = sourceInkCentroid(cell, sourceWidth)
-            val distance = hypot(center.x - anchor.x, center.y - anchor.y)
-            val spanAlong = (cell.maxAdvance - cell.minAdvance).coerceAtLeast(1f)
-            val spanCross = (cell.maxCross - cell.minCross).coerceAtLeast(1f)
-            val tolerance = max(14f, max(spanAlong, spanCross) * 1.35f)
-            if (distance <= tolerance) {
-                PixelHintCandidate(hint, glyphIndex, distance, tolerance)
+        val centerBucketX = kotlin.math.floor(anchor.x / bucketSize).toInt()
+        val centerBucketY = kotlin.math.floor(anchor.y / bucketSize).toInt()
+        val nearbyGlyphs = ArrayList<PixelGlyphAnchor>()
+        for (bucketY in (centerBucketY - bucketRadius)..(centerBucketY + bucketRadius)) {
+            for (bucketX in (centerBucketX - bucketRadius)..(centerBucketX + bucketRadius)) {
+                glyphsByBucket[bucketKey(bucketX, bucketY)]?.let(nearbyGlyphs::addAll)
+            }
+        }
+        val candidates = nearbyGlyphs.mapNotNull { glyphAnchor ->
+            val distance = hypot(
+                glyphAnchor.center.x - anchor.x,
+                glyphAnchor.center.y - anchor.y,
+            )
+            if (distance <= glyphAnchor.tolerance) {
+                PixelHintCandidate(
+                    hint = hint,
+                    glyphIndex = glyphAnchor.glyphIndex,
+                    distance = distance,
+                    tolerance = glyphAnchor.tolerance,
+                )
             } else null
-        }.sortedWith(compareBy<PixelHintCandidate> { it.distance }.thenBy { it.glyphIndex })
+        }.sortedWith(
+            compareBy<PixelHintCandidate> { it.distance }
+                .thenByDescending { it.hint.confidence }
+                .thenBy { it.glyphIndex },
+        )
         hint.id to candidates
     }
 
+    val noCandidateHintCount = candidatesByHint.values.count { it.isEmpty() }
+    val ambiguousNearestHintIds = mutableSetOf<Int>()
+    fun ambiguityMargin(candidate: PixelHintCandidate): Float =
+        max(1f, min(candidate.tolerance * 0.08f, 2f))
+
+    // First pass: each semantic anchor proposes only its clearly nearest pixel cell.
+    // The near-tie threshold is deliberately smaller than the former 2–5 px gate;
+    // tiny differences between the nearest and second-nearest cells are common on
+    // photographed receipts and should not discard otherwise valid semantic anchors.
     val proposed = candidatesByHint.values.mapNotNull { candidates ->
         val best = candidates.firstOrNull() ?: return@mapNotNull null
         val second = candidates.getOrNull(1)
-        val ambiguityMargin = max(2f, minOf(best.tolerance * 0.12f, 5f))
-        if (second != null && second.distance - best.distance < ambiguityMargin) null else best
+        if (second != null &&
+            second.distance - best.distance < ambiguityMargin(best)
+        ) {
+            ambiguousNearestHintIds += best.hint.id
+            null
+        } else {
+            best
+        }
     }
     val byGlyph = proposed.groupBy { it.glyphIndex }
     val assignments = LinkedHashMap<Int, VisualCharacterHint>()
+    val ambiguousCollisionHintIds = mutableSetOf<Int>()
+    var collisionGlyphCount = 0
 
+    // Second pass: resolve collisions globally so one pixel cell can own at most one
+    // semantic label. A near-equal collision is rejected instead of guessing.
     byGlyph.toSortedMap().forEach { (glyphIndex, candidates) ->
         val ordered = candidates.sortedWith(
             compareBy<PixelHintCandidate> { it.distance }
@@ -99,11 +151,14 @@ internal fun associateVisualHintsWithPixelGlyphs(
         )
         val best = ordered.first()
         val second = ordered.getOrNull(1)
-        val ambiguityMargin = max(2f, minOf(best.tolerance * 0.12f, 5f))
-        if (second != null && second.distance - best.distance < ambiguityMargin) {
+        if (second != null &&
+            second.distance - best.distance < ambiguityMargin(best)
+        ) {
+            collisionGlyphCount++
+            candidates.forEach { ambiguousCollisionHintIds += it.hint.id }
             candidates.forEach { candidate ->
                 if (candidate.hint.id in diagnosticHintIds) {
-                    diagnostics += "视觉锚点冲突：多个语义目标落到同一像素字格，均未绑定。"
+                    diagnostics += "视觉锚点冲突：多个语义标签以近似距离落到同一像素字格，均未绑定。"
                 }
             }
             return@forEach
@@ -118,16 +173,33 @@ internal fun associateVisualHintsWithPixelGlyphs(
             diagnostics += "视觉目标映射成功：" + hint.text + "#" + id +
                 " -> pixelGlyph#" + assigned.key + "；字形边界由像素扫描生成。"
         } else {
+            val preview = candidatesByHint[id].orEmpty().take(3).joinToString(" | ") {
+                "glyph#" + it.glyphIndex + " distance=" +
+                    java.lang.String.format(java.util.Locale.ROOT, "%.2f", it.distance) +
+                    "/" + java.lang.String.format(java.util.Locale.ROOT, "%.2f", it.tolerance)
+            }
+            val reason = when {
+                candidatesByHint[id].isNullOrEmpty() -> "没有候选像素字格"
+                id in ambiguousNearestHintIds -> "最近像素字格之间距离接近"
+                id in ambiguousCollisionHintIds -> "与其它语义标签争用同一像素字格"
+                else -> "候选像素字格被更明确的语义标签占用"
+            }
             diagnostics += "视觉目标未能唯一对应像素字格：" + hint.text + "#" + id +
+                "；原因=" + reason + "；最近候选=" + preview +
                 "；拒绝使用模型坐标作为字形边界。"
         }
     }
 
     val ambiguous = validHints.size - assignments.size
-    diagnostics += "语义锚点映射：有效锚点=" + validHints.size +
+    diagnostics += "语义锚点一对一映射：有效锚点=" + validHints.size +
+        "；像素字格锚点=" + glyphAnchors.size +
+        "；无候选=" + noCandidateHintCount +
+        "；锚点近似等距=" + ambiguousNearestHintIds.size +
+        "；字格争用冲突=" + collisionGlyphCount +
         "；唯一映射=" + assignments.size +
         "；未映射/歧义=" + ambiguous +
         "；独立像素字格=" + glyphs.size +
+        "；空间桶尺寸=" + bucketSize.toInt() + "px" +
         "；模型坐标仅作为中心点搜索锚点。"
 
     return PixelSemanticAssociationResult(

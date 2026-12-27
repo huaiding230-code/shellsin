@@ -6,6 +6,7 @@ package dev.shell.photoeditor.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,6 +37,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import dev.shell.photoeditor.ui.ReplacementInstruction
 import dev.shell.photoeditor.ui.ReplacementSearchResult
 import dev.shell.photoeditor.ui.VisualCharacterHint
@@ -58,8 +63,32 @@ internal fun ReplacementScreen(
     var isSearching by remember(imageBitmap) { mutableStateOf(false) }
     var searchError by remember(imageBitmap) { mutableStateOf<String?>(null) }
     var imageInformation by remember(imageBitmap) { mutableStateOf<ImageInformation?>(null) }
+    var expandedImageInformation by remember(imageBitmap) { mutableStateOf<ImageInformation?>(null) }
+    var showExpandedPreview by remember(imageBitmap) { mutableStateOf(false) }
 
     BackHandler(enabled = !isProcessing, onBack = onCancel)
+
+    fun toggleCandidateAt(viewPosition: Offset, info: ImageInformation) {
+        if (!info.imageViewRect.contains(viewPosition)) return
+        val imagePoint = info.viewOffsetToOriginalBitmap(viewPosition)
+        val nearest = candidates.minByOrNull { hint ->
+            hypot(
+                hint.normalizedCenterX * imageBitmap.width - imagePoint.x,
+                hint.normalizedCenterY * imageBitmap.height - imagePoint.y,
+            )
+        } ?: return
+        val distance = hypot(
+            nearest.normalizedCenterX * imageBitmap.width - imagePoint.x,
+            nearest.normalizedCenterY * imageBitmap.height - imagePoint.y,
+        )
+        if (distance <= maxOf(24f, imageBitmap.width * 0.035f)) {
+            selectedIds = if (nearest.id in selectedIds) {
+                selectedIds - nearest.id
+            } else {
+                selectedIds + nearest.id
+            }
+        }
+    }
 
     val currentResult = result
     val candidates = currentResult?.candidates.orEmpty()
@@ -127,29 +156,11 @@ internal fun ReplacementScreen(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(200.dp)
+                .height(260.dp)
                 .pointerInput(currentResult, imageInformation) {
                     detectTapGestures { position ->
                         val info = imageInformation ?: return@detectTapGestures
-                        if (!info.imageViewRect.contains(position)) return@detectTapGestures
-                        val imagePoint = info.viewOffsetToOriginalBitmap(position)
-                        val nearest = candidates.minByOrNull { hint ->
-                            hypot(
-                                hint.normalizedCenterX * imageBitmap.width - imagePoint.x,
-                                hint.normalizedCenterY * imageBitmap.height - imagePoint.y,
-                            )
-                        } ?: return@detectTapGestures
-                        val distance = hypot(
-                            nearest.normalizedCenterX * imageBitmap.width - imagePoint.x,
-                            nearest.normalizedCenterY * imageBitmap.height - imagePoint.y,
-                        )
-                        if (distance <= maxOf(24f, imageBitmap.width * 0.035f)) {
-                            selectedIds = if (nearest.id in selectedIds) {
-                                selectedIds - nearest.id
-                            } else {
-                                selectedIds + nearest.id
-                            }
-                        }
+                        toggleCandidateAt(position, info)
                     }
                 },
             contentAlignment = Alignment.Center,
@@ -160,6 +171,61 @@ internal fun ReplacementScreen(
                 modifier = Modifier.fillMaxSize().padding(4.dp),
                 onImageInformation = { imageInformation = it },
             )
+            TextButton(
+                modifier = Modifier.align(Alignment.TopEnd).padding(4.dp),
+                onClick = {
+                    expandedImageInformation = null
+                    showExpandedPreview = true
+                },
+                enabled = !isSearching && !isProcessing,
+            ) {
+                Text("放大查看")
+            }
+        }
+
+        if (showExpandedPreview) {
+            Dialog(
+                onDismissRequest = { showExpandedPreview = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false),
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.surface,
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().pointerInput(
+                            currentResult,
+                            expandedImageInformation,
+                        ) {
+                            detectTapGestures { position ->
+                                val info = expandedImageInformation
+                                    ?: return@detectTapGestures
+                                toggleCandidateAt(position, info)
+                            }
+                        },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CanvasImage(
+                            imageBitmap = imageBitmap,
+                            cropRect = null,
+                            modifier = Modifier.fillMaxSize().padding(8.dp),
+                            onImageInformation = { expandedImageInformation = it },
+                        )
+                        Text(
+                            "放大预览 · 点击字符可选择",
+                            modifier = Modifier.align(Alignment.TopStart).padding(12.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        TextButton(
+                            modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+                            onClick = { showExpandedPreview = false },
+                        ) {
+                            Text("完成")
+                        }
+                    }
+                }
+            }
         }
 
         searchError?.let {

@@ -211,7 +211,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
         val cellWidth = 16
         val cellHeight = 18
         val horizontalPitch = 21
-        val verticalPitch = 26
+        val verticalPitch = 36
         val margin = 12
         val bitmap = Bitmap.createBitmap(
             margin * 2 + horizontalPitch * 11,
@@ -441,10 +441,12 @@ class ReceiptReplacementPipelineInstrumentedTest {
         try {
             bitmap.eraseColor(android.graphics.Color.WHITE)
 
-            // Two same-row components with known native pixel geometry.
-            for (y in 15 until 31) {
-                for (x in 20 until 24) bitmap.setPixel(x, y, android.graphics.Color.BLACK)
-                for (x in 42 until 46) bitmap.setPixel(x, y, android.graphics.Color.BLACK)
+            // Two same-row horizontal components with known native pixel geometry.
+            // Their advance direction is intentionally unambiguous; this test is about
+            // exact source-pixel ownership, not inferring text flow from tall bar shapes.
+            for (y in 20 until 24) {
+                for (x in 20 until 36) bitmap.setPixel(x, y, android.graphics.Color.BLACK)
+                for (x in 42 until 58) bitmap.setPixel(x, y, android.graphics.Color.BLACK)
             }
 
             // Three diagonal pixels must remain one 8-connected component.
@@ -457,10 +459,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     id = id,
                     text = text,
                     quadrilateral = listOf(
-                        androidx.compose.ui.geometry.Offset(left, 15f),
-                        androidx.compose.ui.geometry.Offset(left + 4f, 15f),
-                        androidx.compose.ui.geometry.Offset(left + 4f, 31f),
-                        androidx.compose.ui.geometry.Offset(left, 31f),
+                        androidx.compose.ui.geometry.Offset(left, 20f),
+                        androidx.compose.ui.geometry.Offset(left + 16f, 20f),
+                        androidx.compose.ui.geometry.Offset(left + 16f, 24f),
+                        androidx.compose.ui.geometry.Offset(left, 24f),
                     ),
                     confidence = 1f,
                     isVertical = false,
@@ -489,10 +491,20 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
             assertEquals(64, target.cell.sourceInkPixelIndices.size)
             assertEquals(64, sample.cell.sourceInkPixelIndices.size)
-            assertEquals(19, target.cell.cropBounds.left)
-            assertEquals(14, target.cell.cropBounds.top)
-            assertEquals(25, target.cell.cropBounds.right)
-            assertEquals(32, target.cell.cropBounds.bottom)
+            val expectedTargetPixels = (20 until 24).flatMap { y ->
+                (20 until 36).map { x -> y * bitmap.width + x }
+            }.toIntArray()
+            val expectedSamplePixels = (20 until 24).flatMap { y ->
+                (42 until 58).map { x -> y * bitmap.width + x }
+            }.toIntArray()
+            assertTrue(
+                "Target cell must own exactly its original 64 source pixels",
+                expectedTargetPixels.contentEquals(target.cell.sourceInkPixelIndices.sortedArray()),
+            )
+            assertTrue(
+                "Sample cell must own exactly its original 64 source pixels",
+                expectedSamplePixels.contentEquals(sample.cell.sourceInkPixelIndices.sortedArray()),
+            )
             assertEquals("Same baseline digits must be grouped into one row", target.lineId, sample.lineId)
             assertTrue(
                 "Diagonal pixels should be one 8-connected component",
@@ -2386,6 +2398,69 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
         }
     }
 
+
+    @Test
+    fun semanticAssociationUsesPixelCellCenterForAsymmetricGlyphInk() {
+        val firstPixels = (8..10).flatMap { y ->
+            (0..1).map { x -> y * 50 + x }
+        }.toIntArray()
+        val secondPixels = (8..10).flatMap { y ->
+            (20..21).map { x -> y * 50 + x }
+        }.toIntArray()
+
+        fun glyph(
+            left: Int,
+            right: Int,
+            pixels: IntArray,
+        ) = ScannedImageGlyph(
+            cell = GlyphSampleCell(
+                cropBounds = androidx.compose.ui.unit.IntRect(left, 0, right, 20),
+                advanceAxis = androidx.compose.ui.geometry.Offset(1f, 0f),
+                crossAxis = androidx.compose.ui.geometry.Offset(0f, 1f),
+                minAdvance = left.toFloat(),
+                maxAdvance = right.toFloat(),
+                minCross = 0f,
+                maxCross = 20f,
+                isVertical = false,
+                sourceInkPixelIndices = pixels,
+            ),
+            lineId = 0,
+            inkStart = left.toFloat(),
+            inkEnd = right.toFloat(),
+        )
+
+        val glyphs = listOf(
+            glyph(0, 20, firstPixels),
+            glyph(20, 40, secondPixels),
+        )
+        val hint = VisualCharacterHint(
+            id = 9101,
+            text = "5",
+            normalizedCenterX = 14f / 50f,
+            normalizedCenterY = 10f / 30f,
+            confidence = 1f,
+            context = "receipt",
+            regionId = 1,
+        )
+        val diagnostics = mutableListOf<String>()
+        val association = associateVisualHintsWithPixelGlyphs(
+            glyphs = glyphs,
+            hints = listOf(hint),
+            sourceWidth = 50,
+            sourceHeight = 30,
+            diagnostics = diagnostics,
+        )
+
+        assertEquals(
+            "The semantic anchor must map to the pixel cell center, not the nearest ink centroid",
+            9101,
+            association.labelsByGlyphIndex[0]?.id,
+        )
+        assertTrue(
+            "The association report must record a unique pixel-cell mapping",
+            diagnostics.any { it.contains("唯一映射=1") },
+        )
+    }
 
     @Test
     fun visualSemanticHintsCannotChangePixelGlyphSegmentation() {

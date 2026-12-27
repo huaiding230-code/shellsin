@@ -1766,7 +1766,7 @@ internal fun pixelCellQuadrilateral(cell: GlyphSampleCell): List<Offset> {
     )
 }
 
-private fun pixelCellCenter(cell: GlyphSampleCell): Offset =
+internal fun pixelCellCenter(cell: GlyphSampleCell): Offset =
     Offset(
         cell.advanceAxis.x * ((cell.minAdvance + cell.maxAdvance) * 0.5f) +
             cell.crossAxis.x * ((cell.minCross + cell.maxCross) * 0.5f),
