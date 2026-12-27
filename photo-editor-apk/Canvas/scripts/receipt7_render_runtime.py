@@ -212,7 +212,8 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
                            model_sdf,model_height,model_report,source_method,inpaint_radius=2.0,
                            target_character="7",row_color_override=None,
                            prepared_background=None,prepared_repair_mask=None,
-                           prepared_row_style=None,row_color_override_verified=False):
+                           prepared_row_style=None,row_color_override_verified=False,
+                           prepared_repair_pixel_count=None):
     tx,ty,tw,th,target_area=target_box
     if row_color_override is None:
         row_color,color_report=choose_row_color(source,labels,stats,target_label,target_box)
@@ -314,7 +315,11 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
             'method':'Telea','radius_px':inpaint_radius,
             'target_mask_pixels':int(np.count_nonzero(support)),
             'batch_union_repair':bool(batch_patch_only),
-            'batch_union_repair_pixels':int(np.count_nonzero(repair)),
+            'batch_union_repair_pixels':(
+                int(prepared_repair_pixel_count)
+                if batch_patch_only and prepared_repair_pixel_count is not None
+                else int(np.count_nonzero(repair))
+            ),
             'target_repair_neighbor_overlap_pixels':repair_neighbor_overlap,
             'patch_xyxy':[tx,ty,tx+tw,ty+th],
         },
