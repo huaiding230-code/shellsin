@@ -152,6 +152,13 @@ def choose_batch_row_colors_from_bytes(
             "center_x": float(bx + bw / 2.0),
         })
 
+    target_labels = [item["label"] for item in targets]
+    if len(set(target_labels)) != len(target_labels):
+        raise RuntimeError(
+            "BATCH_TARGETS_RESOLVE_TO_DUPLICATE_SOURCE_GLYPHS: " +
+            json.dumps(target_labels)
+        )
+
     ordered = sorted(targets, key=lambda item: (item["baseline"], item["height"], item["center_x"]))
     groups = []
     for target in ordered:
@@ -662,6 +669,15 @@ def replace_one(
 
     target_core = (all_labels[patch_top:patch_bottom, patch_left:patch_right] == target_label).astype(np.uint8) * 255
     target_support = cv2.dilate(target_core, np.ones((3, 3), np.uint8), iterations=1)
+    repair_labels = all_labels[patch_top:patch_bottom, patch_left:patch_right]
+    repair_neighbor_overlap = int(np.count_nonzero(
+        (target_support > 0) & (repair_labels > 0) & (repair_labels != target_label)
+    ))
+    if repair_neighbor_overlap:
+        raise RuntimeError(
+            "TARGET_BACKGROUND_REPAIR_OVERLAPS_NEIGHBOR_GLYPH_PIXELS: " +
+            f"count={repair_neighbor_overlap}; target={target_box}"
+        )
     repair_crop = source[patch_top:patch_bottom, patch_left:patch_right].copy()
     repaired = cv2.inpaint(repair_crop, target_support, inpaint_radius, cv2.INPAINT_TELEA)
 
@@ -734,6 +750,7 @@ def replace_one(
             "method": "Telea",
             "radius_px": inpaint_radius,
             "target_mask_pixels": int(np.count_nonzero(target_support)),
+            "neighbor_foreground_overlap_pixels": repair_neighbor_overlap,
             "patch_xyxy": [patch_left, patch_top, patch_right, patch_bottom],
         },
         "row_color_vote": color_report,
