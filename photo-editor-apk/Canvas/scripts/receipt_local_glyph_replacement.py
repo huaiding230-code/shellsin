@@ -1457,26 +1457,49 @@ def replace_batch_from_bytes(
             prepared_row_style=row_style_by_index.get(item["index"]),
         )
 
-        # Extract only this target's glyph overlay relative to the shared,
-        # already-repaired background. No target re-applies cleanup from another.
-        overlay = np.any(target_output != prepared_background, axis=2)
+        # Each renderer returns only its local target patch. This avoids
+        # copying and comparing the full receipt once per selected glyph.
+        if not isinstance(target_output, dict) or "patch" not in target_output:
+            raise RuntimeError(
+                f"BATCH_RENDERER_DID_NOT_RETURN_LOCAL_PATCH: target_index={item['index']}"
+            )
+        patch_image = target_output["patch"]
+        patch_left, patch_top, patch_right, patch_bottom = map(
+            int, target_output["patch_xyxy"]
+        )
+        expected_patch_shape = (patch_bottom - patch_top, patch_right - patch_left)
+        if patch_image.shape[:2] != expected_patch_shape:
+            raise RuntimeError(
+                f"BATCH_LOCAL_PATCH_SIZE_MISMATCH target_index={item['index']}; "
+                f"expected={expected_patch_shape}; actual={patch_image.shape[:2]}"
+            )
+        background_patch = prepared_background[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
+        overlay = np.any(patch_image != background_patch, axis=2)
         overlay_pixels = int(np.count_nonzero(overlay))
         if overlay_pixels <= 0:
             raise RuntimeError(
                 f"BATCH_TARGET_RENDERED_NO_GLYPH_PIXELS index={item['index']} "
                 f"target={item['box']} replacement={replacement_text}"
             )
-        conflict = glyph_claimed & overlay
+        claimed_patch = glyph_claimed[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
+        output_patch = output[
+            patch_top:patch_bottom, patch_left:patch_right
+        ]
+        conflict = claimed_patch & overlay
         if np.any(conflict):
             conflicting_pixels = int(np.count_nonzero(conflict))
-            different = conflict & np.any(target_output != output, axis=2)
+            different = conflict & np.any(patch_image != output_patch, axis=2)
             if np.any(different):
                 raise RuntimeError(
                     "BATCH_GLYPH_OVERLAY_CONFLICT: " +
                     f"target_index={item['index']} pixels={conflicting_pixels}"
                 )
-        output[overlay] = target_output[overlay]
-        glyph_claimed |= overlay
+        output_patch[overlay] = patch_image[overlay]
+        claimed_patch |= overlay
         total_glyph_overlay_pixels += overlay_pixels
 
         report["batch"] = {
