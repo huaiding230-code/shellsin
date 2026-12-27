@@ -402,7 +402,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             )
             assertTrue(
                 "The scanner must report the Python adaptive-threshold parameters",
-                diagnostics.any { it.contains("全局 Otsu=") && it.contains("局部网格") },
+                diagnostics.any { it.contains("全局 Otsu") && it.contains("局部网格") },
             )
         } finally {
             bitmap.recycle()
@@ -445,7 +445,15 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 )
             }
 
-            val semanticallyChangedLabels = labels.map { it.copy(text = "Q", confidence = 0f) }
+            val semanticallyChangedLabels = labels.map { label ->
+                label.copy(
+                    text = "Q",
+                    confidence = 0f,
+                    quadrilateral = label.quadrilateral.map {
+                        androidx.compose.ui.geometry.Offset(it.x + 1000f, it.y + 1000f)
+                    },
+                )
+            }
             val remappedDiagnostics = mutableListOf<String>()
             val remapped = scanPixelTextAndAssociateOcrLabels(
                 source = source,

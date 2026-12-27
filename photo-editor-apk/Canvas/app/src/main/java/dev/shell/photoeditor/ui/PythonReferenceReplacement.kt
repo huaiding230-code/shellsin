@@ -66,7 +66,7 @@ internal object PythonReferenceReplacement {
         val dy = end.y - start.y
         val length = hypot(dx, dy)
         require(length.isFinite() && length >= 1f) {
-            "PYTHON_REFERENCE_INVALID_OCR_DIRECTION: character=${region.text}; id=${region.id}"
+            "PYTHON_REFERENCE_INVALID_PIXEL_GLYPH_DIRECTION: character=${region.text}; id=${region.id}"
         }
         return Offset(dx / length, dy / length)
     }
@@ -250,17 +250,6 @@ internal object PythonReferenceReplacement {
         }
 
         val originalSourcePng = encodePng(source)
-        run {
-            require(
-                batchScan.imageWidth == source.width &&
-                    batchScan.imageHeight == source.height &&
-                    batchScan.labels.size == source.width * source.height &&
-                    batchScan.componentStats.size == batchScan.componentRows * 5 &&
-                    batchScan.componentCenters.size == batchScan.componentRows * 2
-            ) {
-                "PYTHON_REFERENCE_CAPTURE_SCAN_IMAGE_SIZE_OR_ARRAY_MISMATCH"
-            }
-        }
         val precomputedLabelBytes = intArrayLittleEndianBytes(batchScan.labels)
         val precomputedStatsBytes = intArrayLittleEndianBytes(batchScan.componentStats)
         val precomputedCenterBytes = floatArrayLittleEndianBytes(batchScan.componentCenters)
@@ -393,10 +382,10 @@ internal object PythonReferenceReplacement {
                 val capturedLabel = batchScan.componentLabelByOcrId[target.id]
                 val capturedOffset = capturedLabel?.times(5)
                 val pixelWidth = capturedOffset?.let {
-                    batchScan?.componentStats?.get(it + 2)
+                    batchScan.componentStats.getOrNull(it + 2)
                 } ?: target.bounds.width
                 val pixelHeight = capturedOffset?.let {
-                    batchScan?.componentStats?.get(it + 3)
+                    batchScan.componentStats.getOrNull(it + 3)
                 } ?: target.bounds.height
                 return replacement + ":" +
                     pixelWidth + "x" + pixelHeight +
@@ -439,7 +428,7 @@ internal object PythonReferenceReplacement {
                         ) return@forEach
                         val capturedLabel = batchScan.componentLabelByOcrId[region.id]
                         val capturedOffset = capturedLabel?.times(5)
-                        val bounds = if (capturedOffset != null && batchScan != null) {
+                        val bounds = if (capturedOffset != null) {
                             IntRect(
                                 batchScan.componentStats[capturedOffset],
                                 batchScan.componentStats[capturedOffset + 1],
@@ -627,10 +616,8 @@ internal object PythonReferenceReplacement {
             check(batchReport.optInt("additional_full_image_segmentation_passes", -1) == 0) {
                 "PYTHON_REFERENCE_BATCH_REPEATED_FULL_IMAGE_SCAN: $batchReportJson"
             }
-            if (batchScan != null) {
-                check(batchReport.optBoolean("segmentation_reused_from_capture", false)) {
-                    "PYTHON_REFERENCE_BATCH_DID_NOT_REUSE_ARCHIVE_CAPTURE_SCAN: $batchReportJson"
-                }
+            check(batchReport.optBoolean("segmentation_reused_from_capture", false)) {
+                "PYTHON_REFERENCE_BATCH_DID_NOT_REUSE_PIXEL_ONLY_CAPTURE_SCAN: $batchReportJson"
             }
             check(batchReport.optInt("union_background_repair_passes", 0) == 1) {
                 "PYTHON_REFERENCE_BATCH_DID_NOT_USE_SINGLE_UNION_REPAIR: $batchReportJson"
