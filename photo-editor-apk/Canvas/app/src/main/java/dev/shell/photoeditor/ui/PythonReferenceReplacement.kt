@@ -220,7 +220,7 @@ internal object PythonReferenceReplacement {
             selectedCharacters.forEachIndexed { index, target ->
                 val replacement = replacements[index]
                 require(replacement.isNotBlank()) {
-                    "PYTHON_REFERENCE_EMPTY_REPLACEMENT: target=\${target.text}#\${target.id}"
+                    "PYTHON_REFERENCE_EMPTY_REPLACEMENT: target=${target.text}#${target.id}"
                 }
                 val digitToDigit = !target.isVertical &&
                     isSingleDigit(target.text) && isSingleDigit(replacement)
@@ -240,7 +240,7 @@ internal object PythonReferenceReplacement {
                 val redrawWithoutDonor = sample == null
                 require(!redrawWithoutDonor || digitToDigit) {
                     "PYTHON_REFERENCE_NO_SAFE_NATIVE_DONOR_AND_NO_DIGIT_FONT_FALLBACK: " +
-                        "target=\${target.text}#\${target.id}; replacement=$replacement"
+                        "target=${target.text}#${target.id}; replacement=$replacement"
                 }
 
                 var fontModelKey: Int? = null
@@ -351,7 +351,7 @@ internal object PythonReferenceReplacement {
             try {
                 require(output.width == source.width && output.height == source.height) {
                     "PYTHON_REFERENCE_BATCH_OUTPUT_SIZE_MISMATCH: " +
-                        "\${output.width}x\${output.height}; expected=\${source.width}x\${source.height}"
+                        "${output.width}x${output.height}; expected=${source.width}x${source.height}"
                 }
                 val outputPixels = IntArray(source.width * source.height)
                 output.getPixels(outputPixels, 0, source.width, 0, 0, source.width, source.height)
@@ -377,7 +377,7 @@ internal object PythonReferenceReplacement {
                 val parsedReports = JSONArray(reportsJson)
                 require(parsedReports.length() == selectedCharacters.size) {
                     "PYTHON_REFERENCE_BATCH_REPORT_COUNT_MISMATCH: " +
-                        "reports=\${parsedReports.length()}; targets=\${selectedCharacters.size}"
+                        "reports=${parsedReports.length()}; targets=${selectedCharacters.size}"
                 }
                 val reports = ArrayList<String>(parsedReports.length())
                 for (index in 0 until parsedReports.length()) {
@@ -388,7 +388,7 @@ internal object PythonReferenceReplacement {
                         ?: report.optJSONObject("row_color")?.optJSONArray("chosen_bgr")
                     val colorSummary = rowColor?.toString() ?: "按目标原有样式"
                     val target = selectedCharacters[index]
-                    reports += "替换 \${target.text}->\${replacements[index]}；" +
+                    reports += "替换 ${target.text}->${replacements[index]}；" +
                         "批量同行统一颜色=$colorSummary；Python报告=$reportJson"
                 }
                 if (reports.isNotEmpty()) {
