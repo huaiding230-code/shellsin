@@ -1040,9 +1040,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
         }
         var recognizer: PaddleOCR? = null
         var regularPatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
-        var fontLibraryPatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var vectorFallbackPatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
         var regularOutput: Bitmap? = null
-        var fontLibraryOutput: Bitmap? = null
+        var vectorFallbackOutput: Bitmap? = null
         try {
             assertEquals("Original receipt width changed", 974, sourceBitmap.width)
             assertEquals("Original receipt height changed", 1615, sourceBitmap.height)
@@ -1086,7 +1086,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 val expectCrossRow: Boolean = false,
                 val expectCompatible: Boolean = true,
                 val expectFontFallback: Boolean = false,
-                val expectFontLibraryFallback: Boolean = false,
+                val expectVectorFallback: Boolean = false,
             )
             data class ResolvedCase(
                 val spec: DigitCase,
@@ -1112,7 +1112,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 DigitCase(
                     "3", "7", 766f, 1494f, 223f, 1067.5f,
                     expectCrossRow = true, expectCompatible = false,
-                    expectFontFallback = true, expectFontLibraryFallback = true,
+                    expectFontFallback = true, expectVectorFallback = true,
                 ),
                 DigitCase(
                     "1", "7", 794f, 1450.5f, 223f, 1067.5f,
@@ -1181,15 +1181,15 @@ class ReceiptReplacementPipelineInstrumentedTest {
             }
 
             val regularIndexes = resolvedCases.indices.filterNot {
-                resolvedCases[it].spec.expectFontLibraryFallback
+                resolvedCases[it].spec.expectVectorFallback
             }
-            val fontLibraryIndexes = resolvedCases.indices.filter {
-                resolvedCases[it].spec.expectFontLibraryFallback
+            val vectorFallbackIndexes = resolvedCases.indices.filter {
+                resolvedCases[it].spec.expectVectorFallback
             }
-            assertEquals("Exactly one case must use the external multi-style font library", 1,
-                fontLibraryIndexes.size)
+            assertEquals("Both missing-seven cases must use the GPT vector fallback", 2,
+                vectorFallbackIndexes.size)
             val regularCases = regularIndexes.map { resolvedCases[it] }
-            val fontLibraryCases = fontLibraryIndexes.map { resolvedCases[it] }
+            val vectorFallbackCases = vectorFallbackIndexes.map { resolvedCases[it] }
 
             Log.i("PhotoEditorE2E", "REAL_RECEIPT_REGULAR_BATCH_START targets=" + regularCases.size)
             val ordinaryBatch = PythonReferenceReplacement.replaceFromOcr(
@@ -1211,19 +1211,19 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     " changedPixels=" + ordinaryBatch.changedPixels,
             )
 
-            Log.i("PhotoEditorE2E", "REAL_RECEIPT_FONT_LIBRARY_BATCH_START targets=" + fontLibraryCases.size)
+            Log.i("PhotoEditorE2E", "REAL_RECEIPT_FONT_LIBRARY_BATCH_START targets=" + vectorFallbackCases.size)
             val fallbackBatch = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = sourceBitmap,
-                selectedCharacters = fontLibraryCases.map { it.target },
+                selectedCharacters = vectorFallbackCases.map { it.target },
                 referenceCharacters = allCharacters.filter { it.text != "7" },
-                replacements = fontLibraryCases.map { it.spec.to },
+                replacements = vectorFallbackCases.map { it.spec.to },
                 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
                 batchScan = capture.batchScan,
             )
-            fontLibraryPatch = fallbackBatch
-            assertEquals("Font-library batch must return one report per target", fontLibraryCases.size,
+            vectorFallbackPatch = fallbackBatch
+            assertEquals("Font-library batch must return one report per target", vectorFallbackCases.size,
                 fallbackBatch.reports.size)
             Log.i(
                 "PhotoEditorE2E",
@@ -1253,7 +1253,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             val ordinaryOutput = composePatch(ordinaryBatch)
             regularOutput = ordinaryOutput
             val fallbackOutput = composePatch(fallbackBatch)
-            fontLibraryOutput = fallbackOutput
+            vectorFallbackOutput = fallbackOutput
 
             fun verifyPatchPixelCount(
                 patch: dev.shell.photoeditor.ui.PythonReferencePatch,
@@ -1280,14 +1280,14 @@ class ReceiptReplacementPipelineInstrumentedTest {
             val ordinaryReportIndex = regularIndexes.mapIndexed { reportIndex, originalIndex ->
                 originalIndex to reportIndex
             }.toMap()
-            val fallbackReportIndex = fontLibraryIndexes.mapIndexed { reportIndex, originalIndex ->
+            val fallbackReportIndex = vectorFallbackIndexes.mapIndexed { reportIndex, originalIndex ->
                 originalIndex to reportIndex
             }.toMap()
             val testedPixelRows = mutableSetOf<Int>()
             val failedCases = mutableListOf<String>()
             var successfulCases = 0
             var fontFallbackCases = 0
-            var fontLibraryFallbackCases = 0
+            var vectorFallbackCasesCount = 0
 
             pixelCases.forEachIndexed { caseIndex, pixelCase ->
                 val digitCase = pixelCase.resolved.spec
@@ -1304,7 +1304,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     donorGlyph.cell.sourceInkBounds(sourceBitmap.width, sourceBitmap.height),
                 )
                 val heightTolerance = maxOf(1, (targetInkBox.height * 0.08f).roundToInt())
-                val usesFontLibrary = digitCase.expectFontLibraryFallback
+                val usesFontLibrary = digitCase.expectVectorFallback
                 val casePatch = if (usesFontLibrary) fallbackBatch else ordinaryBatch
                 val caseOutput = if (usesFontLibrary) fallbackOutput else ordinaryOutput
                 val reportIndex = if (usesFontLibrary) {
@@ -1356,18 +1356,20 @@ class ReceiptReplacementPipelineInstrumentedTest {
                                 patchReport.contains("\"source_glyph_pixels_copied\": 0"),
                         )
                         assertTrue(
-                            "Missing 7 must use a fitted digit model: " + patchReport,
-                            patchReport.contains("same_document_digit_sdf_consensus") ||
-                                patchReport.contains("font_library_fitted_sdf"),
+                            "Missing 7 must use the GPT-calibrated vector path: " + patchReport,
+                            patchReport.contains("gpt_vector_path_same_row_calibrated") &&
+                                patchReport.contains("normalized_path") &&
+                                patchReport.contains("stroke_calibration"),
                         )
                         fontFallbackCases++
-                        if (digitCase.expectFontLibraryFallback) {
+                        if (digitCase.expectVectorFallback) {
                             assertTrue(
-                                "The no-7-label case must exercise the multi-style font library: " + patchReport,
-                                patchReport.contains("font_library_fitted_sdf") &&
-                                    patchReport.contains("best_font_fit_iou"),
+                                "The no-native-seven case must use same-row vector calibration: " + patchReport,
+                                patchReport.contains("gpt_vector_path_same_row_calibrated") &&
+                                    patchReport.contains("reference_row_median_px") &&
+                                    patchReport.contains("selected_path_stroke_px"),
                             )
-                            fontLibraryFallbackCases++
+                            vectorFallbackCasesCount++
                         }
                     }
                     assertTrue(
@@ -1434,7 +1436,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             }
 
             val ordinaryOutputName = "receipt-real-multidigit-batch.png"
-            val fallbackOutputName = "receipt-real-font-library-fallback.png"
+            val fallbackOutputName = "receipt-real-GPT-vector-fallback.png"
             File(outputDirectory, ordinaryOutputName).outputStream().buffered().use {
                 check(ordinaryOutput.compress(Bitmap.CompressFormat.PNG, 100, it))
             }
@@ -1448,7 +1450,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 0,
                 "Android original-photo test: " + successfulCases + "/" +
                     cases.size + " replacements passed; " +
-                    "font-library fallback cases=" + fontLibraryFallbackCases +
+                    "GPT-vector fallback cases=" + vectorFallbackCasesCount +
                     "; total no-donor font fallback cases=" + fontFallbackCases +
                     "; distinct target pixel rows=" + testedPixelRows.size + "\n" +
                     "Failures: " + failedCases.joinToString(" | ") + "\n\n",
@@ -1466,14 +1468,14 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 testedPixelRows.size >= 8,
             )
             assertEquals(
-                "Both missing-7 cases must use a no-donor fitted glyph model",
+                "Both missing-7 cases must use a no-donor GPT vector path",
                 cases.count { it.expectFontFallback },
                 fontFallbackCases,
             )
             assertEquals(
-                "Exactly one missing-7 case must exercise the external multi-style font library",
-                cases.count { it.expectFontLibraryFallback },
-                fontLibraryFallbackCases,
+                "Both missing-7 cases must use the recorded GPT vector fallback",
+                cases.count { it.expectVectorFallback },
+                vectorFallbackCasesCount,
             )
             Log.i("PhotoEditorE2E", "REAL_RECEIPT_TEST_COMPLETE passed=" + successfulCases)
         } catch (failure: Throwable) {
@@ -1483,9 +1485,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
         } finally {
             runCatching { recognizer?.release() }
             regularPatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
-            fontLibraryPatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            vectorFallbackPatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
             regularOutput?.takeIf { !it.isRecycled }?.recycle()
-            fontLibraryOutput?.takeIf { !it.isRecycled }?.recycle()
+            vectorFallbackOutput?.takeIf { !it.isRecycled }?.recycle()
             sourceBitmap.recycle()
         }
     }
@@ -1691,7 +1693,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun realReceiptBatchUsesFontLibraryForBothMissingSevenTargets(): Unit = runBlocking {
+    fun realReceiptBatchUsesGPTVectorPathForBothMissingSevenTargets(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
@@ -1770,8 +1772,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
             )
             assertEquals(2, forward.reports.size)
             forward.reports.forEach { entry ->
-                assertTrue("Missing seven must be rendered from the multi-style font library: " + entry,
-                    entry.contains("font_library_fitted_sdf") && entry.contains("best_font_fit_iou"))
+                assertTrue("Missing seven must use the GPT-calibrated vector path: " + entry,
+                    entry.contains("gpt_vector_path_same_row_calibrated") &&
+                        entry.contains("normalized_path") &&
+                        entry.contains("stroke_calibration"))
                 assertTrue("Font fallback did not pass the target pixel audit: " + entry,
                     entry.contains("\"pass\": true") || entry.contains("\"pass\":true"))
             }
@@ -2323,7 +2327,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 targets.forEach { put(it.id, emptyList()) }
             }
             assertTrue(
-                "The test must force font-library fallback for every selected target",
+                "The test must force GPT-vector fallback for every selected target",
                 targets.all { forcedNoDonor[it.id].orEmpty().isEmpty() },
             )
 
