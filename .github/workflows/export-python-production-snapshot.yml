@@ -1,0 +1,42 @@
+name: Export production Python source snapshot
+
+on:
+  push:
+    branches:
+      - photo-editor-apk
+    paths:
+      - ".github/workflows/export-python-production-snapshot.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout exact production commit
+        uses: actions/checkout@v4
+      - name: Package production Python sources and font library
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p snapshot/Canvas
+          cp -a photo-editor-apk/Canvas/scripts snapshot/Canvas/
+          cp photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz snapshot/Canvas/
+          cp photo-editor-apk/Canvas/app/build.gradle.kts snapshot/Canvas/
+          find snapshot -type f -print0 | sort -z | xargs -0 sha256sum > snapshot/SHA256SUMS
+          python3 - <<'PY'
+          import importlib.util, platform
+          print("snapshot python:", platform.python_version())
+          for module in ("numpy", "cv2", "scipy", "PIL"):
+              spec = importlib.util.find_spec(module)
+              print(module, spec.origin if spec else "NOT_INSTALLED_IN_EXPORT_RUNNER")
+          PY
+          zip -qr production-python-source.zip snapshot
+      - name: Upload exact source snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-python-source-snapshot
+          path: production-python-source.zip
+          if-no-files-found: error
+          retention-days: 3
