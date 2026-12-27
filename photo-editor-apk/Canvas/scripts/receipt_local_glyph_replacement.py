@@ -589,24 +589,47 @@ def replace_one(
     force_redraw: bool = False,
     font_model_data: dict | None = None,
     row_color_override: tuple[int, int, int] | None = None,
+    scan_context: dict | None = None,
+    prepared_background: np.ndarray | None = None,
+    prepared_repair_mask: np.ndarray | None = None,
+    donor_alpha_cache: dict | None = None,
 ):
     if block_size < 3 or block_size % 2 == 0:
         raise ValueError("ADAPTIVE_THRESHOLD_BLOCK_SIZE_MUST_BE_ODD_AND_GE_3")
     height, width = source.shape[:2]
-    gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
-    binary = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY_INV, block_size, threshold_c,
+    if scan_context is None:
+        gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+        binary = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV, block_size, threshold_c,
+        )
+        _, all_labels, all_stats, all_centers = cv2.connectedComponentsWithStats(binary, 8)
+        scan_context = {
+            "binary": binary,
+            "labels": all_labels,
+            "stats": all_stats,
+            "centers": all_centers,
+        }
+    else:
+        binary = scan_context["binary"]
+        all_labels = scan_context["labels"]
+        all_stats = scan_context["stats"]
+        all_centers = scan_context["centers"]
+        if binary.shape != source.shape[:2] or all_labels.shape != source.shape[:2]:
+            raise RuntimeError("PREPARED_SCAN_CONTEXT_IMAGE_SIZE_MISMATCH")
+
+    _, target_match = find_component_from_components(
+        all_labels, all_stats, all_centers, target_anchor, anchor_radius
     )
-    _, target_match = find_component(binary, target_anchor, anchor_radius)
     _, target_label, target_box, target_center = target_match
-    _, all_labels, all_stats, all_centers = cv2.connectedComponentsWithStats(binary, 8)
 
     if row_color_override is not None:
         row_color_override = tuple(map(int, row_color_override))
         if len(row_color_override) != 3 or any(value < 0 or value > 255 for value in row_color_override):
             raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_INVALID")
-        exact_color_present = np.any(np.all(source == np.asarray(row_color_override, dtype=np.uint8), axis=2))
+        exact_color_present = np.any(
+            np.all(source == np.asarray(row_color_override, dtype=np.uint8), axis=2)
+        )
         if not exact_color_present:
             raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE")
 
@@ -639,11 +662,15 @@ def replace_one(
             inpaint_radius=inpaint_radius,
             target_character=replacement_text,
             row_color_override=row_color_override,
+            prepared_background=prepared_background,
+            prepared_repair_mask=prepared_repair_mask,
         )
 
     if donor_anchor is None:
         raise RuntimeError("DONOR_ANCHOR_REQUIRED_WHEN_VECTOR_REDRAW_IS_DISABLED")
-    _, donor_match = find_component(binary, donor_anchor, anchor_radius)
+    _, donor_match = find_component_from_components(
+        all_labels, all_stats, all_centers, donor_anchor, anchor_radius
+    )
     _, donor_label, donor_box, donor_center = donor_match
     if target_label == donor_label:
         raise RuntimeError("TARGET_AND_DONOR_ARE_SAME_CONNECTED_COMPONENT")
@@ -655,14 +682,16 @@ def replace_one(
     if abs(ty - dy) > 1 and not allow_cross_row_donor:
         raise RuntimeError(f"DONOR_TOP_EDGE_MISMATCH target={ty}px donor={dy}px")
 
-    donor_alpha, donor_alpha_report = recover_source_alpha(
-        source, all_labels, donor_label, donor_box, inpaint_radius
-    )
-    alpha_height, alpha_width = donor_alpha.shape
+    if donor_alpha_cache is not None and donor_label in donor_alpha_cache:
+        donor_alpha, donor_alpha_report = donor_alpha_cache[donor_label]
+    else:
+        donor_alpha, donor_alpha_report = recover_source_alpha(
+            source, all_labels, donor_label, donor_box, inpaint_radius
+        )
+        if donor_alpha_cache is not None:
+            donor_alpha_cache[donor_label] = (donor_alpha, donor_alpha_report)
 
-    # Keep native donor pixels; never resize. Expand the target patch only as
-    # needed for a wider native donor edge, and reject any overlap with another
-    # connected glyph before painting.
+    alpha_height, alpha_width = donor_alpha.shape
     patch_left, patch_top = max(0, tx - 1), max(0, ty - 1)
     patch_right = min(width, max(tx + tw + 1, patch_left + alpha_width))
     patch_bottom = min(height, max(ty + th + 1, patch_top + alpha_height))
@@ -673,24 +702,47 @@ def replace_one(
         patch_top:patch_top + alpha_height,
         patch_left:patch_left + alpha_width,
     ]
-    overlap = (donor_alpha > 0) & (donor_destination_labels > 0) & (donor_destination_labels != target_label)
+    overlap = (
+        (donor_alpha > 0) &
+        (donor_destination_labels > 0) &
+        (donor_destination_labels != target_label)
+    )
     overlap_count = int(np.count_nonzero(overlap))
     if overlap_count:
         raise RuntimeError(f"DONOR_ALPHA_OVERLAPS_NEIGHBOR_GLYPH_PIXELS count={overlap_count}")
 
-    target_core = (all_labels[patch_top:patch_bottom, patch_left:patch_right] == target_label).astype(np.uint8) * 255
+    target_core = (
+        all_labels[patch_top:patch_bottom, patch_left:patch_right] == target_label
+    ).astype(np.uint8) * 255
     target_support = cv2.dilate(target_core, np.ones((3, 3), np.uint8), iterations=1)
     repair_labels = all_labels[patch_top:patch_bottom, patch_left:patch_right]
     repair_neighbor_overlap = int(np.count_nonzero(
         (target_support > 0) & (repair_labels > 0) & (repair_labels != target_label)
     ))
-    if repair_neighbor_overlap:
+    if prepared_background is None and repair_neighbor_overlap:
         raise RuntimeError(
             "TARGET_BACKGROUND_REPAIR_OVERLAPS_NEIGHBOR_GLYPH_PIXELS: " +
             f"count={repair_neighbor_overlap}; target={target_box}"
         )
-    repair_crop = source[patch_top:patch_bottom, patch_left:patch_right].copy()
-    repaired = cv2.inpaint(repair_crop, target_support, inpaint_radius, cv2.INPAINT_TELEA)
+
+    if prepared_background is None:
+        repair_crop = source[patch_top:patch_bottom, patch_left:patch_right].copy()
+        repaired = cv2.inpaint(repair_crop, target_support, inpaint_radius, cv2.INPAINT_TELEA)
+        output = source.copy()
+        target_roi = output[patch_top:patch_bottom, patch_left:patch_right]
+        target_roi[target_support > 0] = repaired[target_support > 0]
+        allowed = np.zeros((height, width), dtype=bool)
+        allowed[patch_top:patch_bottom, patch_left:patch_right] |= target_support > 0
+        background_repair_pixels = int(np.count_nonzero(target_support))
+    else:
+        if prepared_background.shape != source.shape:
+            raise RuntimeError("PREPARED_BACKGROUND_IMAGE_SIZE_MISMATCH")
+        if prepared_repair_mask is None or prepared_repair_mask.shape != source.shape[:2]:
+            raise RuntimeError("PREPARED_REPAIR_MASK_MISSING_OR_INVALID")
+        output = prepared_background.copy()
+        allowed = prepared_repair_mask > 0
+        background_repair_pixels = int(np.count_nonzero(prepared_repair_mask))
+        repair_neighbor_overlap = 0
 
     if row_color_override is not None:
         row_color = row_color_override
@@ -704,29 +756,38 @@ def replace_one(
         row_color, color_report = choose_same_row_color(
             source, all_labels, all_stats, target_label, target_box
         )
-    output = source.copy()
-    target_roi = output[patch_top:patch_bottom, patch_left:patch_right]
-    target_roi[target_support > 0] = repaired[target_support > 0]
-
-    destination = output[patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width]
+    destination = output[
+        patch_top:patch_top + alpha_height,
+        patch_left:patch_left + alpha_width,
+    ]
     alpha_float = donor_alpha.astype(np.float32)[:, :, None] / 255.0
     foreground = np.asarray(row_color, dtype=np.float32).reshape(1, 1, 3)
     composite = np.rint(
         alpha_float * foreground + (1.0 - alpha_float) * destination.astype(np.float32)
     ).clip(0, 255).astype(np.uint8)
     destination[donor_alpha > 0] = composite[donor_alpha > 0]
+    allowed[
+        patch_top:patch_top + alpha_height,
+        patch_left:patch_left + alpha_width,
+    ] |= donor_alpha > 0
 
     changed = np.any(output != source, axis=2)
-    allowed = np.zeros((height, width), dtype=bool)
-    allowed[patch_top:patch_bottom, patch_left:patch_right] |= target_support > 0
-    allowed[patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width] |= donor_alpha > 0
     outside_allowed = int(np.count_nonzero(changed & ~allowed))
     sx, sy, sw, sh, _ = donor_box
     donor_changed = int(np.count_nonzero(
         np.any(output[sy:sy + sh, sx:sx + sw] != source[sy:sy + sh, sx:sx + sw], axis=2)
     ))
     target_changed = int(np.count_nonzero(
-        changed[patch_top:patch_bottom, patch_left:patch_right]
+        changed[ty:ty + th, tx:tx + tw]
+    ))
+    glyph_overlay_pixels = int(np.count_nonzero(
+        np.any(
+            output[patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width] !=
+            (prepared_background if prepared_background is not None else source)[
+                patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width
+            ],
+            axis=2,
+        )
     ))
 
     report = {
@@ -737,6 +798,7 @@ def replace_one(
             "C": threshold_c,
             "connectivity": 8,
             "connected_components": int(len(all_stats) - 1),
+            "shared_scan": scan_context.get("batch_shared_scan", False),
         },
         "target": {
             "anchor_xy": list(target_anchor),
@@ -762,23 +824,29 @@ def replace_one(
             "radius_px": inpaint_radius,
             "target_mask_pixels": int(np.count_nonzero(target_support)),
             "neighbor_foreground_overlap_pixels": repair_neighbor_overlap,
+            "batch_union_repair": prepared_background is not None,
+            "batch_union_repair_pixels": background_repair_pixels,
             "patch_xyxy": [patch_left, patch_top, patch_right, patch_bottom],
         },
         "row_color_vote": color_report,
+        "batch_glyph_overlay_pixels": glyph_overlay_pixels,
         "final_pixel_audit": {
             "changed_pixels": int(np.count_nonzero(changed)),
             "target_region_changed_pixels": target_changed,
             "outside_allowed_mask_pixels": outside_allowed,
             "donor_source_changed_pixels": donor_changed,
             "donor_alpha_overlap_neighbor_pixels": overlap_count,
-            "pass": outside_allowed == 0 and donor_changed == 0 and overlap_count == 0 and target_changed > 0,
+            "target_repair_neighbor_overlap_pixels": repair_neighbor_overlap,
+            "pass": (
+                outside_allowed == 0 and donor_changed == 0 and
+                overlap_count == 0 and target_changed > 0 and glyph_overlay_pixels > 0
+            ),
             "visual_review_required": True,
         },
     }
     if not report["final_pixel_audit"]["pass"]:
         raise RuntimeError("FINAL_PIXEL_AUDIT_FAILED: " + json.dumps(report["final_pixel_audit"]))
     return output, report
-
 
 def replace_from_bytes(
     encoded_image,
