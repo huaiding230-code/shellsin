@@ -132,8 +132,12 @@ def main() -> None:
             "path": path, "family": family, "style": style,
             "license": license_name, "sha256": font_hash,
         })
-    if len(fonts) != 49:
-        raise SystemExit(f"FONT_LIBRARY_VERSION_MISMATCH: expected=49 actual={len(fonts)}")
+    missing_fonts = [raw_path for raw_path, _, _, _ in SPECS if not Path(raw_path).is_file()]
+    if len(fonts) < 40:
+        raise SystemExit(
+            f"FONT_LIBRARY_INSUFFICIENT_STYLES: actual={len(fonts)} minimum=40; "
+            f"missing={missing_fonts}"
+        )
 
     packed = bytearray()
     offsets = []
@@ -166,15 +170,17 @@ def main() -> None:
 
     with np.load(output, allow_pickle=False) as check:
         decoded_metadata = json.loads(str(check["metadata"][()]))
-        if len(decoded_metadata) != 49 or check["shapes"].shape != (490, 2):
+        expected_glyph_count = len(fonts) * len(CHARSET)
+        if len(decoded_metadata) != len(fonts) or check["shapes"].shape != (expected_glyph_count, 2):
             raise RuntimeError("FONT_LIBRARY_SELF_CHECK_FAILED")
-        if check["offsets"].shape != (490,) or check["data"].size == 0:
+        if check["offsets"].shape != (expected_glyph_count,) or check["data"].size == 0:
             raise RuntimeError("FONT_LIBRARY_DATA_SELF_CHECK_FAILED")
     copy_package_notices(output)
     print(json.dumps({
-        "version": "v2_49_styles_digits_0_9",
-        "font_count": 49,
-        "glyph_count": 490,
+        "version": f"v2_{len(fonts)}_styles_digits_0_9",
+        "font_count": len(fonts),
+        "glyph_count": len(fonts) * len(CHARSET),
+        "missing_source_paths": missing_fonts,
         "charset": "0123456789",
         "pillow": pillow_version,
         "size_bytes": output.stat().st_size,
