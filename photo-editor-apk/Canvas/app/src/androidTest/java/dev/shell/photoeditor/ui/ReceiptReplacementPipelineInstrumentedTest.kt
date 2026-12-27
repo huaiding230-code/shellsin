@@ -1749,11 +1749,12 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 targets.all { forcedNoDonor[it.id].orEmpty().isEmpty() },
             )
 
+            val fontReferences = allCharacters.filter { it.text != "7" }
             forward = PythonReferenceReplacement.replace(
                 context = appContext,
                 source = source,
                 selectedCharacters = targets,
-                referenceCharacters = allCharacters,
+                referenceCharacters = fontReferences,
                 replacements = replacements,
                 approvedImageGlyphSampleIdsByTargetId = forcedNoDonor,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
@@ -1780,7 +1781,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 context = appContext,
                 source = source,
                 selectedCharacters = targets.reversed(),
-                referenceCharacters = allCharacters,
+                referenceCharacters = fontReferences,
                 replacements = replacements.reversed(),
                 approvedImageGlyphSampleIdsByTargetId = forcedNoDonor,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
