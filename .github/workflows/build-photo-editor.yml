@@ -1,4 +1,5 @@
 name: Build Photo Editor APK
+# Batch replacement regression: shared capture scan, union repair, and 100-target Android stress test.
 
 on:
   push:
