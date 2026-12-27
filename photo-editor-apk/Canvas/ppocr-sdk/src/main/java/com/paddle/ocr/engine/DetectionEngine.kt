@@ -43,6 +43,7 @@ class DetectionEngine(
                 config.detLimitType,
                 config.detMaxSideLimit,
                 config.detImgMode,
+                config.detMaxPixels,
             )
         }
     }
@@ -55,6 +56,7 @@ class DetectionEngine(
                 config.detLimitType,
                 config.detMaxSideLimit,
                 config.detImgMode,
+                config.detMaxPixels,
             )
         }
     }

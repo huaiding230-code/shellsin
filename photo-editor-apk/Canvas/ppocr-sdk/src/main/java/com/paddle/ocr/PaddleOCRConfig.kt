@@ -19,6 +19,8 @@ data class PaddleOCRConfig(
     val detLimitSideLen: Int = 64,
     val detLimitType: String = "min",
     val detMaxSideLimit: Int = 4000,
+    // Bound detection tensor size to limit FloatArray + ONNX direct-buffer peak memory.
+    val detMaxPixels: Int = 3_145_728,
     val detThresh: Float = 0.3f,
     val detBoxThresh: Float = 0.6f,
     val detUnclipRatio: Float = 1.5f,

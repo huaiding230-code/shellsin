@@ -1649,6 +1649,14 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 var output: Bitmap? = null
                 try {
                     val ocrResult = recognizer.recognize(source)
+                    val detectionHeight = ocrResult.detInputShape.getOrNull(2) ?: 0
+                    val detectionWidth = ocrResult.detInputShape.getOrNull(3) ?: 0
+                    val detectionPixels = detectionHeight.toLong() * detectionWidth.toLong()
+                    assertTrue(
+                        fixtureName + " OCR detection tensor exceeded the bounded pixel budget: " +
+                            ocrResult.detInputShape,
+                        detectionPixels in 1L..3_145_728L,
+                    )
                     val allCharacters = buildOcrTextRegions(ocrResult.results).flatMap { it.characters }
                     val selected = allCharacters.asSequence()
                         .filter {
@@ -1741,6 +1749,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     persistBitmapToSharedPictures(appContext, outputName, output!!)
                     report.appendLine(
                         fixtureName + ": PASS; image=" + source.width + "x" + source.height +
+                            "; OCR input=" + detectionWidth + "x" + detectionHeight +
                             "; OCR characters=" + allCharacters.size +
                             "; targets=" + selected.size +
                             "; changed pixels=" + patch!!.changedPixels,
