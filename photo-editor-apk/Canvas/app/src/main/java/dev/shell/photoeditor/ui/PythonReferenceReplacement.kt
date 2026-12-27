@@ -13,6 +13,8 @@ import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -32,6 +34,18 @@ internal object PythonReferenceReplacement {
         val alongDistance: Float,
         val crossDistance: Float,
     )
+
+    private fun intArrayLittleEndianBytes(values: IntArray): ByteArray =
+        ByteBuffer.allocate(values.size * Int.SIZE_BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .apply { asIntBuffer().put(values) }
+            .array()
+
+    private fun floatArrayLittleEndianBytes(values: FloatArray): ByteArray =
+        ByteBuffer.allocate(values.size * Float.SIZE_BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .apply { asFloatBuffer().put(values) }
+            .array()
 
     private fun center(region: OcrCharacterRegion): Offset = Offset(
         region.quadrilateral.sumOf { it.x.toDouble() }.toFloat() / region.quadrilateral.size,
@@ -127,6 +141,7 @@ internal object PythonReferenceReplacement {
         replacements: List<String>,
         approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
         crossRowImageGlyphSampleIdsByTargetId: Map<Int, List<Int>> = emptyMap(),
+        batchScan: PythonReferenceBatchScan? = null,
     ): PythonReferencePatch {
         require(!source.isRecycled && selectedCharacters.isNotEmpty()) {
             "PYTHON_REFERENCE_INVALID_SOURCE"
@@ -140,6 +155,20 @@ internal object PythonReferenceReplacement {
         }
 
         val originalSourcePng = encodePng(source)
+        if (batchScan != null) {
+            require(
+                batchScan.imageWidth == source.width &&
+                    batchScan.imageHeight == source.height &&
+                    batchScan.labels.size == source.width * source.height &&
+                    batchScan.componentStats.size == batchScan.componentRows * 5 &&
+                    batchScan.componentCenters.size == batchScan.componentRows * 2
+            ) {
+                "PYTHON_REFERENCE_CAPTURE_SCAN_IMAGE_SIZE_OR_ARRAY_MISMATCH"
+            }
+        }
+        val precomputedLabelBytes = batchScan?.let { intArrayLittleEndianBytes(it.labels) } ?: ByteArray(0)
+        val precomputedStatsBytes = batchScan?.let { intArrayLittleEndianBytes(it.componentStats) } ?: ByteArray(0)
+        val precomputedCenterBytes = batchScan?.let { floatArrayLittleEndianBytes(it.componentCenters) } ?: ByteArray(0)
         val sourcePixels = IntArray(source.width * source.height)
         source.getPixels(sourcePixels, 0, source.width, 0, 0, source.width, source.height)
         val registeredFontModelIds = linkedSetOf<Int>()
@@ -350,9 +379,13 @@ internal object PythonReferenceReplacement {
                 "replace_batch_from_bytes",
                 originalSourcePng,
                 requests.toString(),
-                25,
+                batchScan?.thresholdBlockSize ?: 25,
                 11,
                 2.0,
+                precomputedLabelBytes,
+                precomputedStatsBytes,
+                precomputedCenterBytes,
+                batchScan?.componentRows ?: 0,
             )
             val outputBytes = result.callAttr("__getitem__", "output_png")
                 .toJava(ByteArray::class.java)
@@ -364,6 +397,14 @@ internal object PythonReferenceReplacement {
             }
             check(batchReport.optInt("full_image_segmentation_passes", 0) == 1) {
                 "PYTHON_REFERENCE_BATCH_DID_NOT_USE_SINGLE_FULL_IMAGE_SCAN: $batchReportJson"
+            }
+            check(batchReport.optInt("additional_full_image_segmentation_passes", -1) == 0) {
+                "PYTHON_REFERENCE_BATCH_REPEATED_FULL_IMAGE_SCAN: $batchReportJson"
+            }
+            if (batchScan != null) {
+                check(batchReport.optBoolean("segmentation_reused_from_capture", false)) {
+                    "PYTHON_REFERENCE_BATCH_DID_NOT_REUSE_ARCHIVE_CAPTURE_SCAN: $batchReportJson"
+                }
             }
             check(batchReport.optInt("union_background_repair_passes", 0) == 1) {
                 "PYTHON_REFERENCE_BATCH_DID_NOT_USE_SINGLE_UNION_REPAIR: $batchReportJson"
