@@ -33,6 +33,7 @@ internal data class PythonReferenceBatchScan(
     val componentStats: IntArray,
     val componentCenters: FloatArray,
     val componentRows: Int,
+    val componentLabelByOcrId: Map<Int, Int>,
 )
 
 internal data class PythonReferencePixelScan(
@@ -370,37 +371,6 @@ internal fun scanPythonReferenceGlyphs(
         check(labels.get(0, 0, labelPixels) > 0) {
             "PYTHON_SCAN_COMPONENT_LABEL_READ_FAILED"
         }
-
-        // Retain the exact raw scan arrays until this one edit finishes. The
-        // batch renderer consumes them directly instead of repeating adaptive
-        // thresholding and connectedComponentsWithStats on the same image.
-        val componentRows = stats.rows()
-        val batchStats = IntArray(componentRows * 5)
-        val batchCenters = FloatArray(componentRows * 2)
-        val batchStatValues = IntArray(5)
-        val batchCenterValues = DoubleArray(2)
-        for (label in 0 until componentRows) {
-            check(stats.get(label, 0, batchStatValues) >= 5) {
-                "PYTHON_SCAN_BATCH_STATS_READ_FAILED: label=$label"
-            }
-            System.arraycopy(batchStatValues, 0, batchStats, label * 5, 5)
-            check(centroids.get(label, 0, batchCenterValues) >= 2 &&
-                batchCenterValues[0].isFinite() && batchCenterValues[1].isFinite()
-            ) {
-                "PYTHON_SCAN_BATCH_CENTROID_READ_FAILED: label=$label"
-            }
-            batchCenters[label * 2] = batchCenterValues[0].toFloat()
-            batchCenters[label * 2 + 1] = batchCenterValues[1].toFloat()
-        }
-        val retainedBatchScan = PythonReferenceBatchScan(
-            thresholdBlockSize = blockSize,
-            imageWidth = width,
-            imageHeight = height,
-            labels = labelPixels,
-            componentStats = batchStats,
-            componentCenters = batchCenters,
-            componentRows = componentRows,
-        )
 
         val components = ArrayList<PythonReferenceComponent>(componentCount)
         val statValues = IntArray(5)
@@ -822,6 +792,66 @@ internal fun scanPythonReferenceGlyphs(
             "未命中=${missingLabels.size}；歧义/重复=${ambiguousLabels.size}",
         )
         diagnostics += "真实像素扫描汇总：连通域=$componentCount；字素格=${glyphs.size}；OCR 关联=${labelsByGlyphIndex.size}；行/列=$rowCount；粘连组件测地拆分=$touchingComponentsSplit；断开小笔画归并=${absorbedSatellites.size}；无 OCR 框裁切、无合成墨迹像素。"
+
+        // Rebuild the reusable label image from the final segmented glyph
+        // cells, including touching-glyph splits and detached-stroke merges.
+        // Thus capture, donor selection, target lookup and batch painting all
+        // address the same pixel-glyph IDs, not the earlier raw CC labels.
+        val finalComponentRows = glyphs.size + 1
+        val finalLabels = IntArray(pixelCountLong.toInt())
+        val finalStats = IntArray(finalComponentRows * 5)
+        val finalCenters = FloatArray(finalComponentRows * 2)
+        glyphs.forEachIndexed { glyphIndex, glyph ->
+            val componentLabel = glyphIndex + 1
+            val indices = glyph.cell.sourceInkPixelIndices
+            check(indices.isNotEmpty()) {
+                "PYTHON_SCAN_FINAL_GLYPH_HAS_NO_SOURCE_PIXELS: glyph=$glyphIndex"
+            }
+            var left = width
+            var top = height
+            var right = -1
+            var bottom = -1
+            var sumX = 0.0
+            var sumY = 0.0
+            indices.forEach { sourceIndex ->
+                check(sourceIndex in finalLabels.indices) {
+                    "PYTHON_SCAN_FINAL_GLYPH_PIXEL_OUT_OF_RANGE: glyph=$glyphIndex index=$sourceIndex"
+                }
+                check(finalLabels[sourceIndex] == 0) {
+                    "PYTHON_SCAN_FINAL_GLYPH_PIXEL_OWNED_TWICE: glyph=$glyphIndex index=$sourceIndex"
+                }
+                finalLabels[sourceIndex] = componentLabel
+                val x = sourceIndex % width
+                val y = sourceIndex / width
+                left = min(left, x)
+                top = min(top, y)
+                right = max(right, x + 1)
+                bottom = max(bottom, y + 1)
+                sumX += x + 0.5
+                sumY += y + 0.5
+            }
+            val offset = componentLabel * 5
+            finalStats[offset] = left
+            finalStats[offset + 1] = top
+            finalStats[offset + 2] = right - left
+            finalStats[offset + 3] = bottom - top
+            finalStats[offset + 4] = indices.size
+            finalCenters[componentLabel * 2] = (sumX / indices.size).toFloat()
+            finalCenters[componentLabel * 2 + 1] = (sumY / indices.size).toFloat()
+        }
+        val componentLabelByOcrId = labelsByGlyphIndex.entries.associate { (glyphIndex, ocr) ->
+            ocr.id to (glyphIndex + 1)
+        }
+        val retainedBatchScan = PythonReferenceBatchScan(
+            thresholdBlockSize = blockSize,
+            imageWidth = width,
+            imageHeight = height,
+            labels = finalLabels,
+            componentStats = finalStats,
+            componentCenters = finalCenters,
+            componentRows = finalComponentRows,
+            componentLabelByOcrId = componentLabelByOcrId,
+        )
 
         return PythonReferencePixelScan(
             glyphs = glyphs,
