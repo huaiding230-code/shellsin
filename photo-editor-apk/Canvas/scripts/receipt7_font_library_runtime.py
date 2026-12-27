@@ -25,12 +25,12 @@ def _tight_binary(mask):
     return result
 
 
-def extract_observed_glyphs(binary, observations, target_class="digit"):
+def extract_observed_glyphs(binary, observations, target_class="digit", excluded_character="7"):
     height, width = binary.shape[:2]
     grouped = defaultdict(list)
     for item in observations:
         text = str(item.get('text', ''))
-        if len(text) != 1 or not text.isascii() or not text.isalnum() or text == '7':
+        if len(text) != 1 or not text.isascii() or not text.isalnum() or text == str(excluded_character):
             continue
         if target_class == "digit" and not text.isdigit():
             continue
@@ -107,7 +107,7 @@ def _normalize_sdf(mask):
     return cv2.remap(sdf,map_x,map_y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT,borderValue=-10.0)
 
 
-def build_font_library_model(font_library_bytes, binary, observations, top_count=TOP_FONTS, target_class="digit"):
+def build_font_library_model(font_library_bytes, binary, observations, top_count=TOP_FONTS, target_class="digit", target_character="7"):
     """Fit candidate typefaces to visible non-7 receipt glyphs, then fuse 7 SDFs."""
     library = np.load(io.BytesIO(bytes(font_library_bytes)), allow_pickle=False)
     charset = [str(c) for c in library['charset']]
@@ -130,7 +130,7 @@ def build_font_library_model(font_library_bytes, binary, observations, top_count
         decoded_cache[key]=result
         return result
 
-    observed=extract_observed_glyphs(binary, observations, target_class=target_class)
+    observed=extract_observed_glyphs(binary, observations, target_class=target_class, excluded_character=target_character)
     char_types=len(set(c for c,_ in observed))
     min_types = 3 if target_class == "digit" else 6
     min_samples = 6 if target_class == "digit" else 12
@@ -142,7 +142,7 @@ def build_font_library_model(font_library_bytes, binary, observations, top_count
         )
     results=[]
     for fi in range(font_count):
-        if '7' not in char_index:
+        if target_character not in char_index:
             continue
         best=None
         for xs in X_SCALES:
@@ -171,15 +171,15 @@ def build_font_library_model(font_library_bytes, binary, observations, top_count
     chosen=results[:min(top_count,len(results))]
     models=[]
     for candidate in chosen:
-        glyph7=template_get(candidate['font_index'],char_index['7'])
+        glyph7=template_get(candidate['font_index'],char_index[target_character])
         rendered=_template_transform(glyph7,MODEL_HEIGHT,candidate['xscale'],candidate['weight'])
         models.append(_normalize_sdf(rendered))
     model=np.median(np.stack(models,axis=0),axis=0).astype(np.float32)
     report={'method':'same_class_ocr_glyphs_fit_top_font_library_sdf_consensus',
-        'font_library_version':'v1_49_styles_62_ascii_alnum','font_library_bytes':len(font_library_bytes),
-        'target_character_class':target_class,
+        'font_library_version':'v2_49_styles_digits_0_9','font_library_bytes':len(font_library_bytes),
+        'target_character_class':target_class,'target_character':target_character,
         'training_char_types':char_types,'training_glyph_samples':len(observed),
-        'native_7_pixels_used_for_font_selection_or_generation':False,
+        'native_target_pixels_used_for_font_selection_or_generation':False,
         'selected_candidates':chosen,'candidate_scores':results,'consensus_fonts':len(chosen),
         'model_reference_height_px':MODEL_HEIGHT,'canonical_sdf_size':[CANONICAL_W,CANONICAL_H]}
     return model,report
