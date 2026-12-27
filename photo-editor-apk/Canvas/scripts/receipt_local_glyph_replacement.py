@@ -1473,9 +1473,20 @@ def replace_batch_from_bytes(
         )
 
     changed_pixels = int(np.count_nonzero(changed))
+    font_scan_sources = [
+        report.get("replacement", {}).get("model", {}).get("segmentation_source")
+        for report in reports
+        if report.get("replacement", {}).get("model", {}).get("segmentation_source") is not None
+    ]
     batch_report = {
         "target_count": len(resolved),
         "image_size": [width, height],
+        "font_fallback_model_count": len(font_scan_sources),
+        "font_fallback_internal_full_image_scans": sum(
+            source != "reused_final_capture_glyph_labels"
+            for source in font_scan_sources
+        ),
+        "font_fallback_scan_sources": font_scan_sources,
         "full_image_segmentation_passes": 1,
         "additional_full_image_segmentation_passes": 0,
         "segmentation_reused_from_capture": bool(scan_context.get("scan_reused_from_capture", False)),
