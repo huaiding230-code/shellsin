@@ -205,39 +205,77 @@ internal object PythonReferenceReplacement {
             val plannedFontFallback = selectedCharacters.indices.map { index ->
                 plannedDigitToDigit[index] && plannedSamples[index] == null
             }
-            fun fontModelCacheKey(target: OcrCharacterRegion, replacement: String): String {
-                val quad = target.quadrilateral
-                val baselinePoint = if (quad.size == 4) {
-                    Offset(
-                        (quad[2].x + quad[3].x) * 0.5f,
-                        (quad[2].y + quad[3].y) * 0.5f,
-                    )
-                } else {
-                    Offset(
-                        target.bounds.center.x.toFloat(),
-                        target.bounds.bottom.toFloat(),
+            data class FontRowTarget(
+                val index: Int,
+                val projection: Float,
+                val angle: Float,
+                val height: Int,
+                val centerX: Float,
+            )
+            val sortedFontRowTargets = selectedCharacters.indices
+                .filter { plannedDigitToDigit[it] }
+                .map { index ->
+                    val target = selectedCharacters[index]
+                    val quad = target.quadrilateral
+                    val baselinePoint = if (quad.size == 4) {
+                        Offset(
+                            (quad[2].x + quad[3].x) * 0.5f,
+                            (quad[2].y + quad[3].y) * 0.5f,
+                        )
+                    } else {
+                        Offset(target.bounds.center.x.toFloat(), target.bounds.bottom.toFloat())
+                    }
+                    val axisDx = if (quad.size == 4) quad[1].x - quad[0].x else 1f
+                    val axisDy = if (quad.size == 4) quad[1].y - quad[0].y else 0f
+                    val angle = Math.toDegrees(kotlin.math.atan2(axisDy.toDouble(), axisDx.toDouble())).toFloat()
+                    val length = hypot(axisDx, axisDy).coerceAtLeast(1f)
+                    val normalX = -axisDy / length
+                    val normalY = axisDx / length
+                    FontRowTarget(
+                        index = index,
+                        projection = baselinePoint.x * normalX + baselinePoint.y * normalY,
+                        angle = angle,
+                        height = target.bounds.height,
+                        centerX = center(target).x,
                     )
                 }
-                val axisDx = if (quad.size == 4) quad[1].x - quad[0].x else 1f
-                val axisDy = if (quad.size == 4) quad[1].y - quad[0].y else 0f
-                val axisLength = hypot(axisDx, axisDy).coerceAtLeast(1f)
-                val axisX = axisDx / axisLength
-                val axisY = axisDy / axisLength
-                val normalX = -axisY
-                val normalY = axisX
-                val rowProjection = baselinePoint.x * normalX + baselinePoint.y * normalY
-                val rowBucket = Math.round(rowProjection / 8f)
-                val angleBucket = Math.round(
-                    Math.toDegrees(kotlin.math.atan2(axisY, axisX).toDouble()) / 2.0,
+                .sortedWith(
+                    compareBy<FontRowTarget> { it.projection }
+                        .thenBy { it.height }
+                        .thenBy { it.centerX },
                 )
+            val fontRowGroups = mutableListOf<MutableList<FontRowTarget>>()
+            sortedFontRowTargets.forEach { target ->
+                val matchingGroup = fontRowGroups.firstOrNull { group ->
+                    val medianProjection = group.map { it.projection }.sorted()[group.size / 2]
+                    val medianAngle = group.map { it.angle }.sorted()[group.size / 2]
+                    val medianHeight = group.map { it.height }.sorted()[group.size / 2]
+                    kotlin.math.abs(target.projection - medianProjection) <= 3f &&
+                        kotlin.math.abs(target.angle - medianAngle) <= 2f &&
+                        kotlin.math.abs(target.height - medianHeight) <= 2
+                }
+                if (matchingGroup == null) {
+                    fontRowGroups += mutableListOf(target)
+                } else {
+                    matchingGroup += target
+                }
+            }
+            val fontRowGroupByTargetIndex = buildMap<Int, Int> {
+                fontRowGroups.forEachIndexed { groupIndex, group ->
+                    group.forEach { put(it.index, groupIndex) }
+                }
+            }
+            fun fontModelCacheKey(target: OcrCharacterRegion, replacement: String, index: Int): String {
+                val rowGroup = fontRowGroupByTargetIndex[index]
+                    ?: error("PYTHON_REFERENCE_FONT_ROW_GROUP_MISSING: index=$index")
                 return replacement + ":" +
                     target.bounds.width + "x" + target.bounds.height +
-                    ":row=" + rowBucket + ":angle=" + angleBucket
+                    ":visualRow=" + rowGroup
             }
             val modelAnchorPoints = mutableMapOf<String, MutableList<androidx.compose.ui.geometry.Offset>>()
             selectedCharacters.indices.forEach { index ->
                 if (plannedFontFallback[index]) {
-                    val key = fontModelCacheKey(selectedCharacters[index], replacements[index])
+                    val key = fontModelCacheKey(selectedCharacters[index], replacements[index], index)
                     modelAnchorPoints.getOrPut(key) { mutableListOf() }.add(center(selectedCharacters[index]))
                 }
             }
@@ -322,7 +360,7 @@ internal object PythonReferenceReplacement {
                     val sourceBytes = checkNotNull(fontSourceBytes) {
                         "PYTHON_REFERENCE_FONT_SOURCE_MISSING"
                     }
-                    val fontModelCacheKey = fontModelCacheKey(target, replacement)
+                    val fontModelCacheKey = fontModelCacheKey(target, replacement, index)
                     val canonicalModelAnchor = fontModelAnchorByCacheKey[fontModelCacheKey] ?: targetAnchor
                     fontModelKey = fontModelCache.getOrPut(fontModelCacheKey) {
                         val modelData = fallbackModule.callAttr(
