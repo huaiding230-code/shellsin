@@ -496,7 +496,7 @@ def replace_one(
     )
     _, target_match = find_component(binary, target_anchor, anchor_radius)
     _, target_label, target_box, target_center = target_match
-    _, all_labels, all_stats, _ = cv2.connectedComponentsWithStats(binary, 8)
+    _, all_labels, all_stats, all_centers = cv2.connectedComponentsWithStats(binary, 8)
 
     if force_redraw:
         if replacement_text not in "0123456789" or len(replacement_text) != 1:
@@ -516,7 +516,7 @@ def replace_one(
             source=source,
             labels=all_labels,
             stats=all_stats,
-            centers=_,
+            centers=all_centers,
             target_label=target_label,
             target_box=target_box,
             target_match=target_match,
