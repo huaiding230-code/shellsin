@@ -143,7 +143,7 @@ internal object PythonReferenceReplacement {
         val mergedPixels = sourcePixels.copyOf()
         val claimedChangePixels = BooleanArray(sourcePixels.size)
         val originalSourcePng = encodePng(source)
-        var current = source.copy(Bitmap.Config.ARGB_8888, false)
+        var current = source.copy(Bitmap.Config.ARGB_8888, true)
             ?: throw IllegalStateException("PYTHON_REFERENCE_SOURCE_COPY_FAILED")
         val reports = ArrayList<String>(selectedCharacters.size)
 
