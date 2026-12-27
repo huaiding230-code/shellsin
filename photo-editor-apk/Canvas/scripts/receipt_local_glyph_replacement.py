@@ -1268,6 +1268,8 @@ def replace_batch_from_bytes(
         "image_size": [width, height],
         "full_image_segmentation_passes": 1,
         "union_background_repair_passes": 1,
+        "full_image_segmentation_passes": 1,
+        "union_background_repair_passes": 1,
         "union_repair_pixels": int(np.count_nonzero(repair_mask)),
         "glyph_overlay_pixels": total_glyph_overlay_pixels,
         "changed_pixels": changed_pixels,
