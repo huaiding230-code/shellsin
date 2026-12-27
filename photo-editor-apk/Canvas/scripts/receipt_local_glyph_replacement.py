@@ -633,6 +633,7 @@ def replace_one(
     donor_alpha_cache: dict | None = None,
     prepared_row_style: dict | None = None,
     prepared_repair_pixel_count: int | None = None,
+    vector_path_fallback: bool = False,
     target_component_label_override: int | None = None,
     donor_component_label_override: int | None = None,
     row_color_override_verified: bool = False,
@@ -687,6 +688,30 @@ def replace_one(
             )
             if not exact_color_present:
                 raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE")
+
+    if vector_path_fallback:
+        if replacement_text != "7":
+            raise RuntimeError("GPT_VECTOR_PATH_ONLY_SUPPORTS_SEVEN")
+        if force_redraw or font_model_data is not None:
+            raise RuntimeError("GPT_VECTOR_PATH_MUST_NOT_REQUIRE_A_FONT_MODEL")
+        import receipt7_render_runtime as render_runtime
+        return render_runtime.render_gpt_vector_path_replacement(
+            source=source,
+            labels=all_labels,
+            stats=all_stats,
+            centers=all_centers,
+            target_label=target_label,
+            target_box=target_box,
+            target_match=target_match,
+            inpaint_radius=inpaint_radius,
+            target_character=replacement_text,
+            row_color_override=row_color_override,
+            prepared_background=prepared_background,
+            prepared_repair_mask=prepared_repair_mask,
+            prepared_row_style=prepared_row_style,
+            row_color_override_verified=row_color_override_verified,
+            prepared_repair_pixel_count=prepared_repair_pixel_count,
+        )
 
     if force_redraw:
         if replacement_text not in "0123456789" or len(replacement_text) != 1:
@@ -1367,7 +1392,11 @@ def replace_batch_from_bytes(
         # original-source measurements, not per-target recalculated curves.
         import receipt7_render_runtime as render_runtime
         for group in row_groups:
-            if not any(bool(item["request"].get("force_redraw", False)) for item in group):
+            if not any(
+                bool(item["request"].get("force_redraw", False)) or
+                str(item["request"].get("render_mode", "")) == "gpt_vector_7"
+                for item in group
+            ):
                 continue
             median_x = float(np.median([
                 item["box"][0] + item["box"][2] / 2.0 for item in group
@@ -1441,6 +1470,12 @@ def replace_batch_from_bytes(
         if not replacement_text:
             raise RuntimeError(f"BATCH_EMPTY_REPLACEMENT index={item['index']}")
         force_redraw = bool(request.get("force_redraw", False))
+        render_mode = str(request.get("render_mode", ""))
+        vector_path_fallback = render_mode == "gpt_vector_7"
+        if vector_path_fallback and replacement_text != "7":
+            raise RuntimeError("GPT_VECTOR_PATH_ONLY_SUPPORTS_SEVEN")
+        if vector_path_fallback and force_redraw:
+            raise RuntimeError("GPT_VECTOR_PATH_CANNOT_USE_FONT_MODEL_AND_VECTOR_MODE_TOGETHER")
         model_key = request.get("font_model_key")
         model_data = None
         if force_redraw:
@@ -1487,6 +1522,7 @@ def replace_batch_from_bytes(
             donor_alpha_cache=donor_alpha_cache,
             prepared_row_style=row_style_by_index.get(item["index"]),
             prepared_repair_pixel_count=union_repair_pixel_count,
+            vector_path_fallback=vector_path_fallback,
         )
 
         # Each renderer returns only its local target patch. This avoids
