@@ -176,7 +176,7 @@ def build_font_library_model(font_library_bytes, binary, observations, top_count
         models.append(_normalize_sdf(rendered))
     model=np.median(np.stack(models,axis=0),axis=0).astype(np.float32)
     report={'method':'same_class_ocr_glyphs_fit_top_font_library_sdf_consensus',
-        'font_library_version':'v2_49_styles_digits_0_9','font_library_bytes':len(font_library_bytes),
+        'font_library_version':f'v2_{font_count}_styles_digits_0_9','font_library_bytes':len(font_library_bytes),
         'target_character_class':target_class,'target_character':target_character,
         'training_char_types':char_types,'training_glyph_samples':len(observed),
         'native_target_pixels_used_for_font_selection_or_generation':False,
