@@ -1009,6 +1009,349 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
     }
 
     @Test
+    fun realReceiptSixDigitBatchIsOrderIndependentAndMatchesIndependentPatches() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        val testContext = instrumentation.context
+        val modelDirectory = ModelStorage.directory(appContext)
+        listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
+            testContext.assets.open("models/" + name).use { input ->
+                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
+            }
+        }
+        PythonReferenceReplacement.prepareRuntime(appContext)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+        val source = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
+            BitmapFactory.decodeStream(input) ?: error("Could not decode original receipt")
+        }
+        var recognizer: PaddleOCR? = null
+        val individualPatches = mutableListOf<dev.shell.photoeditor.ui.PythonReferencePatch>()
+        var batchPatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var reversePatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var batchOutput: Bitmap? = null
+        var reverseOutput: Bitmap? = null
+        var independentOutput: Bitmap? = null
+        try {
+            assertEquals(974, source.width)
+            assertEquals(1615, source.height)
+            recognizer = PaddleOCR.create(
+                appContext,
+                PaddleOCRConfig(
+                    detLimitSideLen = 64,
+                    detLimitType = "min",
+                    detMaxSideLimit = 4000,
+                    recBatchSize = 1,
+                ),
+                EngineConfig(numThreads = 2),
+                File(modelDirectory, "ocr_det.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.yml").absolutePath,
+            )
+            val ocrResult = recognizer.recognize(source)
+            val allCharacters = buildOcrTextRegions(ocrResult.results).flatMap { it.characters }
+            val requested = listOf(
+                Triple("2", androidx.compose.ui.geometry.Offset(623.95f, 1062.32f), "3"),
+                Triple("3", androidx.compose.ui.geometry.Offset(639.22f, 1062.17f), "7"),
+                Triple("0", androidx.compose.ui.geometry.Offset(653.77f, 1062.04f), "8"),
+                Triple("0", androidx.compose.ui.geometry.Offset(668.31f, 1061.90f), "4"),
+                Triple("0", androidx.compose.ui.geometry.Offset(682.86f, 1061.76f), "5"),
+                Triple("0", androidx.compose.ui.geometry.Offset(700.32f, 1061.60f), "9"),
+            )
+            fun resolve(spec: Triple<String, androidx.compose.ui.geometry.Offset, String>): OcrCharacterRegion {
+                val match = allCharacters.asSequence()
+                    .filter { it.text == spec.first && !it.isVertical && it.quadrilateral.size == 4 }
+                    .map { region ->
+                        val x = region.quadrilateral.map { it.x }.average().toFloat()
+                        val y = region.quadrilateral.map { it.y }.average().toFloat()
+                        region to kotlin.math.hypot(x - spec.second.x, y - spec.second.y)
+                    }
+                    .minByOrNull { it.second }
+                check(match != null && match.second <= 18f) {
+                    "OCR target label is missing or too far from pixel anchor: " + spec.first
+                }
+                return match.first
+            }
+            val targets = requested.map(::resolve)
+            val replacements = requested.map { it.third }
+            assertEquals("The six requested OCR labels must be distinct", 6, targets.map { it.id }.toSet().size)
+            assertEquals("The test must exercise duplicate source digits", 4, targets.count { it.text == "0" })
+            assertEquals("The exact user multi-digit operation must be retained", "378459", replacements.joinToString(""))
+
+            val scanDiagnostics = mutableListOf<String>()
+            val scan = scanPythonReferenceGlyphs(source, allCharacters, scanDiagnostics)
+            assertEquals("Every selected target must map uniquely to original pixels", 6,
+                targets.count { target -> scan.labelsByGlyphIndex.values.any { it.id == target.id } })
+            val capture = captureTextCharacterSnapshots(
+                image = source.asImageBitmap(),
+                characters = targets,
+                referenceCharacters = allCharacters,
+                replacements = replacements,
+            )
+            assertEquals("All six original glyph archives must be captured", 6, capture.snapshots.size)
+            assertTrue("Every glyph archive must retain all 79 fields",
+                capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 })
+            targets.forEach { target ->
+                assertTrue(
+                    "Each target must have at least one approved native donor: " + target.text + "#" + target.id,
+                    capture.approvedImageGlyphSampleIdsByTargetId[target.id].orEmpty().isNotEmpty(),
+                )
+            }
+
+            fun compose(sourceBitmap: Bitmap, patches: List<dev.shell.photoeditor.ui.PythonReferencePatch>): Bitmap {
+                val output = sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
+                    ?: error("Could not allocate batch comparison image")
+                val canvas = android.graphics.Canvas(output)
+                patches.forEach { patch ->
+                    val patchBitmap = patch.bitmap.asAndroidBitmap()
+                    canvas.drawBitmap(
+                        patchBitmap,
+                        patch.offset.x.toFloat(),
+                        patch.offset.y.toFloat(),
+                        android.graphics.Paint().apply {
+                            isFilterBitmap = false
+                            isAntiAlias = false
+                        },
+                    )
+                }
+                return output
+            }
+            fun pixels(bitmap: Bitmap): IntArray =
+                IntArray(bitmap.width * bitmap.height).also {
+                    bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                }
+
+            batchPatch = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = source,
+                selectedCharacters = targets,
+                referenceCharacters = allCharacters,
+                replacements = replacements,
+                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+            )
+            assertEquals("Production batch must return six per-target reports", 6, batchPatch!!.reports.size)
+            batchPatch!!.reports.forEachIndexed { index, text ->
+                assertTrue("Batch target " + targets[index].text + "->" + replacements[index] + " failed: " + text,
+                    text.contains("\"pass\": true") || text.contains("\"pass\":true"))
+                assertTrue("A batch patch changed pixels outside its permitted mask: " + text,
+                    text.contains("\"outside_allowed_mask_pixels\": 0"))
+                assertTrue("A batch patch changed its original donor: " + text,
+                    text.contains("\"donor_source_changed_pixels\": 0"))
+                assertTrue("A batch patch overlapped a neighboring glyph: " + text,
+                    text.contains("\"donor_alpha_overlap_neighbor_pixels\": 0"))
+            }
+
+            reversePatch = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = source,
+                selectedCharacters = targets.reversed(),
+                referenceCharacters = allCharacters,
+                replacements = replacements.reversed(),
+                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+            )
+            assertEquals("Reverse-order batch must return six reports", 6, reversePatch!!.reports.size)
+
+            targets.forEachIndexed { index, target ->
+                individualPatches += PythonReferenceReplacement.replace(
+                    context = appContext,
+                    source = source,
+                    selectedCharacters = listOf(target),
+                    referenceCharacters = allCharacters,
+                    replacements = listOf(replacements[index]),
+                    approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                    crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                )
+            }
+            batchOutput = compose(source, listOf(batchPatch!!))
+            reverseOutput = compose(source, listOf(reversePatch!!))
+            independentOutput = compose(source, individualPatches)
+            val batchPixels = pixels(batchOutput!!)
+            assertTrue(
+                "Changing the processing order changed the final receipt pixels",
+                batchPixels.contentEquals(pixels(reverseOutput!!)),
+            )
+            assertTrue(
+                "Six-target batch differs from six independent replacements generated from the original image",
+                batchPixels.contentEquals(pixels(independentOutput!!)),
+            )
+            val independentChanged = individualPatches.sumOf { it.changedPixels }
+            assertEquals(
+                "Independent target patches must be disjoint and merge without overwriting each other",
+                independentChanged,
+                batchPatch!!.changedPixels,
+            )
+            targets.forEach { target ->
+                val glyphIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == target.id }.key
+                val box = scan.glyphs[glyphIndex].cell.cropBounds
+                val changedInTarget = (box.top until box.bottom).any { y ->
+                    (box.left until box.right).any { x ->
+                        source.getPixel(x, y) != batchOutput!!.getPixel(x, y)
+                    }
+                }
+                assertTrue("Selected source digit " + target.text + "#" + target.id + " was not changed", changedInTarget)
+            }
+
+            val outputDirectory = checkNotNull(appContext.getExternalFilesDir(null))
+            File(outputDirectory, "receipt-real-six-digit-batch-report.txt").writeText(
+                buildString {
+                    appendLine("Real receipt six-digit batch: PASS")
+                    appendLine("Operation: " + requested.joinToString(" ") { it.first + "->" + it.third })
+                    appendLine("OCR time: " + ocrResult.totalTimeMs + "ms")
+                    appendLine("Targets: " + targets.map { it.id })
+                    appendLine("Batch changed pixels: " + batchPatch!!.changedPixels)
+                    appendLine("Independent changed pixels: " + independentChanged)
+                    appendLine("Forward/reverse order identical: true")
+                    appendLine("Batch/independent merge identical: true")
+                    batchPatch!!.reports.forEach(::appendLine)
+                },
+            )
+            persistBitmapToSharedPictures(appContext, "receipt-real-six-digit-batch.png", batchOutput!!)
+            persistTextToSharedDownloads(
+                appContext,
+                "receipt-real-six-digit-batch-report.txt",
+                File(outputDirectory, "receipt-real-six-digit-batch-report.txt").readText(),
+            )
+        } finally {
+            runCatching { recognizer?.release() }
+            individualPatches.forEach { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            batchPatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            reversePatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            batchOutput?.takeIf { !it.isRecycled }?.recycle()
+            reverseOutput?.takeIf { !it.isRecycled }?.recycle()
+            independentOutput?.takeIf { !it.isRecycled }?.recycle()
+            source.recycle()
+        }
+    }
+
+    @Test
+    fun realReceiptBatchUsesFontLibraryForBothMissingSevenTargets() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        val testContext = instrumentation.context
+        val modelDirectory = ModelStorage.directory(appContext)
+        listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
+            testContext.assets.open("models/" + name).use { input ->
+                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
+            }
+        }
+        PythonReferenceReplacement.prepareRuntime(appContext)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+        val source = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
+            BitmapFactory.decodeStream(input) ?: error("Could not decode original receipt")
+        }
+        var recognizer: PaddleOCR? = null
+        var forward: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var reverse: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        try {
+            recognizer = PaddleOCR.create(
+                appContext,
+                PaddleOCRConfig(
+                    detLimitSideLen = 64,
+                    detLimitType = "min",
+                    detMaxSideLimit = 4000,
+                    recBatchSize = 1,
+                ),
+                EngineConfig(numThreads = 2),
+                File(modelDirectory, "ocr_det.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.yml").absolutePath,
+            )
+            val ocrResult = recognizer.recognize(source)
+            val allCharacters = buildOcrTextRegions(ocrResult.results).flatMap { it.characters }
+            val requested = listOf(
+                Triple("3", androidx.compose.ui.geometry.Offset(766f, 1494f), "7"),
+                Triple("1", androidx.compose.ui.geometry.Offset(794f, 1450.5f), "7"),
+            )
+            fun resolve(spec: Triple<String, androidx.compose.ui.geometry.Offset, String>): OcrCharacterRegion {
+                val match = allCharacters.asSequence()
+                    .filter { it.text == spec.first && !it.isVertical && it.quadrilateral.size == 4 }
+                    .map { region ->
+                        val x = region.quadrilateral.map { it.x }.average().toFloat()
+                        val y = region.quadrilateral.map { it.y }.average().toFloat()
+                        region to kotlin.math.hypot(x - spec.second.x, y - spec.second.y)
+                    }
+                    .minByOrNull { it.second }
+                check(match != null && match.second <= 18f) {
+                    "Missing-seven target OCR label is missing or too far from pixel anchor"
+                }
+                return match.first
+            }
+            val targets = requested.map(::resolve)
+            assertEquals("The two missing-seven targets must be distinct", 2, targets.map { it.id }.toSet().size)
+            val replacements = listOf("7", "7")
+            val fontReferences = allCharacters.filter { it.text != "7" }
+            val capture = captureTextCharacterSnapshots(
+                image = source.asImageBitmap(),
+                characters = targets,
+                referenceCharacters = fontReferences,
+                replacements = replacements,
+            )
+            assertEquals(2, capture.snapshots.size)
+            assertTrue(
+                "Both selected targets must reject native donors and exercise font fallback",
+                targets.all { capture.approvedImageGlyphSampleIdsByTargetId[it.id].orEmpty().isEmpty() },
+            )
+            forward = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = source,
+                selectedCharacters = targets,
+                referenceCharacters = fontReferences,
+                replacements = replacements,
+                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+            )
+            assertEquals(2, forward!!.reports.size)
+            forward!!.reports.forEach { entry ->
+                assertTrue("Missing seven must be rendered from the multi-style font library: " + entry,
+                    entry.contains("font_library_fitted_sdf") && entry.contains("best_font_fit_iou"))
+                assertTrue("Font fallback did not pass the target pixel audit: " + entry,
+                    entry.contains("\"pass\": true") || entry.contains("\"pass\":true"))
+            }
+            reverse = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = source,
+                selectedCharacters = targets.reversed(),
+                referenceCharacters = fontReferences,
+                replacements = replacements.reversed(),
+                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+            )
+            assertEquals(2, reverse!!.reports.size)
+            fun compose(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
+                val output = source.copy(Bitmap.Config.ARGB_8888, true)
+                    ?: error("Could not allocate fallback comparison image")
+                val overlay = patch.bitmap.asAndroidBitmap()
+                android.graphics.Canvas(output).drawBitmap(
+                    overlay,
+                    patch.offset.x.toFloat(),
+                    patch.offset.y.toFloat(),
+                    android.graphics.Paint().apply { isFilterBitmap = false; isAntiAlias = false },
+                )
+                return output
+            }
+            val forwardBitmap = compose(forward!!)
+            val reverseBitmap = compose(reverse!!)
+            try {
+                val a = IntArray(source.width * source.height)
+                val b = IntArray(source.width * source.height)
+                forwardBitmap.getPixels(a, 0, source.width, 0, 0, source.width, source.height)
+                reverseBitmap.getPixels(b, 0, source.width, 0, 0, source.width, source.height)
+                assertTrue("Missing-seven fallback depends on selected-target order", a.contentEquals(b))
+                persistBitmapToSharedPictures(appContext, "receipt-real-two-seven-font-batch.png", forwardBitmap)
+            } finally {
+                forwardBitmap.recycle()
+                reverseBitmap.recycle()
+            }
+        } finally {
+            runCatching { recognizer?.release() }
+            forward?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            reverse?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            source.recycle()
+        }
+    }
+
+    @Test
     fun replacesFiveWithSixThroughTheProductionAndroidPipeline() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
