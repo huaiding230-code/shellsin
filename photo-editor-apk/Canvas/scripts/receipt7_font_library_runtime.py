@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Runtime font-library fallback for receipt digit 7. NumPy/OpenCV only."""
+from __future__ import annotations
+import io, json
+from collections import defaultdict
+import cv2
+import numpy as np
+
+X_SCALES = (0.70, 0.85, 1.00, 1.15, 1.30)
+WEIGHTS = (-1, 0, 1)
+TOP_FONTS = 8
+CANONICAL_W = 128
+CANONICAL_H = 256
+MODEL_HEIGHT = 24
+
+
+def _tight_binary(mask):
+    yy, xx = np.where(mask > 0)
+    if len(xx) < 5:
+        return None
+    result = (mask[yy.min():yy.max()+1, xx.min():xx.max()+1] > 0).astype(np.uint8)
+    h, w = result.shape
+    if h < 7 or h > 40 or w < 2 or w > 32 or w / max(h, 1) > 1.40:
+        return None
+    return result
+
+
+def extract_observed_glyphs(binary, observations):
+    height, width = binary.shape[:2]
+    grouped = defaultdict(list)
+    for item in observations:
+        text = str(item.get('text', ''))
+        if len(text) != 1 or not text.isascii() or not text.isalnum() or text == '7':
+            continue
+        try:
+            x, y, w, h = (int(item[k]) for k in ('x', 'y', 'w', 'h'))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w < 2 or h < 7:
+            continue
+        left, top = max(0, x), max(0, y)
+        right, bottom = min(width, x + w), min(height, y + h)
+        if right-left < 2 or bottom-top < 7:
+            continue
+        glyph = _tight_binary((binary[top:bottom, left:right] > 0).astype(np.uint8))
+        if glyph is not None:
+            grouped[text].append(glyph)
+    selected = []
+    for character, glyphs in grouped.items():
+        glyphs.sort(key=lambda a: (a.shape[0], a.shape[1]))
+        if len(glyphs) <= 3:
+            chosen = glyphs
+        else:
+            indices = np.linspace(0, len(glyphs)-1, 3).round().astype(int)
+            chosen = [glyphs[int(i)] for i in indices]
+        selected.extend((character, glyph) for glyph in chosen)
+    return selected
+
+
+def _template_transform(base, target_height, xscale, weight):
+    yy, xx = np.where(base > 0)
+    if len(xx) == 0:
+        return np.zeros((target_height, 1), dtype=np.uint8)
+    tight = (base[yy.min():yy.max()+1, xx.min():xx.max()+1] > 0).astype(np.uint8)
+    bh, bw = tight.shape
+    target_width = max(1, int(round(bw * target_height / max(bh, 1) * xscale)))
+    rendered = cv2.resize(tight * 255, (target_width, target_height), interpolation=cv2.INTER_CUBIC) > 127
+    if weight > 0:
+        rendered = cv2.dilate(rendered.astype(np.uint8), np.ones((3,3), np.uint8), iterations=1) > 0
+    elif weight < 0:
+        rendered = cv2.erode(rendered.astype(np.uint8), np.ones((3,3), np.uint8), iterations=1) > 0
+    return rendered.astype(np.uint8)
+
+
+def _centered_iou(first, second):
+    h1, w1 = first.shape
+    h2, w2 = second.shape
+    h, w = max(h1,h2)+4, max(w1,w2)+4
+    a = np.zeros((h,w), np.uint8)
+    b = np.zeros((h,w), np.uint8)
+    y,x = (h-h1)//2, (w-w1)//2
+    a[y:y+h1,x:x+w1] = first > 0
+    y,x = (h-h2)//2, (w-w2)//2
+    b[y:y+h2,x:x+w2] = second > 0
+    return float(np.count_nonzero(a & b) / max(1, np.count_nonzero(a | b)))
+
+
+def _signed_distance(mask):
+    padded = np.pad((mask > 0).astype(np.uint8), 1)
+    inside = cv2.distanceTransform(padded, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    outside = cv2.distanceTransform(1-padded, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    return np.where(padded > 0, inside-0.5, -outside+0.5)[1:-1,1:-1].astype(np.float32)
+
+
+def _normalize_sdf(mask):
+    sdf = _signed_distance(mask)
+    h,w = sdf.shape
+    yy,xx = np.mgrid[0:CANONICAL_H,0:CANONICAL_W].astype(np.float32)
+    map_x = xx*(w-1)/max(CANONICAL_W-1,1)
+    map_y = yy*(h-1)/max(CANONICAL_H-1,1)
+    return cv2.remap(sdf,map_x,map_y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT,borderValue=-10.0)
+
+
+def build_font_library_model(font_library_bytes, binary, observations, top_count=TOP_FONTS):
+    """Fit candidate typefaces to visible non-7 receipt glyphs, then fuse 7 SDFs."""
+    library = np.load(io.BytesIO(bytes(font_library_bytes)), allow_pickle=False)
+    charset = [str(c) for c in library['charset']]
+    metadata = json.loads(str(library['metadata']))
+    char_index = {c:i for i,c in enumerate(charset)}
+    packed_data, offsets, shapes = library['data'], library['offsets'], library['shapes']
+    chars_per_font = len(charset)
+    font_count = len(metadata)
+    decoded_cache = {}
+    def template_get(fi, ci):
+        key=(fi,ci)
+        if key in decoded_cache:
+            return decoded_cache[key]
+        index=fi*chars_per_font+ci
+        h,w=map(int,shapes[index])
+        length=(h*w+7)//8
+        start=int(offsets[index])
+        packed=packed_data[start:start+length]
+        result=np.unpackbits(packed)[:h*w].reshape(h,w).astype(np.uint8)
+        decoded_cache[key]=result
+        return result
+
+    observed=extract_observed_glyphs(binary, observations)
+    char_types=len(set(c for c,_ in observed))
+    if len(observed)<20 or char_types<10:
+        raise RuntimeError(f'FONT_FIT_INSUFFICIENT_OCR_SAMPLES samples={len(observed)} types={char_types}')
+    results=[]
+    for fi in range(font_count):
+        if '7' not in char_index:
+            continue
+        best=None
+        for xs in X_SCALES:
+            for weight in WEIGHTS:
+                grouped=defaultdict(list)
+                cache={}
+                for character, actual in observed:
+                    ci=char_index.get(character)
+                    if ci is None:
+                        continue
+                    key=(character,actual.shape[0])
+                    if key not in cache:
+                        cache[key]=_template_transform(template_get(fi,ci),actual.shape[0],xs,weight)
+                    grouped[character].append(_centered_iou(actual,cache[key]))
+                if len(grouped)<10:
+                    continue
+                score=float(np.mean([np.median(values) for values in grouped.values()]))
+                if best is None or score>best['train_iou']:
+                    best={'font_index':int(fi),'name':metadata[fi]['name'],'train_iou':score,
+                          'xscale':float(xs),'weight':int(weight),'matched_char_types':len(grouped)}
+        if best is not None:
+            results.append(best)
+    if len(results)<min(3,top_count):
+        raise RuntimeError(f'FONT_FIT_CANDIDATES_INSUFFICIENT count={len(results)}')
+    results.sort(key=lambda item:item['train_iou'],reverse=True)
+    chosen=results[:min(top_count,len(results))]
+    models=[]
+    for candidate in chosen:
+        glyph7=template_get(candidate['font_index'],char_index['7'])
+        rendered=_template_transform(glyph7,MODEL_HEIGHT,candidate['xscale'],candidate['weight'])
+        models.append(_normalize_sdf(rendered))
+    model=np.median(np.stack(models,axis=0),axis=0).astype(np.float32)
+    report={'method':'all_non7_ocr_glyphs_fit_top_font_library_sdf_consensus',
+        'font_library_version':'v6_compact','font_library_bytes':len(font_library_bytes),
+        'training_char_types':char_types,'training_glyph_samples':len(observed),
+        'native_7_pixels_used_for_font_selection_or_generation':False,
+        'selected_candidates':chosen,'candidate_scores':results,'consensus_fonts':len(chosen),
+        'model_reference_height_px':MODEL_HEIGHT,'canonical_sdf_size':[CANONICAL_W,CANONICAL_H]}
+    return model,report
+
+
+def extract_native_seven_masks(binary, observations):
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(binary.astype(np.uint8),8)
+    image_h,image_w=binary.shape[:2]
+    found=[]
+    for item in observations:
+        if str(item.get('text',''))!='7':
+            continue
+        try:
+            x,y,w,h=(int(item[k]) for k in ('x','y','w','h'))
+        except (KeyError,TypeError,ValueError):
+            continue
+        left,top=max(0,x),max(0,y)
+        right,bottom=min(image_w,x+w),min(image_h,y+h)
+        if right<=left or bottom<=top:
+            continue
+        roi=labels[top:bottom,left:right]
+        candidates=[]
+        for label in np.unique(roi):
+            if label==0:
+                continue
+            overlap=int(np.count_nonzero(roi==label))
+            bx,by,bw,bh,area=map(int,stats[label])
+            cx,cy=map(float,centers[label])
+            if area<5 or bw<2 or bh<5:
+                continue
+            ratio=overlap/max(1,area)
+            center_inside=(left-2<=cx<right+2 and top-2<=cy<bottom+2)
+            if ratio<0.45 and not center_inside:
+                continue
+            candidates.append((overlap,ratio,label))
+        if not candidates:
+            continue
+        _,_,label=max(candidates,key=lambda row:(row[0],row[1]))
+        bx,by,bw,bh,area=map(int,stats[label])
+        mask=(labels[by:by+bh,bx:bx+bw]==label).astype(np.uint8)
+        if mask.sum()<8:
+            continue
+        found.append({'mask':mask,'bbox_xywh':[bx,by,bw,bh],
+                      'ocr_bbox_xywh':[x,y,w,h],'area':int(mask.sum())})
+    return found
+
+
+def build_native_seven_model(binary, observations, max_samples=4):
+    """Build shape model from a dominant size cluster of actual 7 components."""
+    found=extract_native_seven_masks(binary,observations)
+    if not found:
+        return None,None,{'native_glyph_count':0,'method':'no_native_7_found'}
+    heights=np.asarray([entry['mask'].shape[0] for entry in found],dtype=np.int32)
+    median_height=int(np.median(heights))
+    tolerance=max(1,int(round(median_height*0.06)))
+    cluster=[i for i,e in enumerate(found) if abs(e['mask'].shape[0]-median_height)<=tolerance]
+    if cluster:
+        found=[found[i] for i in cluster]
+    normalized=[_normalize_sdf(e['mask']) for e in found]
+    similarities=np.eye(len(found),dtype=np.float32)
+    for i in range(len(found)):
+        for j in range(i+1,len(found)):
+            a,b=normalized[i]>=0,normalized[j]>=0
+            value=float(np.count_nonzero(a&b)/max(1,np.count_nonzero(a|b)))
+            similarities[i,j]=similarities[j,i]=value
+    quality=similarities.sum(axis=1)/max(1,len(found)-1)
+    chosen_idx=np.argsort(-quality,kind='stable')[:min(max_samples,len(found))]
+    model=np.median(np.stack([normalized[int(i)] for i in chosen_idx]),axis=0).astype(np.float32)
+    reference_height=float(np.median([found[int(i)]['mask'].shape[0] for i in chosen_idx]))
+    report={'method':'native_7_sdf_consensus_from_original_image','native_glyph_count':len(found),
+        'size_cluster_height_px':median_height,'size_cluster_tolerance_px':tolerance,
+        'selected_count':len(chosen_idx),'selected_glyphs':[found[int(i)]['bbox_xywh'] for i in chosen_idx],
+        'pairwise_shape_iou':np.round(similarities,4).tolist(),
+        'per_glyph_consistency':np.round(quality,4).tolist(),
+        'model_reference_height_px':reference_height,'native_7_pixels_used_for_shape':True}
+    return model,reference_height,report
