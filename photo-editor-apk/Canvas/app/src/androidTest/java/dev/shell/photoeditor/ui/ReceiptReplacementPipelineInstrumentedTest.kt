@@ -1009,7 +1009,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
     }
 
     @Test
-    fun realReceiptSixDigitBatchIsOrderIndependentAndMatchesIndependentPatches() = runBlocking {
+    fun realReceiptSixDigitBatchIsOrderIndependentAndSharesRowColor() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
