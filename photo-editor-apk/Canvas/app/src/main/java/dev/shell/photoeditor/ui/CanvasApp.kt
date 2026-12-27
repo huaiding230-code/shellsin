@@ -9,6 +9,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.geometry.Offset
 import dev.shell.photoeditor.R
+import dev.shell.photoeditor.ext.GaRNetInpaintingEngine
+import dev.shell.photoeditor.ext.LocalMaskedTeleaInpainting
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -402,33 +404,62 @@ fun CanvasApp(
                 val replacementPlan = captureResult.snapshots
                 captureDiagnosticsForLog = captureResult.diagnostics.joinToString("\n")
 
-                replacementStage = "Python 参考字符替换"
-                val pythonReplacement = withContext(Dispatchers.Default) {
-                    PythonReferenceReplacement.replace(
-                        context = context,
-                        source = sourceImage.asAndroidBitmap(),
-                        selectedCharacters = selectedCharacters,
-                        referenceCharacters = referenceCharacters,
+                replacementStage = "分析背景并选择局部修复策略"
+                val backgroundAssessment = withContext(Dispatchers.Default) {
+                    LocalMaskedTeleaInpainting.assess(sourceImage, replacementPlan)
+                }
+                replacementStage = if (backgroundAssessment.useTelea) {
+                    "局部像素掩码背景修复"
+                } else {
+                    "GaRNet 背景修复"
+                }
+                val repairedPatch = withContext(Dispatchers.Default) {
+                    if (backgroundAssessment.useTelea) {
+                        LocalMaskedTeleaInpainting.erase(sourceImage, replacementPlan)
+                    } else {
+                        val engine = GaRNetInpaintingEngine.create(context)
+                        try {
+                            engine.eraseRectangles(
+                                sourceImage,
+                                replacementPlan.map { it.bounds },
+                            )
+                        } finally {
+                            engine.close()
+                        }
+                    }
+                }
+
+                replacementStage = "使用真实样本或目标行样式生成字形并执行像素审计"
+                val renderedReplacement = withContext(Dispatchers.Default) {
+                    renderTextReplacementPatch(
+                        repaired = repairedPatch,
+                        snapshots = replacementPlan,
                         replacements = replacements,
-                        approvedImageGlyphSampleIdsByTargetId =
-                            captureResult.approvedImageGlyphSampleIdsByTargetId,
-                        crossRowImageGlyphSampleIdsByTargetId =
-                            captureResult.crossRowImageGlyphSampleIdsByTargetId,
+                        captureDiagnostics = captureResult.diagnostics + backgroundAssessment.diagnostics,
                     )
                 }
-                val pythonReportText = buildString {
-                    appendLine("执行引擎：APK 内置 Python 3.10 + OpenCV/NumPy")
-                    appendLine("算法源码：receipt_local_glyph_replacement.py（与本地 Python 参考脚本共用）")
-                    appendLine("前景提取：cv2.adaptiveThreshold；blockSize=25；C=11；THRESH_BINARY_INV")
-                    appendLine("字符定位：8 邻域 connectedComponentsWithStats；OCR 中心只作像素锚点")
-                    appendLine("背景修复与重绘：Python Telea + 原始样本 alpha 覆盖率")
-                    appendLine("Python 像素补丁：变化像素=${pythonReplacement.changedPixels}；" +
-                        "范围=${pythonReplacement.bitmap.width}×${pythonReplacement.bitmap.height}；" +
-                        "偏移=${pythonReplacement.offset}")
-                    pythonReplacement.reports.forEach(::appendLine)
-                    appendLine("最终像素审计：Python 参考函数已完成边界外像素与样本完整性检查；未通过会直接抛错。")
+                if (renderedReplacement.report.issues.isNotEmpty() ||
+                    renderedReplacement.report.characterCount != replacementPlan.size ||
+                    renderedReplacement.report.verifiedArchiveFields !=
+                    renderedReplacement.report.expectedArchiveFields
+                ) {
+                    throw TextReplacementStageException(
+                        "最终字形质量或像素审计未通过，已取消合成。",
+                        renderedReplacement.report.checks + renderedReplacement.report.issues,
+                    )
                 }
-                val reportText = pythonReportText
+                val repairedBitmap = repairedPatch.bitmap.asAndroidBitmap()
+                if (!repairedBitmap.isRecycled) repairedBitmap.recycle()
+
+                val reportText = buildString {
+                    appendLine("执行引擎：Kotlin 原始像素档案 + 真实字形复制 / 本地轮廓生成")
+                    appendLine("字符定位：OCR 只提供语义标签与锚点；实际墨迹、字形边界和档案来自原图像素扫描")
+                    appendLine("供体优先级：同行同尺寸真实字形 → 跨行真实字形等比例变换 → 无同字符时使用目标行样式生成本地轮廓")
+                    appendLine("背景策略：" + if (backgroundAssessment.useTelea) "像素掩码 Telea" else "GaRNet")
+                    backgroundAssessment.diagnostics.forEach(::appendLine)
+                    appendLine(renderedReplacement.report.toDisplayText())
+                    renderedReplacement.report.checks.forEach(::appendLine)
+                }
 
                 val debugLogText = buildString {
                     appendLine("Photo Editor 字符替换诊断日志")
@@ -466,8 +497,8 @@ fun CanvasApp(
                 editViewModel.addAction(
                     Action.Drawing.TextReplacement(
                         text = replacements.joinToString(separator = ""),
-                        patchBitmap = pythonReplacement.bitmap,
-                        patchOffset = pythonReplacement.offset,
+                        patchBitmap = renderedReplacement.bitmap,
+                        patchOffset = repairedPatch.offset,
                         originalCharacters = replacementPlan,
                     )
                 )
