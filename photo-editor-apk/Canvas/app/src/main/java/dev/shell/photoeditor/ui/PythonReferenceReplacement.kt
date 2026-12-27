@@ -154,25 +154,64 @@ internal object PythonReferenceReplacement {
                 value.codePointCount(0, value.length) == 1 &&
                     Character.isDigit(value.codePointAt(0))
 
-            val needsFontFallback = selectedCharacters.indices.any { index ->
+            val plannedDigitToDigit = selectedCharacters.indices.map { index ->
                 val target = selectedCharacters[index]
-                val replacementText = replacements[index]
-                val digitToDigit = !target.isVertical &&
-                    isSingleDigit(target.text) && isSingleDigit(replacementText)
-                if (!digitToDigit) {
-                    false
+                !target.isVertical && isSingleDigit(target.text) && isSingleDigit(replacements[index])
+            }
+            val plannedSamples = selectedCharacters.indices.map { index ->
+                val target = selectedCharacters[index]
+                val approvedIds = if (plannedDigitToDigit[index]) {
+                    approvedImageGlyphSampleIdsByTargetId[target.id]?.toSet().orEmpty()
                 } else {
-                    val approvedIds = approvedImageGlyphSampleIdsByTargetId[target.id]
-                        ?.toSet().orEmpty()
-                    chooseSample(
-                        target,
-                        replacementText,
-                        referenceCharacters,
-                        selectedIds,
-                        approvedIds,
-                    ) == null
+                    null
+                }
+                chooseSample(
+                    target,
+                    replacements[index],
+                    referenceCharacters,
+                    selectedIds,
+                    approvedIds,
+                )
+            }
+            val plannedFontFallback = selectedCharacters.indices.map { index ->
+                plannedDigitToDigit[index] && plannedSamples[index] == null
+            }
+            fun fontModelCacheKey(target: OcrCharacterRegion, replacement: String): String {
+                val quad = target.quadrilateral
+                val baselineY = if (quad.size == 4) {
+                    (quad[2].y + quad[3].y) * 0.5f
+                } else {
+                    target.bounds.bottom.toFloat()
+                }
+                val axisDx = if (quad.size == 4) quad[1].x - quad[0].x else 1f
+                val axisDy = if (quad.size == 4) quad[1].y - quad[0].y else 0f
+                val rowBucket = Math.round(baselineY / 8f)
+                val angleBucket = Math.round(
+                    Math.toDegrees(kotlin.math.atan2(axisDy, axisDx).toDouble()) / 2.0,
+                )
+                return replacement + ":" +
+                    target.bounds.width + "x" + target.bounds.height +
+                    ":row=" + rowBucket + ":angle=" + angleBucket
+            }
+            val modelAnchorPoints = mutableMapOf<String, MutableList<androidx.compose.ui.geometry.Offset>>()
+            selectedCharacters.indices.forEach { index ->
+                if (plannedFontFallback[index]) {
+                    val key = fontModelCacheKey(selectedCharacters[index], replacements[index])
+                    modelAnchorPoints.getOrPut(key) { mutableListOf() }.add(center(selectedCharacters[index]))
                 }
             }
+            val fontModelAnchorByCacheKey = modelAnchorPoints.mapValues { (_, points) ->
+                val ordered = points.sortedWith(
+                    compareBy<androidx.compose.ui.geometry.Offset> { it.x }.thenBy { it.y },
+                )
+                val sumX = ordered.sumOf { it.x.toDouble() }
+                val sumY = ordered.sumOf { it.y.toDouble() }
+                androidx.compose.ui.geometry.Offset(
+                    (sumX / ordered.size).toFloat(),
+                    (sumY / ordered.size).toFloat(),
+                )
+            }
+            val needsFontFallback = plannedFontFallback.any { it }
 
             val fontLibraryBytes = if (needsFontFallback) {
                 context.applicationContext.assets.open("font_library_v2.npz").use { input ->
@@ -222,22 +261,10 @@ internal object PythonReferenceReplacement {
                 require(replacement.isNotBlank()) {
                     "PYTHON_REFERENCE_EMPTY_REPLACEMENT: target=${target.text}#${target.id}"
                 }
-                val digitToDigit = !target.isVertical &&
-                    isSingleDigit(target.text) && isSingleDigit(replacement)
-                val approvedSampleIds = if (digitToDigit) {
-                    approvedImageGlyphSampleIdsByTargetId[target.id]?.toSet().orEmpty()
-                } else {
-                    null
-                }
+                val digitToDigit = plannedDigitToDigit[index]
                 val targetAnchor = center(target)
-                val sample = chooseSample(
-                    target,
-                    replacement,
-                    referenceCharacters,
-                    selectedIds,
-                    approvedSampleIds,
-                )
-                val redrawWithoutDonor = sample == null
+                val sample = plannedSamples[index]
+                val redrawWithoutDonor = plannedFontFallback[index]
                 require(!redrawWithoutDonor || digitToDigit) {
                     "PYTHON_REFERENCE_NO_SAFE_NATIVE_DONOR_AND_NO_DIGIT_FONT_FALLBACK: " +
                         "target=${target.text}#${target.id}; replacement=$replacement"
@@ -254,21 +281,8 @@ internal object PythonReferenceReplacement {
                     val sourceBytes = checkNotNull(fontSourceBytes) {
                         "PYTHON_REFERENCE_FONT_SOURCE_MISSING"
                     }
-                    val quad = target.quadrilateral
-                    val baselineY = if (quad.size == 4) {
-                        (quad[2].y + quad[3].y) * 0.5f
-                    } else {
-                        target.bounds.bottom.toFloat()
-                    }
-                    val axisDx = if (quad.size == 4) quad[1].x - quad[0].x else 1f
-                    val axisDy = if (quad.size == 4) quad[1].y - quad[0].y else 0f
-                    val rowBucket = Math.round(baselineY / 8f)
-                    val angleBucket = Math.round(
-                        Math.toDegrees(kotlin.math.atan2(axisDy, axisDx).toDouble()) / 2.0,
-                    )
-                    val fontModelCacheKey = replacement + ":" +
-                        target.bounds.width + "x" + target.bounds.height +
-                        ":row=" + rowBucket + ":angle=" + angleBucket
+                    val fontModelCacheKey = fontModelCacheKey(target, replacement)
+                    val canonicalModelAnchor = fontModelAnchorByCacheKey[fontModelCacheKey] ?: targetAnchor
                     fontModelKey = fontModelCache.getOrPut(fontModelCacheKey) {
                         val modelData = fallbackModule.callAttr(
                             "build_digit_model_from_bytes",
@@ -277,8 +291,8 @@ internal object PythonReferenceReplacement {
                             fontObservationJson,
                             replacement,
                             excludedObservationIdsJson,
-                            targetAnchor.x.toDouble(),
-                            targetAnchor.y.toDouble(),
+                            canonicalModelAnchor.x.toDouble(),
+                            canonicalModelAnchor.y.toDouble(),
                         )
                         val registered = module.callAttr(
                             "register_batch_font_model",
