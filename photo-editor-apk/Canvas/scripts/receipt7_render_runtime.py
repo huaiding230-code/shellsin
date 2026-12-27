@@ -298,10 +298,12 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
     if outside or neighbour_overlap:
         raise RuntimeError(f'PIXEL_AUDIT_FAILED outside={outside} neighbor={neighbour_overlap}')
 
-    overlay_changed=int(np.count_nonzero(np.any(
-        output-(prepared_background[top:top+dh,left:left+dw] if batch_patch_only else source_patch)!=0,
-        axis=2,
-    ))) if batch_patch_only else int(np.count_nonzero(changed))
+    overlay_changed = (
+        int(np.count_nonzero(np.any(
+            output != prepared_background[top:top+dh,left:left+dw], axis=2
+        )))
+        if batch_patch_only else int(np.count_nonzero(changed))
+    )
     target_region_changed=int(np.count_nonzero(changed))
     report={'replacement':{'character':str(target_character),'method':source_method,
         'native_donor_used':source_method.startswith('native_'),'bitmap_scaling_used':False,
