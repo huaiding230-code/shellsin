@@ -138,50 +138,22 @@ internal object PythonReferenceReplacement {
         require(selectedIds.size == selectedCharacters.size) {
             "PYTHON_REFERENCE_DUPLICATE_SELECTED_CHARACTER_ID"
         }
+
+        val originalSourcePng = encodePng(source)
         val sourcePixels = IntArray(source.width * source.height)
         source.getPixels(sourcePixels, 0, source.width, 0, 0, source.width, source.height)
-        val mergedPixels = sourcePixels.copyOf()
-        val claimedChangePixels = BooleanArray(sourcePixels.size)
-        val originalSourcePng = encodePng(source)
-        var current = source.copy(Bitmap.Config.ARGB_8888, true)
-            ?: throw IllegalStateException("PYTHON_REFERENCE_SOURCE_COPY_FAILED")
-        val reports = ArrayList<String>(selectedCharacters.size)
+        val registeredFontModelIds = linkedSetOf<Int>()
+        var pythonModule: PyObject? = null
 
         try {
             prepareRuntime(context)
             val module = Python.getInstance().getModule("receipt_local_glyph_replacement")
+            pythonModule = module
+
             fun isSingleDigit(value: String): Boolean =
                 value.codePointCount(0, value.length) == 1 &&
                     Character.isDigit(value.codePointAt(0))
 
-            val digitOnlyBatch = selectedCharacters.size > 1 &&
-                selectedCharacters.indices.all { index ->
-                    !selectedCharacters[index].isVertical &&
-                        isSingleDigit(selectedCharacters[index].text) &&
-                        isSingleDigit(replacements[index])
-                }
-            val batchRowColors = if (digitOnlyBatch) {
-                val anchors = JSONArray().apply {
-                    selectedCharacters.forEach { target ->
-                        val point = center(target)
-                        put(JSONObject().put("x", point.x.toDouble()).put("y", point.y.toDouble()))
-                    }
-                }.toString()
-                val colorsJson = module.callAttr(
-                    "choose_batch_row_colors_from_bytes",
-                    originalSourcePng,
-                    anchors,
-                    25,
-                    11,
-                    8.0,
-                ).toString()
-                JSONArray(colorsJson)
-            } else {
-                null
-            }
-            require(batchRowColors == null || batchRowColors.length() == selectedCharacters.size) {
-                "PYTHON_REFERENCE_BATCH_ROW_COLOR_COUNT_MISMATCH"
-            }
             val needsFontFallback = selectedCharacters.indices.any { index ->
                 val target = selectedCharacters[index]
                 val replacementText = replacements[index]
@@ -201,6 +173,7 @@ internal object PythonReferenceReplacement {
                     ) == null
                 }
             }
+
             val fontLibraryBytes = if (needsFontFallback) {
                 context.applicationContext.assets.open("font_library_v2.npz").use { input ->
                     input.readBytes().also { bytes ->
@@ -241,10 +214,14 @@ internal object PythonReferenceReplacement {
                 null
             }
             val fontSourceBytes = if (needsFontFallback) encodePng(source) else null
-            val fontModelCache = mutableMapOf<String, PyObject>()
+            val fontModelCache = mutableMapOf<String, Int>()
+            val requests = JSONArray()
+
             selectedCharacters.forEachIndexed { index, target ->
                 val replacement = replacements[index]
-                require(replacement.isNotBlank()) { "PYTHON_REFERENCE_EMPTY_REPLACEMENT" }
+                require(replacement.isNotBlank()) {
+                    "PYTHON_REFERENCE_EMPTY_REPLACEMENT: target=\${target.text}#\${target.id}"
+                }
                 val digitToDigit = !target.isVertical &&
                     isSingleDigit(target.text) && isSingleDigit(replacement)
                 val approvedSampleIds = if (digitToDigit) {
@@ -263,9 +240,11 @@ internal object PythonReferenceReplacement {
                 val redrawWithoutDonor = sample == null
                 require(!redrawWithoutDonor || digitToDigit) {
                     "PYTHON_REFERENCE_NO_SAFE_NATIVE_DONOR_AND_NO_DIGIT_FONT_FALLBACK: " +
-                        "target=${target.text}#${target.id}; replacement=$replacement"
+                        "target=\${target.text}#\${target.id}; replacement=$replacement"
                 }
-                val fontModelData: PyObject? = if (redrawWithoutDonor) {
+
+                var fontModelKey: Int? = null
+                if (redrawWithoutDonor) {
                     val fallbackModule = checkNotNull(fontFallbackModule) {
                         "PYTHON_REFERENCE_FONT_FALLBACK_MODULE_MISSING"
                     }
@@ -275,10 +254,23 @@ internal object PythonReferenceReplacement {
                     val sourceBytes = checkNotNull(fontSourceBytes) {
                         "PYTHON_REFERENCE_FONT_SOURCE_MISSING"
                     }
+                    val quad = target.quadrilateral
+                    val baselineY = if (quad.size == 4) {
+                        (quad[2].y + quad[3].y) * 0.5f
+                    } else {
+                        target.bounds.bottom.toFloat()
+                    }
+                    val axisDx = if (quad.size == 4) quad[1].x - quad[0].x else 1f
+                    val axisDy = if (quad.size == 4) quad[1].y - quad[0].y else 0f
+                    val rowBucket = Math.round(baselineY / 8f)
+                    val angleBucket = Math.round(
+                        Math.toDegrees(kotlin.math.atan2(axisDy, axisDx).toDouble()) / 2.0,
+                    )
                     val fontModelCacheKey = replacement + ":" +
-                        target.bounds.width + "x" + target.bounds.height
-                    fontModelCache.getOrPut(fontModelCacheKey) {
-                        fallbackModule.callAttr(
+                        target.bounds.width + "x" + target.bounds.height +
+                        ":row=" + rowBucket + ":angle=" + angleBucket
+                    fontModelKey = fontModelCache.getOrPut(fontModelCacheKey) {
+                        val modelData = fallbackModule.callAttr(
                             "build_digit_model_from_bytes",
                             sourceBytes,
                             libraryBytes,
@@ -288,121 +280,157 @@ internal object PythonReferenceReplacement {
                             targetAnchor.x.toDouble(),
                             targetAnchor.y.toDouble(),
                         )
+                        val registered = module.callAttr(
+                            "register_batch_font_model",
+                            modelData,
+                        ).toInt()
+                        registeredFontModelIds += registered
+                        registered
                     }
-                } else {
-                    null
                 }
-                val sampleAnchor = sample?.let(::center) ?: targetAnchor
+
+                val sampleAnchor = sample?.let(::center)
                 val allowCrossRowDonor = sample?.let {
                     crossRowImageGlyphSampleIdsByTargetId[target.id]?.contains(it.id) == true
                 } ?: false
-                val result = module.callAttr(
-                    "replace_from_bytes",
-                    originalSourcePng,
-                    targetAnchor.x.toDouble(),
-                    targetAnchor.y.toDouble(),
-                    sampleAnchor.x.toDouble(),
-                    sampleAnchor.y.toDouble(),
-                    25,
-                    11,
-                    2.0,
-                    allowCrossRowDonor,
-                    replacement,
-                    redrawWithoutDonor,
-                    fontModelData,
-                    batchRowColors?.getJSONObject(index)?.getJSONArray("color_bgr")?.toString(),
+                val quadrilateral = JSONArray().apply {
+                    target.quadrilateral.forEach { point ->
+                        put(JSONArray().put(point.x.toDouble()).put(point.y.toDouble()))
+                    }
+                }
+                requests.put(
+                    JSONObject()
+                        .put("target_anchor", JSONArray()
+                            .put(targetAnchor.x.toDouble())
+                            .put(targetAnchor.y.toDouble()))
+                        .put("quadrilateral", quadrilateral)
+                        .put("is_vertical", target.isVertical)
+                        .put("is_digit_target", digitToDigit)
+                        .put(
+                            "donor_anchor",
+                            if (sampleAnchor == null) {
+                                JSONObject.NULL
+                            } else {
+                                JSONArray()
+                                    .put(sampleAnchor.x.toDouble())
+                                    .put(sampleAnchor.y.toDouble())
+                            },
+                        )
+                        .put("allow_cross_row_donor", allowCrossRowDonor)
+                        .put("replacement_text", replacement)
+                        .put("force_redraw", redrawWithoutDonor)
+                        .put("font_model_key", fontModelKey ?: JSONObject.NULL),
                 )
-                val outputBytes = result.callAttr("__getitem__", "output_png")
-                    .toJava(ByteArray::class.java)
-                val reportJson = result.callAttr("__getitem__", "report_json").toString()
-                val next = BitmapFactory.decodeByteArray(outputBytes, 0, outputBytes.size)
-                    ?: throw IllegalStateException(
-                        "PYTHON_REFERENCE_OUTPUT_DECODE_FAILED: ${target.text}->${replacement}"
-                    )
-                try {
-                    require(next.width == source.width && next.height == source.height) {
-                        "PYTHON_REFERENCE_OUTPUT_SIZE_MISMATCH: ${next.width}x${next.height}; " +
-                            "expected=${source.width}x${source.height}"
-                    }
-                    val nextPixels = IntArray(source.width * source.height)
-                    next.getPixels(nextPixels, 0, source.width, 0, 0, source.width, source.height)
-                    var targetChangedPixels = 0
-                    for (pixelIndex in sourcePixels.indices) {
-                        if (nextPixels[pixelIndex] == sourcePixels[pixelIndex]) continue
-                        if (claimedChangePixels[pixelIndex]) {
-                            check(mergedPixels[pixelIndex] == nextPixels[pixelIndex]) {
-                                "PYTHON_REFERENCE_MULTI_TARGET_PIXEL_CONFLICT: " +
-                                    "target=${target.text}#${target.id}; pixelIndex=$pixelIndex"
-                            }
-                        } else {
-                            claimedChangePixels[pixelIndex] = true
-                            mergedPixels[pixelIndex] = nextPixels[pixelIndex]
-                        }
-                        targetChangedPixels++
-                    }
-                    check(targetChangedPixels > 0) {
-                        "PYTHON_REFERENCE_TARGET_PATCH_CHANGED_NO_PIXELS: " +
-                            "target=${target.text}#${target.id}; replacement=$replacement"
-                    }
-                } finally {
-                    if (!next.isRecycled) next.recycle()
-                }
-                val approvedSampleSummary = approvedSampleIds
-                    ?.sorted()
-                    ?.joinToString(",")
-                    ?: "非数字OCR同行候选"
-                val renderMode = if (redrawWithoutDonor) "文档字形 SDF / 多字体库拟合重绘" else "真实像素供体复制"
-                val sharedColorSummary = batchRowColors?.getJSONObject(index)
-                    ?.getJSONArray("color_bgr")?.toString()
-                    ?: "单字原有同行投票"
-                reports += "替换 ${target.text}->${replacement}；绘制方式=$renderMode；目标锚点=(${targetAnchor.x},${targetAnchor.y})；" +
-                    "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=$approvedSampleSummary；跨行供体=$allowCrossRowDonor；" +
-                    "批量同行统一颜色=$sharedColorSummary；Python报告=$reportJson"
             }
 
-            current.setPixels(mergedPixels, 0, source.width, 0, 0, source.width, source.height)
-            val outputPixels = IntArray(source.width * source.height)
-            current.getPixels(outputPixels, 0, current.width, 0, 0, current.width, current.height)
-            var left = source.width
-            var top = source.height
-            var right = -1
-            var bottom = -1
-            var changedPixels = 0
-            for (index in sourcePixels.indices) {
-                if (sourcePixels[index] == outputPixels[index]) continue
-                val x = index % source.width
-                val y = index / source.width
-                left = minOf(left, x)
-                top = minOf(top, y)
-                right = max(right, x + 1)
-                bottom = max(bottom, y + 1)
-                changedPixels++
-            }
-            require(changedPixels > 0 && right > left && bottom > top) {
-                "PYTHON_REFERENCE_NO_PIXELS_CHANGED"
-            }
-
-            val patchWidth = right - left
-            val patchHeight = bottom - top
-            val patchPixels = IntArray(patchWidth * patchHeight)
-            for (y in 0 until patchHeight) {
-                for (x in 0 until patchWidth) {
-                    val sourceIndex = (top + y) * source.width + left + x
-                    patchPixels[y * patchWidth + x] =
-                        if (sourcePixels[sourceIndex] != outputPixels[sourceIndex]) outputPixels[sourceIndex]
-                        else android.graphics.Color.TRANSPARENT
-                }
-            }
-            val patch = Bitmap.createBitmap(patchWidth, patchHeight, Bitmap.Config.ARGB_8888)
-            patch.setPixels(patchPixels, 0, patchWidth, 0, 0, patchWidth, patchHeight)
-            return PythonReferencePatch(
-                bitmap = patch.asImageBitmap(),
-                offset = IntOffset(left, top),
-                reports = reports,
-                changedPixels = changedPixels,
+            val result = module.callAttr(
+                "replace_batch_from_bytes",
+                originalSourcePng,
+                requests.toString(),
+                25,
+                11,
+                2.0,
             )
+            val outputBytes = result.callAttr("__getitem__", "output_png")
+                .toJava(ByteArray::class.java)
+            val reportsJson = result.callAttr("__getitem__", "reports_json").toString()
+            val batchReportJson = result.callAttr("__getitem__", "batch_report_json").toString()
+            val batchReport = JSONObject(batchReportJson)
+            check(batchReport.optBoolean("pass", false)) {
+                "PYTHON_REFERENCE_BATCH_FINAL_AUDIT_FAILED: $batchReportJson"
+            }
+            check(batchReport.optInt("full_image_segmentation_passes", 0) == 1) {
+                "PYTHON_REFERENCE_BATCH_DID_NOT_USE_SINGLE_FULL_IMAGE_SCAN: $batchReportJson"
+            }
+            check(batchReport.optInt("union_background_repair_passes", 0) == 1) {
+                "PYTHON_REFERENCE_BATCH_DID_NOT_USE_SINGLE_UNION_REPAIR: $batchReportJson"
+            }
+
+            val output = BitmapFactory.decodeByteArray(outputBytes, 0, outputBytes.size)
+                ?: throw IllegalStateException("PYTHON_REFERENCE_BATCH_OUTPUT_DECODE_FAILED")
+            try {
+                require(output.width == source.width && output.height == source.height) {
+                    "PYTHON_REFERENCE_BATCH_OUTPUT_SIZE_MISMATCH: " +
+                        "\${output.width}x\${output.height}; expected=\${source.width}x\${source.height}"
+                }
+                val outputPixels = IntArray(source.width * source.height)
+                output.getPixels(outputPixels, 0, source.width, 0, 0, source.width, source.height)
+                var left = source.width
+                var top = source.height
+                var right = -1
+                var bottom = -1
+                var changedPixels = 0
+                for (index in sourcePixels.indices) {
+                    if (sourcePixels[index] == outputPixels[index]) continue
+                    val x = index % source.width
+                    val y = index / source.width
+                    left = minOf(left, x)
+                    top = minOf(top, y)
+                    right = max(right, x + 1)
+                    bottom = max(bottom, y + 1)
+                    changedPixels++
+                }
+                require(changedPixels > 0 && right > left && bottom > top) {
+                    "PYTHON_REFERENCE_NO_PIXELS_CHANGED"
+                }
+
+                val parsedReports = JSONArray(reportsJson)
+                require(parsedReports.length() == selectedCharacters.size) {
+                    "PYTHON_REFERENCE_BATCH_REPORT_COUNT_MISMATCH: " +
+                        "reports=\${parsedReports.length()}; targets=\${selectedCharacters.size}"
+                }
+                val reports = ArrayList<String>(parsedReports.length())
+                for (index in 0 until parsedReports.length()) {
+                    val reportJson = parsedReports.getString(index)
+                    val report = JSONObject(reportJson)
+                    val rowColor = report.optJSONObject("row_color_vote")
+                        ?.optJSONArray("chosen_bgr")
+                        ?: report.optJSONObject("row_color")?.optJSONArray("chosen_bgr")
+                    val colorSummary = rowColor?.toString() ?: "按目标原有样式"
+                    val target = selectedCharacters[index]
+                    reports += "替换 \${target.text}->\${replacements[index]}；" +
+                        "批量同行统一颜色=$colorSummary；Python报告=$reportJson"
+                }
+                if (reports.isNotEmpty()) {
+                    reports[0] = "批量总审计=$batchReportJson；" + reports[0]
+                }
+
+                val patchWidth = right - left
+                val patchHeight = bottom - top
+                val patchPixels = IntArray(patchWidth * patchHeight)
+                for (y in 0 until patchHeight) {
+                    for (x in 0 until patchWidth) {
+                        val sourceIndex = (top + y) * source.width + left + x
+                        patchPixels[y * patchWidth + x] =
+                            if (sourcePixels[sourceIndex] != outputPixels[sourceIndex]) {
+                                outputPixels[sourceIndex]
+                            } else {
+                                android.graphics.Color.TRANSPARENT
+                            }
+                    }
+                }
+                val patch = Bitmap.createBitmap(patchWidth, patchHeight, Bitmap.Config.ARGB_8888)
+                patch.setPixels(patchPixels, 0, patchWidth, 0, 0, patchWidth, patchHeight)
+                return PythonReferencePatch(
+                    bitmap = patch.asImageBitmap(),
+                    offset = IntOffset(left, top),
+                    reports = reports,
+                    changedPixels = changedPixels,
+                )
+            } finally {
+                output.recycle()
+            }
         } finally {
-            if (!current.isRecycled) current.recycle()
+            if (registeredFontModelIds.isNotEmpty()) {
+                runCatching {
+                    pythonModule?.callAttr(
+                        "release_batch_font_models",
+                        JSONArray().apply {
+                            registeredFontModelIds.forEach { put(it) }
+                        }.toString(),
+                    )
+                }
+            }
         }
     }
 }
