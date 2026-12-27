@@ -114,7 +114,7 @@ private fun matchesPremultipliedColor(pixel: Int, expectedColor: Int): Boolean {
 }
 
 private data class CharacterInkStats(
-    val character: OcrCharacterRegion,
+    val character: ReplacementPixelCharacter,
     val bounds: IntRect,
     val sourceAlphaMean: Float, // 原字符裁剪区域 alpha 平均值，范围 0～255。
     val sourceAlphaMin: Int, // 原字符裁剪区域最小 alpha。
@@ -435,6 +435,8 @@ internal data class TextReplacementRenderResult(
 internal data class TextReplacementCaptureResult(
     val snapshots: List<TextCharacterSnapshot>,
     val batchScan: PythonReferenceBatchScan,
+    val selectedPixelCharacters: List<ReplacementPixelCharacter>,
+    val referencePixelCharacters: List<ReplacementPixelCharacter>,
     val diagnostics: List<String>,
     val approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
     val crossRowImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
@@ -447,18 +449,18 @@ internal class TextReplacementCaptureException(
 ) : IllegalArgumentException(message, cause)
 
 /**
- * 先从整张原图像素发现文字行、字符格和真实字形，再把 OCR 标签关联到像素字符。
+ * 先从整张原图像素发现文字行、字符格和真实字形，再把 视觉锚点关联到像素字符。
  * OCR 仅提供用户选中的目标文字和字符类别，不决定行、边界、尺寸、方向或间距。
  */
 internal fun captureTextCharacterSnapshots(
     image: ImageBitmap,
-    characters: List<OcrCharacterRegion>,
-    referenceCharacters: List<OcrCharacterRegion>,
+    characters: List<VisualCharacterHint>,
+    referenceCharacters: List<VisualCharacterHint>,
     replacements: List<String>,
 ): TextReplacementCaptureResult {
     val diagnostics = mutableListOf(
         "字符采集入口：原图 " + image.width + "×" + image.height + "px；" +
-            "选中字符 " + characters.size + " 个；参考 OCR 标签 " +
+            "选中字符 " + characters.size + " 个；参考 视觉锚点 " +
             referenceCharacters.size + " 个；替换字符 " + replacements.joinToString(""),
     )
     return try {
@@ -491,8 +493,8 @@ internal fun captureTextCharacterSnapshots(
 
 private fun captureTextCharacterSnapshotsImpl(
     image: ImageBitmap,
-    characters: List<OcrCharacterRegion>,
-    referenceCharacters: List<OcrCharacterRegion>,
+    characters: List<VisualCharacterHint>,
+    referenceCharacters: List<VisualCharacterHint>,
     replacements: List<String>,
     diagnostics: MutableList<String>,
 ): TextReplacementCaptureResult {
@@ -502,21 +504,21 @@ private fun captureTextCharacterSnapshotsImpl(
     }
 
     val source = image.asAndroidBitmap()
-    val originalOcrCharacters = (characters + referenceCharacters).distinctBy { it.id }
-    val selectedOcrIds = characters.mapTo(mutableSetOf()) { it.id }
+    val originalVisualHints = (characters + referenceCharacters).distinctBy { it.id }
+    val selectedHintIds = characters.mapTo(mutableSetOf()) { it.id }
 
-    // 先独立执行 PixelTextScanner 全图像素分割；OCR 标签仅在字形完成后作语义映射。
+    // 先独立执行 PixelTextScanner 全图像素分割；视觉锚点仅在字形完成后作语义映射。
     val scanDiagnostics = diagnostics
     val pythonScan = try {
-        scanPixelTextAndAssociateOcrLabels(
+        scanPixelTextAndAssociateVisualHints(
             source = source,
-            ocrCharacters = originalOcrCharacters,
+            visualHints = originalVisualHints,
             diagnostics = scanDiagnostics,
-            diagnosticOcrIds = selectedOcrIds,
+            diagnosticHintIds = selectedHintIds,
         )
     } catch (failure: Throwable) {
         throw TextReplacementCaptureException(
-            message = "独立像素分割或文字标签映射失败；已取消替换，不使用 OCR 框生成或修改字符边界。",
+            message = "独立像素分割或文字标签映射失败；已取消替换，不使用 OCR 定位框生成或修改字符边界。",
             diagnostics = scanDiagnostics.toList(),
             cause = failure,
         )
@@ -533,25 +535,25 @@ private fun captureTextCharacterSnapshotsImpl(
     }
     if (missingSelectedLabels.isNotEmpty()) {
         throw TextReplacementCaptureException(
-            message = "选中 OCR 文字标签未能唯一映射到独立像素字格：" +
+            message = "选中 视觉语义标签未能唯一映射到独立像素字格：" +
                 missingSelectedLabels.joinToString { "「" + it.text + "」#" + it.id } +
                 "；独立像素字格=" + pythonScan.componentCount +
-                "；唯一 OCR 关联=" + pythonScan.matchedLabelCount +
+                "；唯一 OCR锚点关联=" + pythonScan.matchedLabelCount +
                 "；歧义=" + pythonScan.ambiguousLabelCount +
-                "。已停止，不使用 OCR 数量拆分或合并字形。",
+                "。已停止，不使用 OCR识别数量拆分或合并字形。",
             diagnostics = scanDiagnostics.toList(),
         )
     }
-    val ocrLabelsByGlyphIndex = finalAssociation.labelsByGlyphIndex
+    val visualHintsByGlyphIndex = finalAssociation.labelsByGlyphIndex
     // Python 参考链只使用连通域原始 bbox 和原始像素索引；不二次扩框或投票改边界。
     val scannedGlyphs = finalAssociation.glyphs
     // 未能附加文字标签的候选不参与语义字形/字号匹配；
     // 仅在后面的独立同行真实像素颜色投票中取样，并继续经过行轴、尺寸和像素明暗过滤。
-    val labelledGlyphIndices = ocrLabelsByGlyphIndex.keys.sorted()
+    val labelledGlyphIndices = visualHintsByGlyphIndex.keys.sorted()
     val pixelRegionsByIndex = labelledGlyphIndices.map { index ->
         val glyph = scannedGlyphs[index]
-        val label = checkNotNull(ocrLabelsByGlyphIndex[index])
-        OcrCharacterRegion(
+        val label = checkNotNull(visualHintsByGlyphIndex[index])
+        ReplacementPixelCharacter(
             id = label.id,
             text = label.text,
             quadrilateral = pixelCellQuadrilateral(glyph.cell),
@@ -568,11 +570,11 @@ private fun captureTextCharacterSnapshotsImpl(
     val selectedCharacterIds = selectedPixelCharacters.mapTo(mutableSetOf()) { it.id }
     // 全图检测到的所有像素格仍保留其像素档案；只有已贴标签的格子参与语义参考。
     val pixelCellsById = scannedGlyphs.indices.associate { index ->
-        val id = ocrLabelsByGlyphIndex[index]?.id ?: (Int.MIN_VALUE + index)
+        val id = visualHintsByGlyphIndex[index]?.id ?: (Int.MIN_VALUE + index)
         id to scannedGlyphs[index].cell
     }
     val lineIdByCharacterId = labelledGlyphIndices.associate { index ->
-        checkNotNull(ocrLabelsByGlyphIndex[index]).id to scannedGlyphs[index].lineId
+        checkNotNull(visualHintsByGlyphIndex[index]).id to scannedGlyphs[index].lineId
     }
     val pixelCharactersByLineId = pixelRegionsByIndex.groupBy { character ->
         lineIdByCharacterId.getValue(character.id)
@@ -646,7 +648,7 @@ private fun captureTextCharacterSnapshotsImpl(
             .take(120)
             .joinToString(" ") { it.text + "#" + it.id }
         val rejectedCandidatePreview = replacementTextCandidates
-            .sortedWith(compareBy<OcrCharacterRegion> { lineIdByCharacterId[it.id] ?: Int.MAX_VALUE }
+            .sortedWith(compareBy<ReplacementPixelCharacter> { lineIdByCharacterId[it.id] ?: Int.MAX_VALUE }
                 .thenBy { it.quadrilateral.minOf { point -> point.x } })
             .take(40)
             .joinToString(" | ") { candidate ->
@@ -672,7 +674,7 @@ private fun captureTextCharacterSnapshotsImpl(
             "同行=${sameLineCandidates.size}；同行同高=${sameHeightCandidates.size}；" +
             "同行顶边合格=${sameLinePixelCandidates.size}；跨行同方向同高回退=${crossLineSameHeightCandidates.size}；" +
             "最终合格=${candidates.size}；同高容差=${heightTolerance}px；同行顶边容差=1px。"
-        diagnostics += "目标视觉行OCR序列：L${targetLineId ?: "?"}：$targetLinePreview"
+        diagnostics += "目标像素行文字序列：L${targetLineId ?: "?"}：$targetLinePreview"
         diagnostics += "全图替换字候选明细（最多40个；bbox为原图真实像素格）：$rejectedCandidatePreview" +
             if (replacementTextCandidates.size > 40) " ……（其余省略）" else ""
         diagnostics += "Python 样本筛选：目标「${target.text}」→「$replacement」；最终合格候选=${candidates.size}；数字同高容差=${heightTolerance}px。"
@@ -697,7 +699,7 @@ private fun captureTextCharacterSnapshotsImpl(
         .flatten()
         .mapTo(mutableSetOf()) { it.id }
 
-    // 同行完全来自像素行分组；不再按 OCR 中心距离、框宽高或区域编号找邻居。
+    // 同行完全来自像素行分组；不再按 OCR 中心点距离、框宽高或区域编号找邻居。
     val geometryTargets = (selectedPixelCharacters +
         allCharacters.filter { it.id in imageGlyphCandidateIds })
         .distinctBy { it.id }
@@ -716,7 +718,7 @@ private fun captureTextCharacterSnapshotsImpl(
 
     selectedPixelCharacters.forEach { target ->
         require(pixelCellsById[target.id]?.sourceInkPixelIndices?.isNotEmpty() == true) {
-            "目标字符未找到对应的真实墨迹像素；已停止替换，没有使用 OCR 框代替字符边界。"
+            "目标字符未找到对应的真实墨迹像素；已停止替换，没有使用 OCR 定位框代替字符边界。"
         }
     }
 
@@ -742,7 +744,7 @@ private fun captureTextCharacterSnapshotsImpl(
         val targetCell = checkNotNull(pixelCellsById[character.id])
         val isVertical = target.isVertical
 
-        // OCR 邻近位置只缩小像素搜索范围；是否属于当前行完全由真实墨迹和基线确认。
+        // OCR 中心锚点只缩小像素搜索范围；是否属于当前行完全由真实墨迹和基线确认。
         val rowLayoutRegions = layoutNeighboursById[character.id].orEmpty()
             .distinctBy { it.id }
         val targetAdvanceAxis = target.advanceAxis
@@ -1121,7 +1123,7 @@ private fun captureTextCharacterSnapshotsImpl(
             advanceAxis.x * resolvedAlongProjection + baselineAxis.x * baselineProjection,
             advanceAxis.y * resolvedAlongProjection + baselineAxis.y * baselineProjection,
         )
-        // sourceCenter 已定位在真实像素同行基线上，矢量回退不再读取 OCR 框中心偏移。
+        // sourceCenter 已定位在真实像素同行基线上，矢量回退不再读取 OCR 定位框中心偏移。
         val baselineOffset = 0f
 
         val savedImageGlyphReferences = imageGlyphCandidatesByTargetId[character.id].orEmpty().mapNotNull { candidate ->
@@ -1204,7 +1206,7 @@ private fun captureTextCharacterSnapshotsImpl(
             referenceRowBounds.left, referenceRowBounds.top,
             referenceRowBounds.width, referenceRowBounds.height,
         )
-        // 只遮掉选中的真实像素字格，不读取 OCR 框的四边。
+        // 只遮掉选中的真实像素字格，不读取 OCR 定位框的四边。
         selectedPixelCharacters.forEach { selected ->
             val selectedCell = pixelCellsById[selected.id] ?: return@forEach
             for (y in 0 until referenceRowBounds.height) {
@@ -1299,7 +1301,7 @@ private fun captureTextCharacterSnapshotsImpl(
             sourceBounds = IntRect(left, top, right, bottom),
             bounds = eraseBounds,
             quadrilateral = character.quadrilateral,
-            // 本字段存放的是 PixelTextScanner 生成的像素字格四边形；不使用 OCR 框绘制。
+            // 本字段存放的是 PixelTextScanner 生成的像素字格四边形；不使用 OCR 定位框绘制。
             sourceCenter = targetCenter,
             cropOffset = IntOffset(left, top),
             cropWidthPx = right - left,
@@ -1413,18 +1415,20 @@ private fun captureTextCharacterSnapshotsImpl(
     require(glyphArchiveValid) {
         "第7阶段字形采集与档案验收失败；没有把不完整档案交给背景修复和绘制。"
     }
-    val mappedCharacters = ocrLabelsByGlyphIndex.size
+    val mappedCharacters = visualHintsByGlyphIndex.size
     val mappedSelectedCharacters = characters.size
     val lineCount = scannedGlyphs.map { it.lineId }.distinct().size
     val diagnostics = scanDiagnostics + listOf(
-        "扫描源图：${source.width}×${source.height}px；PixelTextScanner 全图独立像素分割；OCR 标签=${originalOcrCharacters.size}；选中=${characters.size}。",
+        "扫描源图：${source.width}×${source.height}px；PixelTextScanner 全图独立像素分割；视觉锚点=${originalVisualHints.size}；选中=${characters.size}。",
         "独立像素字格：${pythonScan.componentCount}；边界、方向、行列和间隔全部由原图像素计算；OCR 不参与字形拆分或并字。",
-        "像素行/列：${lineCount}；唯一 OCR/像素字格关联：${mappedCharacters}/${pythonScan.validLabelCount} 个有效 OCR 标签（原始标签总数 ${originalOcrCharacters.size}）；选中字素关联：${mappedSelectedCharacters}/${characters.size}；锚点歧义：${finalAssociation.ambiguousCharacterLabels}。",
-        "像素几何来源：PixelTextScanner 多尺度 RGB 对比、局部阈值、真实像素方向/行列投影；OCR 中心仅在分割完成后用于贴文字标签。",
+        "像素行/列：${lineCount}；唯一 OCR锚点/像素字格关联：${mappedCharacters}/${pythonScan.validLabelCount} 个有效 视觉锚点（原始标签总数 ${originalVisualHints.size}）；选中字素关联：${mappedSelectedCharacters}/${characters.size}；锚点歧义：${finalAssociation.ambiguousCharacterLabels}。",
+        "像素几何来源：PixelTextScanner 多尺度 RGB 对比、局部阈值、真实像素方向/行列投影；OCR 中心点仅在分割完成后用于贴文字标签。",
     )
     return TextReplacementCaptureResult(
         snapshots = capturedSnapshots,
         batchScan = pythonScan.batchScan,
+        selectedPixelCharacters = selectedPixelCharacters,
+        referencePixelCharacters = allCharacters.filter { it.id !in selectedCharacterIds },
         diagnostics = diagnostics,
         approvedImageGlyphSampleIdsByTargetId = imageGlyphCandidatesByTargetId.mapValues { (_, candidates) ->
             candidates.map { it.id }
@@ -1443,7 +1447,7 @@ private fun captureTextCharacterSnapshotsImpl(
  * 清理区域左右边缘限制在目标字符与未修改相邻字符的中点之前。
  */
 private fun needsTargetLocalPixelScan(
-    selectedCharacters: List<OcrCharacterRegion>,
+    selectedCharacters: List<ReplacementPixelCharacter>,
     replacements: List<String>,
     association: PixelSemanticAssociationResult?,
 ): Boolean {
@@ -1585,12 +1589,12 @@ private fun replacementEraseBoundsFromBaseline(
 }
 
 /**
- * 只统计同行相邻、且两端均有 OCR 文字标签的同类真实空白。
+ * 只统计同行相邻、且两端均有 视觉语义标签的同类真实空白。
  * 至少两票且唯一最高票才生效；没有可靠票时保留墨迹外缘，不把 0 当作间距。
  */
 private fun applyPixelGapVotes(
     glyphs: List<ScannedImageGlyph>,
-    labelsByGlyphIndex: Map<Int, OcrCharacterRegion>,
+    labelsByGlyphIndex: Map<Int, ReplacementPixelCharacter>,
     sourceWidth: Int,
     sourceHeight: Int,
 ): List<ScannedImageGlyph> {
@@ -1674,7 +1678,7 @@ private fun applyPixelGapVotes(
 
 private fun analyzeCharacter(
     source: Bitmap,
-    character: OcrCharacterRegion,
+    character: ReplacementPixelCharacter,
     glyphSampleCell: GlyphSampleCell,
 ): CharacterInkStats {
     // 分析裁切框只能来自真实像素分隔符之间的字符格，绝不退回 OCR bounds。
@@ -1855,7 +1859,7 @@ private fun analyzeCharacter(
 
         val hasInk = inkRight >= inkLeft && inkBottom >= inkTop
         if (!hasInk) {
-            throw IllegalStateException("真实像素字符格中没有检测到墨迹；没有回退到 OCR 框。")
+            throw IllegalStateException("真实像素字符格中没有检测到墨迹；没有回退到 OCR 定位框。")
         }
         val inkBounds = Rect(
             left = inkLeft.toFloat(),
@@ -3913,7 +3917,7 @@ private fun projectImageGlyph(reference: TextGlyphReference): ProjectedImageGlyp
     if (!minimumAdvance.isFinite() || !maximumAdvance.isFinite() ||
         !minimumCross.isFinite() || !maximumCross.isFinite()
     ) {
-        // 档案遮罩损坏时只用保存的墨迹矩形作有限回退；不会借用 OCR 框。
+        // 档案遮罩损坏时只用保存的墨迹矩形作有限回退；不会借用 OCR 定位框。
         val bounds = reference.inkBounds
         val corners = arrayOf(
             Offset(reference.cropOffset.x + bounds.left, reference.cropOffset.y + bounds.top),
@@ -5479,7 +5483,7 @@ internal fun renderTextReplacementPatch(
                         snapshot.sourceCenter.x - originalOcrCenter.x,
                         snapshot.sourceCenter.y - originalOcrCenter.y,
                     )
-                    reportChecks += "$label：原始 OCR 框中心 ${originalOcrCenter.x},${originalOcrCenter.y}px；整行字格中心 ${snapshot.sourceCenter.x},${snapshot.sourceCenter.y}px；布局校正 ${slotCorrection}px；前后邻距 ${snapshot.sourcePreviousNeighborGapPx}/${snapshot.sourceNextNeighborGapPx}px；新字不再进行第二次位置外推；统一行基线投影 ${glyphMetrics.targetInkBottomProjectionPx}px；已直接使用所选 OCR 样本保存的边缘覆盖率，同视觉行保留原像素，跨行仅进行抗锯齿滤波缩放，不再重建平均边缘曲线。"
+                    reportChecks += "$label：原始 OCR 定位框中心 ${originalOcrCenter.x},${originalOcrCenter.y}px；整行字格中心 ${snapshot.sourceCenter.x},${snapshot.sourceCenter.y}px；布局校正 ${slotCorrection}px；前后邻距 ${snapshot.sourcePreviousNeighborGapPx}/${snapshot.sourceNextNeighborGapPx}px；新字不再进行第二次位置外推；统一行基线投影 ${glyphMetrics.targetInkBottomProjectionPx}px；已直接使用所选 OCR 样本保存的边缘覆盖率，同视觉行保留原像素，跨行仅进行抗锯齿滤波缩放，不再重建平均边缘曲线。"
                 } else if (!isOriginalGlyph && !isEmptyGlyph) {
                     reportChecks += "$label：整张图片 OCR 中没有找到目标字符「$replacement」的可用样本（候选 ${snapshot.sourceImageGlyphReferences.size} 个）；使用本地矢量生成，并以整行样式作为目标。"
                 }
@@ -5590,5 +5594,35 @@ internal fun renderTextReplacementPatch(
             checks = reportChecks,
             issues = reportIssues,
         ),
+    )
+}
+
+
+/** Test-only adapter: legacy OCR fixture boxes are reduced to normalized center anchors. */
+internal fun captureTextCharacterSnapshotsFromOcr(
+    image: ImageBitmap,
+    characters: List<OcrCharacterRegion>,
+    referenceCharacters: List<OcrCharacterRegion>,
+    replacements: List<String>,
+): TextReplacementCaptureResult {
+    fun toHint(region: OcrCharacterRegion): VisualCharacterHint {
+        require(region.quadrilateral.size == 4) {
+            "OCR_TEST_FIXTURE_REQUIRES_FOUR_CORNERS: id=${region.id}"
+        }
+        return VisualCharacterHint(
+            id = region.id,
+            text = region.text,
+            normalizedCenterX = region.quadrilateral.map { it.x }.average().toFloat() / image.width,
+            normalizedCenterY = region.quadrilateral.map { it.y }.average().toFloat() / image.height,
+            confidence = region.confidence,
+            context = "",
+            regionId = region.regionId,
+        )
+    }
+    return captureTextCharacterSnapshots(
+        image = image,
+        characters = characters.map(::toHint),
+        referenceCharacters = referenceCharacters.map(::toHint),
+        replacements = replacements,
     )
 }

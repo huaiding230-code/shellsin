@@ -30,6 +30,7 @@
     <string name="edit_mode_marker">马克笔</string>
     <string name="edit_mode_highlighter">高亮</string>
     <string name="edit_mode_text">文本</string>
+    <string name="edit_mode_replace_text">文字替换</string>
     <string name="edit_mode_brightness">亮度</string>
     <string name="edit_mode_contrast">对比度</string>
     <string name="edit_mode_saturation">饱和度</string>

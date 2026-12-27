@@ -34,6 +34,10 @@ import dev.shell.photoeditor.ui.screens.MarkerScreen
 import dev.shell.photoeditor.ui.screens.MosaicScreen
 import dev.shell.photoeditor.ui.screens.RotationScreen
 import dev.shell.photoeditor.ui.screens.TextScreen
+import dev.shell.photoeditor.ui.screens.ReplacementScreen
+import dev.shell.photoeditor.ui.ReplacementInstruction
+import dev.shell.photoeditor.ui.ReplacementSearchResult
+import dev.shell.photoeditor.ui.VisualCharacterHint
 
 @Composable
 fun CanvasNavDisplay(
@@ -48,6 +52,9 @@ fun CanvasNavDisplay(
     onRedo: () -> Unit,
     currentCategory: EditMode.Category?,
     onCategorySelected: (EditMode.Category?) -> Unit,
+    onFindReplacementTargets: suspend (String, ImageBitmap) -> ReplacementSearchResult,
+    onApplyTextReplacement: (ImageBitmap, ReplacementInstruction, List<VisualCharacterHint>, List<VisualCharacterHint>) -> Unit,
+    isReplacementProcessing: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val entryProvider = entryProvider {
@@ -117,6 +124,18 @@ fun CanvasNavDisplay(
                     imageBitmap = finalResultBitmap,
                     cropRect = cropRect,
                     onAddAction = onAddAction,
+                    onCancel = navigationBackStack::removeLastOrNull,
+                )
+
+                EditMode.REPLACE_TEXT -> ReplacementScreen(
+                    imageBitmap = finalResultBitmap,
+                    onFindTargets = { command ->
+                        onFindReplacementTargets(command, finalResultBitmap)
+                    },
+                    onApply = { instruction, selected, references ->
+                        onApplyTextReplacement(finalResultBitmap, instruction, selected, references)
+                    },
+                    isProcessing = isReplacementProcessing,
                     onCancel = navigationBackStack::removeLastOrNull,
                 )
 

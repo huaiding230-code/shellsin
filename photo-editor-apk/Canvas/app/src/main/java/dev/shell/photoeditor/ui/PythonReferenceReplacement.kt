@@ -31,7 +31,7 @@ internal data class PythonReferencePatch(
 
 internal object PythonReferenceReplacement {
     private data class Candidate(
-        val region: OcrCharacterRegion,
+        val region: ReplacementPixelCharacter,
         val alongDistance: Float,
         val crossDistance: Float,
     )
@@ -49,8 +49,8 @@ internal object PythonReferenceReplacement {
             .array()
 
     /** Return the captured source-ink centroid; never render from OCR coordinates. */
-    private fun pixelAnchor(region: OcrCharacterRegion, scan: PythonReferenceBatchScan): Offset {
-        val label = scan.componentLabelByOcrId[region.id]
+    private fun pixelAnchor(region: ReplacementPixelCharacter, scan: PythonReferenceBatchScan): Offset {
+        val label = scan.componentLabelByHintId[region.id]
             ?: error("PYTHON_REFERENCE_PIXEL_LABEL_MISSING: " + region.text + "#" + region.id)
         val offset = label * 2
         require(offset + 1 < scan.componentCenters.size) {
@@ -59,7 +59,7 @@ internal object PythonReferenceReplacement {
         return Offset(scan.componentCenters[offset], scan.componentCenters[offset + 1])
     }
 
-    private fun advanceAxis(region: OcrCharacterRegion): Offset {
+    private fun advanceAxis(region: ReplacementPixelCharacter): Offset {
         val start = region.quadrilateral[0]
         val end = if (region.isVertical) region.quadrilateral[3] else region.quadrilateral[1]
         val dx = end.x - start.x
@@ -78,12 +78,12 @@ internal object PythonReferenceReplacement {
      * matching recover_source_alpha() in the Python renderer.
      */
     private fun nativeDonorFitsTargetWithoutNeighbourOverlap(
-        target: OcrCharacterRegion,
-        donor: OcrCharacterRegion,
+        target: ReplacementPixelCharacter,
+        donor: ReplacementPixelCharacter,
         scan: PythonReferenceBatchScan,
     ): Boolean {
-        val targetLabel = scan.componentLabelByOcrId[target.id] ?: return false
-        val donorLabel = scan.componentLabelByOcrId[donor.id] ?: return false
+        val targetLabel = scan.componentLabelByHintId[target.id] ?: return false
+        val donorLabel = scan.componentLabelByHintId[donor.id] ?: return false
         val targetOffset = targetLabel * 5
         val donorOffset = donorLabel * 5
         if (targetOffset + 4 >= scan.componentStats.size ||
@@ -139,13 +139,13 @@ internal object PythonReferenceReplacement {
     }
 
     private fun chooseSample(
-        target: OcrCharacterRegion,
+        target: ReplacementPixelCharacter,
         replacement: String,
-        references: List<OcrCharacterRegion>,
+        references: List<ReplacementPixelCharacter>,
         selectedIds: Set<Int>,
         approvedSampleIds: Set<Int>?,
         batchScan: PythonReferenceBatchScan,
-    ): OcrCharacterRegion? {
+    ): ReplacementPixelCharacter? {
         if (approvedSampleIds != null && approvedSampleIds.isEmpty()) return null
         val targetCenter = pixelAnchor(target, batchScan)
         val axis = advanceAxis(target)
@@ -212,8 +212,8 @@ internal object PythonReferenceReplacement {
     fun replace(
         context: Context,
         source: Bitmap,
-        selectedCharacters: List<OcrCharacterRegion>,
-        referenceCharacters: List<OcrCharacterRegion>,
+        selectedCharacters: List<ReplacementPixelCharacter>,
+        referenceCharacters: List<ReplacementPixelCharacter>,
         replacements: List<String>,
         approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
         crossRowImageGlyphSampleIdsByTargetId: Map<Int, List<Int>> = emptyMap(),
@@ -235,14 +235,14 @@ internal object PythonReferenceReplacement {
             "PYTHON_REFERENCE_CAPTURE_SCAN_IMAGE_SIZE_OR_ARRAY_MISMATCH"
         }
         val effectiveSelectedCharacters = selectedCharacters.map { selected ->
-            batchScan.pixelCharactersByOcrId[selected.id]
+            batchScan.pixelCharactersByHintId[selected.id]
                 ?: error(
                     "PYTHON_REFERENCE_PIXEL_GEOMETRY_MISSING_SELECTED_ID: " +
                         selected.text + "#" + selected.id
                 )
         }
         val effectiveReferenceCharacters = referenceCharacters.mapNotNull { reference ->
-            batchScan.pixelCharactersByOcrId[reference.id]
+            batchScan.pixelCharactersByHintId[reference.id]
         }
         val selectedIds = effectiveSelectedCharacters.mapTo(mutableSetOf()) { it.id }
         require(selectedIds.size == effectiveSelectedCharacters.size) {
@@ -304,7 +304,7 @@ internal object PythonReferenceReplacement {
                 .map { index ->
                     val target = effectiveSelectedCharacters[index]
                     val quad = target.quadrilateral
-                    val capturedGlyphLabel = batchScan.componentLabelByOcrId[target.id]
+                    val capturedGlyphLabel = batchScan.componentLabelByHintId[target.id]
                     val capturedStatsOffset = capturedGlyphLabel?.times(5)
                     val capturedPixelHeight = capturedStatsOffset?.let {
                         batchScan.componentStats.getOrNull(it + 3)
@@ -376,10 +376,10 @@ internal object PythonReferenceReplacement {
                     group.forEach { put(it.index, groupIndex) }
                 }
             }
-            fun fontModelCacheKey(target: OcrCharacterRegion, replacement: String, index: Int): String {
+            fun fontModelCacheKey(target: ReplacementPixelCharacter, replacement: String, index: Int): String {
                 val rowGroup = fontRowGroupByTargetIndex[index]
                     ?: error("PYTHON_REFERENCE_FONT_ROW_GROUP_MISSING: index=$index")
-                val capturedLabel = batchScan.componentLabelByOcrId[target.id]
+                val capturedLabel = batchScan.componentLabelByHintId[target.id]
                 val capturedOffset = capturedLabel?.times(5)
                 val pixelWidth = capturedOffset?.let {
                     batchScan.componentStats.getOrNull(it + 2)
@@ -426,7 +426,7 @@ internal object PythonReferenceReplacement {
                         if (region.isVertical || !isSingleDigit(region.text) ||
                             region.quadrilateral.size != 4
                         ) return@forEach
-                        val capturedLabel = batchScan.componentLabelByOcrId[region.id]
+                        val capturedLabel = batchScan.componentLabelByHintId[region.id]
                         val capturedOffset = capturedLabel?.times(5)
                         val bounds = if (capturedOffset != null) {
                             IntRect(
@@ -497,7 +497,7 @@ internal object PythonReferenceReplacement {
                 }
                 val digitToDigit = plannedDigitToDigit[index]
                 val targetAnchor = pixelAnchor(target, batchScan)
-                val targetComponentLabel = batchScan.componentLabelByOcrId[target.id]
+                val targetComponentLabel = batchScan.componentLabelByHintId[target.id]
                 require(targetComponentLabel != null) {
                     "PYTHON_REFERENCE_CAPTURE_SCAN_MISSING_SELECTED_GLYPH_ID: " +
                         "target=" + target.text + "#" + target.id
@@ -548,7 +548,7 @@ internal object PythonReferenceReplacement {
                     }
                 }
 
-                val donorComponentLabel = sample?.let { batchScan.componentLabelByOcrId[it.id] }
+                val donorComponentLabel = sample?.let { batchScan.componentLabelByHintId[it.id] }
                 require(sample == null || donorComponentLabel != null) {
                     "PYTHON_REFERENCE_CAPTURE_SCAN_MISSING_DONOR_GLYPH_ID: " +
                         "target=" + target.text + "#" + target.id +
@@ -715,4 +715,35 @@ internal object PythonReferenceReplacement {
             }
         }
     }
+}
+
+
+/** Test-only adapter. Execution still receives pixel-scanner geometry, never OCR geometry. */
+internal fun PythonReferenceReplacement.replaceFromOcr(
+    context: Context,
+    source: Bitmap,
+    selectedCharacters: List<OcrCharacterRegion>,
+    referenceCharacters: List<OcrCharacterRegion>,
+    replacements: List<String>,
+    approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
+    crossRowImageGlyphSampleIdsByTargetId: Map<Int, List<Int>> = emptyMap(),
+    batchScan: PythonReferenceBatchScan,
+): PythonReferencePatch {
+    val selectedPixels = selectedCharacters.map { selected ->
+        batchScan.pixelCharactersByHintId[selected.id]
+            ?: error("PYTHON_TEST_ADAPTER_PIXEL_TARGET_MISSING: ${selected.id}")
+    }
+    val referencePixels = referenceCharacters.mapNotNull { reference ->
+        batchScan.pixelCharactersByHintId[reference.id]
+    }
+    return replace(
+        context = context,
+        source = source,
+        selectedCharacters = selectedPixels,
+        referenceCharacters = referencePixels,
+        replacements = replacements,
+        approvedImageGlyphSampleIdsByTargetId = approvedImageGlyphSampleIdsByTargetId,
+        crossRowImageGlyphSampleIdsByTargetId = crossRowImageGlyphSampleIdsByTargetId,
+        batchScan = batchScan,
+    )
 }

@@ -41,6 +41,24 @@ import kotlin.math.roundToInt
  */
 @RunWith(AndroidJUnit4::class)
 class ReceiptReplacementPipelineInstrumentedTest {
+    private fun toVisualHints(
+        source: Bitmap,
+        characters: List<OcrCharacterRegion>,
+    ): List<VisualCharacterHint> = characters.map { character ->
+        require(character.quadrilateral.size == 4)
+        VisualCharacterHint(
+            id = character.id,
+            text = character.text,
+            normalizedCenterX =
+                character.quadrilateral.map { it.x }.average().toFloat() / source.width,
+            normalizedCenterY =
+                character.quadrilateral.map { it.y }.average().toFloat() / source.height,
+            confidence = character.confidence,
+            context = "",
+            regionId = character.regionId,
+        )
+    }
+
     private fun createSyntheticDigitReceipt(): Pair<Bitmap, List<OcrCharacterRegion>> {
         val bitmap = Bitmap.createBitmap(220, 108, Bitmap.Config.ARGB_8888)
         bitmap.eraseColor(android.graphics.Color.WHITE)
@@ -374,9 +392,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
             PythonReferenceReplacement.prepareRuntime(appContext)
             assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
             val diagnostics = mutableListOf<String>()
-            val scan = scanPixelTextAndAssociateOcrLabels(
+            val scan = scanPixelTextAndAssociateVisualHints(
                 source = bitmap,
-                ocrCharacters = listOf(label(1, "5", 20f), label(2, "6", 42f)),
+                visualHints = toVisualHints(bitmap, listOf(label(1, "5", 20f), label(2, "6", 42f))),
                 diagnostics = diagnostics,
             )
 
@@ -420,9 +438,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
             val independentDiagnostics = mutableListOf<String>()
             val independent = scanWholeImageForGlyphs(source, independentDiagnostics)
             val mappedDiagnostics = mutableListOf<String>()
-            val mapped = scanPixelTextAndAssociateOcrLabels(
+            val mapped = scanPixelTextAndAssociateVisualHints(
                 source = source,
-                ocrCharacters = labels,
+                visualHints = toVisualHints(source, labels),
                 diagnostics = mappedDiagnostics,
             )
             assertEquals("OCR labels must not add or remove pixel glyphs", independent.size, mapped.glyphs.size)
@@ -455,9 +473,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 )
             }
             val remappedDiagnostics = mutableListOf<String>()
-            val remapped = scanPixelTextAndAssociateOcrLabels(
+            val remapped = scanPixelTextAndAssociateVisualHints(
                 source = source,
-                ocrCharacters = semanticallyChangedLabels,
+                visualHints = toVisualHints(source, semanticallyChangedLabels),
                 diagnostics = remappedDiagnostics,
             )
             assertEquals("OCR text may change labels, never segmentation count", independent.size, remapped.glyphs.size)
@@ -659,11 +677,11 @@ class ReceiptReplacementPipelineInstrumentedTest {
         try {
             val scanDiagnostics = mutableListOf<String>()
             val targetIds = setOf(3001, 3003, 3005, 3007, 3002, 3009)
-            val scan = scanPixelTextAndAssociateOcrLabels(
+            val scan = scanPixelTextAndAssociateVisualHints(
                 source = source,
-                ocrCharacters = labels,
+                visualHints = toVisualHints(source, labels),
                 diagnostics = scanDiagnostics,
-                diagnosticOcrIds = targetIds,
+                diagnosticHintIds = targetIds,
             )
             assertEquals("All synthetic digits must map to original pixels", labels.size, scan.labelsByGlyphIndex.size)
             listOf(
@@ -688,7 +706,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 assertEquals("Same-row same-height digit pair should share one visual line", scan.glyphs[targetIndex].lineId, scan.glyphs[sampleIndex].lineId)
                 assertTrue("Smaller duplicate on another row must remain a separate visual line", scan.glyphs[targetIndex].lineId != scan.glyphs[otherRowIndex].lineId)
 
-                val capture = captureTextCharacterSnapshots(
+                val capture = captureTextCharacterSnapshotsFromOcr(
                     image = source.asImageBitmap(),
                     characters = listOf(target),
                     referenceCharacters = labels,
@@ -700,7 +718,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     "Pixel scanner did not approve the same-row donor for $original->$replacement",
                     capture.approvedImageGlyphSampleIdsByTargetId[targetId]?.contains(sameRowSample.id) == true,
                 )
-                val patch = PythonReferenceReplacement.replace(
+                val patch = PythonReferenceReplacement.replaceFromOcr(
                     context = context,
                     source = source,
                     selectedCharacters = listOf(target),
@@ -884,11 +902,11 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     report.appendLine("OCR donor id=" + donor.id + " bounds=" + donor.bounds)
 
                     val scanDiagnostics = mutableListOf<String>()
-                    val scan = scanPixelTextAndAssociateOcrLabels(
+                    val scan = scanPixelTextAndAssociateVisualHints(
                         source = sourceBitmap,
-                        ocrCharacters = allCharacters,
+                        visualHints = toVisualHints(sourceBitmap, allCharacters),
                         diagnostics = scanDiagnostics,
-                        diagnosticOcrIds = setOf(target.id, donor.id),
+                        diagnosticHintIds = setOf(target.id, donor.id),
                     )
                     val targetIndex = scan.labelsByGlyphIndex.entries
                         .firstOrNull { it.value.id == target.id }?.key
@@ -958,7 +976,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         )
                     }
 
-                    val capture = captureTextCharacterSnapshots(
+                    val capture = captureTextCharacterSnapshotsFromOcr(
                         image = sourceBitmap.asImageBitmap(),
                         characters = listOf(target),
                         referenceCharacters = allCharacters,
@@ -982,7 +1000,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     } else {
                         allCharacters
                     }
-                    val patch = PythonReferenceReplacement.replace(
+                    val patch = PythonReferenceReplacement.replaceFromOcr(
                         context = appContext,
                         source = sourceBitmap,
                         selectedCharacters = listOf(target),
@@ -1226,10 +1244,10 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             assertEquals("The exact user multi-digit operation must be retained", "378459", replacements.joinToString(""))
 
             val scanDiagnostics = mutableListOf<String>()
-            val scan = scanPixelTextAndAssociateOcrLabels(source, allCharacters, scanDiagnostics)
+            val scan = scanPixelTextAndAssociateVisualHints(source, toVisualHints(source, allCharacters), scanDiagnostics)
             assertEquals("Every selected target must map uniquely to original pixels", 6,
                 targets.count { target -> scan.labelsByGlyphIndex.values.any { it.id == target.id } })
-            val capture = captureTextCharacterSnapshots(
+            val capture = captureTextCharacterSnapshotsFromOcr(
                 image = source.asImageBitmap(),
                 characters = targets,
                 referenceCharacters = allCharacters,
@@ -1268,7 +1286,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
                 }
 
-            batchPatch = PythonReferenceReplacement.replace(
+            batchPatch = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = source,
                 selectedCharacters = targets,
@@ -1290,7 +1308,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     text.contains("\"donor_alpha_overlap_neighbor_pixels\": 0"))
             }
 
-            reversePatch = PythonReferenceReplacement.replace(
+            reversePatch = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = source,
                 selectedCharacters = targets.reversed(),
@@ -1303,7 +1321,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             assertEquals("Reverse-order batch must return six reports", 6, reversePatch.reports.size)
 
             targets.forEachIndexed { index, target ->
-                individualPatches += PythonReferenceReplacement.replace(
+                individualPatches += PythonReferenceReplacement.replaceFromOcr(
                     context = appContext,
                     source = source,
                     selectedCharacters = listOf(target),
@@ -1436,7 +1454,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             assertEquals("The two missing-seven targets must be distinct", 2, targets.map { it.id }.toSet().size)
             val replacements = listOf("7", "7")
             val fontReferences = allCharacters.filter { it.text != "7" }
-            val capture = captureTextCharacterSnapshots(
+            val capture = captureTextCharacterSnapshotsFromOcr(
                 image = source.asImageBitmap(),
                 characters = targets,
                 referenceCharacters = fontReferences,
@@ -1447,7 +1465,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 "Both selected targets must reject native donors and exercise font fallback",
                 targets.all { capture.approvedImageGlyphSampleIdsByTargetId[it.id].orEmpty().isEmpty() },
             )
-            forward = PythonReferenceReplacement.replace(
+            forward = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = source,
                 selectedCharacters = targets,
@@ -1464,7 +1482,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 assertTrue("Font fallback did not pass the target pixel audit: " + entry,
                     entry.contains("\"pass\": true") || entry.contains("\"pass\":true"))
             }
-            reverse = PythonReferenceReplacement.replace(
+            reverse = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = source,
                 selectedCharacters = targets.reversed(),
@@ -1563,7 +1581,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             )
             val replacements = "1234567890".map(Char::toString)
             assertEquals(10, replacements.size)
-            val capture = captureTextCharacterSnapshots(
+            val capture = captureTextCharacterSnapshotsFromOcr(
                 image = source.asImageBitmap(),
                 characters = targets,
                 referenceCharacters = allCharacters,
@@ -1574,7 +1592,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 "Every selected character must preserve the full original archive",
                 capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
             )
-            forward = PythonReferenceReplacement.replace(
+            forward = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = source,
                 selectedCharacters = targets,
@@ -1609,7 +1627,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 "No unselected glyph or antialias halo pixel may be modified",
                 batchReport.contains("\"unselected_neighbor_modified_pixels\": 0"),
             )
-            reverse = PythonReferenceReplacement.replace(
+            reverse = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = source,
                 selectedCharacters = targets.reversed(),
@@ -1742,7 +1760,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     val replacements = selected.map {
                         ((it.text.single().digitToInt() + 1) % 10).toString()
                     }
-                    val capture = captureTextCharacterSnapshots(
+                    val capture = captureTextCharacterSnapshotsFromOcr(
                         image = source.asImageBitmap(),
                         characters = selected,
                         referenceCharacters = allCharacters,
@@ -1757,7 +1775,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                         fixtureName + " must preserve the complete 79-field glyph archive",
                         capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
                     )
-                    patch = PythonReferenceReplacement.replace(
+                    patch = PythonReferenceReplacement.replaceFromOcr(
                         context = appContext,
                         source = source,
                         selectedCharacters = selected,
@@ -1852,7 +1870,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
         var forwardOutput: Bitmap? = null
         var reverseOutput: Bitmap? = null
         try {
-            val capture = captureTextCharacterSnapshots(
+            val capture = captureTextCharacterSnapshotsFromOcr(
                 image = source.asImageBitmap(),
                 characters = selected,
                 referenceCharacters = allCharacters,
@@ -1870,7 +1888,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
             )
 
-            forward = PythonReferenceReplacement.replace(
+            forward = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = source,
                 selectedCharacters = selected,
@@ -1907,7 +1925,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             assertTrue("The global batch pixel audit must pass",
                 batchReport.contains("\"pass\": true"))
 
-            reverse = PythonReferenceReplacement.replace(
+            reverse = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = source,
                 selectedCharacters = selected.reversed(),
@@ -1992,7 +2010,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
         var forwardOutput: Bitmap? = null
         var reverseOutput: Bitmap? = null
         try {
-            val capture = captureTextCharacterSnapshots(
+            val capture = captureTextCharacterSnapshotsFromOcr(
                 image = source.asImageBitmap(),
                 characters = targets,
                 referenceCharacters = allCharacters,
@@ -2000,7 +2018,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             )
             assertEquals("All three missing-donor targets must have original archives", 3, capture.snapshots.size)
             val expectedFontModelCount = targets.map { target ->
-                val label = checkNotNull(capture.batchScan.componentLabelByOcrId[target.id])
+                val label = checkNotNull(capture.batchScan.componentLabelByHintId[target.id])
                 val offset = label * 5
                 listOf(
                     "7",
@@ -2017,7 +2035,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             )
 
             val fontReferences = allCharacters.filter { it.text != "7" }
-            forward = PythonReferenceReplacement.replace(
+            forward = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = source,
                 selectedCharacters = targets,
@@ -2049,7 +2067,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 )
             }
 
-            reverse = PythonReferenceReplacement.replace(
+            reverse = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = source,
                 selectedCharacters = targets.reversed(),
@@ -2175,7 +2193,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             )
 
             val allCharacters = ocrRegions.flatMap { it.characters }
-            val capture = captureTextCharacterSnapshots(
+            val capture = captureTextCharacterSnapshotsFromOcr(
                 image = sourceBitmap.asImageBitmap(),
                 characters = listOf(selectedTarget),
                 referenceCharacters = allCharacters,
@@ -2190,7 +2208,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
 
             // OpenCV is already loaded; Chaquopy must now import cv2 against the
             // app-packaged Chaquopy libc++ runtime without relying on startup order.
-            val pythonPatch = PythonReferenceReplacement.replace(
+            val pythonPatch = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = sourceBitmap,
                 selectedCharacters = listOf(selectedTarget),
@@ -2278,6 +2296,80 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             patchBitmap?.takeIf { !it.isRecycled }?.recycle()
             outputBitmap?.takeIf { !it.isRecycled }?.recycle()
             sourceBitmap.recycle()
+        }
+    }
+
+
+    @Test
+    fun visualSemanticHintsCannotChangePixelGlyphSegmentation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
+        val (source, labels) = createSyntheticDigitReceipt()
+        try {
+            val diagnostics = mutableListOf<String>()
+            val glyphs = scanWholeImageForGlyphs(source, diagnostics)
+            assertTrue("Pixel-only scan returned no glyphs: $diagnostics", glyphs.isNotEmpty())
+
+            val hints = labels.map { label ->
+                VisualCharacterHint(
+                    id = label.id,
+                    text = label.text,
+                    normalizedCenterX =
+                        label.quadrilateral.map { it.x }.average().toFloat() / source.width,
+                    normalizedCenterY =
+                        label.quadrilateral.map { it.y }.average().toFloat() / source.height,
+                    confidence = label.confidence,
+                    context = "",
+                    regionId = label.regionId,
+                )
+            }
+            fun geometry(values: List<ScannedImageGlyph>) = values.map { glyph ->
+                listOf(
+                    glyph.lineId.toString(),
+                    glyph.cell.cropBounds.toString(),
+                    glyph.cell.advanceAxis.toString(),
+                    glyph.cell.crossAxis.toString(),
+                    glyph.cell.minAdvance.toString(),
+                    glyph.cell.maxAdvance.toString(),
+                    glyph.cell.minCross.toString(),
+                    glyph.cell.maxCross.toString(),
+                    glyph.cell.sourceInkPixelIndices.toList().joinToString(","),
+                )
+            }
+
+            val originalGeometry = geometry(glyphs)
+            val firstAssociation = associateVisualHintsWithPixelGlyphs(
+                glyphs = glyphs,
+                hints = hints,
+                sourceWidth = source.width,
+                sourceHeight = source.height,
+                diagnostics = diagnostics,
+            )
+            val deliberatelyShiftedHints = hints.map { hint ->
+                hint.copy(
+                    normalizedCenterX = (hint.normalizedCenterX + 0.17f).coerceIn(0f, 1f),
+                    normalizedCenterY = (hint.normalizedCenterY + 0.11f).coerceIn(0f, 1f),
+                )
+            }
+            val secondAssociation = associateVisualHintsWithPixelGlyphs(
+                glyphs = glyphs,
+                hints = deliberatelyShiftedHints,
+                sourceWidth = source.width,
+                sourceHeight = source.height,
+                diagnostics = diagnostics,
+            )
+
+            assertEquals("Normal semantic association changed pixel glyph geometry", originalGeometry,
+                geometry(firstAssociation.glyphs))
+            assertEquals("Moved OCR anchors changed pixel glyph geometry", originalGeometry,
+                geometry(secondAssociation.glyphs))
+            assertEquals(
+                "Semantic stage must not split or merge any pixel runs",
+                glyphs.size,
+                firstAssociation.glyphs.size,
+            )
+        } finally {
+            source.recycle()
         }
     }
 }

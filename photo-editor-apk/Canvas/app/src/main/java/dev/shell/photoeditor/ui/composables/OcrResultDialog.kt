@@ -196,15 +196,7 @@ internal fun OcrResultDialog(
     regions: List<OcrTextRegion>,
     onDismiss: () -> Unit,
     onCopyText: (String) -> Unit,
-    onReplaceCharacters: (
-        List<OcrCharacterRegion>,
-        List<OcrCharacterRegion>,
-        List<String>,
-    ) -> Unit,
-    isReplacementProcessing: Boolean,
 ) {
-    var showReplacement by remember(bitmap) { mutableStateOf(false) }
-    val characters = remember(regions) { regions.flatMap { it.characters } }
     var selectionMode by remember { mutableStateOf(OcrSelectionMode.ROW) }
     val groups = remember(regions, selectionMode) {
         when (selectionMode) {
@@ -246,17 +238,6 @@ internal fun OcrResultDialog(
                 .fillMaxSize()
                 .background(Color(0xFF151515)),
         ) {
-            if (showReplacement) {
-                CharacterReplacementContent(
-                    bitmap = bitmap,
-                    characters = characters,
-                    isProcessing = isReplacementProcessing,
-                    onBack = { showReplacement = false },
-                    onReplace = { selected, references, replacements ->
-                        onReplaceCharacters(selected, references, replacements)
-                    },
-                )
-            } else {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -469,14 +450,6 @@ internal fun OcrResultDialog(
                 ) {
                     Text("复制全部")
                 }
-                OutlinedButton(
-                    onClick = { showReplacement = true },
-                    enabled = characters.isNotEmpty() && !isReplacementProcessing,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("文字替换")
-                }
-            }
             }
         }
     }

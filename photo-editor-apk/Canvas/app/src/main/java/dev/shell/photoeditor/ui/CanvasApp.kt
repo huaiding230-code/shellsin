@@ -294,6 +294,10 @@ fun CanvasApp(
     var textReplacementReportVisible by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
 
+    var currentCategory by remember { mutableStateOf<EditMode.Category?>(null) }
+
+    val navigationBackStack = remember { mutableStateListOf<Screen>(Screen.Home) }
+
     fun extractText() {
         val sourceImage = finalResultBitmap ?: return
         val bitmap = sourceImage.asAndroidBitmap()
@@ -370,15 +374,14 @@ fun CanvasApp(
         }
     }
 
-    fun replaceOcrCharacters(
+    fun replaceVisualCharacters(
         sourceImage: ImageBitmap,
-        selectedCharacters: List<OcrCharacterRegion>,
-        referenceCharacters: List<OcrCharacterRegion>,
-        replacements: List<String>,
+        instruction: ReplacementInstruction,
+        selectedCharacters: List<VisualCharacterHint>,
+        referenceCharacters: List<VisualCharacterHint>,
     ) {
-        if (textReplacementLoading || selectedCharacters.isEmpty() ||
-            selectedCharacters.size != replacements.size
-        ) return
+        val replacements = List(selectedCharacters.size) { instruction.replacementText }
+        if (textReplacementLoading || selectedCharacters.isEmpty()) return
 
         textReplacementLoading = true
         textReplacementError = false
@@ -407,8 +410,8 @@ fun CanvasApp(
                     PythonReferenceReplacement.replace(
                         context = context,
                         source = sourceImage.asAndroidBitmap(),
-                        selectedCharacters = selectedCharacters,
-                        referenceCharacters = referenceCharacters,
+                        selectedCharacters = captureResult.selectedPixelCharacters,
+                        referenceCharacters = captureResult.referencePixelCharacters,
                         replacements = replacements,
                         approvedImageGlyphSampleIdsByTargetId =
                             captureResult.approvedImageGlyphSampleIdsByTargetId,
@@ -420,8 +423,8 @@ fun CanvasApp(
                 val pythonReportText = buildString {
                     appendLine("执行引擎：APK 内置 Python 3.10 + OpenCV/NumPy")
                     appendLine("算法源码：receipt_local_glyph_replacement.py（与本地 Python 参考脚本共用）")
-                    appendLine("前景提取：PixelTextScanner 多尺度 RGB 局部背景与自适应阈值；全图像素分割")
-                    appendLine("字符定位：像素算法独立确定方向、行列、边界和间距；OCR 仅在分割后提供文字标签与选中 ID")
+                    appendLine("前景提取：cv2.adaptiveThreshold；blockSize=25；C=11；THRESH_BINARY_INV")
+                    appendLine("字符定位：8 邻域 connectedComponentsWithStats；OCR 中心锚点只作像素锚点")
                     appendLine("背景修复与重绘：Python Telea + 原始样本 alpha 覆盖率")
                     appendLine("Python 像素补丁：变化像素=${pythonReplacement.changedPixels}；" +
                         "范围=${pythonReplacement.bitmap.width}×${pythonReplacement.bitmap.height}；" +
@@ -437,7 +440,7 @@ fun CanvasApp(
                     appendLine("源图尺寸：${sourceImage.width}×${sourceImage.height}")
                     appendLine("选中字符：${selectedCharacters.joinToString { it.text }}")
                     appendLine("替换字符：${replacements.joinToString(separator = "")}")
-                    appendLine("阶段：独立像素分割、OCR 文字标签映射、局部背景修复、像素重绘与审计")
+                    appendLine("阶段：全图/局部扫描、字素关联、自适应局部背景修复、像素重绘与审计")
                     appendLine()
                     appendLine("扫描与字素关联诊断：")
                     appendLine(captureDiagnosticsForLog)
@@ -472,6 +475,7 @@ fun CanvasApp(
                         originalCharacters = replacementPlan,
                     )
                 )
+                navigationBackStack.removeLastOrNull()
                 ocrResultImage = null
                 ocrRegions = emptyList()
             } catch (cancelled: CancellationException) {
@@ -532,9 +536,58 @@ fun CanvasApp(
         }
     }
 
-    var currentCategory by remember { mutableStateOf<EditMode.Category?>(null) }
+    suspend fun findReplacementTargets(
+        command: String,
+        sourceImage: ImageBitmap,
+    ): ReplacementSearchResult {
+        val instruction = when (val parsed = ReplacementInstructionParser.parse(command)) {
+            is InstructionParseResult.Success -> parsed.instruction
+            is InstructionParseResult.Error -> {
+                return ReplacementSearchResult(
+                    instruction = null,
+                    candidates = emptyList(),
+                    references = emptyList(),
+                    initialSelectionIds = emptySet(),
+                    error = parsed.message,
+                )
+            }
+        }
 
-    val navigationBackStack = remember { mutableStateListOf<Screen>(Screen.Home) }
+        val regions = withContext(Dispatchers.Default) {
+            var recognizer: PaddleOCR? = null
+            try {
+                val modelDirectory = ModelStorage.directory(context)
+                val detector = java.io.File(modelDirectory, "ocr_det.onnx")
+                val recognizerModel = java.io.File(modelDirectory, "ocr_rec.onnx")
+                val recognizerConfig = java.io.File(modelDirectory, "ocr_rec.yml")
+                val invalid = listOf(detector, recognizerModel, recognizerConfig)
+                    .filterNot { it.isFile && it.length() > 0L }
+                check(invalid.isEmpty()) {
+                    "OCR 模型未安装或文件无效：${invalid.joinToString { it.name }}；请先在模型管理中导入三个 OCR 模型。"
+                }
+                PythonReferenceReplacement.prepareRuntime(context)
+                check(OpenCVUtils.init(context)) { "OpenCV 初始化失败，无法加载 opencv_java4" }
+                recognizer = PaddleOCR.create(
+                    context,
+                    PaddleOCRConfig(
+                        detLimitSideLen = 64,
+                        detLimitType = "min",
+                        detMaxSideLimit = 4000,
+                        recBatchSize = 1,
+                    ),
+                    EngineConfig(numThreads = 2),
+                    detector.absolutePath,
+                    recognizerModel.absolutePath,
+                    recognizerConfig.absolutePath,
+                )
+                buildOcrTextRegions(recognizer.recognize(sourceImage.asAndroidBitmap()).results)
+            } finally {
+                runCatching { recognizer?.release() }
+            }
+        }
+        val hints = buildVisualCharacterHints(regions, sourceImage.width, sourceImage.height)
+        return resolveReplacementInstruction(instruction, hints)
+    }
 
     SharedTransitionScope { modifier ->
         CompositionLocalProvider(LocalSharedTransitionScope provides this) {
@@ -568,6 +621,9 @@ fun CanvasApp(
                     onRedo = editViewModel::redo,
                     currentCategory = currentCategory,
                     onCategorySelected = { currentCategory = it },
+                    onFindReplacementTargets = ::findReplacementTargets,
+                    onApplyTextReplacement = ::replaceVisualCharacters,
+                    isReplacementProcessing = textReplacementLoading,
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
@@ -595,10 +651,6 @@ fun CanvasApp(
                     onCopyText = { text ->
                         clipboardManager.setText(AnnotatedString(text))
                     },
-                    onReplaceCharacters = { selected, references, replacements ->
-                        replaceOcrCharacters(image, selected, references, replacements)
-                    },
-                    isReplacementProcessing = textReplacementLoading,
                 )
             }
 

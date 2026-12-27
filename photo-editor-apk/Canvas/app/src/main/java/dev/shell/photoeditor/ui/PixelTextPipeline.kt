@@ -1,53 +1,66 @@
 /*
- * SPDX-FileCopyrightText: The LineageOS Project
  * SPDX-License-Identifier: Apache-2.0
  */
-
 package dev.shell.photoeditor.ui
 
 import android.graphics.Bitmap
 import androidx.compose.ui.geometry.Offset
+import kotlin.math.hypot
 import kotlin.math.max
 
-/**
- * This stage attaches the OCR meaning to completed pixel glyphs. It must never
- * split, merge, expand, resize, reorient or change the output of PixelTextScanner.
- */
 internal data class PixelSemanticAssociationResult(
     val glyphs: List<ScannedImageGlyph>,
-    val labelsByGlyphIndex: Map<Int, OcrCharacterRegion>,
-    val splitMergedPixelRuns: Int,
-    val recoveredCharacterLabels: Int,
+    val labelsByGlyphIndex: Map<Int, VisualCharacterHint>,
     val ambiguousCharacterLabels: Int,
+    val splitMergedPixelRuns: Int = 0,
+    val recoveredCharacterLabels: Int = 0,
 )
 
-private data class PixelLabelCandidate(
-    val label: OcrCharacterRegion,
+private data class PixelHintCandidate(
+    val hint: VisualCharacterHint,
     val glyphIndex: Int,
     val distance: Float,
+    val tolerance: Float,
 )
 
-/** Match an OCR label to an existing cell; never use OCR geometry as that cell. */
-internal fun associateOcrLabelsWithPixelGlyphs(
+private fun sourceInkCentroid(cell: GlyphSampleCell, width: Int): Offset {
+    require(cell.sourceInkPixelIndices.isNotEmpty()) { "PIXEL_GLYPH_HAS_NO_INK_PIXELS" }
+    var sumX = 0.0
+    var sumY = 0.0
+    cell.sourceInkPixelIndices.forEach { index ->
+        require(index >= 0) { "PIXEL_GLYPH_HAS_NEGATIVE_SOURCE_INDEX" }
+        sumX += index % width + 0.5
+        sumY += index / width + 0.5
+    }
+    return Offset(
+        (sumX / cell.sourceInkPixelIndices.size).toFloat(),
+        (sumY / cell.sourceInkPixelIndices.size).toFloat(),
+    )
+}
+
+/**
+ * Attach visual semantic hints to completed pixel glyphs. The model's normalized
+ * center is only a search anchor. It never supplies or modifies a glyph boundary.
+ */
+internal fun associateVisualHintsWithPixelGlyphs(
     glyphs: List<ScannedImageGlyph>,
-    ocrCharacters: List<OcrCharacterRegion>,
+    hints: List<VisualCharacterHint>,
     sourceWidth: Int,
     sourceHeight: Int,
     diagnostics: MutableList<String>,
-    diagnosticOcrIds: Set<Int> = emptySet(),
+    diagnosticHintIds: Set<Int> = emptySet(),
 ): PixelSemanticAssociationResult {
-    val validLabels = ocrCharacters
-        .filter {
-            it.quadrilateral.size == 4 &&
-                singleGrapheme(it.text) != null &&
-                !it.text.isBlank()
-        }
-        .distinctBy { it.id }
+    val validHints = hints.filter {
+        it.text.isNotBlank() &&
+            singleGrapheme(it.text) != null &&
+            it.normalizedCenterX in 0f..1f &&
+            it.normalizedCenterY in 0f..1f
+    }.distinctBy { it.id }
 
-    val candidatesByLabel = validLabels.associate { label ->
+    val candidatesByHint = validHints.associate { hint ->
         val anchor = Offset(
-            label.quadrilateral.sumOf { it.x.toDouble() }.toFloat() / 4f,
-            label.quadrilateral.sumOf { it.y.toDouble() }.toFloat() / 4f,
+            hint.normalizedCenterX * sourceWidth,
+            hint.normalizedCenterY * sourceHeight,
         )
         val candidates = glyphs.indices.mapNotNull { glyphIndex ->
             val cell = glyphs[glyphIndex].cell
@@ -57,81 +70,79 @@ internal fun associateOcrLabelsWithPixelGlyphs(
                 inkBounds.width < 2 || inkBounds.height < 3
             ) return@mapNotNull null
 
-            val distance = ocrAnchorDistanceToPixelCell(anchor, cell)
+            val center = sourceInkCentroid(cell, sourceWidth)
+            val distance = hypot(center.x - anchor.x, center.y - anchor.y)
             val spanAlong = (cell.maxAdvance - cell.minAdvance).coerceAtLeast(1f)
             val spanCross = (cell.maxCross - cell.minCross).coerceAtLeast(1f)
-            val tolerance = max(16f, max(spanAlong * 0.85f, spanCross * 1.15f))
-            if (distance <= tolerance) PixelLabelCandidate(label, glyphIndex, distance) else null
-        }.sortedWith(
-            compareBy<PixelLabelCandidate> { it.distance }
-                .thenBy { it.glyphIndex },
-        )
-        label.id to candidates
+            val tolerance = max(14f, max(spanAlong, spanCross) * 1.35f)
+            if (distance <= tolerance) {
+                PixelHintCandidate(hint, glyphIndex, distance, tolerance)
+            } else null
+        }.sortedWith(compareBy<PixelHintCandidate> { it.distance }.thenBy { it.glyphIndex })
+        hint.id to candidates
     }
 
-    val proposed = candidatesByLabel.values.mapNotNull { candidates ->
+    val proposed = candidatesByHint.values.mapNotNull { candidates ->
         val best = candidates.firstOrNull() ?: return@mapNotNull null
         val second = candidates.getOrNull(1)
-        if (second != null && second.distance - best.distance < 0.75f) null else best
+        val ambiguityMargin = max(2f, minOf(best.tolerance * 0.12f, 5f))
+        if (second != null && second.distance - best.distance < ambiguityMargin) null else best
     }
     val byGlyph = proposed.groupBy { it.glyphIndex }
-    val assignments = LinkedHashMap<Int, OcrCharacterRegion>()
+    val assignments = LinkedHashMap<Int, VisualCharacterHint>()
 
     byGlyph.toSortedMap().forEach { (glyphIndex, candidates) ->
         val ordered = candidates.sortedWith(
-            compareBy<PixelLabelCandidate> { it.distance }
-                .thenByDescending { it.label.confidence }
-                .thenBy { it.label.id },
+            compareBy<PixelHintCandidate> { it.distance }
+                .thenByDescending { it.hint.confidence }
+                .thenBy { it.hint.id },
         )
         val best = ordered.first()
         val second = ordered.getOrNull(1)
-        if (second != null && second.distance - best.distance < 0.75f) {
+        val ambiguityMargin = max(2f, minOf(best.tolerance * 0.12f, 5f))
+        if (second != null && second.distance - best.distance < ambiguityMargin) {
             candidates.forEach { candidate ->
-                if (candidate.label.id in diagnosticOcrIds) {
-                    diagnostics += "OCR 标签冲突：多个文字标签映射到同一像素字格；均未绑定，未改变像素分割。"
+                if (candidate.hint.id in diagnosticHintIds) {
+                    diagnostics += "视觉锚点冲突：多个语义目标落到同一像素字格，均未绑定。"
                 }
             }
             return@forEach
         }
-        assignments[glyphIndex] = best.label
+        assignments[glyphIndex] = best.hint
     }
 
-    val ambiguous = validLabels.size - assignments.size
-    diagnosticOcrIds.forEach { id ->
-        val label = validLabels.firstOrNull { it.id == id } ?: return@forEach
+    diagnosticHintIds.forEach { id ->
+        val hint = validHints.firstOrNull { it.id == id } ?: return@forEach
         val assigned = assignments.entries.firstOrNull { it.value.id == id }
         if (assigned != null) {
-            diagnostics += "选中字符标签映射成功：" + label.text + "#" + id +
-                " -> pixelGlyph#" + assigned.key + "；字形由像素扫描独立生成。"
+            diagnostics += "视觉目标映射成功：" + hint.text + "#" + id +
+                " -> pixelGlyph#" + assigned.key + "；字形边界由像素扫描生成。"
         } else {
-            diagnostics += "选中字符标签未能唯一映射：" + label.text + "#" + id +
-                "；像素分割保持不变，拒绝使用 OCR 数量拆分或合并字形。"
+            diagnostics += "视觉目标未能唯一对应像素字格：" + hint.text + "#" + id +
+                "；拒绝使用模型坐标作为字形边界。"
         }
     }
-    diagnostics += "OCR 语义映射：有效标签=" + validLabels.size +
-        "；唯一关联=" + assignments.size +
-        "；未关联/歧义=" + ambiguous +
+
+    val ambiguous = validHints.size - assignments.size
+    diagnostics += "语义锚点映射：有效锚点=" + validHints.size +
+        "；唯一映射=" + assignments.size +
+        "；未映射/歧义=" + ambiguous +
         "；独立像素字格=" + glyphs.size +
-        "；关联阶段未改变任何像素边界、方向、行列或字符间隔。"
+        "；模型坐标仅作为中心点搜索锚点。"
 
     return PixelSemanticAssociationResult(
         glyphs = glyphs,
         labelsByGlyphIndex = assignments,
-        splitMergedPixelRuns = 0,
-        recoveredCharacterLabels = 0,
         ambiguousCharacterLabels = ambiguous,
     )
 }
 
-/**
- * Pixel-only segmentation runs first. OCR is not passed into PixelTextScanner.
- * The optional labels are attached only after all pixel glyph geometry exists.
- */
-internal fun scanPixelTextAndAssociateOcrLabels(
+/** PixelTextScanner runs over the untouched image before any visual hint is attached. */
+internal fun scanPixelTextAndAssociateVisualHints(
     source: Bitmap,
-    ocrCharacters: List<OcrCharacterRegion>,
+    visualHints: List<VisualCharacterHint>,
     diagnostics: MutableList<String>,
-    diagnosticOcrIds: Set<Int> = emptySet(),
+    diagnosticHintIds: Set<Int> = emptySet(),
 ): PythonReferencePixelScan {
     val pixelCount = source.width.toLong() * source.height
     require(pixelCount in 1..Int.MAX_VALUE.toLong()) {
@@ -149,13 +160,13 @@ internal fun scanPixelTextAndAssociateOcrLabels(
     )
     require(pixelGlyphs.isNotEmpty()) { "PIXEL_TEXT_SCANNER_RETURNED_NO_GLYPHS" }
 
-    val association = associateOcrLabelsWithPixelGlyphs(
+    val association = associateVisualHintsWithPixelGlyphs(
         glyphs = pixelGlyphs,
-        ocrCharacters = ocrCharacters,
+        hints = visualHints,
         sourceWidth = source.width,
         sourceHeight = source.height,
         diagnostics = diagnostics,
-        diagnosticOcrIds = diagnosticOcrIds,
+        diagnosticHintIds = diagnosticHintIds,
     )
 
     val hasProtectedPixels = protectedStats[4] > 0
@@ -166,9 +177,7 @@ internal fun scanPixelTextAndAssociateOcrLabels(
 
     association.glyphs.forEachIndexed { glyphIndex, glyph ->
         val ink = glyph.cell.sourceInkPixelIndices
-        require(ink.isNotEmpty()) {
-            "PIXEL_TEXT_BATCH_GLYPH_HAS_NO_SOURCE_PIXELS: " + glyphIndex
-        }
+        require(ink.isNotEmpty()) { "PIXEL_TEXT_BATCH_GLYPH_HAS_NO_SOURCE_PIXELS: $glyphIndex" }
         var left = source.width
         var top = source.height
         var right = -1
@@ -178,8 +187,7 @@ internal fun scanPixelTextAndAssociateOcrLabels(
         val componentLabel = glyphIndex + 1
         ink.forEach { index ->
             require(index in labels.indices && labels[index] == componentLabel) {
-                "PIXEL_TEXT_BATCH_LABEL_IMAGE_MISMATCH: glyph=" + glyphIndex +
-                    " index=" + index
+                "PIXEL_TEXT_BATCH_LABEL_IMAGE_MISMATCH: glyph=$glyphIndex index=$index"
             }
             val x = index % source.width
             val y = index / source.width
@@ -202,26 +210,25 @@ internal fun scanPixelTextAndAssociateOcrLabels(
 
     if (protectedLabel != null) {
         require(protectedLabel < rows) { "PIXEL_TEXT_PROTECTED_COMPONENT_LABEL_OUT_OF_RANGE" }
-        val offset = protectedLabel * 5
-        protectedStats.copyInto(stats, offset)
+        protectedStats.copyInto(stats, protectedLabel * 5)
         protectedCenter.copyInto(centers, protectedLabel * 2)
         diagnostics += "原图前景保护区：保留未归入编辑字形的源图前景像素=" +
-            protectedStats[4] + "；不作为 OCR 字符或供体。"
+            protectedStats[4] + "；不作为目标或供体字形。"
     }
 
-    val componentLabelByOcrId = LinkedHashMap<Int, Int>()
-    val pixelCharactersByOcrId = LinkedHashMap<Int, OcrCharacterRegion>()
-    association.labelsByGlyphIndex.forEach { (glyphIndex, ocr) ->
+    val componentLabelByHintId = LinkedHashMap<Int, Int>()
+    val pixelCharactersByHintId = LinkedHashMap<Int, ReplacementPixelCharacter>()
+    association.labelsByGlyphIndex.forEach { (glyphIndex, hint) ->
         val glyph = association.glyphs[glyphIndex]
         val componentLabel = glyphIndex + 1
-        componentLabelByOcrId[ocr.id] = componentLabel
-        pixelCharactersByOcrId[ocr.id] = OcrCharacterRegion(
-            id = ocr.id,
-            text = ocr.text,
+        componentLabelByHintId[hint.id] = componentLabel
+        pixelCharactersByHintId[hint.id] = ReplacementPixelCharacter(
+            id = hint.id,
+            text = hint.text,
             quadrilateral = pixelCellQuadrilateral(glyph.cell),
-            confidence = ocr.confidence,
+            confidence = hint.confidence,
             isVertical = glyph.cell.isVertical,
-            regionId = ocr.regionId,
+            regionId = glyph.lineId,
         )
     }
 
@@ -233,13 +240,13 @@ internal fun scanPixelTextAndAssociateOcrLabels(
         componentStats = stats,
         componentCenters = centers,
         componentRows = rows,
-        componentLabelByOcrId = componentLabelByOcrId,
-        pixelCharactersByOcrId = pixelCharactersByOcrId,
+        componentLabelByHintId = componentLabelByHintId,
+        pixelCharactersByHintId = pixelCharactersByHintId,
     )
-    diagnostics += "批处理像素标签来自 PixelTextScanner 已完成的源图字格；OCR 只提供文字 ID 映射。"
+    diagnostics += "Python 输入标签由 PixelTextScanner 的完整源图扫描生成；视觉模型只提供中心点与字符语义。"
 
-    val validCount = ocrCharacters.count {
-        it.quadrilateral.size == 4 && singleGrapheme(it.text) != null && !it.text.isBlank()
+    val validCount = visualHints.count {
+        it.text.isNotBlank() && singleGrapheme(it.text) != null
     }
 
     return PythonReferencePixelScan(

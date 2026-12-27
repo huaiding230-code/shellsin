@@ -12,6 +12,7 @@ import androidx.compose.material.icons.filled.Contrast
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.CropRotate
 import androidx.compose.material.icons.filled.Filter
+import androidx.compose.material.icons.filled.FindReplace
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.InvertColors
 import androidx.compose.material.icons.filled.Palette
@@ -57,6 +58,9 @@ enum class EditMode(val category: Category) {
      */
     TEXT(Category.DRAWING),
 
+    /** Replace existing characters using a natural-language instruction. */
+    REPLACE_TEXT(Category.DRAWING),
+
     /**
      * Brightness adjustment.
      */
@@ -96,6 +100,7 @@ enum class EditMode(val category: Category) {
             MOSAIC -> R.string.edit_mode_mosaic
             ERASER -> R.string.edit_mode_eraser
             TEXT -> R.string.edit_mode_text
+            REPLACE_TEXT -> R.string.edit_mode_replace_text
             BRIGHTNESS -> R.string.edit_mode_brightness
             CONTRAST -> R.string.edit_mode_contrast
             SATURATION -> R.string.edit_mode_saturation
@@ -114,6 +119,7 @@ enum class EditMode(val category: Category) {
             MOSAIC -> Icons.Filled.GridOn
             ERASER -> Icons.Filled.AutoFixHigh
             TEXT -> Icons.Filled.TextFields
+            REPLACE_TEXT -> Icons.Filled.FindReplace
             BRIGHTNESS -> Icons.Filled.BrightnessMedium
             CONTRAST -> Icons.Filled.Contrast
             SATURATION -> Icons.Filled.InvertColors
