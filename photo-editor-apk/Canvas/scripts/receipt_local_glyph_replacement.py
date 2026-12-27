@@ -16,11 +16,17 @@ import cv2
 import numpy as np
 
 
-def find_component(mask: np.ndarray, anchor: tuple[float, float], radius: float = 8.0):
-    count, labels, stats, centers = cv2.connectedComponentsWithStats(mask, 8)
-    ax, ay = anchor
+def find_component_from_components(
+    labels: np.ndarray,
+    stats: np.ndarray,
+    centers: np.ndarray,
+    anchor: tuple[float, float],
+    radius: float = 8.0,
+):
+    """Resolve an anchor using an already computed full-image component scan."""
+    ax, ay = map(float, anchor)
     candidates = []
-    for label in range(1, count):
+    for label in range(1, len(stats)):
         x, y, width, height, area = map(int, stats[label])
         if area < 3 or width < 2 or height < 3:
             continue
@@ -28,13 +34,18 @@ def find_component(mask: np.ndarray, anchor: tuple[float, float], radius: float 
         distance = float(np.hypot(cx - ax, cy - ay))
         if distance <= radius:
             candidates.append((distance, label, (x, y, width, height, area), (cx, cy)))
-    candidates.sort(key=lambda item: item[0])
+    candidates.sort(key=lambda item: (item[0], item[1]))
     if not candidates:
         raise RuntimeError(f"ANCHOR_COMPONENT_NOT_FOUND anchor={anchor} radius={radius}")
     if len(candidates) > 1 and candidates[1][0] - candidates[0][0] < 0.25:
         raise RuntimeError(f"ANCHOR_COMPONENT_AMBIGUOUS anchor={anchor}: {candidates[:2]}")
     return labels, candidates[0]
 
+
+def find_component(mask: np.ndarray, anchor: tuple[float, float], radius: float = 8.0):
+    """Compatibility wrapper; batch code uses find_component_from_components."""
+    _, labels, stats, centers = cv2.connectedComponentsWithStats(mask, 8)
+    return find_component_from_components(labels, stats, centers, anchor, radius)
 
 def exact_color_medoid(pixels: np.ndarray) -> tuple[tuple[int, int, int], int]:
     """Return a real BGR color from the crop, never an averaged RGB color."""
