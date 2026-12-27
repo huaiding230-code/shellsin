@@ -212,7 +212,7 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
                            model_sdf,model_height,model_report,source_method,inpaint_radius=2.0,
                            target_character="7",row_color_override=None,
                            prepared_background=None,prepared_repair_mask=None,
-                           prepared_row_style=None):
+                           prepared_row_style=None,row_color_override_verified=False):
     tx,ty,tw,th,target_area=target_box
     if row_color_override is None:
         row_color,color_report=choose_row_color(source,labels,stats,target_label,target_box)
@@ -220,8 +220,9 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         row_color=tuple(map(int,row_color_override))
         if len(row_color)!=3 or any(value<0 or value>255 for value in row_color):
             raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_INVALID")
-        if not np.any(np.all(source==np.asarray(row_color,dtype=np.uint8),axis=2)):
-            raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE")
+        if not row_color_override_verified:
+            if not np.any(np.all(source==np.asarray(row_color,dtype=np.uint8),axis=2)):
+                raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE")
         color_report={'method':'batch_shared_same_row_color_actual_source_color',
             'chosen_bgr':list(row_color),'all_candidates_are_source_colors':True,'batch_shared':True}
     if prepared_row_style is None:
