@@ -434,6 +434,7 @@ internal data class TextReplacementRenderResult(
 
 internal data class TextReplacementCaptureResult(
     val snapshots: List<TextCharacterSnapshot>,
+    val batchScan: PythonReferenceBatchScan,
     val diagnostics: List<String>,
     val approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
     val crossRowImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
@@ -1423,6 +1424,7 @@ private fun captureTextCharacterSnapshotsImpl(
     )
     return TextReplacementCaptureResult(
         snapshots = capturedSnapshots,
+        batchScan = pythonScan.batchScan,
         diagnostics = diagnostics,
         approvedImageGlyphSampleIdsByTargetId = imageGlyphCandidatesByTargetId.mapValues { (_, candidates) ->
             candidates.map { it.id }
