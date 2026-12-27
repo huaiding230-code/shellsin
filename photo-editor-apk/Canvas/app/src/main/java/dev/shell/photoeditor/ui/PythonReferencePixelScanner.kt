@@ -26,6 +26,7 @@ import kotlin.math.roundToInt
  * a glyph crop or manufacture a character mask.
  */
 internal data class PythonReferenceBatchScan(
+    val thresholdBlockSize: Int,
     val imageWidth: Int,
     val imageHeight: Int,
     val labels: IntArray,
@@ -392,6 +393,7 @@ internal fun scanPythonReferenceGlyphs(
             batchCenters[label * 2 + 1] = batchCenterValues[1].toFloat()
         }
         val retainedBatchScan = PythonReferenceBatchScan(
+            thresholdBlockSize = blockSize,
             imageWidth = width,
             imageHeight = height,
             labels = labelPixels,
