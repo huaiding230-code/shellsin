@@ -51,6 +51,7 @@ internal fun captureTextCharacterSnapshotsFromOcr(
     characters: List<OcrCharacterRegion>,
     referenceCharacters: List<OcrCharacterRegion>,
     replacements: List<String>,
+    precomputedPixelScan: PythonReferencePixelScan? = null,
 ): TextReplacementCaptureResult {
     fun toHint(region: OcrCharacterRegion): VisualCharacterHint {
         require(region.quadrilateral.size == 4) {
@@ -71,6 +72,7 @@ internal fun captureTextCharacterSnapshotsFromOcr(
         characters = characters.map(::toHint),
         referenceCharacters = referenceCharacters.map(::toHint),
         replacements = replacements,
+        precomputedPixelScan = precomputedPixelScan,
     )
 }
 
@@ -765,107 +767,214 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
         val (source, labels) = createSyntheticDigitReceipt()
         val outputDirectory = checkNotNull(context.getExternalFilesDir(null))
-        val report = StringBuilder()
+        val targetSpecs = listOf(
+            Triple(3001, "3", "7"),
+            Triple(3003, "4", "9"),
+            Triple(3005, "5", "0"),
+            Triple(3007, "6", "8"),
+            Triple(3002, "7", "8"),
+            Triple(3009, "2", "9"),
+        )
+        var mainPatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var repeatedFivePatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var mainOutput: Bitmap? = null
+        var repeatedFiveOutput: Bitmap? = null
         try {
-            val scanDiagnostics = mutableListOf<String>()
-            val targetIds = setOf(3001, 3003, 3005, 3007, 3002, 3009)
-            val scan = scanPixelTextAndAssociateVisualHints(
-                source = source,
-                visualHints = toVisualHints(source, labels),
-                diagnostics = scanDiagnostics,
-                diagnosticHintIds = targetIds,
+            val targets = targetSpecs.map { spec -> labels.first { it.id == spec.first } }
+            val replacements = targetSpecs.map { it.third }
+            val capture = captureTextCharacterSnapshotsFromOcr(
+                image = source.asImageBitmap(),
+                characters = targets,
+                referenceCharacters = labels,
+                replacements = replacements,
             )
-            assertEquals("All synthetic digits must map to original pixels", labels.size, scan.labelsByGlyphIndex.size)
-            listOf(
-                Triple(3001, "3", "7"),
-                Triple(3003, "4", "9"),
-                Triple(3005, "5", "0"),
-                Triple(3007, "6", "8"),
-                Triple(3002, "7", "8"),
-                Triple(3009, "2", "9"),
-                Triple(3005, "5", "6"),
-            ).forEach { (targetId, original, replacement) ->
-                val target = labels.first { it.id == targetId }
+            val scan = capture.pixelScan
+            assertEquals(
+                "Every synthetic OCR label must map to one original pixel glyph",
+                labels.size,
+                scan.labelsByGlyphIndex.size,
+            )
+            assertEquals("All six original glyph archives must be captured", 6, capture.snapshots.size)
+            assertTrue(
+                "The 79-field archive must remain complete",
+                capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
+            )
+
+            targetSpecs.forEachIndexed { index, spec ->
+                val target = labels.first { it.id == spec.first }
                 val sameRowSample = labels.first {
-                    it.regionId == target.regionId && it.text == replacement
+                    it.regionId == target.regionId && it.text == spec.third
                 }
                 val smallOtherRowSample = labels.first {
-                    it.regionId != target.regionId && it.text == replacement
+                    it.regionId != target.regionId && it.text == spec.third
                 }
-                val targetIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == targetId }.key
+                val targetIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == target.id }.key
                 val sampleIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == sameRowSample.id }.key
                 val otherRowIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == smallOtherRowSample.id }.key
-                assertEquals("Same-row same-height digit pair should share one visual line", scan.glyphs[targetIndex].lineId, scan.glyphs[sampleIndex].lineId)
-                assertTrue("Smaller duplicate on another row must remain a separate visual line", scan.glyphs[targetIndex].lineId != scan.glyphs[otherRowIndex].lineId)
+                assertEquals(
+                    "Same-row same-height digit pair should share one visual line",
+                    scan.glyphs[targetIndex].lineId,
+                    scan.glyphs[sampleIndex].lineId,
+                )
+                assertTrue(
+                    "Smaller duplicate on another row must remain a separate visual line",
+                    scan.glyphs[targetIndex].lineId != scan.glyphs[otherRowIndex].lineId,
+                )
+                assertTrue(
+                    "Pixel scanner did not approve same-row donor for " + spec.second + "->" + spec.third,
+                    capture.approvedImageGlyphSampleIdsByTargetId[target.id]
+                        ?.contains(sameRowSample.id) == true,
+                )
+            }
 
-                val capture = captureTextCharacterSnapshotsFromOcr(
-                    image = source.asImageBitmap(),
-                    characters = listOf(target),
-                    referenceCharacters = labels,
-                    replacements = listOf(replacement),
-                )
-                assertEquals("Expected exactly one captured glyph for $original->$replacement", 1, capture.snapshots.size)
-                assertEquals("The 79-field archive must remain complete", 79, capture.snapshots.single().rendererReadbackFieldHashes.size)
-                assertTrue(
-                    "Pixel scanner did not approve the same-row donor for $original->$replacement",
-                    capture.approvedImageGlyphSampleIdsByTargetId[targetId]?.contains(sameRowSample.id) == true,
-                )
-                val patch = PythonReferenceReplacement.replaceFromOcr(
-                    context = context,
-                    source = source,
-                    selectedCharacters = listOf(target),
-                    referenceCharacters = labels,
-                    replacements = listOf(replacement),
-                        approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
-                        crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
-                    batchScan = capture.batchScan,
-                )
-                val pythonReport = patch.reports.joinToString("\n")
-                assertTrue("Python pixel audit failed for $original->$replacement: $pythonReport",
-                    pythonReport.contains("\"pass\": true") || pythonReport.contains("\"pass\":true"))
-                assertTrue("No pixels changed for $original->$replacement", patch.changedPixels > 0)
-                assertTrue(
-                    "Neighbor overlap audit missing or nonzero for $original->$replacement: $pythonReport",
-                    pythonReport.contains("\"donor_alpha_overlap_neighbor_pixels\": 0"),
-                )
-                assertTrue(
-                    "Source donor pixel audit missing or nonzero for $original->$replacement: $pythonReport",
-                    pythonReport.contains("\"donor_source_changed_pixels\": 0"),
-                )
+            val batch = PythonReferenceReplacement.replaceFromOcr(
+                context = context,
+                source = source,
+                selectedCharacters = targets,
+                referenceCharacters = labels,
+                replacements = replacements,
+                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                batchScan = capture.batchScan,
+            )
+            mainPatch = batch
+            assertEquals("Six-target batch must return six per-target reports", 6, batch.reports.size)
 
+            fun composePatch(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
                 val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
-                val patchBitmap = patch.bitmap.asAndroidBitmap()
+                val canvas = android.graphics.Canvas(output)
+                val overlay = patch.bitmap.asAndroidBitmap()
                 try {
-                    val canvas = android.graphics.Canvas(output)
                     canvas.drawBitmap(source, 0f, 0f, null)
-                    canvas.drawBitmap(patchBitmap, patch.offset.x.toFloat(), patch.offset.y.toFloat(),
-                        android.graphics.Paint().apply { isFilterBitmap = false; isAntiAlias = false })
-                    val sampleBox = sameRowSample.quadrilateral
-                    val left = sampleBox.minOf { it.x }.toInt()
-                    val top = sampleBox.minOf { it.y }.toInt()
-                    val right = sampleBox.maxOf { it.x }.toInt()
-                    val bottom = sampleBox.maxOf { it.y }.toInt()
-                    for (y in top until bottom) for (x in left until right) {
-                        assertEquals("Same-row source digit $replacement changed during $original->$replacement",
-                            source.getPixel(x, y), output.getPixel(x, y))
-                    }
-                    val file = File(outputDirectory, "synthetic-$original-to-$replacement.png")
-                    file.outputStream().buffered().use { check(output.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                    canvas.drawBitmap(
+                        overlay,
+                        patch.offset.x.toFloat(),
+                        patch.offset.y.toFloat(),
+                        android.graphics.Paint().apply {
+                            isFilterBitmap = false
+                            isAntiAlias = false
+                        },
+                    )
                 } finally {
-                    patchBitmap.recycle()
-                    output.recycle()
+                    overlay.recycle()
+                }
+                return output
+            }
+            val batchOutput = composePatch(batch)
+            mainOutput = batchOutput
+            val sourcePixels = IntArray(source.width * source.height)
+            val outputPixels = IntArray(source.width * source.height)
+            source.getPixels(sourcePixels, 0, source.width, 0, 0, source.width, source.height)
+            batchOutput.getPixels(outputPixels, 0, source.width, 0, 0, source.width, source.height)
+            assertEquals(
+                "Six-target Android reconstruction must match the Python changed-pixel count",
+                batch.changedPixels,
+                sourcePixels.indices.count { sourcePixels[it] != outputPixels[it] },
+            )
+
+            targetSpecs.forEachIndexed { index, spec ->
+                val target = labels.first { it.id == spec.first }
+                val sameRowSample = labels.first {
+                    it.regionId == target.regionId && it.text == spec.third
+                }
+                val targetIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == target.id }.key
+                val sampleIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == sameRowSample.id }.key
+                val targetBox = scan.glyphs[targetIndex].cell.cropBounds
+                val sampleBox = scan.glyphs[sampleIndex].cell.cropBounds
+                val targetReport = batch.reports[index]
+                assertTrue(
+                    "Python pixel audit failed for " + spec.second + "->" + spec.third + ": " + targetReport,
+                    targetReport.contains("\"pass\": true") || targetReport.contains("\"pass\":true"),
+                )
+                assertTrue(
+                    "Neighbor overlap audit failed: " + targetReport,
+                    targetReport.contains("\"donor_alpha_overlap_neighbor_pixels\": 0"),
+                )
+                assertTrue(
+                    "Original donor pixel audit failed: " + targetReport,
+                    targetReport.contains("\"donor_source_changed_pixels\": 0"),
+                )
+                val targetChanged = (targetBox.top until targetBox.bottom).any { y ->
+                    (targetBox.left until targetBox.right).any { x ->
+                        source.getPixel(x, y) != batchOutput.getPixel(x, y)
+                    }
+                }
+                assertTrue("Target digit " + spec.second + " was not changed", targetChanged)
+                for (y in sampleBox.top until sampleBox.bottom) {
+                    for (x in sampleBox.left until sampleBox.right) {
+                        assertEquals(
+                            "Same-row donor changed for " + spec.second + "->" + spec.third,
+                            source.getPixel(x, y),
+                            batchOutput.getPixel(x, y),
+                        )
+                    }
                 }
                 saveDigitScanOverlay(
-                    source, scan, targetId, replacement,
-                    File(outputDirectory, "synthetic-scan-$original-to-$replacement.png"),
+                    source,
+                    scan,
+                    target.id,
+                    spec.third,
+                    File(outputDirectory, "synthetic-scan-" + spec.second + "-to-" + spec.third + ".png"),
                 )
-                report.appendLine("CASE $original->$replacement PASS; changedPixels=${patch.changedPixels}; sampleUnchanged=0; archive=79/79")
-                report.append(capture.diagnostics.joinToString("\n")).appendLine()
-                report.append(pythonReport).appendLine()
             }
-            report.insert(0, scanDiagnostics.joinToString("\n") + "\n")
-            File(outputDirectory, "synthetic-digit-matrix-report.txt").writeText(report.toString())
+
+            // The repeated 5->6 intent needs a different donor approval list, but
+            // it reuses the exact same full-image PixelTextScanner result.
+            val repeatedFiveTarget = labels.first { it.id == 3005 }
+            val repeatedFiveSample = labels.first {
+                it.regionId == repeatedFiveTarget.regionId && it.text == "6"
+            }
+            val repeatedCapture = captureTextCharacterSnapshotsFromOcr(
+                image = source.asImageBitmap(),
+                characters = listOf(repeatedFiveTarget),
+                referenceCharacters = labels,
+                replacements = listOf("6"),
+                precomputedPixelScan = capture.pixelScan,
+            )
+            assertEquals("Repeated 5->6 must archive one source glyph", 1, repeatedCapture.snapshots.size)
+            assertTrue(
+                "Reused capture scan must approve the same-row 6 donor",
+                repeatedCapture.approvedImageGlyphSampleIdsByTargetId[repeatedFiveTarget.id]
+                    ?.contains(repeatedFiveSample.id) == true,
+            )
+            val repeatedPatch = PythonReferenceReplacement.replaceFromOcr(
+                context = context,
+                source = source,
+                selectedCharacters = listOf(repeatedFiveTarget),
+                referenceCharacters = labels,
+                replacements = listOf("6"),
+                approvedImageGlyphSampleIdsByTargetId = repeatedCapture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = repeatedCapture.crossRowImageGlyphSampleIdsByTargetId,
+                batchScan = repeatedCapture.batchScan,
+            )
+            repeatedFivePatch = repeatedPatch
+            assertEquals("Repeated 5->6 must return one report", 1, repeatedPatch.reports.size)
+            val repeatedReport = repeatedPatch.reports.single()
+            assertTrue(
+                "Python pixel audit failed for 5->6: " + repeatedReport,
+                repeatedReport.contains("\"pass\": true") || repeatedReport.contains("\"pass\":true"),
+            )
+            assertTrue("No pixels changed for 5->6", repeatedPatch.changedPixels > 0)
+            val secondOutput = composePatch(repeatedPatch)
+            repeatedFiveOutput = secondOutput
+            persistBitmapToSharedPictures(context, "synthetic-receipt-seven-cases-batch.png", batchOutput)
+            persistBitmapToSharedPictures(context, "synthetic-receipt-5-to-6.png", secondOutput)
+            File(outputDirectory, "synthetic-digit-matrix-report.txt").writeText(
+                buildString {
+                    appendLine("Synthetic receipt cases: PASS")
+                    appendLine("Main batch targets: " + targetSpecs.size)
+                    appendLine("Repeated 5->6 reused original scan: true")
+                    appendLine("Original pixel rows: " + scan.lineCount)
+                    appendLine("Main batch changed pixels: " + batch.changedPixels)
+                    batch.reports.forEach(::appendLine)
+                    appendLine(repeatedReport)
+                },
+            )
         } finally {
+            mainPatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            repeatedFivePatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            mainOutput?.takeIf { !it.isRecycled }?.recycle()
+            repeatedFiveOutput?.takeIf { !it.isRecycled }?.recycle()
             source.recycle()
         }
     }
@@ -885,22 +994,20 @@ class ReceiptReplacementPipelineInstrumentedTest {
         val modelDirectory = ModelStorage.directory(appContext)
         listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
             testContext.assets.open("models/" + name).use { input ->
-                File(modelDirectory, name).outputStream().buffered().use { output ->
-                    input.copyTo(output)
-                }
+                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
             }
         }
 
         PythonReferenceReplacement.prepareRuntime(appContext)
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
         val sourceBitmap = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
-            BitmapFactory.decodeStream(input)
-                ?: error("Could not decode original user receipt")
+            BitmapFactory.decodeStream(input) ?: error("Could not decode original user receipt")
         }
         var recognizer: PaddleOCR? = null
-        var successfulCases = 0
-        val failedCases = mutableListOf<String>()
-        val testedPixelRows = mutableSetOf<Int>()
+        var regularPatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var fontLibraryPatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var regularOutput: Bitmap? = null
+        var fontLibraryOutput: Bitmap? = null
         try {
             assertEquals("Original receipt width changed", 974, sourceBitmap.width)
             assertEquals("Original receipt height changed", 1615, sourceBitmap.height)
@@ -922,11 +1029,17 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 File(modelDirectory, "ocr_rec.onnx").absolutePath,
                 File(modelDirectory, "ocr_rec.yml").absolutePath,
             )
+            Log.i("PhotoEditorE2E", "REAL_RECEIPT_OCR_START")
             val ocrResult = recognizer.recognize(sourceBitmap)
             val ocrRegions = buildOcrTextRegions(ocrResult.results)
             val allCharacters = ocrRegions.flatMap { it.characters }
             report.appendLine("OCR time=" + ocrResult.totalTimeMs + "ms; regions=" +
                 ocrRegions.size + "; character labels=" + allCharacters.size)
+            Log.i(
+                "PhotoEditorE2E",
+                "REAL_RECEIPT_OCR_DONE timeMs=" + ocrResult.totalTimeMs +
+                    " regions=" + ocrRegions.size + " characters=" + allCharacters.size,
+            )
 
             data class DigitCase(
                 val from: String,
@@ -940,9 +1053,17 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 val expectFontFallback: Boolean = false,
                 val expectFontLibraryFallback: Boolean = false,
             )
+            data class ResolvedCase(
+                val spec: DigitCase,
+                val target: OcrCharacterRegion,
+                val donor: OcrCharacterRegion,
+            )
+            data class PixelCase(
+                val resolved: ResolvedCase,
+                val targetGlyph: ScannedImageGlyph,
+                val donorGlyph: ScannedImageGlyph,
+            )
 
-            // Coordinates are anchors only. The production pixel scanner still
-            // derives every glyph bbox and mask from original source pixels.
             val cases = listOf(
                 DigitCase("3", "8", 560f, 1294f, 646f, 1294f),
                 DigitCase("4", "9", 606.5f, 202.5f, 620.5f, 202f),
@@ -951,16 +1072,18 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 DigitCase("7", "8", 623.5f, 297.5f, 638.5f, 297.5f),
                 DigitCase("2", "9", 606.5f, 172f, 619.5f, 172f),
                 DigitCase("5", "6", 721f, 1538f, 737.5f, 1538f),
-                // Same-size real donors exist, but only in other visual rows.
                 DigitCase("3", "9", 746f, 1331.5f, 212f, 1067.5f, expectCrossRow = true),
                 DigitCase("0", "8", 668f, 1062.5f, 645f, 1257f, expectCrossRow = true),
-                // No size-compatible native 7 exists; test both document glyph and multi-style font fallbacks.
-                DigitCase("3", "7", 766f, 1494f, 223f, 1067.5f,
+                DigitCase(
+                    "3", "7", 766f, 1494f, 223f, 1067.5f,
                     expectCrossRow = true, expectCompatible = false,
-                    expectFontFallback = true, expectFontLibraryFallback = true),
-                DigitCase("1", "7", 794f, 1450.5f, 223f, 1067.5f,
+                    expectFontFallback = true, expectFontLibraryFallback = true,
+                ),
+                DigitCase(
+                    "1", "7", 794f, 1450.5f, 223f, 1067.5f,
                     expectCrossRow = true, expectCompatible = false,
-                    expectFontFallback = true),
+                    expectFontFallback = true,
+                ),
             )
 
             fun nearestLabel(character: String, x: Float, y: Float): OcrCharacterRegion {
@@ -981,114 +1104,196 @@ class ReceiptReplacementPipelineInstrumentedTest {
             }
 
             val resolvedCases = cases.map { spec ->
-                nearestLabel(spec.from, spec.targetX, spec.targetY) to
-                    nearestLabel(spec.to, spec.donorX, spec.donorY)
+                ResolvedCase(
+                    spec,
+                    nearestLabel(spec.from, spec.targetX, spec.targetY),
+                    nearestLabel(spec.to, spec.donorX, spec.donorY),
+                )
             }
-            assertEquals(
-                "All eleven requested source glyphs must be distinct",
-                cases.size,
-                resolvedCases.map { it.first.id }.toSet().size,
-            )
-            val scanDiagnostics = mutableListOf<String>()
-            val diagnosticHintIds = resolvedCases.flatMap { listOf(it.first.id, it.second.id) }.toSet()
-            Log.i("PhotoEditorE2E", "REAL_RECEIPT_PIXEL_SCAN_START")
-            val scan = scanPixelTextAndAssociateVisualHints(
-                source = sourceBitmap,
-                visualHints = toVisualHints(sourceBitmap, allCharacters),
-                diagnostics = scanDiagnostics,
-                diagnosticHintIds = diagnosticHintIds,
-            )
-            Log.i(
-                "PhotoEditorE2E",
-                "REAL_RECEIPT_PIXEL_SCAN_DONE glyphs=" + scan.glyphs.size +
-                    " matched=" + scan.labelsByGlyphIndex.size,
-            )
+            val targets = resolvedCases.map { it.target }
+            assertEquals("All eleven requested source glyphs must be distinct", cases.size,
+                targets.map { it.id }.toSet().size)
 
-            Log.i("PhotoEditorE2E", "REAL_RECEIPT_CAPTURE_START targets=" + cases.size)
+            Log.i("PhotoEditorE2E", "REAL_RECEIPT_PIXEL_SCAN_AND_CAPTURE_START targets=" + targets.size)
             val capture = captureTextCharacterSnapshotsFromOcr(
                 image = sourceBitmap.asImageBitmap(),
-                characters = resolvedCases.map { it.first },
+                characters = targets,
                 referenceCharacters = allCharacters,
                 replacements = cases.map { it.to },
             )
-            assertEquals("All original glyph archives must be captured", cases.size, capture.snapshots.size)
+            assertEquals("All eleven original glyph archives must be captured", cases.size,
+                capture.snapshots.size)
             assertTrue(
                 "Every glyph archive must retain all 79 fields",
                 capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
             )
+            val scan = capture.pixelScan
             Log.i(
                 "PhotoEditorE2E",
-                "REAL_RECEIPT_CAPTURE_DONE snapshots=" + capture.snapshots.size +
-                    " fieldsPerSnapshot=79",
+                "REAL_RECEIPT_PIXEL_SCAN_AND_CAPTURE_DONE glyphs=" + scan.glyphs.size +
+                    " matched=" + scan.labelsByGlyphIndex.size +
+                    " snapshots=" + capture.snapshots.size,
             )
 
+            val pixelCases = resolvedCases.map { resolved ->
+                val targetIndex = scan.labelsByGlyphIndex.entries
+                    .firstOrNull { it.value.id == resolved.target.id }?.key
+                    ?: error("Pixel scanner did not uniquely map target OCR id=" + resolved.target.id)
+                val donorIndex = scan.labelsByGlyphIndex.entries
+                    .firstOrNull { it.value.id == resolved.donor.id }?.key
+                    ?: error("Pixel scanner did not uniquely map donor OCR id=" + resolved.donor.id)
+                PixelCase(resolved, scan.glyphs[targetIndex], scan.glyphs[donorIndex])
+            }
+
+            val regularIndexes = resolvedCases.indices.filterNot {
+                resolvedCases[it].spec.expectFontLibraryFallback
+            }
+            val fontLibraryIndexes = resolvedCases.indices.filter {
+                resolvedCases[it].spec.expectFontLibraryFallback
+            }
+            assertEquals("Exactly one case must use the external multi-style font library", 1,
+                fontLibraryIndexes.size)
+            val regularCases = regularIndexes.map { resolvedCases[it] }
+            val fontLibraryCases = fontLibraryIndexes.map { resolvedCases[it] }
+
+            Log.i("PhotoEditorE2E", "REAL_RECEIPT_REGULAR_BATCH_START targets=" + regularCases.size)
+            val ordinaryBatch = PythonReferenceReplacement.replaceFromOcr(
+                context = appContext,
+                source = sourceBitmap,
+                selectedCharacters = regularCases.map { it.target },
+                referenceCharacters = allCharacters,
+                replacements = regularCases.map { it.spec.to },
+                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                batchScan = capture.batchScan,
+            )
+            regularPatch = ordinaryBatch
+            assertEquals("Regular batch must return one report per target", regularCases.size,
+                ordinaryBatch.reports.size)
+            Log.i(
+                "PhotoEditorE2E",
+                "REAL_RECEIPT_REGULAR_BATCH_DONE targets=" + ordinaryBatch.reports.size +
+                    " changedPixels=" + ordinaryBatch.changedPixels,
+            )
+
+            Log.i("PhotoEditorE2E", "REAL_RECEIPT_FONT_LIBRARY_BATCH_START targets=" + fontLibraryCases.size)
+            val fallbackBatch = PythonReferenceReplacement.replaceFromOcr(
+                context = appContext,
+                source = sourceBitmap,
+                selectedCharacters = fontLibraryCases.map { it.target },
+                referenceCharacters = allCharacters.filter { it.text != "7" },
+                replacements = fontLibraryCases.map { it.spec.to },
+                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                batchScan = capture.batchScan,
+            )
+            fontLibraryPatch = fallbackBatch
+            assertEquals("Font-library batch must return one report per target", fontLibraryCases.size,
+                fallbackBatch.reports.size)
+            Log.i(
+                "PhotoEditorE2E",
+                "REAL_RECEIPT_FONT_LIBRARY_BATCH_DONE targets=" + fallbackBatch.reports.size +
+                    " changedPixels=" + fallbackBatch.changedPixels,
+            )
+
+            fun composePatch(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
+                val output = sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
+                    ?: error("Could not allocate receipt output bitmap")
+                val overlay = patch.bitmap.asAndroidBitmap()
+                try {
+                    android.graphics.Canvas(output).drawBitmap(
+                        overlay,
+                        patch.offset.x.toFloat(),
+                        patch.offset.y.toFloat(),
+                        android.graphics.Paint().apply {
+                            isFilterBitmap = false
+                            isAntiAlias = false
+                        },
+                    )
+                } finally {
+                    overlay.recycle()
+                }
+                return output
+            }
+            val ordinaryOutput = composePatch(ordinaryBatch)
+            regularOutput = ordinaryOutput
+            val fallbackOutput = composePatch(fallbackBatch)
+            fontLibraryOutput = fallbackOutput
+
+            fun verifyPatchPixelCount(
+                patch: dev.shell.photoeditor.ui.PythonReferencePatch,
+                output: Bitmap,
+                label: String,
+            ) {
+                val sourcePixels = IntArray(sourceBitmap.width * sourceBitmap.height)
+                val outputPixels = IntArray(output.width * output.height)
+                sourceBitmap.getPixels(
+                    sourcePixels, 0, sourceBitmap.width, 0, 0,
+                    sourceBitmap.width, sourceBitmap.height,
+                )
+                output.getPixels(
+                    outputPixels, 0, output.width, 0, 0,
+                    output.width, output.height,
+                )
+                val changed = sourcePixels.indices.count { sourcePixels[it] != outputPixels[it] }
+                assertEquals(label + " Android reconstruction pixel count mismatch",
+                    patch.changedPixels, changed)
+            }
+            verifyPatchPixelCount(ordinaryBatch, ordinaryOutput, "Regular receipt batch")
+            verifyPatchPixelCount(fallbackBatch, fallbackOutput, "Font-library fallback")
+
+            val ordinaryReportIndex = regularIndexes.mapIndexed { reportIndex, originalIndex ->
+                originalIndex to reportIndex
+            }.toMap()
+            val fallbackReportIndex = fontLibraryIndexes.mapIndexed { reportIndex, originalIndex ->
+                originalIndex to reportIndex
+            }.toMap()
+            val testedPixelRows = mutableSetOf<Int>()
+            val failedCases = mutableListOf<String>()
+            var successfulCases = 0
             var fontFallbackCases = 0
             var fontLibraryFallbackCases = 0
-            cases.forEachIndexed caseLoop@ { caseIndex, digitCase ->
+
+            pixelCases.forEachIndexed { caseIndex, pixelCase ->
+                val digitCase = pixelCase.resolved.spec
+                val target = pixelCase.resolved.target
                 val caseName = digitCase.from + "->" + digitCase.to
+                val targetGlyph = pixelCase.targetGlyph
+                val donorGlyph = pixelCase.donorGlyph
+                val targetBox = targetGlyph.cell.cropBounds
+                val donorBox = donorGlyph.cell.cropBounds
+                val targetInkBox = checkNotNull(
+                    targetGlyph.cell.sourceInkBounds(sourceBitmap.width, sourceBitmap.height),
+                )
+                val donorInkBox = checkNotNull(
+                    donorGlyph.cell.sourceInkBounds(sourceBitmap.width, sourceBitmap.height),
+                )
+                val heightTolerance = maxOf(1, (targetInkBox.height * 0.08f).roundToInt())
+                val usesFontLibrary = digitCase.expectFontLibraryFallback
+                val casePatch = if (usesFontLibrary) fallbackBatch else ordinaryBatch
+                val caseOutput = if (usesFontLibrary) fallbackOutput else ordinaryOutput
+                val reportIndex = if (usesFontLibrary) {
+                    checkNotNull(fallbackReportIndex[caseIndex])
+                } else {
+                    checkNotNull(ordinaryReportIndex[caseIndex])
+                }
+                val patchReport = casePatch.reports[reportIndex]
+
                 report.appendLine("")
                 report.appendLine("CASE " + caseName)
                 try {
-                    val (target, donor) = resolvedCases[caseIndex]
-                    check(target.id != donor.id) { "Target and donor resolved to one OCR label" }
-                    report.appendLine("OCR target id=" + target.id + " bounds=" + target.bounds)
-                    report.appendLine("OCR donor id=" + donor.id + " bounds=" + donor.bounds)
-
-                    val targetIndex = scan.labelsByGlyphIndex.entries
-                        .firstOrNull { it.value.id == target.id }?.key
-                        ?: error("Pixel scanner did not uniquely map target OCR id=" + target.id)
-                    val donorIndex = scan.labelsByGlyphIndex.entries
-                        .firstOrNull { it.value.id == donor.id }?.key
-                        ?: error("Pixel scanner did not uniquely map donor OCR id=" + donor.id)
-                    val targetGlyph = scan.glyphs[targetIndex]
-                    val donorGlyph = scan.glyphs[donorIndex]
                     testedPixelRows += targetGlyph.lineId
-                    val targetBox = targetGlyph.cell.cropBounds
-                    val donorBox = donorGlyph.cell.cropBounds
-                    val targetInkBox = checkNotNull(
-                        targetGlyph.cell.sourceInkBounds(sourceBitmap.width, sourceBitmap.height),
-                    )
-                    val donorInkBox = checkNotNull(
-                        donorGlyph.cell.sourceInkBounds(sourceBitmap.width, sourceBitmap.height),
-                    )
-                    val heightTolerance = maxOf(1, (targetInkBox.height * 0.08f).roundToInt())
                     if (digitCase.expectCrossRow) {
-                        assertTrue(
-                            "Expected a different pixel-derived donor row",
-                            targetGlyph.lineId != donorGlyph.lineId,
-                        )
+                        assertTrue("Expected a different pixel-derived donor row",
+                            targetGlyph.lineId != donorGlyph.lineId)
                     } else {
-                        assertEquals(
-                            "Same-row donor should share target pixel row",
-                            targetGlyph.lineId,
-                            donorGlyph.lineId,
-                        )
-                        assertTrue(
-                            "Same-row donor top edge mismatch",
-                            kotlin.math.abs(targetBox.top - donorBox.top) <= 1,
-                        )
+                        assertEquals("Same-row donor should share target pixel row",
+                            targetGlyph.lineId, donorGlyph.lineId)
+                        assertTrue("Same-row donor top edge mismatch",
+                            kotlin.math.abs(targetBox.top - donorBox.top) <= 1)
                     }
-                    val nativeDonorSummary = scan.labelsByGlyphIndex
-                        .mapNotNull { (glyphIndex, label) ->
-                            if (label.text != digitCase.to || label.id == target.id) {
-                                null
-                            } else {
-                                val glyph = scan.glyphs[glyphIndex]
-                                val ink = glyph.cell.sourceInkBounds(sourceBitmap.width, sourceBitmap.height)
-                                ink?.let {
-                                    label.id.toString() + "@L" + glyph.lineId +
-                                        "[" + it.left + "," + it.top + "," + it.width + "," + it.height + "]"
-                                }
-                            }
-                        }
-                        .sorted()
-                        .joinToString(" | ")
-                    report.appendLine(
-                        "NATIVE_DONOR_GLYPHS=" + digitCase.to + "; targetRawInk=" +
-                            targetInkBox.width + "x" + targetInkBox.height +
-                            "; tolerance=" + heightTolerance + "; candidates=" + nativeDonorSummary,
-                    )
-                    val heightMatches = kotlin.math.abs(targetInkBox.height - donorInkBox.height) <= heightTolerance
+                    val heightMatches =
+                        kotlin.math.abs(targetInkBox.height - donorInkBox.height) <= heightTolerance
                     if (digitCase.expectCompatible) {
                         assertTrue(
                             "Donor raw ink height mismatch: target=" + targetInkBox.height +
@@ -1096,56 +1301,29 @@ class ReceiptReplacementPipelineInstrumentedTest {
                             heightMatches,
                         )
                     } else {
-                        assertTrue(
-                            "Incompatible donor must be rejected by its raw source-pixel height",
-                            !heightMatches,
-                        )
+                        assertTrue("Incompatible donor must be rejected by source-pixel height",
+                            !heightMatches)
                     }
-
-                    val capturedSnapshot = capture.snapshots[caseIndex]
+                    assertEquals(
+                        "Per-target original archive must retain 79 fields",
+                        79,
+                        capture.snapshots[caseIndex].rendererReadbackFieldHashes.size,
+                    )
                     if (digitCase.expectFontFallback) {
                         assertTrue(
                             "A font-fallback case must not select an incompatible native donor",
                             capture.approvedImageGlyphSampleIdsByTargetId[target.id].orEmpty().isEmpty(),
                         )
-                    }
-                    assertEquals("Unexpected captured snapshot count", 1, capture.snapshots.size)
-                    assertEquals(
-                        "Original character archive must stay complete",
-                        79,
-                        capturedSnapshot.rendererReadbackFieldHashes.size,
-                    )
-
-                    val replacementReferences = if (digitCase.expectFontLibraryFallback) {
-                        allCharacters.filter { it.text != digitCase.to }
-                    } else {
-                        allCharacters
-                    }
-                    val patch = PythonReferenceReplacement.replaceFromOcr(
-                        context = appContext,
-                        source = sourceBitmap,
-                        selectedCharacters = listOf(target),
-                        referenceCharacters = replacementReferences,
-                        replacements = listOf(digitCase.to),
-approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
-                    crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
-                    batchScan = capture.batchScan,
-                    )
-                    val patchReport = patch.reports.joinToString("\n")
-                    assertTrue(
-                        "Python pixel audit failed: " + patchReport,
-                        patchReport.contains("\"pass\": true") ||
-                            patchReport.contains("\"pass\":true"),
-                    )
-                    assertTrue("Production pipeline changed no pixels", patch.changedPixels > 0)
-                    if (digitCase.expectFontFallback) {
                         assertTrue(
-                            "Missing 7 must use a fitted digit model, not copy a donor: " + patchReport,
-                            (patchReport.contains("same_document_digit_sdf_consensus") ||
-                                patchReport.contains("font_library_fitted_sdf")) &&
-                                patchReport.contains("\"native_donor_used\": false") &&
+                            "Font fallback must not copy/scale an incompatible donor",
+                            patchReport.contains("\"native_donor_used\": false") &&
                                 patchReport.contains("\"bitmap_scaling_used\": false") &&
                                 patchReport.contains("\"source_glyph_pixels_copied\": 0"),
+                        )
+                        assertTrue(
+                            "Missing 7 must use a fitted digit model: " + patchReport,
+                            patchReport.contains("same_document_digit_sdf_consensus") ||
+                                patchReport.contains("font_library_fitted_sdf"),
                         )
                         fontFallbackCases++
                         if (digitCase.expectFontLibraryFallback) {
@@ -1157,116 +1335,92 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                             fontLibraryFallbackCases++
                         }
                     }
-
-                    val output = Bitmap.createBitmap(
-                        sourceBitmap.width,
-                        sourceBitmap.height,
-                        Bitmap.Config.ARGB_8888,
+                    assertTrue(
+                        "Python pixel audit failed for " + caseName + ": " + patchReport,
+                        patchReport.contains("\"pass\": true") ||
+                            patchReport.contains("\"pass\":true"),
                     )
-                    val patchBitmap = patch.bitmap.asAndroidBitmap()
-                    try {
-                        val canvas = android.graphics.Canvas(output)
-                        canvas.drawBitmap(sourceBitmap, 0f, 0f, null)
-                        canvas.drawBitmap(
-                            patchBitmap,
-                            patch.offset.x.toFloat(),
-                            patch.offset.y.toFloat(),
-                            android.graphics.Paint().apply {
-                                isFilterBitmap = false
-                                isAntiAlias = false
-                            },
-                        )
-                        val sourcePixels = IntArray(sourceBitmap.width * sourceBitmap.height)
-                        val outputPixels = IntArray(output.width * output.height)
-                        sourceBitmap.getPixels(
-                            sourcePixels, 0, sourceBitmap.width, 0, 0,
-                            sourceBitmap.width, sourceBitmap.height,
-                        )
-                        output.getPixels(
-                            outputPixels, 0, output.width, 0, 0,
-                            output.width, output.height,
-                        )
-                        val changedPixels = sourcePixels.indices.count {
-                            sourcePixels[it] != outputPixels[it]
-                        }
-                        assertEquals("Android patch reconstruction changed pixel count",
-                            patch.changedPixels, changedPixels)
+                    assertTrue(
+                        "Outside-mask audit failed for " + caseName,
+                        patchReport.contains("\"outside_allowed_mask_pixels\": 0"),
+                    )
+                    assertTrue(
+                        "Donor-source audit failed for " + caseName,
+                        patchReport.contains("\"donor_source_changed_pixels\": 0"),
+                    )
+                    assertTrue(
+                        "Neighbor-overlap audit failed for " + caseName,
+                        patchReport.contains("\"donor_alpha_overlap_neighbor_pixels\": 0"),
+                    )
 
-                        var targetChanged = false
-                        for (y in targetBox.top until targetBox.bottom) {
-                            for (x in targetBox.left until targetBox.right) {
-                                if (sourceBitmap.getPixel(x, y) != output.getPixel(x, y)) {
-                                    targetChanged = true
-                                }
-                            }
+                    val targetChanged = (targetBox.top until targetBox.bottom).any { y ->
+                        (targetBox.left until targetBox.right).any { x ->
+                            sourceBitmap.getPixel(x, y) != caseOutput.getPixel(x, y)
                         }
-                        assertTrue("Target source glyph remained unchanged", targetChanged)
-
-                        for (y in donorBox.top until donorBox.bottom) {
-                            for (x in donorBox.left until donorBox.right) {
-                                assertEquals(
-                                    "Donor source glyph changed",
-                                    sourceBitmap.getPixel(x, y),
-                                    output.getPixel(x, y),
-                                )
-                            }
-                        }
-
-                        val outputName = "receipt-real-" + digitCase.from +
-                            "-to-" + digitCase.to + ".png"
-                        File(outputDirectory, outputName).outputStream().buffered().use {
-                            check(output.compress(Bitmap.CompressFormat.PNG, 100, it))
-                        }
-                        // MediaStore survives instrumentation APK uninstall; CI pulls these
-                        // shared images after connectedDebugAndroidTest completes.
-                        persistBitmapToSharedPictures(appContext, outputName, output)
-                        saveDigitScanOverlay(
-                            sourceBitmap,
-                            scan,
-                            target.id,
-                            digitCase.to,
-                            File(outputDirectory, "receipt-real-scan-" + digitCase.from +
-                                "-to-" + digitCase.to + ".png"),
-                            sharedMediaContext = appContext,
-                        )
-                        report.appendLine(
-                            "PASS; pixelRow=" + targetGlyph.lineId +
-                                "; target=" + targetBox + "; donor=" + donorBox +
-                                "; changedPixels=" + changedPixels +
-                                "; donorChangedPixels=0; archive=79/79"
-                        )
-                        report.appendLine("PIXEL SCAN:")
-                        report.append(scanDiagnostics.joinToString("\n")).appendLine()
-                        report.appendLine("CAPTURE:")
-                        report.append(capture.diagnostics.joinToString("\n")).appendLine()
-                        report.appendLine("REPLACEMENT:")
-                        report.append(patchReport).appendLine()
-                        successfulCases++
-                    } finally {
-                        patchBitmap.recycle()
-                        output.recycle()
                     }
+                    assertTrue("Target source glyph remained unchanged: " + caseName, targetChanged)
+                    for (y in donorBox.top until donorBox.bottom) {
+                        for (x in donorBox.left until donorBox.right) {
+                            assertEquals(
+                                "Donor source glyph changed for " + caseName,
+                                sourceBitmap.getPixel(x, y),
+                                caseOutput.getPixel(x, y),
+                            )
+                        }
+                    }
+
+                    saveDigitScanOverlay(
+                        sourceBitmap,
+                        scan,
+                        target.id,
+                        digitCase.to,
+                        File(outputDirectory, "receipt-real-scan-" + digitCase.from +
+                            "-to-" + digitCase.to + ".png"),
+                        sharedMediaContext = appContext,
+                    )
+                    report.appendLine(
+                        "PASS; pixelRow=" + targetGlyph.lineId +
+                            "; target=" + targetBox + "; donor=" + donorBox +
+                            "; batchChangedPixels=" + casePatch.changedPixels +
+                            "; donorChangedPixels=0; archive=79/79",
+                    )
+                    report.appendLine("CAPTURE:")
+                    report.append(capture.diagnostics.joinToString("\n")).appendLine()
+                    report.appendLine("REPLACEMENT:")
+                    report.append(patchReport).appendLine()
+                    successfulCases++
+                    Log.i("PhotoEditorE2E", "REAL_RECEIPT_CASE_PASS " + caseName)
                 } catch (failure: Throwable) {
                     failedCases += caseName + ": " + failure.javaClass.simpleName +
                         ": " + (failure.message ?: "(no message)")
                     report.appendLine("FAIL: " + failure.stackTraceToString())
+                    Log.e("PhotoEditorE2E", "REAL_RECEIPT_CASE_FAIL " + caseName, failure)
                 }
             }
 
-            report.insert(0,
+            val ordinaryOutputName = "receipt-real-multidigit-batch.png"
+            val fallbackOutputName = "receipt-real-font-library-fallback.png"
+            File(outputDirectory, ordinaryOutputName).outputStream().buffered().use {
+                check(ordinaryOutput.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+            File(outputDirectory, fallbackOutputName).outputStream().buffered().use {
+                check(fallbackOutput.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+            persistBitmapToSharedPictures(appContext, ordinaryOutputName, ordinaryOutput)
+            persistBitmapToSharedPictures(appContext, fallbackOutputName, fallbackOutput)
+
+            report.insert(
+                0,
                 "Android original-photo test: " + successfulCases + "/" +
                     cases.size + " replacements passed; " +
                     "font-library fallback cases=" + fontLibraryFallbackCases +
                     "; total no-donor font fallback cases=" + fontFallbackCases +
                     "; distinct target pixel rows=" + testedPixelRows.size + "\n" +
-                    "Failures: " + failedCases.joinToString(" | ") + "\n\n")
-            File(outputDirectory, "receipt-real-multidigit-report.txt").writeText(report.toString())
-            persistTextToSharedDownloads(
-                appContext,
-                "receipt-real-multidigit-report.txt",
-                report.toString(),
+                    "Failures: " + failedCases.joinToString(" | ") + "\n\n",
             )
-            android.util.Log.i("ReceiptMultiDigit", report.toString())
+            File(outputDirectory, "receipt-real-multidigit-report.txt").writeText(report.toString())
+            persistTextToSharedDownloads(appContext, "receipt-real-multidigit-report.txt", report.toString())
+            Log.i("ReceiptMultiDigit", report.toString())
             assertEquals(
                 "Real receipt replacements failed: " + failedCases.joinToString(" | "),
                 cases.size,
@@ -1286,15 +1440,21 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 cases.count { it.expectFontLibraryFallback },
                 fontLibraryFallbackCases,
             )
+            Log.i("PhotoEditorE2E", "REAL_RECEIPT_TEST_COMPLETE passed=" + successfulCases)
         } catch (failure: Throwable) {
             File(outputDirectory, "receipt-real-multidigit-failure.txt")
                 .writeText(report.toString() + "\n" + failure.stackTraceToString())
             throw failure
         } finally {
             runCatching { recognizer?.release() }
+            regularPatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            fontLibraryPatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            regularOutput?.takeIf { !it.isRecycled }?.recycle()
+            fontLibraryOutput?.takeIf { !it.isRecycled }?.recycle()
             sourceBitmap.recycle()
         }
     }
+
 
     @Test
     fun realReceiptSixDigitBatchIsOrderIndependentAndSharesRowColor() = runBlocking {
@@ -1363,16 +1523,15 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             assertEquals("The test must exercise duplicate source digits", 4, targets.count { it.text == "0" })
             assertEquals("The exact user multi-digit operation must be retained", "378459", replacements.joinToString(""))
 
-            val scanDiagnostics = mutableListOf<String>()
-            val scan = scanPixelTextAndAssociateVisualHints(source, toVisualHints(source, allCharacters), scanDiagnostics)
-            assertEquals("Every selected target must map uniquely to original pixels", 6,
-                targets.count { target -> scan.labelsByGlyphIndex.values.any { it.id == target.id } })
             val capture = captureTextCharacterSnapshotsFromOcr(
                 image = source.asImageBitmap(),
                 characters = targets,
                 referenceCharacters = allCharacters,
                 replacements = replacements,
             )
+            val scan = capture.pixelScan
+            assertEquals("Every selected target must map uniquely to original pixels", 6,
+                targets.count { target -> scan.labelsByGlyphIndex.values.any { it.id == target.id } })
             assertEquals("All six original glyph archives must be captured", 6, capture.snapshots.size)
             assertTrue("Every glyph archive must retain all 79 fields",
                 capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 })

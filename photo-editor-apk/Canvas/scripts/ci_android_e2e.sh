@@ -120,10 +120,8 @@ for file in \
   receipt-additional-digit-cases.txt \
   receipt-real-multidigit-report.txt \
   receipt-real-multidigit-failure.txt \
-  receipt-real-3-to-8.png receipt-real-4-to-9.png \
-  receipt-real-5-to-0.png receipt-real-6-to-8.png \
-  receipt-real-7-to-8.png receipt-real-2-to-9.png \
-  receipt-real-5-to-6.png \
+  receipt-real-multidigit-batch.png \
+  receipt-real-font-library-fallback.png \
   receipt-real-scan-3-to-8.png receipt-real-scan-4-to-9.png \
   receipt-real-scan-5-to-0.png receipt-real-scan-6-to-8.png \
   receipt-real-scan-7-to-8.png receipt-real-scan-2-to-9.png \

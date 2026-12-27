@@ -434,6 +434,7 @@ internal data class TextReplacementRenderResult(
 
 internal data class TextReplacementCaptureResult(
     val snapshots: List<TextCharacterSnapshot>,
+    val pixelScan: PythonReferencePixelScan,
     val batchScan: PythonReferenceBatchScan,
     val selectedPixelCharacters: List<ReplacementPixelCharacter>,
     val referencePixelCharacters: List<ReplacementPixelCharacter>,
@@ -457,6 +458,7 @@ internal fun captureTextCharacterSnapshots(
     characters: List<VisualCharacterHint>,
     referenceCharacters: List<VisualCharacterHint>,
     replacements: List<String>,
+    precomputedPixelScan: PythonReferencePixelScan? = null,
 ): TextReplacementCaptureResult {
     val diagnostics = mutableListOf(
         "字符采集入口：原图 " + image.width + "×" + image.height + "px；" +
@@ -470,6 +472,7 @@ internal fun captureTextCharacterSnapshots(
             referenceCharacters = referenceCharacters,
             replacements = replacements,
             diagnostics = diagnostics,
+            precomputedPixelScan = precomputedPixelScan,
         )
     } catch (failure: TextReplacementCaptureException) {
         val completeDiagnostics = (diagnostics + failure.diagnostics).distinct().toMutableList()
@@ -497,6 +500,7 @@ private fun captureTextCharacterSnapshotsImpl(
     referenceCharacters: List<VisualCharacterHint>,
     replacements: List<String>,
     diagnostics: MutableList<String>,
+    precomputedPixelScan: PythonReferencePixelScan?,
 ): TextReplacementCaptureResult {
     require(characters.isNotEmpty()) { "No characters selected" }
     require(characters.size == replacements.size) {
@@ -509,19 +513,30 @@ private fun captureTextCharacterSnapshotsImpl(
 
     // 先独立执行 PixelTextScanner 全图像素分割；视觉锚点仅在字形完成后作语义映射。
     val scanDiagnostics = diagnostics
-    val pythonScan = try {
-        scanPixelTextAndAssociateVisualHints(
-            source = source,
-            visualHints = originalVisualHints,
-            diagnostics = scanDiagnostics,
-            diagnosticHintIds = selectedHintIds,
-        )
-    } catch (failure: Throwable) {
-        throw TextReplacementCaptureException(
-            message = "独立像素分割或文字标签映射失败；已取消替换，不使用 OCR 定位框生成或修改字符边界。",
-            diagnostics = scanDiagnostics.toList(),
-            cause = failure,
-        )
+    val pythonScan = if (precomputedPixelScan != null) {
+        require(
+            precomputedPixelScan.batchScan.imageWidth == source.width &&
+                precomputedPixelScan.batchScan.imageHeight == source.height
+        ) {
+            "PRECOMPUTED_PIXEL_SCAN_IMAGE_DIMENSIONS_MISMATCH"
+        }
+        diagnostics += "复用同一原图已完成的 PixelTextScanner 全图结果；未重复执行图像分割。"
+        precomputedPixelScan
+    } else {
+        try {
+            scanPixelTextAndAssociateVisualHints(
+                source = source,
+                visualHints = originalVisualHints,
+                diagnostics = scanDiagnostics,
+                diagnosticHintIds = selectedHintIds,
+            )
+        } catch (failure: Throwable) {
+            throw TextReplacementCaptureException(
+                message = "独立像素分割或文字标签映射失败；已取消替换，不使用 OCR 定位框生成或修改字符边界。",
+                diagnostics = scanDiagnostics.toList(),
+                cause = failure,
+            )
+        }
     }
     val finalAssociation = PixelSemanticAssociationResult(
         glyphs = pythonScan.glyphs,
@@ -1426,6 +1441,7 @@ private fun captureTextCharacterSnapshotsImpl(
     )
     return TextReplacementCaptureResult(
         snapshots = capturedSnapshots,
+        pixelScan = pythonScan,
         batchScan = pythonScan.batchScan,
         selectedPixelCharacters = selectedPixelCharacters,
         referencePixelCharacters = allCharacters.filter { it.id !in selectedCharacterIds },
