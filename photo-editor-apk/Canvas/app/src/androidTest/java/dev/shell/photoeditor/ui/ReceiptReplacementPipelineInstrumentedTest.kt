@@ -1761,6 +1761,15 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = replacements,
             )
             assertEquals("All three missing-donor targets must have original archives", 3, capture.snapshots.size)
+            val expectedFontModelCount = targets.map { target ->
+                val label = checkNotNull(capture.batchScan.componentLabelByOcrId[target.id])
+                val offset = label * 5
+                listOf(
+                    "7",
+                    capture.batchScan.componentStats[offset + 2],
+                    capture.batchScan.componentStats[offset + 3],
+                )
+            }.toSet().size
             val forcedNoDonor = capture.approvedImageGlyphSampleIdsByTargetId.toMutableMap().apply {
                 targets.forEach { put(it.id, emptyList()) }
             }
@@ -1817,8 +1826,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 .substringAfter("批量总审计=")
                 .substringBefore("；替换 ")
             assertTrue(
-                "All same-row targets must share one fitted font model, not rebuild a model for each glyph",
-                fallbackBatchAudit.contains("\"font_fallback_model_count\": 1"),
+                "Only distinct replacement/target-pixel-size models may be fitted for this same visual row",
+                fallbackBatchAudit.contains("\"font_fallback_model_count\": " + expectedFontModelCount),
             )
             assertTrue(
                 "Font fallback must perform zero additional full-image segmentation passes",
