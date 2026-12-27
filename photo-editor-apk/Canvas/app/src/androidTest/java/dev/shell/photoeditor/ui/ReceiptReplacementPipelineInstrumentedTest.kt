@@ -679,6 +679,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 val donorY: Float,
                 val expectCrossRow: Boolean = false,
                 val expectCompatible: Boolean = true,
+                val expectVectorRedraw: Boolean = false,
             )
 
             // Coordinates are anchors only. The production pixel scanner still
@@ -694,15 +695,14 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 // Same-size real donors exist, but only in other visual rows.
                 DigitCase("3", "9", 746f, 1331.5f, 212f, 1067.5f, expectCrossRow = true),
                 DigitCase("0", "8", 668f, 1062.5f, 645f, 1257f, expectCrossRow = true),
-                // The available native 7 glyphs in this receipt are shorter than these targets.
-                // The production rule must reject them rather than resize or use a vector font.
+                // No size-compatible native 7 exists; both targets must use row-calibrated redraw.
                 DigitCase("3", "7", 766f, 1494f, 223f, 1067.5f,
-                    expectCrossRow = true, expectCompatible = false),
+                    expectCrossRow = true, expectCompatible = false, expectVectorRedraw = true),
                 DigitCase("1", "7", 794f, 1450.5f, 223f, 1067.5f,
-                    expectCrossRow = true, expectCompatible = false),
+                    expectCrossRow = true, expectCompatible = false, expectVectorRedraw = true),
             )
 
-            var expectedRejectedCases = 0
+            var vectorRedrawCases = 0
             cases.forEach caseLoop@ { digitCase ->
                 val caseName = digitCase.from + "->" + digitCase.to
                 report.appendLine("")
@@ -813,21 +813,12 @@ class ReceiptReplacementPipelineInstrumentedTest {
                             referenceCharacters = allCharacters,
                             replacements = listOf(digitCase.to),
                         )
-                    } catch (failure: TextReplacementCaptureException) {
-                        if (!digitCase.expectCompatible &&
-                            failure.message.orEmpty().contains("未找到可安全复制的真实数字样本")
-                        ) {
-                            report.appendLine(
-                                "EXPECTED_REJECTION " + caseName +
-                                    "; targetRawInk=" + targetInkBox.width + "x" + targetInkBox.height +
-                                    "; selectedDonorRawInk=" + donorInkBox.width + "x" + donorInkBox.height +
-                                    "; availableNativeDonors=" + nativeDonorSummary +
-                                    "; no same-direction same-height glyph; no resize or vector fallback"
-                            )
-                            expectedRejectedCases++
-                            return@caseLoop
-                        }
-                        throw failure
+                    }
+                    if (digitCase.expectVectorRedraw) {
+                        assertTrue(
+                            "A vector-redraw case must not select an incompatible native donor",
+                            capture.approvedImageGlyphSampleIdsByTargetId[target.id].orEmpty().isEmpty(),
+                        )
                     }
                     assertEquals("Unexpected captured snapshot count", 1, capture.snapshots.size)
                     assertEquals(
@@ -852,6 +843,16 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                             patchReport.contains("\"pass\":true"),
                     )
                     assertTrue("Production pipeline changed no pixels", patch.changedPixels > 0)
+                    if (digitCase.expectVectorRedraw) {
+                        assertTrue(
+                            "Missing 7 must be redrawn from row style, not copied from a donor: " + patchReport,
+                            patchReport.contains("row_calibrated_vector_redraw") &&
+                                patchReport.contains("\"native_donor_used\": false") &&
+                                patchReport.contains("\"bitmap_scaling_used\": false") &&
+                                patchReport.contains("\"source_glyph_pixels_copied\": 0"),
+                        )
+                        vectorRedrawCases++
+                    }
 
                     val output = Bitmap.createBitmap(
                         sourceBitmap.width,
@@ -950,8 +951,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
 
             report.insert(0,
                 "Android original-photo test: " + successfulCases + "/" +
-                    cases.count { it.expectCompatible } + " replacements passed; " +
-                    "expected safe rejections=" + expectedRejectedCases +
+                    cases.size + " replacements passed; " +
+                    "row-calibrated vector redraws=" + vectorRedrawCases +
                     "; distinct target pixel rows=" + testedPixelRows.size + "\n" +
                     "Failures: " + failedCases.joinToString(" | ") + "\n\n")
             File(outputDirectory, "receipt-real-multidigit-report.txt").writeText(report.toString())
@@ -963,7 +964,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             android.util.Log.i("ReceiptMultiDigit", report.toString())
             assertEquals(
                 "Real receipt replacements failed: " + failedCases.joinToString(" | "),
-                cases.count { it.expectCompatible },
+                cases.size,
                 successfulCases,
             )
             assertTrue(
@@ -971,9 +972,9 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 testedPixelRows.size >= 8,
             )
             assertEquals(
-                "Unexpected compatible donor rejection",
-                cases.count { !it.expectCompatible },
-                expectedRejectedCases,
+                "Both missing-7 cases must run through row-calibrated vector redraw",
+                cases.count { it.expectVectorRedraw },
+                vectorRedrawCases,
             )
         } catch (failure: Throwable) {
             File(outputDirectory, "receipt-real-multidigit-failure.txt")
