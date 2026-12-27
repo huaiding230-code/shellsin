@@ -209,7 +209,8 @@ def render_alpha_with_offset(model_sdf,dw,dh,profile,offset_px,model_height):
 
 
 def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,target_match,
-                           model_sdf,model_height,model_report,source_method,inpaint_radius=2.0):
+                           model_sdf,model_height,model_report,source_method,inpaint_radius=2.0,
+                           target_character="7"):
     tx,ty,tw,th,target_area=target_box
     row_color,color_report=choose_row_color(source,labels,stats,target_label,target_box)
     profile,edge_report=build_edge_profile(source,labels,stats,target_label,target_box,row_color)
@@ -251,7 +252,7 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
             neighbour_overlap+=int(np.count_nonzero(core&other))
     if outside or neighbour_overlap:
         raise RuntimeError(f'PIXEL_AUDIT_FAILED outside={outside} neighbor={neighbour_overlap}')
-    report={'replacement':{'character':'7','method':source_method,
+    report={'replacement':{'character':str(target_character),'method':source_method,
         'native_donor_used':source_method.startswith('native_'),'bitmap_scaling_used':False,
         'source_glyph_pixels_copied':0,'model_reference_height_px':float(model_height),
         'model':model_report},
