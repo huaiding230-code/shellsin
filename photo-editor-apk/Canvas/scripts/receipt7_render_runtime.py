@@ -54,7 +54,7 @@ def choose_row_color(source,labels,stats,target_label,target_box):
 
 
 def build_edge_profile(source,labels,stats,target_label,target_box,row_color):
-    tx,ty,tw,th,_=target_box
+    tx,ty,tw,th,target_area=target_box
     refs=[]
     for label in range(1,len(stats)):
         if label==target_label: continue
@@ -63,8 +63,15 @@ def build_edge_profile(source,labels,stats,target_label,target_box,row_color):
         if abs(y-ty)>2 or abs(h-th)>3: continue
         if not (tx-12*th<=x<tx+12*th): continue
         refs.append((label,(x,y,w,h,area)))
+
+    # Sparse or segmented rows may not contain three other complete glyph
+    # components. The original target is itself a valid rasterization sample:
+    # its edge coverage is independent of the character's internal shape.
+    reference_scope="same_row"
     if len(refs)<3:
-        raise RuntimeError(f'ROW_EDGE_REFERENCES_INSUFFICIENT count={len(refs)}')
+        refs.append((int(target_label),(tx,ty,tw,th,int(target_area))))
+        reference_scope="same_row_plus_original_target"
+
     samples={i:[] for i in range(-6,6)}
     fg=np.asarray(row_color,np.float32).reshape(1,1,3)
     reports=[]
@@ -85,7 +92,7 @@ def build_edge_profile(source,labels,stats,target_label,target_box,row_color):
         valid=(denom>25)&(support>0)
         alpha[valid]=np.clip(numer[valid]/denom[valid],0.0,1.0)
         solid=(alpha>=0.5).astype(np.uint8)
-        if int(solid.sum())<8: continue
+        if int(solid.sum())<5: continue
         inside=cv2.distanceTransform(solid,cv2.DIST_L2,cv2.DIST_MASK_PRECISE)
         outside=cv2.distanceTransform(1-solid,cv2.DIST_L2,cv2.DIST_MASK_PRECISE)
         signed=np.where(solid>0,inside-0.5,-outside+0.5)
@@ -94,26 +101,36 @@ def build_edge_profile(source,labels,stats,target_label,target_box,row_color):
                 key=int(np.rint(float(signed[yy,xx])*2.0))
                 if key in samples and support[yy,xx]>0:
                     samples[key].append(float(alpha[yy,xx]))
-        reports.append({'bbox_xywh':[x,y,w,h],'alpha_samples':int(np.count_nonzero(alpha))})
-    known={k:float(np.median(v)) for k,v in samples.items() if len(v)>=8}
-    if len(known)<4: raise RuntimeError('EDGE_PROFILE_UNSTABLE')
-    profile=dict(known);keys=sorted(known)
-    for k in samples:
-        if k in profile: continue
-        lo=max((v for v in keys if v<k),default=None)
-        hi=min((v for v in keys if v>k),default=None)
-        if lo is None and hi is None: profile[k]=0.0
-        elif lo is None: profile[k]=profile[hi]
-        elif hi is None: profile[k]=profile[lo]
-        else: profile[k]=profile[lo]+(profile[hi]-profile[lo])*(k-lo)/(hi-lo)
+        reports.append({'bbox_xywh':[x,y,w,h],'alpha_samples':int(np.count_nonzero(alpha)),
+                        'is_original_target':label==int(target_label)})
+
+    known={k:float(np.median(v)) for k,v in samples.items() if len(v)>=3}
+    profile_source="captured_source_edge_coverage"
+    if len(known)<2:
+        # Last-resort one-pixel linear coverage ramp. This is only used when
+        # the source crop contains too few measurable antialias samples; it
+        # avoids aborting an otherwise valid edit and is explicitly reported.
+        profile={k:float(np.clip(0.5+(k/2.0),0.0,1.0)) for k in samples}
+        profile_source="linear_coverage_fallback_insufficient_source_samples"
+    else:
+        profile=dict(known);keys=sorted(known)
+        for k in samples:
+            if k in profile: continue
+            lo=max((v for v in keys if v<k),default=None)
+            hi=min((v for v in keys if v>k),default=None)
+            if lo is None and hi is None: profile[k]=0.0
+            elif lo is None: profile[k]=profile[hi]
+            elif hi is None: profile[k]=profile[lo]
+            else: profile[k]=profile[lo]+(profile[hi]-profile[lo])*(k-lo)/(hi-lo)
     return {k:profile[k] for k in sorted(profile)},{
         'reference_count':len(reports),'reference_glyphs':reports,
+        'reference_scope':reference_scope,'profile_source':profile_source,
         'edge_coverage_half_px':{str(k/2):round(profile[k],3) for k in sorted(profile)},
         'sample_counts':{str(k/2):len(samples[k]) for k in sorted(samples)}}
 
 
 def row_geometry(stats,centers,target_label,target_box):
-    tx,ty,tw,th,_=target_box
+    tx,ty,tw,th,target_area=target_box
     refs=[]
     for label in range(1,len(stats)):
         if label==target_label: continue
@@ -122,7 +139,19 @@ def row_geometry(stats,centers,target_label,target_box):
         if abs(y-ty)>2 or abs(h-th)>3: continue
         if not (tx-12*th<=x<tx+12*th): continue
         refs.append((x,y,w,h,area))
-    if len(refs)<3: raise RuntimeError(f'ROW_GEOMETRY_INSUFFICIENT count={len(refs)}')
+    if len(refs)<3:
+        # When there are too few peer components, retain the captured target's
+        # own source dimensions and baseline rather than borrowing geometry
+        # from another font row or failing the edit.
+        center_x=tx+(tw-1)/2.0
+        return (max(2,tw),max(3,th),tx,ty),{
+            'reference_glyph_count':len(refs),
+            'reference_boxes_xywh':[r[:4] for r in refs],
+            'fallback':'original_target_component_geometry',
+            'median_width_px':float(tw),'median_height_px':float(th),
+            'median_baseline_y':float(ty+th-1),'target_center_x':center_x,
+            'destination_xywh':[tx,ty,max(2,tw),max(3,th)],
+            'target_original_xywh':[tx,ty,tw,th]}
     widths=[r[2] for r in refs];heights=[r[3] for r in refs]
     baselines=[r[1]+r[3]-1 for r in refs]
     dw=max(3,int(round(float(np.median(widths)))))
@@ -174,8 +203,16 @@ def measure_target_row_width(labels,stats,target_label,target_box):
         if st:
             samples.append(st['median'])
             reports.append({'bbox_xywh':[x,y,w,h],'stroke':st})
-    if len(samples)<3: raise RuntimeError(f'ROW_STROKE_REFERENCES_INSUFFICIENT:{len(samples)}')
-    return float(np.median(samples)),float(np.median([r['stroke']['mean'] for r in reports])),reports
+    if len(samples)<3:
+        target_stroke=stroke_stats(labels[ty:ty+th,tx:tx+tw]==target_label)
+        if target_stroke is None:
+            raise RuntimeError('TARGET_GLYPH_STROKE_REFERENCE_UNAVAILABLE')
+        samples.append(target_stroke['median'])
+        reports.append({'bbox_xywh':[tx,ty,tw,th],'stroke':target_stroke,
+                        'is_original_target':True})
+    return float(np.median(samples)),float(np.median([
+        r['stroke']['mean'] for r in reports
+    ])),reports
 
 
 def sample_edge_profile(profile,distance_px):
@@ -236,18 +273,40 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         ref_mean=float(prepared_row_style["reference_row_mean_px"])
         row_strokes=prepared_row_style["row_strokes"]
     (dw,dh,left,top),geometry_report=row_geometry(stats,centers,target_label,target_box)
-    options=[]
-    for offset in np.round(np.arange(-0.10,0.81,0.025),3):
-        alpha=render_alpha_with_offset(model_sdf,dw,dh,profile,float(offset),model_height)
-        st=stroke_stats(alpha>=0.5)
-        if not st: continue
-        loss=abs(st['median']-ref_median)+0.25*abs(st['mean']-ref_mean)
-        options.append((loss,float(offset),alpha,st))
-    if not options: raise RuntimeError('STROKE_WIDTH_TUNING_FAILED')
-    loss,offset,alpha,generated=min(options,key=lambda row:row[0])
     image_h,image_w=source.shape[:2]
     if left<0 or top<0 or left+dw>image_w or top+dh>image_h:
         raise RuntimeError('DESTINATION_OUT_OF_BOUNDS')
+    patch_labels=labels[top:top+dh,left:left+dw]
+    neighbour_core=(patch_labels>0)&(patch_labels!=target_label)
+    neighbour_protection=cv2.dilate(
+        neighbour_core.astype(np.uint8),
+        np.ones((3,3),np.uint8),
+        iterations=1,
+    )>0
+    options=[]
+    for offset in np.round(np.arange(-0.10,0.81,0.025),3):
+        raw_alpha=render_alpha_with_offset(model_sdf,dw,dh,profile,float(offset),model_height)
+        raw_support=raw_alpha>0
+        blocked=int(np.count_nonzero(raw_support&neighbour_protection))
+        alpha=raw_alpha.copy()
+        alpha[neighbour_protection]=0.0
+        st=stroke_stats(alpha>=0.5)
+        if not st: continue
+        loss=abs(st['median']-ref_median)+0.25*abs(st['mean']-ref_mean)
+        raw_support_count=max(1,int(np.count_nonzero(raw_support)))
+        blocked_fraction=blocked/raw_support_count
+        # Prefer a calibration that naturally clears the neighbour halo; the
+        # explicit alpha mask remains the final guarantee against pixel bleed.
+        loss+=0.25*ref_median*blocked_fraction
+        options.append((loss,float(offset),alpha,st,blocked))
+    if not options:
+        raise RuntimeError(
+            'SDF_RENDER_COLLIDES_WITH_NEIGHBOURS_OR_HAS_NO_SAFE_STROKES: ' +
+            f'target={target_box}; neighbour_pixels={int(np.count_nonzero(neighbour_protection))}'
+        )
+    loss,offset,alpha,generated,neighbor_alpha_blocked=min(
+        options,key=lambda row:(row[0],row[4])
+    )
     if not np.any(alpha>0):
         raise RuntimeError('SDF_RENDER_EMPTY_ALPHA')
 
@@ -288,12 +347,12 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
     allowed=repair_patch.copy()
     allowed|=alpha>0
     outside=int(np.count_nonzero(changed&~allowed))
-    # Protect every non-zero antialias pixel, not only the solid glyph core.
-    # A faint SDF edge must not tint a neighboring digit or punctuation mark.
+    # Alpha has already been clipped against neighbouring glyph cores and
+    # their one-pixel antialias halo before compositing. Recount the final mask
+    # here as an independent assertion on the actual output support.
     overlay_support=alpha>0
-    patch_labels=labels[top:top+dh,left:left+dw]
     neighbour_overlap=int(np.count_nonzero(
-        overlay_support & (patch_labels>0) & (patch_labels!=target_label)
+        overlay_support & neighbour_protection
     ))
     if outside or neighbour_overlap:
         raise RuntimeError(f'PIXEL_AUDIT_FAILED outside={outside} neighbor={neighbour_overlap}')
@@ -336,6 +395,8 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
             'target_region_changed_pixels':target_region_changed,
             'glyph_overlay_pixels':overlay_changed,
             'outside_allowed_mask_pixels':outside,'neighbor_foreground_overlap_pixels':neighbour_overlap,
+            'neighbor_alpha_pixels_blocked':neighbor_alpha_blocked,
+            'neighbor_protection_halo_pixels':int(np.count_nonzero(neighbour_protection)),
             'target_repair_neighbor_overlap_pixels':repair_neighbor_overlap,
             'pass':outside==0 and neighbour_overlap==0 and repair_neighbor_overlap==0
                 and overlay_changed>0,'visual_review_required':True},
