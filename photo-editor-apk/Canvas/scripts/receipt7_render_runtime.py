@@ -287,10 +287,12 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
     allowed=repair_patch.copy()
     allowed|=alpha>0
     outside=int(np.count_nonzero(changed&~allowed))
-    core=alpha>=0.5
+    # Protect every non-zero antialias pixel, not only the solid glyph core.
+    # A faint SDF edge must not tint a neighboring digit or punctuation mark.
+    overlay_support=alpha>0
     patch_labels=labels[top:top+dh,left:left+dw]
     neighbour_overlap=int(np.count_nonzero(
-        core & (patch_labels>0) & (patch_labels!=target_label)
+        overlay_support & (patch_labels>0) & (patch_labels!=target_label)
     ))
     if outside or neighbour_overlap:
         raise RuntimeError(f'PIXEL_AUDIT_FAILED outside={outside} neighbor={neighbour_overlap}')
