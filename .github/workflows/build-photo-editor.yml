@@ -125,7 +125,7 @@ jobs:
       - name: Generate and verify 49-style digit font library
         run: |
           set -euo pipefail
-          python -m pip install Pillow==12.3.0
+          python -m pip install Pillow==12.3.0 numpy==1.26.4
           python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
             --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
           test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
@@ -330,7 +330,7 @@ jobs:
       - name: Generate and verify 49-style digit font library
         run: |
           set -euo pipefail
-          python -m pip install Pillow==12.3.0
+          python -m pip install Pillow==12.3.0 numpy==1.26.4
           python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
             --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
           test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
