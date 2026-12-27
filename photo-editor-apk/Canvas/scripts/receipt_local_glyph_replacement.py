@@ -1508,6 +1508,10 @@ def replace_batch_from_bytes(
             "donor_component_label": (
                 int(donor_label_override) if donor_label_override is not None else None
             ),
+            "font_model_key": (
+                int(request["font_model_key"])
+                if request.get("font_model_key") is not None else None
+            ),
             "target_count": len(resolved),
             "shared_full_image_scan": True,
             "shared_background_repair": True,
@@ -1545,11 +1549,15 @@ def replace_batch_from_bytes(
         )
 
     changed_pixels = int(np.count_nonzero(changed))
-    font_scan_sources = [
-        report.get("replacement", {}).get("model", {}).get("segmentation_source")
-        for report in reports
-        if report.get("replacement", {}).get("model", {}).get("segmentation_source") is not None
-    ]
+    font_scan_source_by_model = {}
+    for index, report in enumerate(reports):
+        source_name = report.get("replacement", {}).get("model", {}).get("segmentation_source")
+        if source_name is None:
+            continue
+        model_key = report.get("batch", {}).get("font_model_key")
+        stable_key = int(model_key) if model_key is not None else f"target:{index}"
+        font_scan_source_by_model[stable_key] = source_name
+    font_scan_sources = list(font_scan_source_by_model.values())
     batch_report = {
         "target_count": len(resolved),
         "image_size": [width, height],
