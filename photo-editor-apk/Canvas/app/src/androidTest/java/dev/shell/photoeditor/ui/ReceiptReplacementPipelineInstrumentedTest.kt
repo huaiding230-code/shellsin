@@ -696,7 +696,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 // Same-size real donors exist, but only in other visual rows.
                 DigitCase("3", "9", 746f, 1331.5f, 212f, 1067.5f, expectCrossRow = true),
                 DigitCase("0", "8", 668f, 1062.5f, 645f, 1257f, expectCrossRow = true),
-                // No size-compatible native 7 exists; test both document glyph and 49-style font fallbacks.
+                // No size-compatible native 7 exists; test both document glyph and multi-style font fallbacks.
                 DigitCase("3", "7", 766f, 1494f, 223f, 1067.5f,
                     expectCrossRow = true, expectCompatible = false,
                     expectFontFallback = true, expectFontLibraryFallback = true),
@@ -862,7 +862,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                         fontFallbackCases++
                         if (digitCase.expectFontLibraryFallback) {
                             assertTrue(
-                                "The no-7-label case must exercise the 49-style font library: " + patchReport,
+                                "The no-7-label case must exercise the multi-style font library: " + patchReport,
                                 patchReport.contains("font_library_fitted_sdf") &&
                                     patchReport.contains("best_font_fit_iou"),
                             )
@@ -994,7 +994,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 fontFallbackCases,
             )
             assertEquals(
-                "Exactly one missing-7 case must exercise the external 49-style font library",
+                "Exactly one missing-7 case must exercise the external multi-style font library",
                 cases.count { it.expectFontLibraryFallback },
                 fontLibraryFallbackCases,
             )
