@@ -108,6 +108,91 @@ def choose_same_row_color(
     }
 
 
+def choose_batch_row_colors_from_bytes(
+    encoded_image: bytes,
+    target_anchors_json: str,
+    block_size: int = 25,
+    threshold_c: int = 11,
+    anchor_radius: float = 8.0,
+):
+    """Choose one original-source ink color per selected visual row.
+
+    All selected targets on the same baseline/size cluster share the same
+    exact source-pixel color. This prevents independent per-target votes from
+    changing the winning color within one batch row.
+    """
+    encoded = np.frombuffer(bytes(encoded_image), dtype=np.uint8)
+    source = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    if source is None:
+        raise RuntimeError("BATCH_ROW_COLOR_INPUT_DECODE_FAILED")
+    gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+    binary = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV, int(block_size), int(threshold_c),
+    )
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(binary, 8)
+    anchors = json.loads(str(target_anchors_json))
+    if not anchors:
+        raise RuntimeError("BATCH_ROW_COLOR_TARGETS_EMPTY")
+    targets = []
+    for index, item in enumerate(anchors):
+        try:
+            x, y = float(item["x"]), float(item["y"])
+        except (KeyError, TypeError, ValueError):
+            raise RuntimeError(f"BATCH_ROW_COLOR_INVALID_ANCHOR index={index}")
+        _, match = find_component(binary, (x, y), float(anchor_radius))
+        _, label, box, _ = match
+        bx, by, bw, bh, _ = box
+        targets.append({
+            "index": index,
+            "label": int(label),
+            "box": tuple(map(int, box)),
+            "baseline": float(by + bh),
+            "height": int(bh),
+            "center_x": float(bx + bw / 2.0),
+        })
+
+    ordered = sorted(targets, key=lambda item: (item["baseline"], item["height"], item["center_x"]))
+    groups = []
+    for target in ordered:
+        chosen_group = None
+        for group in groups:
+            baseline = float(np.median([item["baseline"] for item in group]))
+            height = float(np.median([item["height"] for item in group]))
+            if abs(target["baseline"] - baseline) <= 3.0 and abs(target["height"] - height) <= 2.0:
+                chosen_group = group
+                break
+        if chosen_group is None:
+            groups.append([target])
+        else:
+            chosen_group.append(target)
+
+    results = [None] * len(targets)
+    for group_index, group in enumerate(groups):
+        representative_x = float(np.median([item["center_x"] for item in group]))
+        representative = min(group, key=lambda item: abs(item["center_x"] - representative_x))
+        color, vote_report = choose_same_row_color(
+            source, labels, stats, representative["label"], representative["box"]
+        )
+        report = dict(vote_report)
+        report.update({
+            "batch_shared": True,
+            "batch_row_group": group_index,
+            "batch_target_count": len(group),
+            "representative_target_bbox_xywh": list(representative["box"][:4]),
+            "chosen_bgr": list(map(int, color)),
+            "all_candidates_are_source_colors": True,
+        })
+        for target in group:
+            results[target["index"]] = {
+                "color_bgr": list(map(int, color)),
+                "report": report,
+            }
+    if any(item is None for item in results):
+        raise RuntimeError("BATCH_ROW_COLOR_ASSIGNMENT_INCOMPLETE")
+    return json.dumps(results, ensure_ascii=False)
+
+
 def recover_source_alpha(
     source: np.ndarray,
     labels: np.ndarray,
@@ -485,6 +570,7 @@ def replace_one(
     replacement_text: str = "",
     force_redraw: bool = False,
     font_model_data: dict | None = None,
+    row_color_override: tuple[int, int, int] | None = None,
 ):
     if block_size < 3 or block_size % 2 == 0:
         raise ValueError("ADAPTIVE_THRESHOLD_BLOCK_SIZE_MUST_BE_ODD_AND_GE_3")
@@ -497,6 +583,14 @@ def replace_one(
     _, target_match = find_component(binary, target_anchor, anchor_radius)
     _, target_label, target_box, target_center = target_match
     _, all_labels, all_stats, all_centers = cv2.connectedComponentsWithStats(binary, 8)
+
+    if row_color_override is not None:
+        row_color_override = tuple(map(int, row_color_override))
+        if len(row_color_override) != 3 or any(value < 0 or value > 255 for value in row_color_override):
+            raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_INVALID")
+        exact_color_present = np.any(np.all(source == np.asarray(row_color_override, dtype=np.uint8), axis=2))
+        if not exact_color_present:
+            raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE")
 
     if force_redraw:
         if replacement_text not in "0123456789" or len(replacement_text) != 1:
@@ -526,6 +620,7 @@ def replace_one(
             source_method=model_source,
             inpaint_radius=inpaint_radius,
             target_character=replacement_text,
+            row_color_override=row_color_override,
         )
 
     if donor_anchor is None:
@@ -570,9 +665,18 @@ def replace_one(
     repair_crop = source[patch_top:patch_bottom, patch_left:patch_right].copy()
     repaired = cv2.inpaint(repair_crop, target_support, inpaint_radius, cv2.INPAINT_TELEA)
 
-    row_color, color_report = choose_same_row_color(
-        source, all_labels, all_stats, target_label, target_box
-    )
+    if row_color_override is not None:
+        row_color = row_color_override
+        color_report = {
+            "method": "batch_shared_same_row_color_actual_source_color",
+            "chosen_bgr": list(row_color),
+            "all_candidates_are_source_colors": True,
+            "batch_shared": True,
+        }
+    else:
+        row_color, color_report = choose_same_row_color(
+            source, all_labels, all_stats, target_label, target_box
+        )
     output = source.copy()
     target_roi = output[patch_top:patch_bottom, patch_left:patch_right]
     target_roi[target_support > 0] = repaired[target_support > 0]
@@ -661,6 +765,7 @@ def replace_from_bytes(
     replacement_text="",
     force_redraw=False,
     font_model_data=None,
+    row_color_override_json=None,
 ):
     """Android/Chaquopy entry point: OCR coordinates are anchors, not glyph masks."""
     encoded = np.frombuffer(bytes(encoded_image), dtype=np.uint8)
@@ -679,6 +784,10 @@ def replace_from_bytes(
         replacement_text=str(replacement_text),
         force_redraw=bool(force_redraw),
         font_model_data=font_model_data,
+        row_color_override=(
+            tuple(map(int, json.loads(str(row_color_override_json))))
+            if row_color_override_json is not None else None
+        ),
     )
     ok, output_png = cv2.imencode(".png", output)
     if not ok:
