@@ -128,8 +128,10 @@ for file in \
   receipt-real-scan-5-to-6.png \
   synthetic-digit-matrix-report.txt \
   synthetic-scan-3-to-7.png synthetic-scan-4-to-9.png \
-  synthetic-scan-5-to-0.png synthetic-3-to-7.png \
-  synthetic-4-to-9.png synthetic-5-to-0.png; do
+  synthetic-scan-5-to-0.png synthetic-scan-6-to-8.png \
+  synthetic-scan-2-to-9.png synthetic-scan-7-to-8.png \
+  synthetic-scan-5-to-6.png synthetic-receipt-five-target-batch.png \
+  synthetic-receipt-two-target-batch.png; do
   if [[ -n "$APP_PACKAGE" ]]; then
     timeout 10s adb pull "$DEVICE_FILES/$file" "$OUT/" 2>/dev/null || true
   fi
