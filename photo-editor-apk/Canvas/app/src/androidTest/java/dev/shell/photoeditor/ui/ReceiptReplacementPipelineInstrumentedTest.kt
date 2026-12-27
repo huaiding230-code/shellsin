@@ -1685,20 +1685,17 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     patch!!.reports.forEachIndexed { index, entry ->
                         assertTrue(
                             fixtureName + " target " + selected[index].id + " failed: " + entry,
-                            entry.contains("\"pass\": true") || entry.contains("\"pass\":true"),
+                            entry.contains("\\"pass\\": true") || entry.contains("\\"pass\\":true"),
                         )
                     }
-                    val batchReport = patch!!.reports.first()
-                        .substringAfter("批量总审计=")
-                        .substringBefore("；替换 ")
+                    val batchReport = JSONObject(
+                        patch!!.reports.first().substringAfter("批量总审计=").substringBefore("；替换 "),
+                    )
                     assertTrue(
                         fixtureName + " must reuse the capture scan",
-                        batchReport.contains("\"segmentation_reused_from_capture\": true"),
+                        batchReport.optBoolean("segmentation_reused_from_capture", false),
                     )
-                    assertTrue(
-                        fixtureName + " must use one shared union background repair",
-                        batchReport.contains("\"union_background_repair_passes\": 1"),
-                    )
+                    assertEquals(1, batchReport.optInt("union_background_repair_passes", 0))
                     output = source.copy(Bitmap.Config.ARGB_8888, true)
                         ?: error("Could not allocate receipt output for " + fixtureName)
                     val patchBitmap = patch!!.bitmap.asAndroidBitmap()
