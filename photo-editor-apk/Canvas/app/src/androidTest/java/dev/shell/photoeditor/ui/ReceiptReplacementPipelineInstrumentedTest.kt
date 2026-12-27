@@ -1117,7 +1117,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 DigitCase(
                     "1", "7", 794f, 1450.5f, 223f, 1067.5f,
                     expectCrossRow = true, expectCompatible = false,
-                    expectFontFallback = true,
+                    expectFontFallback = true, expectVectorFallback = true,
                 ),
             )
 
@@ -1211,7 +1211,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     " changedPixels=" + ordinaryBatch.changedPixels,
             )
 
-            Log.i("PhotoEditorE2E", "REAL_RECEIPT_FONT_LIBRARY_BATCH_START targets=" + vectorFallbackCases.size)
+            Log.i("PhotoEditorE2E", "REAL_RECEIPT_GPT_VECTOR_BATCH_START targets=" + vectorFallbackCases.size)
             val fallbackBatch = PythonReferenceReplacement.replaceFromOcr(
                 context = appContext,
                 source = sourceBitmap,
@@ -1223,11 +1223,11 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 batchScan = capture.batchScan,
             )
             vectorFallbackPatch = fallbackBatch
-            assertEquals("Font-library batch must return one report per target", vectorFallbackCases.size,
+            assertEquals("GPT vector batch must return one report per target", vectorFallbackCases.size,
                 fallbackBatch.reports.size)
             Log.i(
                 "PhotoEditorE2E",
-                "REAL_RECEIPT_FONT_LIBRARY_BATCH_DONE targets=" + fallbackBatch.reports.size +
+                "REAL_RECEIPT_GPT_VECTOR_BATCH_DONE targets=" + fallbackBatch.reports.size +
                     " changedPixels=" + fallbackBatch.changedPixels,
             )
 
@@ -1776,7 +1776,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     entry.contains("gpt_vector_path_same_row_calibrated") &&
                         entry.contains("normalized_path") &&
                         entry.contains("stroke_calibration"))
-                assertTrue("Font fallback did not pass the target pixel audit: " + entry,
+                assertTrue("GPT vector fallback did not pass the target pixel audit: " + entry,
                     entry.contains("\"pass\": true") || entry.contains("\"pass\":true"))
             }
             reverse = PythonReferenceReplacement.replaceFromOcr(
@@ -1810,7 +1810,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 forwardBitmap.getPixels(a, 0, source.width, 0, 0, source.width, source.height)
                 reverseBitmap.getPixels(b, 0, source.width, 0, 0, source.width, source.height)
                 assertTrue("Missing-seven fallback depends on selected-target order", a.contentEquals(b))
-                persistBitmapToSharedPictures(appContext, "receipt-real-two-seven-font-batch.png", forwardBitmap)
+                persistBitmapToSharedPictures(appContext, "receipt-real-two-seven-gpt-vector-batch.png", forwardBitmap)
             } finally {
                 forwardBitmap.recycle()
                 reverseBitmap.recycle()
