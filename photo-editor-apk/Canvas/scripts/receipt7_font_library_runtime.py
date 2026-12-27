@@ -8,7 +8,7 @@ import numpy as np
 
 X_SCALES = (0.70, 0.85, 1.00, 1.15, 1.30)
 WEIGHTS = (-1, 0, 1)
-TOP_FONTS = 8
+TOP_FONTS = 3
 CANONICAL_W = 128
 CANONICAL_H = 256
 MODEL_HEIGHT = 24
@@ -25,13 +25,19 @@ def _tight_binary(mask):
     return result
 
 
-def extract_observed_glyphs(binary, observations):
+def extract_observed_glyphs(binary, observations, target_class="digit"):
     height, width = binary.shape[:2]
     grouped = defaultdict(list)
     for item in observations:
         text = str(item.get('text', ''))
         if len(text) != 1 or not text.isascii() or not text.isalnum() or text == '7':
             continue
+        if target_class == "digit" and not text.isdigit():
+            continue
+        if target_class == "letter" and not text.isalpha():
+            continue
+        if target_class not in ("digit", "letter", "alnum"):
+            raise ValueError(f"unsupported font-fit character class: {target_class}")
         try:
             x, y, w, h = (int(item[k]) for k in ('x', 'y', 'w', 'h'))
         except (KeyError, TypeError, ValueError):
@@ -101,7 +107,7 @@ def _normalize_sdf(mask):
     return cv2.remap(sdf,map_x,map_y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT,borderValue=-10.0)
 
 
-def build_font_library_model(font_library_bytes, binary, observations, top_count=TOP_FONTS):
+def build_font_library_model(font_library_bytes, binary, observations, top_count=TOP_FONTS, target_class="digit"):
     """Fit candidate typefaces to visible non-7 receipt glyphs, then fuse 7 SDFs."""
     library = np.load(io.BytesIO(bytes(font_library_bytes)), allow_pickle=False)
     charset = [str(c) for c in library['charset']]
@@ -124,10 +130,16 @@ def build_font_library_model(font_library_bytes, binary, observations, top_count
         decoded_cache[key]=result
         return result
 
-    observed=extract_observed_glyphs(binary, observations)
+    observed=extract_observed_glyphs(binary, observations, target_class=target_class)
     char_types=len(set(c for c,_ in observed))
-    if len(observed)<20 or char_types<10:
-        raise RuntimeError(f'FONT_FIT_INSUFFICIENT_OCR_SAMPLES samples={len(observed)} types={char_types}')
+    min_types = 3 if target_class == "digit" else 6
+    min_samples = 6 if target_class == "digit" else 12
+    if len(observed)<min_samples or char_types<min_types:
+        raise RuntimeError(
+            f'FONT_FIT_INSUFFICIENT_PEER_SAMPLES class={target_class} '
+            f'samples={len(observed)} types={char_types} '
+            f'required_samples={min_samples} required_types={min_types}'
+        )
     results=[]
     for fi in range(font_count):
         if '7' not in char_index:
@@ -145,7 +157,7 @@ def build_font_library_model(font_library_bytes, binary, observations, top_count
                     if key not in cache:
                         cache[key]=_template_transform(template_get(fi,ci),actual.shape[0],xs,weight)
                     grouped[character].append(_centered_iou(actual,cache[key]))
-                if len(grouped)<10:
+                if len(grouped)<min_types:
                     continue
                 score=float(np.mean([np.median(values) for values in grouped.values()]))
                 if best is None or score>best['train_iou']:
@@ -163,8 +175,9 @@ def build_font_library_model(font_library_bytes, binary, observations, top_count
         rendered=_template_transform(glyph7,MODEL_HEIGHT,candidate['xscale'],candidate['weight'])
         models.append(_normalize_sdf(rendered))
     model=np.median(np.stack(models,axis=0),axis=0).astype(np.float32)
-    report={'method':'all_non7_ocr_glyphs_fit_top_font_library_sdf_consensus',
-        'font_library_version':'v6_compact','font_library_bytes':len(font_library_bytes),
+    report={'method':'same_class_ocr_glyphs_fit_top_font_library_sdf_consensus',
+        'font_library_version':'v1_49_styles_62_ascii_alnum','font_library_bytes':len(font_library_bytes),
+        'target_character_class':target_class,
         'training_char_types':char_types,'training_glyph_samples':len(observed),
         'native_7_pixels_used_for_font_selection_or_generation':False,
         'selected_candidates':chosen,'candidate_scores':results,'consensus_fonts':len(chosen),
