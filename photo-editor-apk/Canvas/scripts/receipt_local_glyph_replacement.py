@@ -1408,22 +1408,41 @@ def replace_batch_from_bytes(
                 ),
             )
             row_color = row_color_by_index[representative["index"]]
-            edge_profile, edge_report = render_runtime.build_edge_profile(
-                source, labels, stats, representative["label"], representative["box"], row_color
+            needs_font_sdf = any(
+                bool(item["request"].get("force_redraw", False)) for item in group
             )
-            reference_median, reference_mean, row_strokes = (
-                render_runtime.measure_target_row_width(
-                    labels, stats, representative["label"], representative["box"]
+            needs_gpt_vector = any(
+                str(item["request"].get("render_mode", "")) == "gpt_vector_7"
+                for item in group
+            )
+            row_style = {"shared_visual_row_targets": len(group)}
+            if needs_font_sdf:
+                edge_profile, edge_report = render_runtime.build_edge_profile(
+                    source, labels, stats, representative["label"], representative["box"], row_color
                 )
-            )
-            row_style = {
-                "edge_profile": edge_profile,
-                "edge_report": edge_report,
-                "reference_row_median_px": reference_median,
-                "reference_row_mean_px": reference_mean,
-                "row_strokes": row_strokes,
-                "shared_visual_row_targets": len(group),
-            }
+                reference_median, reference_mean, row_strokes = (
+                    render_runtime.measure_target_row_width(
+                        labels, stats, representative["label"], representative["box"]
+                    )
+                )
+                row_style.update({
+                    "edge_profile": edge_profile,
+                    "edge_report": edge_report,
+                    "reference_row_median_px": reference_median,
+                    "reference_row_mean_px": reference_mean,
+                    "row_strokes": row_strokes,
+                })
+            if needs_gpt_vector:
+                gpt_row_stroke, gpt_row_width, gpt_row_report = (
+                    render_runtime.measure_gpt_same_row_stroke_style(
+                        labels, stats, representative["label"], representative["box"]
+                    )
+                )
+                row_style.update({
+                    "gpt_vector_row_stroke_px": gpt_row_stroke,
+                    "gpt_vector_row_glyph_width_px": gpt_row_width,
+                    "gpt_vector_row_stroke_report": gpt_row_report,
+                })
             for item in group:
                 row_style_by_index[item["index"]] = row_style
 
