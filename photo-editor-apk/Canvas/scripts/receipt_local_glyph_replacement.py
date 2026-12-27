@@ -1263,18 +1263,20 @@ def replace_batch_from_bytes(
     prepared_background = source.copy()
     prepared_background[repair_mask > 0] = inpainted[repair_mask > 0]
 
-    all_digit_targets = all(
-        not bool(item["request"].get("is_vertical", False))
-        and bool(item["request"].get("is_digit_target", False))
-        and len(str(item["request"].get("replacement_text", ""))) == 1
-        and str(item["request"].get("replacement_text", "")) in "0123456789"
-        for item in resolved
-    )
+    digit_targets = [
+        item for item in resolved
+        if (
+            not bool(item["request"].get("is_vertical", False))
+            and bool(item["request"].get("is_digit_target", False))
+            and len(str(item["request"].get("replacement_text", ""))) == 1
+            and str(item["request"].get("replacement_text", "")) in "0123456789"
+        )
+    ]
     row_color_by_index = {}
     row_color_report_by_index = {}
     row_style_by_index = {}
-    row_groups = _group_batch_targets(resolved) if all_digit_targets else []
-    if all_digit_targets:
+    row_groups = _group_batch_targets(digit_targets) if digit_targets else []
+    if digit_targets:
         for group in row_groups:
             color, color_report = _choose_batch_group_color(source, labels, stats, group)
             for item in group:
