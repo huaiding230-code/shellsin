@@ -341,6 +341,17 @@ internal object PythonReferenceReplacement {
                     }
                 }
 
+                val targetComponentLabel = batchScan?.componentLabelByOcrId?.get(target.id)
+                require(batchScan == null || targetComponentLabel != null) {
+                    "PYTHON_REFERENCE_CAPTURE_SCAN_MISSING_SELECTED_GLYPH_ID: " +
+                        "target=" + target.text + "#" + target.id
+                }
+                val donorComponentLabel = sample?.let { batchScan?.componentLabelByOcrId?.get(it.id) }
+                require(batchScan == null || sample == null || donorComponentLabel != null) {
+                    "PYTHON_REFERENCE_CAPTURE_SCAN_MISSING_DONOR_GLYPH_ID: " +
+                        "target=" + target.text + "#" + target.id +
+                        "; donor=" + sample?.text + "#" + (sample?.id ?: -1)
+                }
                 val sampleAnchor = sample?.let(::center)
                 val allowCrossRowDonor = sample?.let {
                     crossRowImageGlyphSampleIdsByTargetId[target.id]?.contains(it.id) == true
@@ -371,7 +382,9 @@ internal object PythonReferenceReplacement {
                         .put("allow_cross_row_donor", allowCrossRowDonor)
                         .put("replacement_text", replacement)
                         .put("force_redraw", redrawWithoutDonor)
-                        .put("font_model_key", fontModelKey ?: JSONObject.NULL),
+                        .put("font_model_key", fontModelKey ?: JSONObject.NULL)
+                        .put("target_component_label", targetComponentLabel ?: JSONObject.NULL)
+                        .put("donor_component_label", donorComponentLabel ?: JSONObject.NULL),
                 )
             }
 
