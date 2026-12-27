@@ -1788,6 +1788,10 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                         report.contains("best_font_fit_iou"),
                 )
                 assertTrue(
+                    "Font fallback repeated full-image segmentation instead of reusing captured glyph labels: " + report,
+                    report.contains("\"segmentation_source\": \"reused_final_capture_glyph_labels\""),
+                )
+                assertTrue(
                     "Every missing glyph must use the shared same-row edge/stroke style: " + report,
                     report.contains("\"row_style_shared\": true") &&
                         report.contains("\"row_style_group_target_count\": 3"),
@@ -1809,6 +1813,17 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     batchScan = capture.batchScan,
             )
             assertEquals("Reverse fallback batch must also return three reports", 3, reverse!!.reports.size)
+            val fallbackBatchAudit = forward!!.reports.first()
+                .substringAfter("批量总审计=")
+                .substringBefore("；替换 ")
+            assertTrue(
+                "All same-row targets must share one fitted font model, not rebuild a model for each glyph",
+                fallbackBatchAudit.contains("\"font_fallback_model_count\": 1"),
+            )
+            assertTrue(
+                "Font fallback must perform zero additional full-image segmentation passes",
+                fallbackBatchAudit.contains("\"font_fallback_internal_full_image_scans\": 0"),
+            )
 
             fun renderPatch(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
                 val output = source.copy(Bitmap.Config.ARGB_8888, true)
