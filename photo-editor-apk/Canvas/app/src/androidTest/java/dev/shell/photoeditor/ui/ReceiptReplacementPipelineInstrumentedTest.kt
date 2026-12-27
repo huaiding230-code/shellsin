@@ -679,7 +679,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 val donorY: Float,
                 val expectCrossRow: Boolean = false,
                 val expectCompatible: Boolean = true,
-                val expectVectorRedraw: Boolean = false,
+                val expectFontFallback: Boolean = false,
+                val expectFontLibraryFallback: Boolean = false,
             )
 
             // Coordinates are anchors only. The production pixel scanner still
@@ -695,14 +696,17 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 // Same-size real donors exist, but only in other visual rows.
                 DigitCase("3", "9", 746f, 1331.5f, 212f, 1067.5f, expectCrossRow = true),
                 DigitCase("0", "8", 668f, 1062.5f, 645f, 1257f, expectCrossRow = true),
-                // No size-compatible native 7 exists; both targets must use row-calibrated redraw.
+                // No size-compatible native 7 exists; test both document glyph and 49-style font fallbacks.
                 DigitCase("3", "7", 766f, 1494f, 223f, 1067.5f,
-                    expectCrossRow = true, expectCompatible = false, expectVectorRedraw = true),
+                    expectCrossRow = true, expectCompatible = false,
+                    expectFontFallback = true, expectFontLibraryFallback = true),
                 DigitCase("1", "7", 794f, 1450.5f, 223f, 1067.5f,
-                    expectCrossRow = true, expectCompatible = false, expectVectorRedraw = true),
+                    expectCrossRow = true, expectCompatible = false,
+                    expectFontFallback = true),
             )
 
-            var vectorRedrawCases = 0
+            var fontFallbackCases = 0
+            var fontLibraryFallbackCases = 0
             cases.forEach caseLoop@ { digitCase ->
                 val caseName = digitCase.from + "->" + digitCase.to
                 report.appendLine("")
@@ -812,9 +816,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         referenceCharacters = allCharacters,
                         replacements = listOf(digitCase.to),
                     )
-                    if (digitCase.expectVectorRedraw) {
+                    if (digitCase.expectFontFallback) {
                         assertTrue(
-                            "A vector-redraw case must not select an incompatible native donor",
+                            "A font-fallback case must not select an incompatible native donor",
                             capture.approvedImageGlyphSampleIdsByTargetId[target.id].orEmpty().isEmpty(),
                         )
                     }
@@ -825,11 +829,16 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         capture.snapshots.single().rendererReadbackFieldHashes.size,
                     )
 
+                    val replacementReferences = if (digitCase.expectFontLibraryFallback) {
+                        allCharacters.filter { it.text != digitCase.to }
+                    } else {
+                        allCharacters
+                    }
                     val patch = PythonReferenceReplacement.replace(
                         context = appContext,
                         source = sourceBitmap,
                         selectedCharacters = listOf(target),
-                        referenceCharacters = allCharacters,
+                        referenceCharacters = replacementReferences,
                         replacements = listOf(digitCase.to),
 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                     crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
@@ -841,15 +850,24 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                             patchReport.contains("\"pass\":true"),
                     )
                     assertTrue("Production pipeline changed no pixels", patch.changedPixels > 0)
-                    if (digitCase.expectVectorRedraw) {
+                    if (digitCase.expectFontFallback) {
                         assertTrue(
-                            "Missing 7 must be redrawn from row style, not copied from a donor: " + patchReport,
-                            patchReport.contains("row_calibrated_vector_redraw") &&
+                            "Missing 7 must use a fitted digit model, not copy a donor: " + patchReport,
+                            (patchReport.contains("same_document_digit_sdf_consensus") ||
+                                patchReport.contains("font_library_fitted_sdf")) &&
                                 patchReport.contains("\"native_donor_used\": false") &&
                                 patchReport.contains("\"bitmap_scaling_used\": false") &&
                                 patchReport.contains("\"source_glyph_pixels_copied\": 0"),
                         )
-                        vectorRedrawCases++
+                        fontFallbackCases++
+                        if (digitCase.expectFontLibraryFallback) {
+                            assertTrue(
+                                "The no-7-label case must exercise the 49-style font library: " + patchReport,
+                                patchReport.contains("font_library_fitted_sdf") &&
+                                    patchReport.contains("best_font_fit_iou"),
+                            )
+                            fontLibraryFallbackCases++
+                        }
                     }
 
                     val output = Bitmap.createBitmap(
@@ -950,7 +968,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             report.insert(0,
                 "Android original-photo test: " + successfulCases + "/" +
                     cases.size + " replacements passed; " +
-                    "row-calibrated vector redraws=" + vectorRedrawCases +
+                    "font-library fallback cases=" + fontLibraryFallbackCases +
+                    "; total no-donor font fallback cases=" + fontFallbackCases +
                     "; distinct target pixel rows=" + testedPixelRows.size + "\n" +
                     "Failures: " + failedCases.joinToString(" | ") + "\n\n")
             File(outputDirectory, "receipt-real-multidigit-report.txt").writeText(report.toString())
@@ -970,9 +989,14 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 testedPixelRows.size >= 8,
             )
             assertEquals(
-                "Both missing-7 cases must run through row-calibrated vector redraw",
-                cases.count { it.expectVectorRedraw },
-                vectorRedrawCases,
+                "Both missing-7 cases must use a no-donor fitted glyph model",
+                cases.count { it.expectFontFallback },
+                fontFallbackCases,
+            )
+            assertEquals(
+                "Exactly one missing-7 case must exercise the external 49-style font library",
+                cases.count { it.expectFontLibraryFallback },
+                fontLibraryFallbackCases,
             )
         } catch (failure: Throwable) {
             File(outputDirectory, "receipt-real-multidigit-failure.txt")
