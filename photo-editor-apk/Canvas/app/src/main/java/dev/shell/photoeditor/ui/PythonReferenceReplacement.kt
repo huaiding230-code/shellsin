@@ -213,7 +213,10 @@ internal object PythonReferenceReplacement {
                         (quad[2].y + quad[3].y) * 0.5f,
                     )
                 } else {
-                    Offset(target.bounds.center.x, target.bounds.bottom.toFloat())
+                    Offset(
+                        target.bounds.center.x.toFloat(),
+                        target.bounds.bottom.toFloat(),
+                    )
                 }
                 val axisDx = if (quad.size == 4) quad[1].x - quad[0].x else 1f
                 val axisDy = if (quad.size == 4) quad[1].y - quad[0].y else 0f
