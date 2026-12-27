@@ -341,6 +341,23 @@ internal fun mapReplacementTextToSelection(
     }
 }
 
+
+/** Keep unchanged glyphs in the validated sequence, but do not send them to the renderer. */
+internal fun mapChangedGlyphsToReplacement(
+    instruction: ReplacementInstruction,
+    selectedCharacters: List<VisualCharacterHint>,
+): List<Pair<VisualCharacterHint, String>> {
+    val ordered = selectedCharacters.sortedWith(
+        compareBy<VisualCharacterHint> { it.normalizedCenterY }
+            .thenBy { it.normalizedCenterX }
+            .thenBy { it.id },
+    )
+    val mapped = mapReplacementTextToSelection(instruction, ordered)
+    return ordered.zip(mapped).filter { (target, replacement) ->
+        target.text != replacement
+    }
+}
+
 internal fun buildVisualCharacterHints(
     regions: List<OcrTextRegion>,
     imageWidth: Int,

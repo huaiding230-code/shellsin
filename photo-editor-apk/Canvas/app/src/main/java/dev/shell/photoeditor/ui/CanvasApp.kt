@@ -386,13 +386,20 @@ fun CanvasApp(
                 .thenBy { it.normalizedCenterX }
                 .thenBy { it.id },
         )
-        val replacements = try {
-            mapReplacementTextToSelection(instruction, orderedSelectedCharacters)
+        val changedGlyphs = try {
+            mapChangedGlyphsToReplacement(instruction, orderedSelectedCharacters)
         } catch (failure: IllegalArgumentException) {
             textReplacementErrorMessage = failure.message ?: "所选字符与替换指令不匹配。"
             textReplacementError = true
             return
         }
+        if (changedGlyphs.isEmpty()) {
+            textReplacementErrorMessage = "新旧文字完全相同，无需替换。"
+            textReplacementError = true
+            return
+        }
+        val targetsToReplace = changedGlyphs.map { it.first }
+        val replacements = changedGlyphs.map { it.second }
 
         textReplacementLoading = true
         textReplacementError = false
@@ -408,7 +415,7 @@ fun CanvasApp(
                 val captureResult = withContext(Dispatchers.Default) {
                     captureTextCharacterSnapshots(
                         image = sourceImage,
-                        characters = orderedSelectedCharacters,
+                        characters = targetsToReplace,
                         referenceCharacters = referenceCharacters,
                         replacements = replacements,
                     )

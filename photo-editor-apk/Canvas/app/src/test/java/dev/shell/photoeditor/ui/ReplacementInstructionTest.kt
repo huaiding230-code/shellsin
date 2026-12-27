@@ -104,6 +104,9 @@ class ReplacementInstructionTest {
             listOf("1", "2", "3", "4", "5", "6", ".", "7", "8"),
             mapReplacementTextToSelection(instruction, resolved.candidates),
         )
+        val changed = mapChangedGlyphsToReplacement(instruction, resolved.candidates)
+        assertEquals("Unchanged decimal point must stay untouched", 8, changed.size)
+        assertTrue(changed.none { it.first.text == "." })
     }
 
     @Test
