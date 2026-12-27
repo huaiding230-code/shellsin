@@ -836,20 +836,36 @@ internal fun scanPythonReferenceGlyphs(
         val finalLabels = IntArray(pixelCountLong.toInt())
         val finalStats = IntArray(finalComponentRows * 5)
         val finalCenters = FloatArray(finalComponentRows * 2)
-        fun assignFinalComponent(componentLabel: Int, indices: IntArray, sourceName: String) {
+        fun assignFinalComponent(
+            componentLabel: Int,
+            indices: IntArray,
+            sourceName: String,
+            ignorePixelsAlreadyOwnedByMergedGlyphs: Boolean = false,
+        ) {
             check(indices.isNotEmpty()) {
                 "PYTHON_SCAN_FINAL_COMPONENT_HAS_NO_SOURCE_PIXELS: $sourceName"
             }
+            indices.forEach { sourceIndex ->
+                check(sourceIndex in finalLabels.indices) {
+                    "PYTHON_SCAN_FINAL_COMPONENT_PIXEL_OUT_OF_RANGE: $sourceName index=$sourceIndex"
+                }
+            }
+            // A tiny raw CC may already have been merged into a larger glyph
+            // as a detached dot/stroke. Preserve only the pixels that remain
+            // unattached; never assign the same source pixel to two labels.
+            val effectiveIndices = if (ignorePixelsAlreadyOwnedByMergedGlyphs) {
+                indices.filter { finalLabels[it] == 0 }.toIntArray()
+            } else {
+                indices
+            }
+            if (effectiveIndices.isEmpty()) return
             var left = width
             var top = height
             var right = -1
             var bottom = -1
             var sumX = 0.0
             var sumY = 0.0
-            indices.forEach { sourceIndex ->
-                check(sourceIndex in finalLabels.indices) {
-                    "PYTHON_SCAN_FINAL_COMPONENT_PIXEL_OUT_OF_RANGE: $sourceName index=$sourceIndex"
-                }
+            effectiveIndices.forEach { sourceIndex ->
                 check(finalLabels[sourceIndex] == 0) {
                     "PYTHON_SCAN_FINAL_COMPONENT_PIXEL_OWNED_TWICE: $sourceName index=$sourceIndex"
                 }
@@ -868,9 +884,9 @@ internal fun scanPythonReferenceGlyphs(
             finalStats[offset + 1] = top
             finalStats[offset + 2] = right - left
             finalStats[offset + 3] = bottom - top
-            finalStats[offset + 4] = indices.size
-            finalCenters[componentLabel * 2] = (sumX / indices.size).toFloat()
-            finalCenters[componentLabel * 2 + 1] = (sumY / indices.size).toFloat()
+            finalStats[offset + 4] = effectiveIndices.size
+            finalCenters[componentLabel * 2] = (sumX / effectiveIndices.size).toFloat()
+            finalCenters[componentLabel * 2 + 1] = (sumY / effectiveIndices.size).toFloat()
         }
         glyphs.forEachIndexed { glyphIndex, glyph ->
             assignFinalComponent(
@@ -884,6 +900,7 @@ internal fun scanPythonReferenceGlyphs(
                 componentLabel = glyphs.size + protectedIndex + 1,
                 indices = indices,
                 sourceName = "protected-small=$protectedIndex",
+                ignorePixelsAlreadyOwnedByMergedGlyphs = true,
             )
         }
         val componentLabelByOcrId = labelsByGlyphIndex.entries.associate { (glyphIndex, ocr) ->
