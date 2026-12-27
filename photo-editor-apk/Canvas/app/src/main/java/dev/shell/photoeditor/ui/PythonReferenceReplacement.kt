@@ -150,6 +150,28 @@ internal object PythonReferenceReplacement {
         try {
             prepareRuntime(context)
             val module = Python.getInstance().getModule("receipt_local_glyph_replacement")
+            val batchRowColors = if (selectedCharacters.size > 1) {
+                val anchors = JSONArray().apply {
+                    selectedCharacters.forEach { target ->
+                        val point = center(target)
+                        put(JSONObject().put("x", point.x.toDouble()).put("y", point.y.toDouble()))
+                    }
+                }.toString()
+                val colorsJson = module.callAttr(
+                    "choose_batch_row_colors_from_bytes",
+                    originalSourcePng,
+                    anchors,
+                    25,
+                    11,
+                    8.0,
+                ).toString()
+                JSONArray(colorsJson)
+            } else {
+                null
+            }
+            require(batchRowColors == null || batchRowColors.length() == selectedCharacters.size) {
+                "PYTHON_REFERENCE_BATCH_ROW_COLOR_COUNT_MISMATCH"
+            }
             fun isSingleDigit(value: String): Boolean =
                 value.codePointCount(0, value.length) == 1 &&
                     Character.isDigit(value.codePointAt(0))
@@ -282,6 +304,7 @@ internal object PythonReferenceReplacement {
                     replacement,
                     redrawWithoutDonor,
                     fontModelData,
+                    batchRowColors?.getJSONObject(index)?.getJSONArray("color_bgr")?.toString(),
                 )
                 val outputBytes = result.callAttr("__getitem__", "output_png")
                     .toJava(ByteArray::class.java)
@@ -320,8 +343,12 @@ internal object PythonReferenceReplacement {
                     ?.joinToString(",")
                     ?: "非数字OCR同行候选"
                 val renderMode = if (redrawWithoutDonor) "文档字形 SDF / 多字体库拟合重绘" else "真实像素供体复制"
+                val sharedColorSummary = batchRowColors?.getJSONObject(index)
+                    ?.getJSONArray("color_bgr")?.toString()
+                    ?: "单字原有同行投票"
                 reports += "替换 ${target.text}->${replacement}；绘制方式=$renderMode；目标锚点=(${targetAnchor.x},${targetAnchor.y})；" +
-                    "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=$approvedSampleSummary；跨行供体=$allowCrossRowDonor；Python报告=$reportJson"
+                    "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=$approvedSampleSummary；跨行供体=$allowCrossRowDonor；" +
+                    "批量同行统一颜色=$sharedColorSummary；Python报告=$reportJson"
             }
 
             current.setPixels(mergedPixels, 0, source.width, 0, 0, source.width, source.height)
