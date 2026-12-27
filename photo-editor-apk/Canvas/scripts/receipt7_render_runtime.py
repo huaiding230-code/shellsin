@@ -211,7 +211,8 @@ def render_alpha_with_offset(model_sdf,dw,dh,profile,offset_px,model_height):
 def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,target_match,
                            model_sdf,model_height,model_report,source_method,inpaint_radius=2.0,
                            target_character="7",row_color_override=None,
-                           prepared_background=None,prepared_repair_mask=None):
+                           prepared_background=None,prepared_repair_mask=None,
+                           prepared_row_style=None):
     tx,ty,tw,th,target_area=target_box
     if row_color_override is None:
         row_color,color_report=choose_row_color(source,labels,stats,target_label,target_box)
@@ -223,9 +224,16 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
             raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE")
         color_report={'method':'batch_shared_same_row_color_actual_source_color',
             'chosen_bgr':list(row_color),'all_candidates_are_source_colors':True,'batch_shared':True}
-    profile,edge_report=build_edge_profile(source,labels,stats,target_label,target_box,row_color)
+    if prepared_row_style is None:
+        profile,edge_report=build_edge_profile(source,labels,stats,target_label,target_box,row_color)
+        ref_median,ref_mean,row_strokes=measure_target_row_width(labels,stats,target_label,target_box)
+    else:
+        profile=prepared_row_style["edge_profile"]
+        edge_report=prepared_row_style["edge_report"]
+        ref_median=float(prepared_row_style["reference_row_median_px"])
+        ref_mean=float(prepared_row_style["reference_row_mean_px"])
+        row_strokes=prepared_row_style["row_strokes"]
     (dw,dh,left,top),geometry_report=row_geometry(stats,centers,target_label,target_box)
-    ref_median,ref_mean,row_strokes=measure_target_row_width(labels,stats,target_label,target_box)
     options=[]
     for offset in np.round(np.arange(-0.10,0.81,0.025),3):
         alpha=render_alpha_with_offset(model_sdf,dw,dh,profile,float(offset),model_height)
