@@ -797,15 +797,48 @@ internal fun scanPythonReferenceGlyphs(
         // cells, including touching-glyph splits and detached-stroke merges.
         // Thus capture, donor selection, target lookup and batch painting all
         // address the same pixel-glyph IDs, not the earlier raw CC labels.
-        val finalComponentRows = glyphs.size + 1
+        // Preserve every excluded tiny source component as a protected label.
+        // It is not a donor or OCR glyph, but the batch cleanup mask must never
+        // silently erase a small punctuation mark or detached neighboring stroke.
+        val eligibleRawComponentLabels = components.mapTo(mutableSetOf()) { it.label }
+        val protectedSmallComponents = ArrayList<IntArray>()
+        val protectedStatValues = IntArray(5)
+        for (rawLabel in 1 until stats.rows()) {
+            if (rawLabel in eligibleRawComponentLabels) continue
+            check(stats.get(rawLabel, 0, protectedStatValues) >= 5) {
+                "PYTHON_SCAN_PROTECTED_COMPONENT_STATS_READ_FAILED: label=$rawLabel"
+            }
+            val left = protectedStatValues[Imgproc.CC_STAT_LEFT]
+            val top = protectedStatValues[Imgproc.CC_STAT_TOP]
+            val componentWidth = protectedStatValues[Imgproc.CC_STAT_WIDTH]
+            val componentHeight = protectedStatValues[Imgproc.CC_STAT_HEIGHT]
+            val area = protectedStatValues[Imgproc.CC_STAT_AREA]
+            if (area <= 0 || componentWidth <= 0 || componentHeight <= 0) continue
+            val sourceIndices = IntArray(area)
+            var copied = 0
+            for (y in top until top + componentHeight) {
+                val rowOffset = y * width
+                for (x in left until left + componentWidth) {
+                    val sourceIndex = rowOffset + x
+                    if (labelPixels[sourceIndex] == rawLabel) {
+                        if (copied < sourceIndices.size) sourceIndices[copied++] = sourceIndex
+                    }
+                }
+            }
+            check(copied == area) {
+                "PYTHON_SCAN_PROTECTED_COMPONENT_PIXEL_COUNT_MISMATCH: " +
+                    "label=$rawLabel; stats=$area; copied=$copied"
+            }
+            protectedSmallComponents += sourceIndices
+        }
+
+        val finalComponentRows = glyphs.size + protectedSmallComponents.size + 1
         val finalLabels = IntArray(pixelCountLong.toInt())
         val finalStats = IntArray(finalComponentRows * 5)
         val finalCenters = FloatArray(finalComponentRows * 2)
-        glyphs.forEachIndexed { glyphIndex, glyph ->
-            val componentLabel = glyphIndex + 1
-            val indices = glyph.cell.sourceInkPixelIndices
+        fun assignFinalComponent(componentLabel: Int, indices: IntArray, sourceName: String) {
             check(indices.isNotEmpty()) {
-                "PYTHON_SCAN_FINAL_GLYPH_HAS_NO_SOURCE_PIXELS: glyph=$glyphIndex"
+                "PYTHON_SCAN_FINAL_COMPONENT_HAS_NO_SOURCE_PIXELS: $sourceName"
             }
             var left = width
             var top = height
@@ -815,10 +848,10 @@ internal fun scanPythonReferenceGlyphs(
             var sumY = 0.0
             indices.forEach { sourceIndex ->
                 check(sourceIndex in finalLabels.indices) {
-                    "PYTHON_SCAN_FINAL_GLYPH_PIXEL_OUT_OF_RANGE: glyph=$glyphIndex index=$sourceIndex"
+                    "PYTHON_SCAN_FINAL_COMPONENT_PIXEL_OUT_OF_RANGE: $sourceName index=$sourceIndex"
                 }
                 check(finalLabels[sourceIndex] == 0) {
-                    "PYTHON_SCAN_FINAL_GLYPH_PIXEL_OWNED_TWICE: glyph=$glyphIndex index=$sourceIndex"
+                    "PYTHON_SCAN_FINAL_COMPONENT_PIXEL_OWNED_TWICE: $sourceName index=$sourceIndex"
                 }
                 finalLabels[sourceIndex] = componentLabel
                 val x = sourceIndex % width
@@ -838,6 +871,20 @@ internal fun scanPythonReferenceGlyphs(
             finalStats[offset + 4] = indices.size
             finalCenters[componentLabel * 2] = (sumX / indices.size).toFloat()
             finalCenters[componentLabel * 2 + 1] = (sumY / indices.size).toFloat()
+        }
+        glyphs.forEachIndexed { glyphIndex, glyph ->
+            assignFinalComponent(
+                componentLabel = glyphIndex + 1,
+                indices = glyph.cell.sourceInkPixelIndices,
+                sourceName = "glyph=$glyphIndex",
+            )
+        }
+        protectedSmallComponents.forEachIndexed { protectedIndex, indices ->
+            assignFinalComponent(
+                componentLabel = glyphs.size + protectedIndex + 1,
+                indices = indices,
+                sourceName = "protected-small=$protectedIndex",
+            )
         }
         val componentLabelByOcrId = labelsByGlyphIndex.entries.associate { (glyphIndex, ocr) ->
             ocr.id to (glyphIndex + 1)
