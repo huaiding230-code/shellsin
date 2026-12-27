@@ -247,9 +247,13 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
     image_h,image_w=source.shape[:2]
     if left<0 or top<0 or left+dw>image_w or top+dh>image_h:
         raise RuntimeError('DESTINATION_OUT_OF_BOUNDS')
+    if not np.any(alpha>0):
+        raise RuntimeError('SDF_RENDER_EMPTY_ALPHA')
+
     old_core=(labels[ty:ty+th,tx:tx+tw]==target_label).astype(np.uint8)*255
     support=cv2.dilate(old_core,np.ones((3,3),np.uint8),iterations=1)
-    if prepared_background is None:
+    batch_patch_only = prepared_background is not None
+    if not batch_patch_only:
         repair_neighbor_overlap=int(np.count_nonzero(
             (support>0)&(labels[ty:ty+th,tx:tx+tw]>0)&
             (labels[ty:ty+th,tx:tx+tw]!=target_label)
@@ -261,7 +265,8 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         repair=np.zeros((image_h,image_w),np.uint8)
         repair[ty:ty+th,tx:tx+tw]=support
         cleaned=cv2.inpaint(source,repair,inpaint_radius,cv2.INPAINT_TELEA)
-        output=cleaned.copy()
+        output=cleaned[top:top+dh,left:left+dw].copy()
+        repair_patch=repair[top:top+dh,left:left+dw]>0
     else:
         if prepared_background.shape!=source.shape:
             raise RuntimeError('PREPARED_BACKGROUND_IMAGE_SIZE_MISMATCH')
@@ -269,25 +274,35 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
             raise RuntimeError('PREPARED_REPAIR_MASK_MISSING_OR_INVALID')
         repair_neighbor_overlap=0
         repair=prepared_repair_mask
-        output=prepared_background.copy()
-    bg=output[top:top+dh,left:left+dw].astype(np.float32)
+        output=prepared_background[top:top+dh,left:left+dw].copy()
+        repair_patch=prepared_repair_mask[top:top+dh,left:left+dw]>0
+
+    bg=output.astype(np.float32)
     fg=np.asarray(row_color,np.float32).reshape(1,1,3)
     composite=alpha[:,:,None]*fg+(1-alpha[:,:,None])*bg
-    output[top:top+dh,left:left+dw]=np.rint(composite).clip(0,255).astype(np.uint8)
-    changed=np.any(output!=source,axis=2)
-    allowed=repair>0
-    allowed[top:top+dh,left:left+dw]|=alpha>0
+    output[:,:]=np.rint(composite).clip(0,255).astype(np.uint8)
+
+    source_patch=source[top:top+dh,left:left+dw]
+    changed=np.any(output!=source_patch,axis=2)
+    allowed=repair_patch.copy()
+    allowed|=alpha>0
     outside=int(np.count_nonzero(changed&~allowed))
     neighbour_overlap=0
     core=alpha>=0.5
+    patch_labels=labels[top:top+dh,left:left+dw]
     for label in range(1,len(stats)):
         if label==target_label: continue
-        x,y,w,h,a=map(int,stats[label])
-        if x<left+dw and x+w>left and y<top+dh and y+h>top:
-            other=labels[top:top+dh,left:left+dw]==label
+        other=patch_labels==label
+        if np.any(other):
             neighbour_overlap+=int(np.count_nonzero(core&other))
     if outside or neighbour_overlap:
         raise RuntimeError(f'PIXEL_AUDIT_FAILED outside={outside} neighbor={neighbour_overlap}')
+
+    overlay_changed=int(np.count_nonzero(np.any(
+        output-(prepared_background[top:top+dh,left:left+dw] if batch_patch_only else source_patch)!=0,
+        axis=2,
+    ))) if batch_patch_only else int(np.count_nonzero(changed))
+    target_region_changed=int(np.count_nonzero(changed))
     report={'replacement':{'character':str(target_character),'method':source_method,
         'native_donor_used':source_method.startswith('native_'),'bitmap_scaling_used':False,
         'source_glyph_pixels_copied':0,'model_reference_height_px':float(model_height),
@@ -304,10 +319,20 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
             'foreground_is_exact_source_color':True,
             'alpha_quantiles':np.quantile(alpha,[.1,.25,.5,.75,.9]).round(3).tolist()},
         'final_pixel_audit':{'changed_pixels':int(np.count_nonzero(changed)),
-            'target_region_changed_pixels':int(np.count_nonzero(changed[top:top+dh,left:left+dw])),
+            'target_region_changed_pixels':target_region_changed,
+            'glyph_overlay_pixels':overlay_changed,
             'outside_allowed_mask_pixels':outside,'neighbor_foreground_overlap_pixels':neighbour_overlap,
             'target_repair_neighbor_overlap_pixels':repair_neighbor_overlap,
             'pass':outside==0 and neighbour_overlap==0 and repair_neighbor_overlap==0
-                and int(np.count_nonzero(output_alpha))>0,
-            'visual_review_required':True}}
-    return output,report
+                and overlay_changed>0,'visual_review_required':True},
+        'render_patch':{
+            'patch_only':bool(batch_patch_only),
+            'patch_xyxy':[left,top,left+dw,top+dh],
+        }}
+    if not report['final_pixel_audit']['pass']:
+        raise RuntimeError('PIXEL_AUDIT_FAILED: '+json.dumps(report['final_pixel_audit']))
+    if batch_patch_only:
+        return {'patch':output,'patch_xyxy':[left,top,left+dw,top+dh]},report
+    full_output=prepared_background.copy() if prepared_background is not None else cleaned.copy()
+    full_output[top:top+dh,left:left+dw]=output
+    return full_output,report
