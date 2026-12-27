@@ -239,7 +239,9 @@ internal object PythonReferenceReplacement {
                     val sourceBytes = checkNotNull(fontSourceBytes) {
                         "PYTHON_REFERENCE_FONT_SOURCE_MISSING"
                     }
-                    fontModelCache.getOrPut(replacement) {
+                    val fontModelCacheKey = replacement + ":" +
+                        target.bounds.width + "x" + target.bounds.height
+                    fontModelCache.getOrPut(fontModelCacheKey) {
                         fallbackModule.callAttr(
                             "build_digit_model_from_bytes",
                             sourceBytes,
