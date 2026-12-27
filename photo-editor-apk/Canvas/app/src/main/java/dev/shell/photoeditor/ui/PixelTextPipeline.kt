@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import androidx.compose.ui.geometry.Offset
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 
 internal data class PixelSemanticAssociationResult(
     val glyphs: List<ScannedImageGlyph>,
