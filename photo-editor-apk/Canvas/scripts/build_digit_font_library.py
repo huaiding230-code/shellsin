@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the compact offline 49-style 0-9 raster typeface library for Photo Editor."""
+"""Build the compact offline multi-style 0-9 raster typeface library for Photo Editor."""
 from __future__ import annotations
 
 import argparse
