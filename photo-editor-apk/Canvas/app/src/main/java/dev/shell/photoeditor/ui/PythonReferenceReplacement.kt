@@ -9,6 +9,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
@@ -424,7 +425,7 @@ internal object PythonReferenceReplacement {
                             precomputedStatsBytes,
                             precomputedCenterBytes,
                             batchScan?.componentRows ?: 0,
-                            targetComponentLabel ?: JSONObject.NULL,
+                            targetComponentLabel ?: -1,
                         )
                         val registered = module.callAttr(
                             "register_batch_font_model",
