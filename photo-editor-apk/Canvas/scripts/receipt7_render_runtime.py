@@ -543,28 +543,13 @@ def render_gpt_vector_path_replacement(
             )
         )
 
-    # Match the independent GPT algorithm: same-row component width median,
-    # native target height/baseline, and no scaled bitmap donor.
-    row_widths = []
-    row_geometry_samples = []
-    for label in range(1, len(stats)):
-        if label == int(target_label):
-            continue
-        x, y, w, h, area = map(int, stats[label])
-        if area < 12 or min(w, h) < 3 or max(w, h) < 8:
-            continue
-        if abs((y + h) - (ty + th)) > 2 or abs(h - th) > 2:
-            continue
-        if not (tx - 12 * th <= x < tx + 12 * th):
-            continue
-        row_widths.append(w)
-        row_geometry_samples.append([x, y, w, h])
-    if len(row_widths) >= 3:
-        ink_width = max(5, int(round(float(np.median(row_widths)))))
-        width_method = "same_row_pixel_component_median"
-    else:
-        ink_width = max(5, int(round(measured_row_glyph_width)))
-        width_method = "same_row_stroke_style_width_fallback"
+    # Use the exact width median from the GPT same-row stroke samples. This
+    # keeps the vector geometry and stroke calibration on one shared evidence set.
+    row_geometry_samples = [
+        item["bbox_xywh"] for item in row_stroke_report.get("samples", [])
+    ]
+    ink_width = max(5, int(round(measured_row_glyph_width)))
+    width_method = str(row_stroke_report.get("method", "same_row_pixel_component_median"))
     ink_height = max(7, int(th))
     ink_left = int(round(tx + (tw - ink_width) * 0.5))
     ink_top = int(ty)
