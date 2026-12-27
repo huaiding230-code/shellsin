@@ -287,14 +287,11 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
     allowed=repair_patch.copy()
     allowed|=alpha>0
     outside=int(np.count_nonzero(changed&~allowed))
-    neighbour_overlap=0
     core=alpha>=0.5
     patch_labels=labels[top:top+dh,left:left+dw]
-    for label in range(1,len(stats)):
-        if label==target_label: continue
-        other=patch_labels==label
-        if np.any(other):
-            neighbour_overlap+=int(np.count_nonzero(core&other))
+    neighbour_overlap=int(np.count_nonzero(
+        core & (patch_labels>0) & (patch_labels!=target_label)
+    ))
     if outside or neighbour_overlap:
         raise RuntimeError(f'PIXEL_AUDIT_FAILED outside={outside} neighbor={neighbour_overlap}')
 
