@@ -150,7 +150,17 @@ internal object PythonReferenceReplacement {
         try {
             prepareRuntime(context)
             val module = Python.getInstance().getModule("receipt_local_glyph_replacement")
-            val batchRowColors = if (selectedCharacters.size > 1) {
+            fun isSingleDigit(value: String): Boolean =
+                value.codePointCount(0, value.length) == 1 &&
+                    Character.isDigit(value.codePointAt(0))
+
+            val digitOnlyBatch = selectedCharacters.size > 1 &&
+                selectedCharacters.indices.all { index ->
+                    !selectedCharacters[index].isVertical &&
+                        isSingleDigit(selectedCharacters[index].text) &&
+                        isSingleDigit(replacements[index])
+                }
+            val batchRowColors = if (digitOnlyBatch) {
                 val anchors = JSONArray().apply {
                     selectedCharacters.forEach { target ->
                         val point = center(target)
@@ -172,10 +182,6 @@ internal object PythonReferenceReplacement {
             require(batchRowColors == null || batchRowColors.length() == selectedCharacters.size) {
                 "PYTHON_REFERENCE_BATCH_ROW_COLOR_COUNT_MISMATCH"
             }
-            fun isSingleDigit(value: String): Boolean =
-                value.codePointCount(0, value.length) == 1 &&
-                    Character.isDigit(value.codePointAt(0))
-
             val needsFontFallback = selectedCharacters.indices.any { index ->
                 val target = selectedCharacters[index]
                 val replacementText = replacements[index]
