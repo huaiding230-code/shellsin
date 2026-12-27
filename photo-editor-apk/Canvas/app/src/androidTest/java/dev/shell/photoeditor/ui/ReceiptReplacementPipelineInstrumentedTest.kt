@@ -109,7 +109,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             .distinctBy { it.text }
             .associateBy { it.text }
         val rowTargets = "3749506823"
-        val rowDonors = "374950682"
+        val rowDonors = "3749506823"
         val cellWidth = 16
         val cellHeight = 18
         val horizontalPitch = 21
