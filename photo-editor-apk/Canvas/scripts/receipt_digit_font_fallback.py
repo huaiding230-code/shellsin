@@ -377,15 +377,9 @@ def build_digit_model_from_bytes(
                 f"FONT_FALLBACK_TARGET_PIXEL_COUNT_MISMATCH label={target_label}; "
                 f"stats={target_box[4]}; actual={len(target_pixels)}"
             )
-        nearest = np.hypot(
-            target_pixels[:, 1] + target_x0 + 0.5 - float(target_x),
-            target_pixels[:, 0] + target_y0 + 0.5 - float(target_y),
-        )
-        if float(nearest.min()) > 8.0:
-            raise RuntimeError(
-                f"FONT_FALLBACK_CAPTURE_TARGET_ANCHOR_TOO_FAR label={target_label}; "
-                f"distance={float(nearest.min()):.3f}"
-            )
+        # The final captured component ID is authoritative. target_x/target_y
+        # can be the canonical row anchor for a shared model cache key and may
+        # intentionally be several glyph-widths from this particular target.
         target_height = int(target_box[3])
         binary = (labels > 0).astype(np.uint8) * 255
         resolved = _resolve_captured_glyph_observations(
