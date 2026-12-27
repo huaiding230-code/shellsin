@@ -292,13 +292,17 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
     image_h,image_w=source.shape[:2]
     if left<0 or top<0 or left+dw>image_w or top+dh>image_h:
         raise RuntimeError('DESTINATION_OUT_OF_BOUNDS')
-    patch_labels=labels[top:top+dh,left:left+dw]
-    neighbour_core=(patch_labels>0)&(patch_labels!=target_label)
-    neighbour_protection=cv2.dilate(
-        neighbour_core.astype(np.uint8),
+    # Build the one-pixel antialias halo against the full-image component
+    # map before cropping. Dilating only the destination patch misses neighbour
+    # pixels immediately outside its boundary, allowing a few edge pixels to
+    # escape the batch-wide unselected-glyph protection audit.
+    neighbour_core_full=((labels>0)&(labels!=target_label)).astype(np.uint8)
+    neighbour_protection_full=cv2.dilate(
+        neighbour_core_full,
         np.ones((3,3),np.uint8),
         iterations=1,
     )>0
+    neighbour_protection=neighbour_protection_full[top:top+dh,left:left+dw]
     options=[]
     for offset in np.round(np.arange(-0.10,0.81,0.025),3):
         raw_alpha=render_alpha_with_offset(model_sdf,dw,dh,profile,float(offset),model_height)
