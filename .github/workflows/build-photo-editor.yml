@@ -110,6 +110,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
 
       - name: Set up Python runtime for Chaquopy
         uses: actions/setup-python@v6
@@ -320,6 +321,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
 
       - name: Set up Python runtime for Chaquopy
         uses: actions/setup-python@v6
