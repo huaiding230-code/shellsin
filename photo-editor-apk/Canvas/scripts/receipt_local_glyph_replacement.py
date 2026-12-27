@@ -154,15 +154,336 @@ def recover_source_alpha(
     }
 
 
+
+def build_row_edge_profile(
+    source: np.ndarray,
+    labels: np.ndarray,
+    stats: np.ndarray,
+    target_label: int,
+    target_box: tuple[int, int, int, int, int],
+    row_color: tuple[int, int, int],
+    inpaint_radius: float,
+):
+    """Measure a same-row antialias coverage curve from untouched original glyph pixels."""
+    tx, ty, tw, th, _ = target_box
+    references = []
+    for label in range(1, len(stats)):
+        if label == target_label:
+            continue
+        x, y, width, height, area = map(int, stats[label])
+        if area < 15 or min(width, height) < 3 or max(width, height) < 8:
+            continue
+        if abs(y - ty) > 2 or abs(height - th) > 2:
+            continue
+        if not (tx - 12 * th <= x < tx + 12 * th):
+            continue
+        component = labels[y:y + height, x:x + width] == label
+        if np.any(component):
+            references.append((label, (x, y, width, height, area)))
+
+    if len(references) < 3:
+        raise RuntimeError(
+            f"ROW_EDGE_PROFILE_INSUFFICIENT_GLYPHS count={len(references)} "
+            f"target={target_box}"
+        )
+
+    foreground = np.asarray(row_color, dtype=np.float32).reshape(1, 1, 3)
+    samples: dict[int, list[float]] = {index: [] for index in range(-6, 6)}
+    stroke_widths = []
+    reference_reports = []
+    image_height, image_width = source.shape[:2]
+
+    for label, (x, y, width, height, area) in references:
+        pad = 5
+        left, top = max(0, x - pad), max(0, y - pad)
+        right, bottom = min(image_width, x + width + pad), min(image_height, y + height + pad)
+        crop = source[top:bottom, left:right].copy()
+        local_mask = np.zeros(crop.shape[:2], dtype=np.uint8)
+        local_mask[y - top:y - top + height, x - left:x - left + width] = (
+            labels[y:y + height, x:x + width] == label
+        ).astype(np.uint8) * 255
+        support = cv2.dilate(
+            local_mask,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            iterations=1,
+        )
+        background = cv2.inpaint(
+            crop, support, max(1.0, inpaint_radius * 2.0), cv2.INPAINT_TELEA
+        )
+
+        bg = background.astype(np.float32)
+        observed = crop.astype(np.float32)
+        color_vector = bg - foreground
+        denominator = np.sum(color_vector * color_vector, axis=2)
+        numerator = np.sum((bg - observed) * color_vector, axis=2)
+        alpha = np.zeros(local_mask.shape, dtype=np.float32)
+        valid = (denominator > 25) & (support > 0)
+        alpha[valid] = np.clip(numerator[valid] / denominator[valid], 0.0, 1.0)
+
+        solid = (alpha >= 0.50).astype(np.uint8)
+        if int(np.count_nonzero(solid)) < 8:
+            continue
+        inside = cv2.distanceTransform(solid, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        outside = cv2.distanceTransform(1 - solid, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        signed_distance = np.where(solid > 0, inside - 0.5, -outside + 0.5)
+
+        for py in range(alpha.shape[0]):
+            for px in range(alpha.shape[1]):
+                distance_bin = int(np.rint(float(signed_distance[py, px]) * 2.0))
+                if distance_bin in samples:
+                    samples[distance_bin].append(float(alpha[py, px]))
+
+        component = (labels[y:y + height, x:x + width] == label).astype(np.uint8)
+        perimeter = int(
+            cv2.morphologyEx(
+                component, cv2.MORPH_GRADIENT, np.ones((3, 3), dtype=np.uint8)
+            ).sum()
+        )
+        stroke_width = 2.0 * float(component.sum()) / max(perimeter, 1)
+        stroke_widths.append(stroke_width)
+        reference_reports.append({
+            "bbox_xywh": [x, y, width, height],
+            "threshold_ink_pixels": int(component.sum()),
+            "stroke_width_estimate_px": round(stroke_width, 3),
+            "measured_alpha_sum": round(float(alpha.sum()), 2),
+        })
+
+    known = {
+        distance_bin: float(np.median(values))
+        for distance_bin, values in samples.items()
+        if len(values) >= 8
+    }
+    if len(known) < 4 or not stroke_widths:
+        raise RuntimeError(
+            "ROW_EDGE_PROFILE_UNSTABLE: " +
+            json.dumps({str(k / 2): len(v) for k, v in samples.items()}, ensure_ascii=False)
+        )
+
+    # Interpolate only missing half-pixel bins; measured bins remain untouched.
+    profile = dict(known)
+    known_bins = sorted(known)
+    for distance_bin in samples:
+        if distance_bin in profile:
+            continue
+        left_bins = [value for value in known_bins if value < distance_bin]
+        right_bins = [value for value in known_bins if value > distance_bin]
+        left = left_bins[-1] if left_bins else None
+        right = right_bins[0] if right_bins else None
+        if left is None and right is None:
+            profile[distance_bin] = 0.0
+        elif left is None:
+            profile[distance_bin] = profile[right]
+        elif right is None:
+            profile[distance_bin] = profile[left]
+        else:
+            ratio = (distance_bin - left) / float(right - left)
+            profile[distance_bin] = (
+                profile[left] * (1.0 - ratio) + profile[right] * ratio
+            )
+
+    ordered_profile = {key: profile[key] for key in sorted(profile)}
+    median_stroke_width = float(np.median(np.asarray(stroke_widths, dtype=np.float32)))
+    if not 0.8 <= median_stroke_width <= 3.0:
+        raise RuntimeError(
+            f"ROW_STROKE_WIDTH_OUT_OF_RANGE: {median_stroke_width:.3f}px"
+        )
+    return ordered_profile, median_stroke_width, {
+        "reference_glyph_count": len(reference_reports),
+        "reference_glyphs": reference_reports,
+        "edge_profile_half_pixel": {
+            str(key / 2.0): round(value, 3)
+            for key, value in ordered_profile.items()
+        },
+        "edge_profile_sample_counts": {
+            str(key / 2.0): len(samples[key])
+            for key in sorted(samples)
+        },
+        "median_stroke_width_px": round(median_stroke_width, 3),
+        "foreground_color_bgr": list(map(int, row_color)),
+        "foreground_color_is_exact_source_color": True,
+    }
+
+
+def sample_edge_profile(profile: dict[int, float], signed_distance_px: float) -> float:
+    """Interpolate the measured same-row coverage curve in half-pixel steps."""
+    bins = sorted(profile)
+    position = signed_distance_px * 2.0 - bins[0]
+    if position < 0:
+        return 0.0
+    if position >= len(bins) - 1:
+        return 1.0 if signed_distance_px >= 0 else 0.0
+    lower = int(np.floor(position))
+    fraction = position - lower
+    return (
+        profile[bins[lower]] * (1.0 - fraction) +
+        profile[bins[lower + 1]] * fraction
+    )
+
+
+def redraw_missing_seven(
+    source: np.ndarray,
+    all_labels: np.ndarray,
+    all_stats: np.ndarray,
+    target_label: int,
+    target_box: tuple[int, int, int, int, int],
+    target_match,
+    block_size: int,
+    threshold_c: int,
+    inpaint_radius: float,
+):
+    """Redraw a missing 7 from vector geometry and same-row print statistics.
+
+    No source 7 pixels are copied or resized. Existing 7 glyphs, when present,
+    are only useful as shape/topology references; target-size geometry is drawn
+    afresh on a 16x canvas.
+    """
+    tx, ty, tw, th, target_area = target_box
+    row_color, color_report = choose_same_row_color(
+        source, all_labels, all_stats, target_label, target_box
+    )
+    profile, stroke_width, style_report = build_row_edge_profile(
+        source=source,
+        labels=all_labels,
+        stats=all_stats,
+        target_label=target_label,
+        target_box=target_box,
+        row_color=row_color,
+        inpaint_radius=inpaint_radius,
+    )
+
+    # The 7 is constructed as two independent vector strokes at the target's
+    # native pixel geometry: top bar and descending diagonal. No glyph bitmap
+    # is resized, and the line width comes from original same-row components.
+    supersample = 16
+    high_width, high_height = tw * supersample, th * supersample
+    high_mask = np.zeros((high_height, high_width), dtype=np.uint8)
+    start = (round(0.55 * supersample), round(0.45 * supersample))
+    corner = (round((tw - 0.55) * supersample), round(0.45 * supersample))
+    finish = (
+        round((tw * 0.40) * supersample),
+        round((th - 0.45) * supersample),
+    )
+    stroke_pixels = max(1, round(stroke_width * supersample))
+    cv2.line(high_mask, start, corner, 255, stroke_pixels, cv2.LINE_8)
+    cv2.line(high_mask, corner, finish, 255, stroke_pixels, cv2.LINE_8)
+    cap_radius = max(1, stroke_pixels // 2)
+    for point in (start, corner, finish):
+        cv2.circle(high_mask, point, cap_radius, 255, -1, cv2.LINE_8)
+
+    solid_shape = (high_mask >= 128).astype(np.uint8)
+    inside = cv2.distanceTransform(
+        solid_shape, cv2.DIST_L2, cv2.DIST_MASK_PRECISE
+    )
+    outside = cv2.distanceTransform(
+        1 - solid_shape, cv2.DIST_L2, cv2.DIST_MASK_PRECISE
+    )
+    output_alpha = np.zeros((th, tw), dtype=np.float32)
+    for py in range(th):
+        sample_y = py * supersample + supersample // 2
+        for px in range(tw):
+            sample_x = px * supersample + supersample // 2
+            if solid_shape[sample_y, sample_x]:
+                signed_distance = (inside[sample_y, sample_x] - 0.5) / supersample
+            else:
+                signed_distance = (-outside[sample_y, sample_x] + 0.5) / supersample
+            output_alpha[py, px] = sample_edge_profile(profile, float(signed_distance))
+
+    image_height, image_width = source.shape[:2]
+    target_core = (
+        all_labels[ty:ty + th, tx:tx + tw] == target_label
+    ).astype(np.uint8) * 255
+    target_support = cv2.dilate(
+        target_core, np.ones((3, 3), dtype=np.uint8), iterations=1
+    )
+    repair_mask = np.zeros((image_height, image_width), dtype=np.uint8)
+    repair_mask[ty:ty + th, tx:tx + tw] = target_support
+    repaired = cv2.inpaint(
+        source, repair_mask, inpaint_radius, cv2.INPAINT_TELEA
+    )
+
+    output = repaired.copy()
+    destination = output[ty:ty + th, tx:tx + tw].astype(np.float32)
+    foreground = np.asarray(row_color, dtype=np.float32).reshape(1, 1, 3)
+    composite = (
+        output_alpha[:, :, None] * foreground +
+        (1.0 - output_alpha[:, :, None]) * destination
+    )
+    output[ty:ty + th, tx:tx + tw] = np.rint(composite).clip(0, 255).astype(np.uint8)
+
+    changed = np.any(output != source, axis=2)
+    allowed = repair_mask > 0
+    allowed[ty:ty + th, tx:tx + tw] |= output_alpha > 0
+    outside_allowed = int(np.count_nonzero(changed & ~allowed))
+    target_changed = int(np.count_nonzero(
+        changed[ty:ty + th, tx:tx + tw]
+    ))
+    if outside_allowed != 0 or target_changed == 0:
+        raise RuntimeError(
+            "VECTOR_REDRAW_PIXEL_AUDIT_FAILED: " +
+            json.dumps({
+                "outside_allowed_mask_pixels": outside_allowed,
+                "target_changed_pixels": target_changed,
+            })
+        )
+
+    report = {
+        "image_size": [image_width, image_height],
+        "segmentation": {
+            "method": "adaptive_gaussian_inverse",
+            "block_size": block_size,
+            "C": threshold_c,
+            "connectivity": 8,
+            "connected_components": int(len(all_stats) - 1),
+        },
+        "target": {
+            "anchor_distance_px": float(target_match[0]),
+            "bbox_xywh": [tx, ty, tw, th],
+            "ink_pixels": int(target_area),
+        },
+        "replacement": {
+            "character": "7",
+            "render_method": "row_calibrated_vector_redraw",
+            "native_donor_used": False,
+            "source_glyph_pixels_copied": 0,
+            "bitmap_scaling_used": False,
+            "supersample_factor": supersample,
+            "stroke_width_px": round(stroke_width, 3),
+            "new_alpha_sum": round(float(output_alpha.sum()), 3),
+            "new_solid_pixel_count": int(np.count_nonzero(output_alpha >= 0.5)),
+            "new_alpha_quantiles": np.quantile(
+                output_alpha, [0.1, 0.25, 0.5, 0.75, 0.9]
+            ).round(3).tolist(),
+            "row_style": style_report,
+        },
+        "target_background_repair": {
+            "method": "Telea",
+            "radius_px": inpaint_radius,
+            "target_mask_pixels": int(np.count_nonzero(target_support)),
+            "patch_xyxy": [tx, ty, tx + tw, ty + th],
+        },
+        "row_color_vote": color_report,
+        "final_pixel_audit": {
+            "changed_pixels": int(np.count_nonzero(changed)),
+            "target_region_changed_pixels": target_changed,
+            "outside_allowed_mask_pixels": outside_allowed,
+            "native_donor_source_changed_pixels": 0,
+            "pass": outside_allowed == 0 and target_changed > 0,
+            "visual_review_required": True,
+        },
+    }
+    return output, report
+
 def replace_one(
     source: np.ndarray,
     target_anchor: tuple[float, float],
-    donor_anchor: tuple[float, float],
+    donor_anchor: tuple[float, float] | None = None,
     block_size: int = 25,
     threshold_c: int = 11,
     anchor_radius: float = 8.0,
     inpaint_radius: float = 2.0,
     allow_cross_row_donor: bool = False,
+    replacement_text: str = "",
+    force_redraw: bool = False,
 ):
     if block_size < 3 or block_size % 2 == 0:
         raise ValueError("ADAPTIVE_THRESHOLD_BLOCK_SIZE_MUST_BE_ODD_AND_GE_3")
@@ -173,8 +494,29 @@ def replace_one(
         cv2.THRESH_BINARY_INV, block_size, threshold_c,
     )
     _, target_match = find_component(binary, target_anchor, anchor_radius)
-    _, donor_match = find_component(binary, donor_anchor, anchor_radius)
     _, target_label, target_box, target_center = target_match
+    _, all_labels, all_stats, _ = cv2.connectedComponentsWithStats(binary, 8)
+
+    if force_redraw:
+        if replacement_text != "7":
+            raise RuntimeError(
+                f"NO_NATIVE_DONOR_AND_NO_VECTOR_REDRAW_FOR_CHARACTER: {replacement_text!r}"
+            )
+        return redraw_missing_seven(
+            source=source,
+            all_labels=all_labels,
+            all_stats=all_stats,
+            target_label=target_label,
+            target_box=target_box,
+            target_match=target_match,
+            block_size=block_size,
+            threshold_c=threshold_c,
+            inpaint_radius=inpaint_radius,
+        )
+
+    if donor_anchor is None:
+        raise RuntimeError("DONOR_ANCHOR_REQUIRED_WHEN_VECTOR_REDRAW_IS_DISABLED")
+    _, donor_match = find_component(binary, donor_anchor, anchor_radius)
     _, donor_label, donor_box, donor_center = donor_match
     if target_label == donor_label:
         raise RuntimeError("TARGET_AND_DONOR_ARE_SAME_CONNECTED_COMPONENT")
@@ -186,7 +528,6 @@ def replace_one(
     if abs(ty - dy) > 1 and not allow_cross_row_donor:
         raise RuntimeError(f"DONOR_TOP_EDGE_MISMATCH target={ty}px donor={dy}px")
 
-    _, all_labels, all_stats, _ = cv2.connectedComponentsWithStats(binary, 8)
     donor_alpha, donor_alpha_report = recover_source_alpha(
         source, all_labels, donor_label, donor_box, inpaint_radius
     )
@@ -303,6 +644,8 @@ def replace_from_bytes(
     threshold_c=11,
     inpaint_radius=2.0,
     allow_cross_row_donor=False,
+    replacement_text="",
+    force_redraw=False,
 ):
     """Android/Chaquopy entry point: OCR coordinates are anchors, not glyph masks."""
     encoded = np.frombuffer(bytes(encoded_image), dtype=np.uint8)
@@ -318,6 +661,8 @@ def replace_from_bytes(
         anchor_radius=8.0,
         inpaint_radius=float(inpaint_radius),
         allow_cross_row_donor=bool(allow_cross_row_donor),
+        replacement_text=str(replacement_text),
+        force_redraw=bool(force_redraw),
     )
     ok, output_png = cv2.imencode(".png", output)
     if not ok:
