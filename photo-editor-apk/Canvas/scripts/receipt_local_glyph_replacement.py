@@ -723,6 +723,7 @@ def replace_one(
             prepared_background=prepared_background,
             prepared_repair_mask=prepared_repair_mask,
             prepared_row_style=prepared_row_style,
+            prepared_repair_pixel_count=prepared_repair_pixel_count,
         )
 
     if donor_anchor is None:
