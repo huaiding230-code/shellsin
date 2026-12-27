@@ -1718,6 +1718,120 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
     }
 
     @Test
+    fun sameRowMissingGlyphFallbackSharesOneOriginalEdgeProfileAndIsOrderIndependent() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        PythonReferenceReplacement.prepareRuntime(appContext)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+
+        val (source, allCharacters) = createSyntheticHundredDigitReceipt()
+        val targetRowId = allCharacters.first().regionId
+        val targets = allCharacters.filter { it.regionId == targetRowId }.take(3)
+        assertEquals("The same-row fallback test must have three targets", 3, targets.size)
+        val replacements = listOf("7", "7", "7")
+        var forward: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var reverse: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var forwardOutput: Bitmap? = null
+        var reverseOutput: Bitmap? = null
+        try {
+            val capture = captureTextCharacterSnapshots(
+                image = source.asImageBitmap(),
+                characters = targets,
+                referenceCharacters = allCharacters,
+                replacements = replacements,
+            )
+            assertEquals("All three missing-donor targets must have original archives", 3, capture.snapshots.size)
+            val forcedNoDonor = capture.approvedImageGlyphSampleIdsByTargetId.toMutableMap().apply {
+                targets.forEach { put(it.id, emptyList()) }
+            }
+            assertTrue(
+                "The test must force font-library fallback for every selected target",
+                targets.all { forcedNoDonor[it.id].orEmpty().isEmpty() },
+            )
+
+            forward = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = source,
+                selectedCharacters = targets,
+                referenceCharacters = allCharacters,
+                replacements = replacements,
+                approvedImageGlyphSampleIdsByTargetId = forcedNoDonor,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+            )
+            assertEquals("Every target must have a SDF fallback report", 3, forward!!.reports.size)
+            forward!!.reports.forEach { report ->
+                assertTrue(
+                    "The selected missing glyph did not use multi-style font fallback: " + report,
+                    report.contains("font_library_fitted_sdf") &&
+                        report.contains("best_font_fit_iou"),
+                )
+                assertTrue(
+                    "Every missing glyph must use the shared same-row edge/stroke style: " + report,
+                    report.contains("\"row_style_shared\": true") &&
+                        report.contains("\"row_style_group_target_count\": 3"),
+                )
+                assertTrue(
+                    "Every SDF fallback must pass its own pixel audit: " + report,
+                    report.contains("\"pass\": true") || report.contains("\"pass\":true"),
+                )
+            }
+
+            reverse = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = source,
+                selectedCharacters = targets.reversed(),
+                referenceCharacters = allCharacters,
+                replacements = replacements.reversed(),
+                approvedImageGlyphSampleIdsByTargetId = forcedNoDonor,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+            )
+            assertEquals("Reverse fallback batch must also return three reports", 3, reverse!!.reports.size)
+
+            fun renderPatch(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
+                val output = source.copy(Bitmap.Config.ARGB_8888, true)
+                    ?: error("Could not allocate same-row fallback image")
+                val overlay = patch.bitmap.asAndroidBitmap()
+                try {
+                    android.graphics.Canvas(output).drawBitmap(
+                        overlay,
+                        patch.offset.x.toFloat(),
+                        patch.offset.y.toFloat(),
+                        android.graphics.Paint().apply {
+                            isFilterBitmap = false
+                            isAntiAlias = false
+                        },
+                    )
+                } finally {
+                    overlay.recycle()
+                }
+                return output
+            }
+
+            forwardOutput = renderPatch(forward!!)
+            reverseOutput = renderPatch(reverse!!)
+            val a = IntArray(source.width * source.height)
+            val b = IntArray(source.width * source.height)
+            forwardOutput!!.getPixels(a, 0, source.width, 0, 0, source.width, source.height)
+            reverseOutput!!.getPixels(b, 0, source.width, 0, 0, source.width, source.height)
+            assertTrue(
+                "Same-row missing-glyph fallback must not depend on processing order",
+                a.contentEquals(b),
+            )
+            persistBitmapToSharedPictures(
+                appContext,
+                "receipt-synthetic-same-row-font-fallback.png",
+                forwardOutput!!,
+            )
+        } finally {
+            forward?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            reverse?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            forwardOutput?.takeIf { !it.isRecycled }?.recycle()
+            reverseOutput?.takeIf { !it.isRecycled }?.recycle()
+            source.recycle()
+        }
+    }
+
+    @Test
     fun replacesFiveWithSixThroughTheProductionAndroidPipeline() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
