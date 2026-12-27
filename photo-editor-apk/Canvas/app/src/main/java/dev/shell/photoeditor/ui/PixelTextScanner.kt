@@ -381,6 +381,9 @@ internal fun scanWholeImageForGlyphs(
     source: Bitmap,
     diagnostics: MutableList<String>,
     foregroundMaskOverride: ByteArray? = null,
+    pixelLabelImageOut: IntArray? = null,
+    protectedComponentStatsOut: IntArray? = null,
+    protectedComponentCenterOut: FloatArray? = null,
 ): List<ScannedImageGlyph> {
     val width = source.width
     val height = source.height
@@ -1874,6 +1877,72 @@ internal fun scanWholeImageForGlyphs(
         val averageInkPixels = if (sortedResult.isEmpty()) 0f
             else copiedInkPixels.toFloat() / sortedResult.size
         diagnostics += "字符像素格：${sortedResult.size} 个；原图墨迹像素 ${copiedInkPixels} 个；平均 ${averageInkPixels.formatDiagnostic(1)} 像素/格；每行字符格中位数 ${medianGlyphsPerLine.formatDiagnostic(1)}。"
+
+        require((protectedComponentStatsOut == null) == (protectedComponentCenterOut == null)) {
+            "PIXEL_SCAN_PROTECTED_OUTPUT_ARRAYS_MUST_BE_PAIRED"
+        }
+        if (pixelLabelImageOut != null) {
+            require(pixelLabelImageOut.size == pixelCount) {
+                "PIXEL_SCAN_LABEL_OUTPUT_SIZE_MISMATCH: expected=$pixelCount actual=${pixelLabelImageOut.size}"
+            }
+            pixelLabelImageOut.fill(0)
+            sortedResult.forEachIndexed { glyphIndex, glyph ->
+                val componentLabel = glyphIndex + 1
+                glyph.cell.sourceInkPixelIndices.forEach { sourceIndex ->
+                    check(sourceIndex in pixelLabelImageOut.indices) {
+                        "PIXEL_SCAN_LABEL_SOURCE_INDEX_OUT_OF_RANGE: " + sourceIndex
+                    }
+                    check(pixelLabelImageOut[sourceIndex] == 0) {
+                        "PIXEL_SCAN_LABEL_SOURCE_PIXEL_OWNED_TWICE: " + sourceIndex
+                    }
+                    pixelLabelImageOut[sourceIndex] = componentLabel
+                }
+            }
+            if (protectedComponentStatsOut != null && protectedComponentCenterOut != null) {
+                require(protectedComponentStatsOut.size >= 5 && protectedComponentCenterOut.size >= 2) {
+                    "PIXEL_SCAN_PROTECTED_OUTPUT_ARRAYS_TOO_SMALL"
+                }
+                protectedComponentStatsOut.fill(0)
+                protectedComponentCenterOut.fill(0f)
+                val protectedLabel = sortedResult.size + 1
+                val componentRow = IntArray(width)
+                var left = width
+                var top = height
+                var right = -1
+                var bottom = -1
+                var count = 0
+                var sumX = 0.0
+                var sumY = 0.0
+                for (y in 0 until height) {
+                    check(labels.get(y, 0, componentRow) > 0)
+                    val rowOffset = y * width
+                    for (x in 0 until width) {
+                        if (componentRow[x] <= 0) continue
+                        val index = rowOffset + x
+                        if (pixelLabelImageOut[index] != 0) continue
+                        pixelLabelImageOut[index] = protectedLabel
+                        left = min(left, x)
+                        top = min(top, y)
+                        right = max(right, x + 1)
+                        bottom = max(bottom, y + 1)
+                        sumX += x + 0.5
+                        sumY += y + 0.5
+                        count++
+                    }
+                }
+                if (count > 0) {
+                    protectedComponentStatsOut[0] = left
+                    protectedComponentStatsOut[1] = top
+                    protectedComponentStatsOut[2] = right - left
+                    protectedComponentStatsOut[3] = bottom - top
+                    protectedComponentStatsOut[4] = count
+                    protectedComponentCenterOut[0] = (sumX / count).toFloat()
+                    protectedComponentCenterOut[1] = (sumY / count).toFloat()
+                }
+                diagnostics += "原图前景保护像素：未归入编辑字形的原始前景像素=$count；" +
+                    "作为独立保护区保留，不参与 OCR 标签、供体或字符几何。"
+            }
+        }
         TextReplacementStageTrace.record(
             diagnostics,
             TextReplacementStage.CHARACTER_SEGMENTATION,

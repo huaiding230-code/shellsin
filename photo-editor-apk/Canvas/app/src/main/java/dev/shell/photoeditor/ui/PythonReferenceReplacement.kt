@@ -48,10 +48,16 @@ internal object PythonReferenceReplacement {
             .apply { asFloatBuffer().put(values) }
             .array()
 
-    private fun center(region: OcrCharacterRegion): Offset = Offset(
-        region.quadrilateral.sumOf { it.x.toDouble() }.toFloat() / region.quadrilateral.size,
-        region.quadrilateral.sumOf { it.y.toDouble() }.toFloat() / region.quadrilateral.size,
-    )
+    /** Return the captured source-ink centroid; never render from OCR coordinates. */
+    private fun pixelAnchor(region: OcrCharacterRegion, scan: PythonReferenceBatchScan): Offset {
+        val label = scan.componentLabelByOcrId[region.id]
+            ?: error("PYTHON_REFERENCE_PIXEL_LABEL_MISSING: " + region.text + "#" + region.id)
+        val offset = label * 2
+        require(offset + 1 < scan.componentCenters.size) {
+            "PYTHON_REFERENCE_PIXEL_CENTROID_MISSING: " + region.text + "#" + region.id
+        }
+        return Offset(scan.componentCenters[offset], scan.componentCenters[offset + 1])
+    }
 
     private fun advanceAxis(region: OcrCharacterRegion): Offset {
         val start = region.quadrilateral[0]
@@ -138,10 +144,10 @@ internal object PythonReferenceReplacement {
         references: List<OcrCharacterRegion>,
         selectedIds: Set<Int>,
         approvedSampleIds: Set<Int>?,
-        batchScan: PythonReferenceBatchScan?,
+        batchScan: PythonReferenceBatchScan,
     ): OcrCharacterRegion? {
         if (approvedSampleIds != null && approvedSampleIds.isEmpty()) return null
-        val targetCenter = center(target)
+        val targetCenter = pixelAnchor(target, batchScan)
         val axis = advanceAxis(target)
         val cross = Offset(-axis.y, axis.x)
         val sameRowTolerance = max(4f, target.bounds.height * 0.12f)
@@ -151,7 +157,7 @@ internal object PythonReferenceReplacement {
                     it.isVertical == target.isVertical && it.quadrilateral.size == 4
             }
             .map { candidate ->
-                val point = center(candidate)
+                val point = pixelAnchor(candidate, batchScan)
                 val dx = point.x - targetCenter.x
                 val dy = point.y - targetCenter.y
                 Candidate(
@@ -166,10 +172,7 @@ internal object PythonReferenceReplacement {
                 } else {
                     candidate.crossDistance <= sameRowTolerance
                 }
-                approved && (
-                    batchScan == null ||
-                        nativeDonorFitsTargetWithoutNeighbourOverlap(target, candidate.region, batchScan)
-                    )
+                approved && nativeDonorFitsTargetWithoutNeighbourOverlap(target, candidate.region, batchScan)
             }
             .sortedWith(
                 compareBy<Candidate> { if (it.alongDistance >= 0f) 0 else 1 }
@@ -214,7 +217,7 @@ internal object PythonReferenceReplacement {
         replacements: List<String>,
         approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
         crossRowImageGlyphSampleIdsByTargetId: Map<Int, List<Int>> = emptyMap(),
-        batchScan: PythonReferenceBatchScan? = null,
+        batchScan: PythonReferenceBatchScan,
     ): PythonReferencePatch {
         require(!source.isRecycled && selectedCharacters.isNotEmpty()) {
             "PYTHON_REFERENCE_INVALID_SOURCE"
@@ -222,13 +225,32 @@ internal object PythonReferenceReplacement {
         require(selectedCharacters.size == replacements.size) {
             "PYTHON_REFERENCE_SELECTION_COUNT_MISMATCH"
         }
-        val selectedIds = selectedCharacters.mapTo(mutableSetOf()) { it.id }
-        require(selectedIds.size == selectedCharacters.size) {
+        require(
+            batchScan.imageWidth == source.width &&
+                batchScan.imageHeight == source.height &&
+                batchScan.labels.size == source.width * source.height &&
+                batchScan.componentStats.size == batchScan.componentRows * 5 &&
+                batchScan.componentCenters.size == batchScan.componentRows * 2
+        ) {
+            "PYTHON_REFERENCE_CAPTURE_SCAN_IMAGE_SIZE_OR_ARRAY_MISMATCH"
+        }
+        val effectiveSelectedCharacters = selectedCharacters.map { selected ->
+            batchScan.pixelCharactersByOcrId[selected.id]
+                ?: error(
+                    "PYTHON_REFERENCE_PIXEL_GEOMETRY_MISSING_SELECTED_ID: " +
+                        selected.text + "#" + selected.id
+                )
+        }
+        val effectiveReferenceCharacters = referenceCharacters.mapNotNull { reference ->
+            batchScan.pixelCharactersByOcrId[reference.id]
+        }
+        val selectedIds = effectiveSelectedCharacters.mapTo(mutableSetOf()) { it.id }
+        require(selectedIds.size == effectiveSelectedCharacters.size) {
             "PYTHON_REFERENCE_DUPLICATE_SELECTED_CHARACTER_ID"
         }
 
         val originalSourcePng = encodePng(source)
-        if (batchScan != null) {
+        run {
             require(
                 batchScan.imageWidth == source.width &&
                     batchScan.imageHeight == source.height &&
@@ -239,9 +261,9 @@ internal object PythonReferenceReplacement {
                 "PYTHON_REFERENCE_CAPTURE_SCAN_IMAGE_SIZE_OR_ARRAY_MISMATCH"
             }
         }
-        val precomputedLabelBytes = batchScan?.let { intArrayLittleEndianBytes(it.labels) } ?: ByteArray(0)
-        val precomputedStatsBytes = batchScan?.let { intArrayLittleEndianBytes(it.componentStats) } ?: ByteArray(0)
-        val precomputedCenterBytes = batchScan?.let { floatArrayLittleEndianBytes(it.componentCenters) } ?: ByteArray(0)
+        val precomputedLabelBytes = intArrayLittleEndianBytes(batchScan.labels)
+        val precomputedStatsBytes = intArrayLittleEndianBytes(batchScan.componentStats)
+        val precomputedCenterBytes = floatArrayLittleEndianBytes(batchScan.componentCenters)
         val sourcePixels = IntArray(source.width * source.height)
         source.getPixels(sourcePixels, 0, source.width, 0, 0, source.width, source.height)
         val registeredFontModelIds = linkedSetOf<Int>()
@@ -258,12 +280,12 @@ internal object PythonReferenceReplacement {
                 value.codePointCount(0, value.length) == 1 &&
                     Character.isDigit(value.codePointAt(0))
 
-            val plannedDigitToDigit = selectedCharacters.indices.map { index ->
-                val target = selectedCharacters[index]
+            val plannedDigitToDigit = effectiveSelectedCharacters.indices.map { index ->
+                val target = effectiveSelectedCharacters[index]
                 !target.isVertical && isSingleDigit(target.text) && isSingleDigit(replacements[index])
             }
-            val plannedSamples = selectedCharacters.indices.map { index ->
-                val target = selectedCharacters[index]
+            val plannedSamples = effectiveSelectedCharacters.indices.map { index ->
+                val target = effectiveSelectedCharacters[index]
                 val approvedIds = if (plannedDigitToDigit[index]) {
                     approvedImageGlyphSampleIdsByTargetId[target.id]?.toSet().orEmpty()
                 } else {
@@ -272,13 +294,13 @@ internal object PythonReferenceReplacement {
                 chooseSample(
                     target,
                     replacements[index],
-                    referenceCharacters,
+                    effectiveReferenceCharacters,
                     selectedIds,
                     approvedIds,
                     batchScan,
                 )
             }
-            val plannedFontFallback = selectedCharacters.indices.map { index ->
+            val plannedFontFallback = effectiveSelectedCharacters.indices.map { index ->
                 plannedDigitToDigit[index] && plannedSamples[index] == null
             }
             data class FontRowTarget(
@@ -288,21 +310,21 @@ internal object PythonReferenceReplacement {
                 val height: Int,
                 val centerX: Float,
             )
-            val sortedFontRowTargets = selectedCharacters.indices
+            val sortedFontRowTargets = effectiveSelectedCharacters.indices
                 .filter { plannedDigitToDigit[it] }
                 .map { index ->
-                    val target = selectedCharacters[index]
+                    val target = effectiveSelectedCharacters[index]
                     val quad = target.quadrilateral
-                    val capturedGlyphLabel = batchScan?.componentLabelByOcrId?.get(target.id)
+                    val capturedGlyphLabel = batchScan.componentLabelByOcrId[target.id]
                     val capturedStatsOffset = capturedGlyphLabel?.times(5)
                     val capturedPixelHeight = capturedStatsOffset?.let {
-                        batchScan?.componentStats?.get(it + 3)
+                        batchScan.componentStats.getOrNull(it + 3)
                     }
                     val capturedPixelLeft = capturedStatsOffset?.let {
-                        batchScan?.componentStats?.get(it)
+                        batchScan.componentStats.getOrNull(it)
                     }
                     val capturedPixelWidth = capturedStatsOffset?.let {
-                        batchScan?.componentStats?.get(it + 2)
+                        batchScan.componentStats.getOrNull(it + 2)
                     }
                     val baselinePoint = if (quad.size == 4) {
                         Offset(
@@ -326,7 +348,7 @@ internal object PythonReferenceReplacement {
                         centerX = if (capturedPixelLeft != null && capturedPixelWidth != null) {
                             capturedPixelLeft + capturedPixelWidth * 0.5f
                         } else {
-                            center(target).x
+                            pixelAnchor(target, batchScan).x
                         },
                     )
                 }
@@ -368,7 +390,7 @@ internal object PythonReferenceReplacement {
             fun fontModelCacheKey(target: OcrCharacterRegion, replacement: String, index: Int): String {
                 val rowGroup = fontRowGroupByTargetIndex[index]
                     ?: error("PYTHON_REFERENCE_FONT_ROW_GROUP_MISSING: index=$index")
-                val capturedLabel = batchScan?.componentLabelByOcrId?.get(target.id)
+                val capturedLabel = batchScan.componentLabelByOcrId[target.id]
                 val capturedOffset = capturedLabel?.times(5)
                 val pixelWidth = capturedOffset?.let {
                     batchScan?.componentStats?.get(it + 2)
@@ -381,10 +403,10 @@ internal object PythonReferenceReplacement {
                     ":visualRow=" + rowGroup
             }
             val modelAnchorPoints = mutableMapOf<String, MutableList<androidx.compose.ui.geometry.Offset>>()
-            selectedCharacters.indices.forEach { index ->
+            effectiveSelectedCharacters.indices.forEach { index ->
                 if (plannedFontFallback[index]) {
-                    val key = fontModelCacheKey(selectedCharacters[index], replacements[index], index)
-                    modelAnchorPoints.getOrPut(key) { mutableListOf() }.add(center(selectedCharacters[index]))
+                    val key = fontModelCacheKey(effectiveSelectedCharacters[index], replacements[index], index)
+                    modelAnchorPoints.getOrPut(key) { mutableListOf() }.add(pixelAnchor(effectiveSelectedCharacters[index], batchScan))
                 }
             }
             val fontModelAnchorByCacheKey = modelAnchorPoints.mapValues { (_, points) ->
@@ -411,11 +433,11 @@ internal object PythonReferenceReplacement {
             }
             val fontObservationJson = if (needsFontFallback) {
                 JSONArray().apply {
-                    (referenceCharacters + selectedCharacters).distinctBy { it.id }.forEach { region ->
+                    (effectiveReferenceCharacters + effectiveSelectedCharacters).distinctBy { it.id }.forEach { region ->
                         if (region.isVertical || !isSingleDigit(region.text) ||
                             region.quadrilateral.size != 4
                         ) return@forEach
-                        val capturedLabel = batchScan?.componentLabelByOcrId?.get(region.id)
+                        val capturedLabel = batchScan.componentLabelByOcrId[region.id]
                         val capturedOffset = capturedLabel?.times(5)
                         val bounds = if (capturedOffset != null && batchScan != null) {
                             IntRect(
@@ -434,7 +456,7 @@ internal object PythonReferenceReplacement {
                         if ((bounds.width < 2 || bounds.height < 5) && region.id !in selectedIds) {
                             return@forEach
                         }
-                        if (batchScan != null && capturedLabel == null) return@forEach
+                        if (capturedLabel == null) return@forEach
                         val observation = JSONObject()
                             .put("id", region.id)
                             .put("text", region.text)
@@ -442,7 +464,7 @@ internal object PythonReferenceReplacement {
                             .put("y", bounds.top)
                             .put("w", bounds.width)
                             .put("h", bounds.height)
-                        if (batchScan != null && capturedLabel != null) {
+                        if (capturedLabel != null) {
                             observation
                                 .put("pixel_label", capturedLabel)
                                 .put("image_width", batchScan.imageWidth)
@@ -464,7 +486,7 @@ internal object PythonReferenceReplacement {
             } else {
                 null
             }
-            if (needsFontFallback && batchScan != null) {
+            if (needsFontFallback) {
                 fontFallbackScanKey = checkNotNull(fontFallbackModule).callAttr(
                     "register_capture_scan",
                     precomputedLabelBytes,
@@ -479,15 +501,15 @@ internal object PythonReferenceReplacement {
             val fontModelCache = mutableMapOf<String, Int>()
             val requests = JSONArray()
 
-            selectedCharacters.forEachIndexed { index, target ->
+            effectiveSelectedCharacters.forEachIndexed { index, target ->
                 val replacement = replacements[index]
                 require(replacement.isNotBlank()) {
                     "PYTHON_REFERENCE_EMPTY_REPLACEMENT: target=${target.text}#${target.id}"
                 }
                 val digitToDigit = plannedDigitToDigit[index]
-                val targetAnchor = center(target)
-                val targetComponentLabel = batchScan?.componentLabelByOcrId?.get(target.id)
-                require(batchScan == null || targetComponentLabel != null) {
+                val targetAnchor = pixelAnchor(target, batchScan)
+                val targetComponentLabel = batchScan.componentLabelByOcrId[target.id]
+                require(targetComponentLabel != null) {
                     "PYTHON_REFERENCE_CAPTURE_SCAN_MISSING_SELECTED_GLYPH_ID: " +
                         "target=" + target.text + "#" + target.id
                 }
@@ -521,10 +543,10 @@ internal object PythonReferenceReplacement {
                             excludedObservationIdsJson,
                             canonicalModelAnchor.x.toDouble(),
                             canonicalModelAnchor.y.toDouble(),
-                            if (batchScan == null) precomputedLabelBytes else ByteArray(0),
-                            if (batchScan == null) precomputedStatsBytes else ByteArray(0),
-                            if (batchScan == null) precomputedCenterBytes else ByteArray(0),
-                            if (batchScan == null) batchScan?.componentRows ?: 0 else 0,
+                            ByteArray(0),
+                            ByteArray(0),
+                            ByteArray(0),
+                            0,
                             targetComponentLabel ?: -1,
                             fontFallbackScanKey ?: -1,
                         )
@@ -537,13 +559,13 @@ internal object PythonReferenceReplacement {
                     }
                 }
 
-                val donorComponentLabel = sample?.let { batchScan?.componentLabelByOcrId?.get(it.id) }
-                require(batchScan == null || sample == null || donorComponentLabel != null) {
+                val donorComponentLabel = sample?.let { batchScan.componentLabelByOcrId[it.id] }
+                require(sample == null || donorComponentLabel != null) {
                     "PYTHON_REFERENCE_CAPTURE_SCAN_MISSING_DONOR_GLYPH_ID: " +
                         "target=" + target.text + "#" + target.id +
                         "; donor=" + sample?.text + "#" + (sample?.id ?: -1)
                 }
-                val sampleAnchor = sample?.let(::center)
+                val sampleAnchor = sample?.let { pixelAnchor(it, batchScan) }
                 val allowCrossRowDonor = sample?.let {
                     crossRowImageGlyphSampleIdsByTargetId[target.id]?.contains(it.id) == true
                 } ?: false
@@ -583,13 +605,13 @@ internal object PythonReferenceReplacement {
                 "replace_batch_from_bytes",
                 originalSourcePng,
                 requests.toString(),
-                batchScan?.thresholdBlockSize ?: 25,
+                batchScan.thresholdBlockSize,
                 11,
                 2.0,
                 precomputedLabelBytes,
                 precomputedStatsBytes,
                 precomputedCenterBytes,
-                batchScan?.componentRows ?: 0,
+                batchScan.componentRows,
             )
             val outputBytes = result.callAttr("__getitem__", "output_png")
                 .toJava(ByteArray::class.java)
@@ -643,9 +665,9 @@ internal object PythonReferenceReplacement {
                 }
 
                 val parsedReports = JSONArray(reportsJson)
-                require(parsedReports.length() == selectedCharacters.size) {
+                require(parsedReports.length() == effectiveSelectedCharacters.size) {
                     "PYTHON_REFERENCE_BATCH_REPORT_COUNT_MISMATCH: " +
-                        "reports=${parsedReports.length()}; targets=${selectedCharacters.size}"
+                        "reports=${parsedReports.length()}; targets=${effectiveSelectedCharacters.size}"
                 }
                 val reports = ArrayList<String>(parsedReports.length())
                 for (index in 0 until parsedReports.length()) {
@@ -655,7 +677,7 @@ internal object PythonReferenceReplacement {
                         ?.optJSONArray("chosen_bgr")
                         ?: report.optJSONObject("row_color")?.optJSONArray("chosen_bgr")
                     val colorSummary = rowColor?.toString() ?: "按目标原有样式"
-                    val target = selectedCharacters[index]
+                    val target = effectiveSelectedCharacters[index]
                     reports += "替换 ${target.text}->${replacements[index]}；" +
                         "批量同行统一颜色=$colorSummary；Python报告=$reportJson"
                 }

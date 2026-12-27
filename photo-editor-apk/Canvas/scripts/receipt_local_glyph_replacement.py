@@ -81,10 +81,8 @@ def find_component_by_label(
     dy = ys.astype(np.float32) + float(y) + 0.5 - ay
     distances = np.hypot(dx, dy)
     distance = float(distances.min())
-    if distance > float(radius):
-        raise RuntimeError(
-            f"PRECOMPUTED_GLYPH_ANCHOR_TOO_FAR: label={component_label}; distance={distance:.4f}; radius={radius}"
-        )
+    # A captured component label is already resolved by the independent
+    # pixel-only scanner. The anchor is diagnostic only, never a veto.
     return labels, (distance, component_label, (x, y, width, height, area), (cx, cy))
 
 def exact_color_medoid(pixels: np.ndarray) -> tuple[tuple[int, int, int], int]:
@@ -912,9 +910,19 @@ def replace_one(
     report = {
         "image_size": [width, height],
         "segmentation": {
-            "method": "adaptive_gaussian_inverse",
-            "block_size": block_size,
-            "C": threshold_c,
+            "method": (
+                "pixel_text_scanner_multiscale_rgb_from_capture"
+                if scan_context.get("scan_reused_from_capture", False)
+                else "adaptive_gaussian_inverse"
+            ),
+            "block_size": (
+                None if scan_context.get("scan_reused_from_capture", False)
+                else block_size
+            ),
+            "C": (
+                None if scan_context.get("scan_reused_from_capture", False)
+                else threshold_c
+            ),
             "connectivity": 8,
             "connected_components": int(len(all_stats) - 1),
             "shared_scan": scan_context.get("batch_shared_scan", False),

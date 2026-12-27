@@ -34,8 +34,8 @@ import java.io.File
 import kotlin.math.roundToInt
 
 /**
- * Runs the same OCR -> pixel capture -> Telea/GaRNet -> render -> pixel-audit
- * production functions used by CanvasApp on a real Android emulator.
+ * Runs independent pixel segmentation -> OCR text-label mapping -> pixel capture
+ * -> Telea/GaRNet -> render -> pixel-audit on a real Android emulator.
  *
  * Regression and user-approved receipt images are supplied as androidTest assets.
  */
@@ -374,7 +374,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             PythonReferenceReplacement.prepareRuntime(appContext)
             assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
             val diagnostics = mutableListOf<String>()
-            val scan = scanPythonReferenceGlyphs(
+            val scan = scanPixelTextAndAssociateOcrLabels(
                 source = bitmap,
                 ocrCharacters = listOf(label(1, "5", 20f), label(2, "6", 42f)),
                 diagnostics = diagnostics,
@@ -402,13 +402,69 @@ class ReceiptReplacementPipelineInstrumentedTest {
             )
             assertTrue(
                 "The scanner must report the Python adaptive-threshold parameters",
-                diagnostics.any { it.contains("blockSize=25") && it.contains("C=11") },
+                diagnostics.any { it.contains("全局 Otsu=") && it.contains("局部网格") },
             )
         } finally {
             bitmap.recycle()
         }
     }
 
+
+    @Test
+    fun ocrLabelsNeverChangeIndependentPixelGlyphSegmentation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        PythonReferenceReplacement.prepareRuntime(context)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
+        val (source, labels) = createSyntheticDigitReceipt()
+        try {
+            val independentDiagnostics = mutableListOf<String>()
+            val independent = scanWholeImageForGlyphs(source, independentDiagnostics)
+            val mappedDiagnostics = mutableListOf<String>()
+            val mapped = scanPixelTextAndAssociateOcrLabels(
+                source = source,
+                ocrCharacters = labels,
+                diagnostics = mappedDiagnostics,
+            )
+            assertEquals("OCR labels must not add or remove pixel glyphs", independent.size, mapped.glyphs.size)
+            independent.indices.forEach { index ->
+                assertEquals(
+                    "OCR must not change pixel-derived character bounds",
+                    independent[index].cell.cropBounds,
+                    mapped.glyphs[index].cell.cropBounds,
+                )
+                assertTrue(
+                    "OCR must not change original source ink ownership",
+                    independent[index].cell.sourceInkPixelIndices.contentEquals(
+                        mapped.glyphs[index].cell.sourceInkPixelIndices,
+                    ),
+                )
+                assertEquals(
+                    "OCR must not change pixel-derived reading rows",
+                    independent[index].lineId,
+                    mapped.glyphs[index].lineId,
+                )
+            }
+
+            val semanticallyChangedLabels = labels.map { it.copy(text = "Q", confidence = 0f) }
+            val remappedDiagnostics = mutableListOf<String>()
+            val remapped = scanPixelTextAndAssociateOcrLabels(
+                source = source,
+                ocrCharacters = semanticallyChangedLabels,
+                diagnostics = remappedDiagnostics,
+            )
+            assertEquals("OCR text may change labels, never segmentation count", independent.size, remapped.glyphs.size)
+            independent.indices.forEach { index ->
+                assertTrue(
+                    "Changing OCR-recognized characters must not alter any pixel glyph",
+                    independent[index].cell.sourceInkPixelIndices.contentEquals(
+                        remapped.glyphs[index].cell.sourceInkPixelIndices,
+                    ),
+                )
+            }
+        } finally {
+            source.recycle()
+        }
+    }
 
     @Test
     fun bundledPythonReferenceRunsOpenCvPixelReplacementOnAndroid() {
@@ -595,7 +651,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
         try {
             val scanDiagnostics = mutableListOf<String>()
             val targetIds = setOf(3001, 3003, 3005, 3007, 3002, 3009)
-            val scan = scanPythonReferenceGlyphs(
+            val scan = scanPixelTextAndAssociateOcrLabels(
                 source = source,
                 ocrCharacters = labels,
                 diagnostics = scanDiagnostics,
@@ -820,7 +876,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     report.appendLine("OCR donor id=" + donor.id + " bounds=" + donor.bounds)
 
                     val scanDiagnostics = mutableListOf<String>()
-                    val scan = scanPythonReferenceGlyphs(
+                    val scan = scanPixelTextAndAssociateOcrLabels(
                         source = sourceBitmap,
                         ocrCharacters = allCharacters,
                         diagnostics = scanDiagnostics,
@@ -1162,7 +1218,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             assertEquals("The exact user multi-digit operation must be retained", "378459", replacements.joinToString(""))
 
             val scanDiagnostics = mutableListOf<String>()
-            val scan = scanPythonReferenceGlyphs(source, allCharacters, scanDiagnostics)
+            val scan = scanPixelTextAndAssociateOcrLabels(source, allCharacters, scanDiagnostics)
             assertEquals("Every selected target must map uniquely to original pixels", 6,
                 targets.count { target -> scan.labelsByGlyphIndex.values.any { it.id == target.id } })
             val capture = captureTextCharacterSnapshots(

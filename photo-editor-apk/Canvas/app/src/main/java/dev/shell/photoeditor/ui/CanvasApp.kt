@@ -420,8 +420,8 @@ fun CanvasApp(
                 val pythonReportText = buildString {
                     appendLine("执行引擎：APK 内置 Python 3.10 + OpenCV/NumPy")
                     appendLine("算法源码：receipt_local_glyph_replacement.py（与本地 Python 参考脚本共用）")
-                    appendLine("前景提取：cv2.adaptiveThreshold；blockSize=25；C=11；THRESH_BINARY_INV")
-                    appendLine("字符定位：8 邻域 connectedComponentsWithStats；OCR 中心只作像素锚点")
+                    appendLine("前景提取：PixelTextScanner 多尺度 RGB 局部背景与自适应阈值；全图像素分割")
+                    appendLine("字符定位：像素算法独立确定方向、行列、边界和间距；OCR 仅在分割后提供文字标签与选中 ID")
                     appendLine("背景修复与重绘：Python Telea + 原始样本 alpha 覆盖率")
                     appendLine("Python 像素补丁：变化像素=${pythonReplacement.changedPixels}；" +
                         "范围=${pythonReplacement.bitmap.width}×${pythonReplacement.bitmap.height}；" +
@@ -437,7 +437,7 @@ fun CanvasApp(
                     appendLine("源图尺寸：${sourceImage.width}×${sourceImage.height}")
                     appendLine("选中字符：${selectedCharacters.joinToString { it.text }}")
                     appendLine("替换字符：${replacements.joinToString(separator = "")}")
-                    appendLine("阶段：全图/局部扫描、字素关联、自适应局部背景修复、像素重绘与审计")
+                    appendLine("阶段：独立像素分割、OCR 文字标签映射、局部背景修复、像素重绘与审计")
                     appendLine()
                     appendLine("扫描与字素关联诊断：")
                     appendLine(captureDiagnosticsForLog)
