@@ -292,7 +292,7 @@ internal object PythonReferenceReplacement {
                     ?.sorted()
                     ?.joinToString(",")
                     ?: "非数字OCR同行候选"
-                val renderMode = if (redrawWithoutDonor) "文档字形 SDF / 49 款字体库拟合重绘" else "真实像素供体复制"
+                val renderMode = if (redrawWithoutDonor) "文档字形 SDF / 多字体库拟合重绘" else "真实像素供体复制"
                 reports += "替换 ${target.text}->${replacement}；绘制方式=$renderMode；目标锚点=(${targetAnchor.x},${targetAnchor.y})；" +
                     "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=$approvedSampleSummary；跨行供体=$allowCrossRowDonor；Python报告=$reportJson"
             }
