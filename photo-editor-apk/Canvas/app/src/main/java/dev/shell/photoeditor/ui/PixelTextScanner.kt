@@ -769,10 +769,16 @@ internal fun scanWholeImageForGlyphs(
                 .filter { it.isFinite() && it > 0f }
             median(samples, 0f)
         }
-        val minimumModeElongation = 0.85f
+        // 横排数字/拉丁字母的墨迹包围框通常明显高于宽；不能要求
+        // advance 轴一定比 cross 轴长，否则 10×14px 的横排数字会被误判为列方向。
+        // 横排放宽到 0.45；竖排仍保留 0.85 的几何门槛。
+        val minimumModeElongation = selectedDirectionAngles.map { angle ->
+            val axis = directionAxis(angle)
+            if (abs(axis.x) >= abs(axis.y)) 0.45f else 0.85f
+        }
         val geometricallyValidModes = selectedDirectionAngles.indices.filter { index ->
             modeComponentLists[index].size >= 2 &&
-                modeElongation[index] >= minimumModeElongation
+                modeElongation[index] >= minimumModeElongation[index]
         }
         val primaryValidMode = geometricallyValidModes.maxByOrNull { index ->
             modeComponentLists[index].size * modeElongation[index]
@@ -791,7 +797,7 @@ internal fun scanWholeImageForGlyphs(
                 effectiveModeLists.none { accepted -> accepted.any { it.label == rejected.label } }
             },
         )
-        diagnostics += "方向几何复核：候选 ${selectedDirectionAngles.mapIndexed { i, angle -> "${angle.formatDiagnostic(1)}°=${modeComponentLists[i].size} 组件、形状延展比 ${modeElongation[i].formatDiagnostic(2)}" }.joinToString("；")}；保留 ${acceptedModeIndices.size} 个真实阅读方向；将 ${rejectedModeComponents.size} 个列对齐/弱方向组件合并回主方向。"
+        diagnostics += "方向几何复核：候选 ${selectedDirectionAngles.mapIndexed { i, angle -> "${angle.formatDiagnostic(1)}°=${modeComponentLists[i].size} 组件、形状延展比 ${modeElongation[i].formatDiagnostic(2)}、门槛 ${minimumModeElongation[i].formatDiagnostic(2)}" }.joinToString("；")}；保留 ${acceptedModeIndices.size} 个真实阅读方向；将 ${rejectedModeComponents.size} 个列对齐/弱方向组件合并回主方向。"
 
         val orientationModes = acceptedModeIndices.mapIndexed { acceptedIndex, modeIndex ->
             val angle = selectedDirectionAngles[modeIndex]
