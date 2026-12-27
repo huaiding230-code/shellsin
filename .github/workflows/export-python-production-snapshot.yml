@@ -16,7 +16,22 @@ jobs:
     steps:
       - name: Checkout exact production commit
         uses: actions/checkout@v4
-      - name: Package production Python sources and font library
+      - name: Set up APK-matching Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10.22"
+      - name: Install the same digit font sources and generate the runtime library
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y fonts-dejavu-core fonts-liberation2 fonts-lato fonts-roboto-unhinted fonts-noto-mono fonts-croscore
+          python -m pip install Pillow==12.3.0 numpy==1.26.4 opencv-python-headless==4.5.1.48
+          python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
+            --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
+          test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
+          test "$(stat -c '%s' photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz)" -lt 250000
+      - name: Package exact production source, dependencies, and font library
         shell: bash
         run: |
           set -euo pipefail
@@ -25,12 +40,11 @@ jobs:
           cp photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz snapshot/Canvas/
           cp photo-editor-apk/Canvas/app/build.gradle.kts snapshot/Canvas/
           find snapshot -type f -print0 | sort -z | xargs -0 sha256sum > snapshot/SHA256SUMS
-          python3 - <<'PY'
-          import importlib.util, platform
-          print("snapshot python:", platform.python_version())
-          for module in ("numpy", "cv2", "scipy", "PIL"):
-              spec = importlib.util.find_spec(module)
-              print(module, spec.origin if spec else "NOT_INSTALLED_IN_EXPORT_RUNNER")
+          python - <<'PY'
+          import cv2, numpy, platform
+          print("APK-compatible Python major/minor:", platform.python_version())
+          print("numpy:", numpy.__version__)
+          print("OpenCV:", cv2.__version__)
           PY
           zip -qr production-python-source.zip snapshot
       - name: Upload exact source snapshot
