@@ -323,12 +323,15 @@ internal object PythonReferenceReplacement {
                     var targetChangedPixels = 0
                     for (pixelIndex in sourcePixels.indices) {
                         if (nextPixels[pixelIndex] == sourcePixels[pixelIndex]) continue
-                        check(!claimedChangePixels[pixelIndex]) {
-                            "PYTHON_REFERENCE_MULTI_TARGET_PATCH_OVERLAP: " +
-                                "target=${target.text}#${target.id}; pixelIndex=$pixelIndex"
+                        if (claimedChangePixels[pixelIndex]) {
+                            check(mergedPixels[pixelIndex] == nextPixels[pixelIndex]) {
+                                "PYTHON_REFERENCE_MULTI_TARGET_PIXEL_CONFLICT: " +
+                                    "target=${target.text}#${target.id}; pixelIndex=$pixelIndex"
+                            }
+                        } else {
+                            claimedChangePixels[pixelIndex] = true
+                            mergedPixels[pixelIndex] = nextPixels[pixelIndex]
                         }
-                        claimedChangePixels[pixelIndex] = true
-                        mergedPixels[pixelIndex] = nextPixels[pixelIndex]
                         targetChangedPixels++
                     }
                     check(targetChangedPixels > 0) {
