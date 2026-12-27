@@ -174,6 +174,8 @@ internal object PythonReferenceReplacement {
         source.getPixels(sourcePixels, 0, source.width, 0, 0, source.width, source.height)
         val registeredFontModelIds = linkedSetOf<Int>()
         var pythonModule: PyObject? = null
+        var fontFallbackPythonModule: PyObject? = null
+        var fontFallbackScanKey: Int? = null
 
         try {
             prepareRuntime(context)
@@ -328,7 +330,7 @@ internal object PythonReferenceReplacement {
             }
             val fontObservationJson = if (needsFontFallback) {
                 JSONArray().apply {
-                    referenceCharacters.forEach { region ->
+                    (referenceCharacters + selectedCharacters).distinctBy { it.id }.forEach { region ->
                         if (region.isVertical || !isSingleDigit(region.text) ||
                             region.quadrilateral.size != 4
                         ) return@forEach
@@ -371,11 +373,24 @@ internal object PythonReferenceReplacement {
                 selectedIds.sorted().forEach { put(it) }
             }.toString()
             val fontFallbackModule = if (needsFontFallback) {
-                Python.getInstance().getModule("receipt_digit_font_fallback")
+                Python.getInstance().getModule("receipt_digit_font_fallback").also {
+                    fontFallbackPythonModule = it
+                }
             } else {
                 null
             }
-            val fontSourceBytes = if (needsFontFallback) encodePng(source) else null
+            if (needsFontFallback && batchScan != null) {
+                fontFallbackScanKey = checkNotNull(fontFallbackModule).callAttr(
+                    "register_capture_scan",
+                    precomputedLabelBytes,
+                    precomputedStatsBytes,
+                    precomputedCenterBytes,
+                    batchScan.componentRows,
+                    batchScan.imageWidth,
+                    batchScan.imageHeight,
+                ).toInt()
+            }
+            val fontSourceBytes = if (needsFontFallback) originalSourcePng else null
             val fontModelCache = mutableMapOf<String, Int>()
             val requests = JSONArray()
 
@@ -421,11 +436,12 @@ internal object PythonReferenceReplacement {
                             excludedObservationIdsJson,
                             canonicalModelAnchor.x.toDouble(),
                             canonicalModelAnchor.y.toDouble(),
-                            precomputedLabelBytes,
-                            precomputedStatsBytes,
-                            precomputedCenterBytes,
-                            batchScan?.componentRows ?: 0,
+                            if (batchScan == null) precomputedLabelBytes else ByteArray(0),
+                            if (batchScan == null) precomputedStatsBytes else ByteArray(0),
+                            if (batchScan == null) precomputedCenterBytes else ByteArray(0),
+                            if (batchScan == null) batchScan?.componentRows ?: 0 else 0,
                             targetComponentLabel ?: -1,
+                            fontFallbackScanKey ?: -1,
                         )
                         val registered = module.callAttr(
                             "register_batch_font_model",
@@ -588,6 +604,11 @@ internal object PythonReferenceReplacement {
                 output.recycle()
             }
         } finally {
+            fontFallbackScanKey?.let { scanKey ->
+                runCatching {
+                    fontFallbackPythonModule?.callAttr("release_capture_scan", scanKey)
+                }
+            }
             if (registeredFontModelIds.isNotEmpty()) {
                 runCatching {
                     pythonModule?.callAttr(
