@@ -9,12 +9,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntOffset
+import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
+import org.json.JSONArray
+import org.json.JSONObject
 
 internal data class PythonReferencePatch(
     val bitmap: ImageBitmap,
@@ -139,13 +142,73 @@ internal object PythonReferenceReplacement {
         try {
             prepareRuntime(context)
             val module = Python.getInstance().getModule("receipt_local_glyph_replacement")
+            fun isSingleDigit(value: String): Boolean =
+                value.codePointCount(0, value.length) == 1 &&
+                    Character.isDigit(value.codePointAt(0))
+
+            val needsFontFallback = selectedCharacters.indices.any { index ->
+                val target = selectedCharacters[index]
+                val replacementText = replacements[index]
+                val digitToDigit = !target.isVertical &&
+                    isSingleDigit(target.text) && isSingleDigit(replacementText)
+                if (!digitToDigit) {
+                    false
+                } else {
+                    val approvedIds = approvedImageGlyphSampleIdsByTargetId[target.id]
+                        ?.toSet().orEmpty()
+                    chooseSample(
+                        target,
+                        replacementText,
+                        referenceCharacters,
+                        selectedIds,
+                        approvedIds,
+                    ) == null
+                }
+            }
+            val fontLibraryBytes = if (needsFontFallback) {
+                context.applicationContext.assets.open("font_library_v2.npz").use { input ->
+                    input.readBytes().also { bytes ->
+                        check(bytes.isNotEmpty()) { "PYTHON_REFERENCE_FONT_LIBRARY_EMPTY" }
+                    }
+                }
+            } else {
+                null
+            }
+            val fontObservationJson = if (needsFontFallback) {
+                JSONArray().apply {
+                    referenceCharacters.forEach { region ->
+                        if (region.isVertical || !isSingleDigit(region.text) ||
+                            region.quadrilateral.size != 4
+                        ) return@forEach
+                        val bounds = region.bounds
+                        if (bounds.width < 2 || bounds.height < 5) return@forEach
+                        put(
+                            JSONObject()
+                                .put("id", region.id)
+                                .put("text", region.text)
+                                .put("x", bounds.left)
+                                .put("y", bounds.top)
+                                .put("w", bounds.width)
+                                .put("h", bounds.height),
+                        )
+                    }
+                }.toString()
+            } else {
+                "[]"
+            }
+            val excludedObservationIdsJson = JSONArray().apply {
+                selectedIds.sorted().forEach { put(it) }
+            }.toString()
+            val fontFallbackModule = if (needsFontFallback) {
+                Python.getInstance().getModule("receipt_digit_font_fallback")
+            } else {
+                null
+            }
+            val fontSourceBytes = if (needsFontFallback) encodePng(source) else null
+            val fontModelCache = mutableMapOf<String, PyObject>()
             selectedCharacters.forEachIndexed { index, target ->
                 val replacement = replacements[index]
                 require(replacement.isNotBlank()) { "PYTHON_REFERENCE_EMPTY_REPLACEMENT" }
-                val isSingleDigit: (String) -> Boolean = { value ->
-                    value.codePointCount(0, value.length) == 1 &&
-                        Character.isDigit(value.codePointAt(0))
-                }
                 val digitToDigit = !target.isVertical &&
                     isSingleDigit(target.text) && isSingleDigit(replacement)
                 val approvedSampleIds = if (digitToDigit) {
@@ -162,9 +225,34 @@ internal object PythonReferenceReplacement {
                     approvedSampleIds,
                 )
                 val redrawWithoutDonor = sample == null
-                require(!redrawWithoutDonor || (digitToDigit && replacement == "7")) {
-                    "PYTHON_REFERENCE_NO_SAFE_NATIVE_DONOR_AND_NO_REDRAW: " +
+                require(!redrawWithoutDonor || digitToDigit) {
+                    "PYTHON_REFERENCE_NO_SAFE_NATIVE_DONOR_AND_NO_DIGIT_FONT_FALLBACK: " +
                         "target=${target.text}#${target.id}; replacement=$replacement"
+                }
+                val fontModelData: PyObject? = if (redrawWithoutDonor) {
+                    val fallbackModule = checkNotNull(fontFallbackModule) {
+                        "PYTHON_REFERENCE_FONT_FALLBACK_MODULE_MISSING"
+                    }
+                    val libraryBytes = checkNotNull(fontLibraryBytes) {
+                        "PYTHON_REFERENCE_FONT_LIBRARY_MISSING"
+                    }
+                    val sourceBytes = checkNotNull(fontSourceBytes) {
+                        "PYTHON_REFERENCE_FONT_SOURCE_MISSING"
+                    }
+                    fontModelCache.getOrPut(replacement) {
+                        fallbackModule.callAttr(
+                            "build_digit_model_from_bytes",
+                            sourceBytes,
+                            libraryBytes,
+                            fontObservationJson,
+                            replacement,
+                            excludedObservationIdsJson,
+                            targetAnchor.x.toDouble(),
+                            targetAnchor.y.toDouble(),
+                        )
+                    }
+                } else {
+                    null
                 }
                 val sampleAnchor = sample?.let(::center) ?: targetAnchor
                 val allowCrossRowDonor = sample?.let {
@@ -183,6 +271,7 @@ internal object PythonReferenceReplacement {
                     allowCrossRowDonor,
                     replacement,
                     redrawWithoutDonor,
+                    fontModelData,
                 )
                 val outputBytes = result.callAttr("__getitem__", "output_png")
                     .toJava(ByteArray::class.java)
@@ -201,7 +290,7 @@ internal object PythonReferenceReplacement {
                     ?.sorted()
                     ?.joinToString(",")
                     ?: "非数字OCR同行候选"
-                val renderMode = if (redrawWithoutDonor) "同行样式矢量重绘（无供体/无缩放）" else "真实像素供体复制"
+                val renderMode = if (redrawWithoutDonor) "文档字形 SDF / 49 款字体库拟合重绘" else "真实像素供体复制"
                 reports += "替换 ${target.text}->${replacement}；绘制方式=$renderMode；目标锚点=(${targetAnchor.x},${targetAnchor.y})；" +
                     "样本锚点=(${sampleAnchor.x},${sampleAnchor.y})；像素扫描批准样本ID=$approvedSampleSummary；跨行供体=$allowCrossRowDonor；Python报告=$reportJson"
             }
