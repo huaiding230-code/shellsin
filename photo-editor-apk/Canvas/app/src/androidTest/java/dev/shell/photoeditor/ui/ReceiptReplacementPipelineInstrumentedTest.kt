@@ -102,6 +102,89 @@ class ReceiptReplacementPipelineInstrumentedTest {
         return bitmap to labels
     }
 
+    private fun createSyntheticHundredDigitReceipt(): Pair<Bitmap, List<OcrCharacterRegion>> {
+        val (seedBitmap, seedLabels) = createSyntheticDigitReceipt()
+        val sourceDigits = seedLabels
+            .filter { it.regionId == 1 }
+            .distinctBy { it.text }
+            .associateBy { it.text }
+        val rowTargets = "3749506823"
+        val rowDonors = "374950682"
+        val cellWidth = 16
+        val cellHeight = 18
+        val horizontalPitch = 21
+        val verticalPitch = 26
+        val margin = 12
+        val bitmap = Bitmap.createBitmap(
+            margin * 2 + horizontalPitch * 11,
+            margin * 2 + verticalPitch * 10,
+            Bitmap.Config.ARGB_8888,
+        )
+        bitmap.eraseColor(android.graphics.Color.WHITE)
+        val canvas = android.graphics.Canvas(bitmap)
+        val paint = android.graphics.Paint().apply {
+            isFilterBitmap = false
+            isAntiAlias = false
+        }
+        val labels = ArrayList<OcrCharacterRegion>(110)
+        var nextId = 8000
+
+        try {
+            repeat(10) { row ->
+                val top = margin + row * verticalPitch
+                repeat(11) { column ->
+                    val character = if (column == 10) {
+                        rowDonors[row].toString()
+                    } else {
+                        rowTargets[column].toString()
+                    }
+                    val original = checkNotNull(sourceDigits[character]) {
+                        "Missing original synthetic source glyph: $character"
+                    }
+                    val leftSource = original.quadrilateral.minOf { it.x }.toInt()
+                    val topSource = original.quadrilateral.minOf { it.y }.toInt()
+                    val rightSource = original.quadrilateral.maxOf { it.x }.toInt()
+                    val bottomSource = original.quadrilateral.maxOf { it.y }.toInt()
+                    val glyph = Bitmap.createBitmap(
+                        seedBitmap,
+                        leftSource,
+                        topSource,
+                        rightSource - leftSource,
+                        bottomSource - topSource,
+                    )
+                    val left = margin + column * horizontalPitch
+                    try {
+                        canvas.drawBitmap(glyph, left.toFloat(), top.toFloat(), paint)
+                    } finally {
+                        glyph.recycle()
+                    }
+                    labels += OcrCharacterRegion(
+                        id = nextId++,
+                        text = character,
+                        quadrilateral = listOf(
+                            androidx.compose.ui.geometry.Offset(left.toFloat(), top.toFloat()),
+                            androidx.compose.ui.geometry.Offset((left + cellWidth).toFloat(), top.toFloat()),
+                            androidx.compose.ui.geometry.Offset(
+                                (left + cellWidth).toFloat(),
+                                (top + cellHeight).toFloat(),
+                            ),
+                            androidx.compose.ui.geometry.Offset(left.toFloat(), (top + cellHeight).toFloat()),
+                        ),
+                        confidence = 1f,
+                        isVertical = false,
+                        regionId = row + 1,
+                    )
+                }
+            }
+        } catch (failure: Throwable) {
+            bitmap.recycle()
+            throw failure
+        } finally {
+            seedBitmap.recycle()
+        }
+        return bitmap to labels
+    }
+
     private fun persistBitmapToSharedPictures(
         context: Context,
         displayName: String,
