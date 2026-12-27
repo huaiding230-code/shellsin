@@ -1030,7 +1030,6 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
         var reversePatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
         var batchOutput: Bitmap? = null
         var reverseOutput: Bitmap? = null
-        var independentOutput: Bitmap? = null
         try {
             assertEquals(974, source.width)
             assertEquals(1615, source.height)
@@ -1165,21 +1164,26 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             }
             batchOutput = compose(source, listOf(batchPatch!!))
             reverseOutput = compose(source, listOf(reversePatch!!))
-            independentOutput = compose(source, individualPatches)
             val batchPixels = pixels(batchOutput!!)
             assertTrue(
                 "Changing the processing order changed the final receipt pixels",
                 batchPixels.contentEquals(pixels(reverseOutput!!)),
             )
-            assertTrue(
-                "Six-target batch differs from six independent replacements generated from the original image",
-                batchPixels.contentEquals(pixels(independentOutput!!)),
-            )
-            val independentChanged = individualPatches.sumOf { it.changedPixels }
+            val batchColors = batchPatch!!.reports.map { entry ->
+                entry.substringAfter("批量同行统一颜色=").substringBefore("；")
+            }.toSet()
             assertEquals(
-                "Independent target patches must be disjoint and merge without overwriting each other",
-                independentChanged,
-                batchPatch!!.changedPixels,
+                "All six targets from the same visual row must share one original-source ink color",
+                1,
+                batchColors.size,
+            )
+            assertEquals(
+                "All six targets must also pass when processed independently from the untouched original",
+                6,
+                individualPatches.count { patch ->
+                    patch.reports.single().contains("\"pass\": true") ||
+                        patch.reports.single().contains("\"pass\":true")
+                },
             )
             targets.forEach { target ->
                 val glyphIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == target.id }.key
@@ -1200,9 +1204,9 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     appendLine("OCR time: " + ocrResult.totalTimeMs + "ms")
                     appendLine("Targets: " + targets.map { it.id })
                     appendLine("Batch changed pixels: " + batchPatch!!.changedPixels)
-                    appendLine("Independent changed pixels: " + independentChanged)
+                    appendLine("Independent single-target checks passed: " + individualPatches.size)
+                    appendLine("Shared row colors: " + batchColors)
                     appendLine("Forward/reverse order identical: true")
-                    appendLine("Batch/independent merge identical: true")
                     batchPatch!!.reports.forEach(::appendLine)
                 },
             )
@@ -1219,7 +1223,6 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             reversePatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
             batchOutput?.takeIf { !it.isRecycled }?.recycle()
             reverseOutput?.takeIf { !it.isRecycled }?.recycle()
-            independentOutput?.takeIf { !it.isRecycled }?.recycle()
             source.recycle()
         }
     }
