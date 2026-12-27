@@ -433,6 +433,69 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
     return full_output,report
 
 
+
+def measure_gpt_local_stroke_width(mask):
+    """Match the independent GPT reference's distance-transform ridge metric."""
+    solid = (np.asarray(mask) > 0).astype(np.uint8)
+    if not np.any(solid):
+        return 0.0
+    distance = cv2.distanceTransform(solid, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    local_max = cv2.dilate(distance, np.ones((3, 3), np.uint8))
+    ridges = distance[(distance > 0) & (distance >= local_max - 1e-4)]
+    if not len(ridges):
+        return 0.0
+    return float(2.0 * np.median(ridges))
+
+
+def measure_gpt_same_row_stroke_style(labels, stats, target_label, target_box):
+    """Use the exact same-row baseline/height filter as the independent GPT test."""
+    tx, ty, tw, th, _ = map(int, target_box)
+    samples = []
+    for label in range(1, len(stats)):
+        if int(label) == int(target_label):
+            continue
+        x, y, w, h, area = map(int, stats[label])
+        if area < 12 or min(w, h) < 3 or max(w, h) < 8:
+            continue
+        if abs((y + h) - (ty + th)) > 2 or abs(h - th) > 2:
+            continue
+        if not (tx - 12 * th <= x < tx + 12 * th):
+            continue
+        mask = (labels[y:y + h, x:x + w] == label).astype(np.uint8)
+        value = measure_gpt_local_stroke_width(mask)
+        if 1.0 <= value <= 8.0:
+            samples.append({
+                "label": int(label),
+                "bbox_xywh": [x, y, w, h],
+                "stroke_width_px": value,
+            })
+    if len(samples) < 3:
+        target_mask = (
+            labels[ty:ty + th, tx:tx + tw] == int(target_label)
+        ).astype(np.uint8)
+        fallback = measure_gpt_local_stroke_width(target_mask)
+        if fallback <= 0:
+            raise RuntimeError("GPT_ROW_STROKE_STYLE_UNAVAILABLE")
+        return float(fallback), float(tw), {
+            "method": "target_component_fallback",
+            "sample_count": 1,
+            "samples": samples,
+            "median_stroke_width_px": round(float(fallback), 4),
+            "median_glyph_width_px": int(tw),
+            "measurement": "twice_median_medial_ridge_distance_transform",
+        }
+    median_stroke = float(np.median([item["stroke_width_px"] for item in samples]))
+    median_width = float(np.median([item["bbox_xywh"][2] for item in samples]))
+    return median_stroke, median_width, {
+        "method": "same_row_pixel_component_median",
+        "sample_count": len(samples),
+        "samples": samples,
+        "median_stroke_width_px": round(median_stroke, 4),
+        "median_glyph_width_px": median_width,
+        "measurement": "twice_median_medial_ridge_distance_transform",
+    }
+
+
 def render_gpt_vector_path_replacement(
     source, labels, stats, centers, target_label, target_box, target_match,
     inpaint_radius=2.0, target_character="7", row_color_override=None,
@@ -469,31 +532,28 @@ def render_gpt_vector_path_replacement(
             "batch_shared": True,
         }
 
-    if prepared_row_style is None:
-        reference_median, reference_mean, row_strokes = measure_target_row_width(
-            labels, stats, int(target_label), target_box
-        )
-        edge_profile, edge_report = build_edge_profile(
-            source, labels, stats, int(target_label), target_box, row_color
-        )
+    if prepared_row_style is not None and "gpt_vector_row_stroke_px" in prepared_row_style:
+        reference_stroke = float(prepared_row_style["gpt_vector_row_stroke_px"])
+        measured_row_glyph_width = float(prepared_row_style["gpt_vector_row_glyph_width_px"])
+        row_stroke_report = prepared_row_style["gpt_vector_row_stroke_report"]
     else:
-        reference_median = float(prepared_row_style["reference_row_median_px"])
-        reference_mean = float(prepared_row_style["reference_row_mean_px"])
-        row_strokes = prepared_row_style["row_strokes"]
-        edge_profile = prepared_row_style["edge_profile"]
-        edge_report = prepared_row_style["edge_report"]
+        reference_stroke, measured_row_glyph_width, row_stroke_report = (
+            measure_gpt_same_row_stroke_style(
+                labels, stats, int(target_label), target_box
+            )
+        )
 
-    # Use the median width of genuine same-row glyph cells. Keep the selected
-    # target's original height and top/baseline; never stretch a donor bitmap.
+    # Match the independent GPT algorithm: same-row component width median,
+    # native target height/baseline, and no scaled bitmap donor.
     row_widths = []
     row_geometry_samples = []
     for label in range(1, len(stats)):
         if label == int(target_label):
             continue
         x, y, w, h, area = map(int, stats[label])
-        if area < 15 or min(w, h) < 3 or max(w, h) < 8:
+        if area < 12 or min(w, h) < 3 or max(w, h) < 8:
             continue
-        if abs(y - ty) > 2 or abs(h - th) > 3:
+        if abs((y + h) - (ty + th)) > 2 or abs(h - th) > 2:
             continue
         if not (tx - 12 * th <= x < tx + 12 * th):
             continue
@@ -503,8 +563,8 @@ def render_gpt_vector_path_replacement(
         ink_width = max(5, int(round(float(np.median(row_widths)))))
         width_method = "same_row_pixel_component_median"
     else:
-        ink_width = max(5, int(tw))
-        width_method = "original_target_cell_fallback"
+        ink_width = max(5, int(round(measured_row_glyph_width)))
+        width_method = "same_row_stroke_style_width_fallback"
     ink_height = max(7, int(th))
     ink_left = int(round(tx + (tw - ink_width) * 0.5))
     ink_top = int(ty)
@@ -551,13 +611,10 @@ def render_gpt_vector_path_replacement(
     calibration = []
     for path_stroke in np.arange(1.0, 4.001, 0.025):
         candidate_alpha = render_path(float(path_stroke))
-        measured = stroke_stats(candidate_alpha >= 128)
-        if measured is None:
+        measured = measure_gpt_local_stroke_width(candidate_alpha >= 128)
+        if measured <= 0:
             continue
-        loss = (
-            abs(float(measured["median"]) - float(reference_median)) +
-            0.25 * abs(float(measured["mean"]) - float(reference_mean))
-        )
+        loss = abs(float(measured) - float(reference_stroke))
         calibration.append((
             loss, float(path_stroke), candidate_alpha, measured
         ))
@@ -674,18 +731,20 @@ def render_gpt_vector_path_replacement(
             "baseline_alignment": "target_original_bottom_edge",
         },
         "row_color": color_report,
-        "row_edge_profile": edge_report,
+        "row_edge_profile": {
+            "method": "gpt_vector_reference_gaussian_softening",
+            "blur_sigma_px": blur_sigma,
+            "edge_coverage_curve_used_for_rendering": False,
+        },
         "stroke_calibration": {
-            "reference_row_median_px": round(float(reference_median), 4),
-            "reference_row_mean_px": round(float(reference_mean), 4),
-            "generated_median_px": round(float(generated_stroke["median"]), 4),
-            "generated_mean_px": round(float(generated_stroke["mean"]), 4),
-            "generated_p90_px": round(float(generated_stroke["p90"]), 4),
+            "reference_row_median_px": round(float(reference_stroke), 4),
+            "measured_same_row_glyph_width_px": round(float(measured_row_glyph_width), 4),
+            "generated_median_px": round(float(generated_stroke), 4),
             "selected_path_stroke_px": round(float(input_stroke), 4),
             "supersample": supersample,
             "blur_sigma_px": blur_sigma,
             "calibration_loss": round(float(calibration_loss), 5),
-            "row_reference_glyphs": row_strokes,
+            "row_reference_glyphs": row_stroke_report,
         },
         "render": {
             "supersample": supersample,
