@@ -1325,21 +1325,28 @@ def replace_batch_from_bytes(
     # Verify every exact source color once per batch. Individual glyph
     # painters then trust this immutable original-image decision instead of
     # scanning the entire image again for every selected character.
-    verified_row_colors = set()
-    candidate_row_colors = set(tuple(map(int, color)) for color in row_color_by_index.values())
+    # Group medoids are selected directly from source ink pixels. Their
+    # presence is therefore guaranteed without an additional image pass.
+    verified_row_colors = {
+        tuple(map(int, color)) for color in row_color_by_index.values()
+    }
+    manual_override_verifications = 0
     for item in resolved:
         override = item["request"].get("row_color_override")
-        if override is not None:
-            candidate_row_colors.add(tuple(map(int, override)))
-    for color in candidate_row_colors:
+        if override is None:
+            continue
+        color = tuple(map(int, override))
         if len(color) != 3 or any(value < 0 or value > 255 for value in color):
             raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_INVALID")
+        if color in verified_row_colors:
+            continue
         if not np.any(np.all(source == np.asarray(color, dtype=np.uint8), axis=2)):
             raise RuntimeError(
                 "BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE: " +
                 str(color)
             )
         verified_row_colors.add(color)
+        manual_override_verifications += 1
 
     output = prepared_background.copy()
     glyph_claimed = np.zeros((height, width), dtype=bool)
@@ -1474,7 +1481,7 @@ def replace_batch_from_bytes(
         "segmentation_reused_from_capture": bool(scan_context.get("scan_reused_from_capture", False)),
         "union_background_repair_passes": 1,
         "union_repair_pixels": int(np.count_nonzero(repair_mask)),
-        "row_color_full_image_verifications": len(verified_row_colors),
+        "row_color_full_image_verifications": manual_override_verifications,
         "glyph_overlay_pixels": total_glyph_overlay_pixels,
         "changed_pixels": changed_pixels,
         "outside_allowed_mask_pixels": outside_allowed,
