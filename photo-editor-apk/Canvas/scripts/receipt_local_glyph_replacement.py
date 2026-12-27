@@ -894,6 +894,410 @@ def replace_from_bytes(
     }
 
 
+_BATCH_FONT_MODELS: dict[int, dict] = {}
+_NEXT_BATCH_FONT_MODEL_ID = 1
+
+
+def register_batch_font_model(model_data):
+    """Hold a fitted SDF model in Python until the current batch completes."""
+    global _NEXT_BATCH_FONT_MODEL_ID
+    model_id = _NEXT_BATCH_FONT_MODEL_ID
+    _NEXT_BATCH_FONT_MODEL_ID += 1
+    _BATCH_FONT_MODELS[model_id] = model_data
+    return model_id
+
+
+def release_batch_font_models(model_ids_json):
+    """Release batch-only SDF arrays so a finished edit retains no model session."""
+    model_ids = json.loads(str(model_ids_json))
+    for model_id in model_ids:
+        _BATCH_FONT_MODELS.pop(int(model_id), None)
+    return len(model_ids)
+
+
+def _anchor_row_projection(request):
+    quad = request.get("quadrilateral")
+    if not isinstance(quad, list) or len(quad) != 4:
+        x, y = map(float, request["target_anchor"])
+        return float(y), 0.0
+    points = [(float(p[0]), float(p[1])) for p in quad]
+    dx = points[1][0] - points[0][0]
+    dy = points[1][1] - points[0][1]
+    length = max(float(np.hypot(dx, dy)), 1.0)
+    axis_x, axis_y = dx / length, dy / length
+    normal_x, normal_y = -axis_y, axis_x
+    baseline_x = (points[2][0] + points[3][0]) * 0.5
+    baseline_y = (points[2][1] + points[3][1]) * 0.5
+    projection = baseline_x * normal_x + baseline_y * normal_y
+    angle = float(np.degrees(np.arctan2(axis_y, axis_x)))
+    return float(projection), angle
+
+
+def _group_batch_targets(resolved):
+    ordered = sorted(
+        resolved,
+        key=lambda item: (
+            item["row_projection"],
+            item["box"][3],
+            item["box"][0],
+        ),
+    )
+    groups = []
+    for target in ordered:
+        chosen = None
+        for group in groups:
+            projections = [item["row_projection"] for item in group]
+            angles = [item["row_angle"] for item in group]
+            heights = [item["box"][3] for item in group]
+            if (
+                abs(target["row_projection"] - float(np.median(projections))) <= 3.0
+                and abs(target["row_angle"] - float(np.median(angles))) <= 2.0
+                and abs(target["box"][3] - float(np.median(heights))) <= 2.0
+            ):
+                chosen = group
+                break
+        if chosen is None:
+            groups.append([target])
+        else:
+            chosen.append(target)
+    return groups
+
+
+def _choose_batch_group_color(source, labels, stats, group):
+    """Choose one exact source color for a whole selected visual row."""
+    target_boxes = [item["box"] for item in group]
+    centers_x = np.asarray([x + w / 2.0 for x, y, w, h, a in target_boxes], dtype=np.float32)
+    baselines = np.asarray([y + h for x, y, w, h, a in target_boxes], dtype=np.float32)
+    heights = np.asarray([h for x, y, w, h, a in target_boxes], dtype=np.float32)
+    widths = np.asarray([w for x, y, w, h, a in target_boxes], dtype=np.float32)
+    if len(group) >= 2 and float(np.ptp(centers_x)) >= 8.0:
+        slope, intercept = np.polyfit(centers_x, baselines, 1)
+    else:
+        slope, intercept = 0.0, float(np.median(baselines))
+    median_height = float(np.median(heights))
+    median_width = float(np.median(widths))
+    x_min = float(min(x for x, y, w, h, a in target_boxes) - 12 * median_height)
+    x_max = float(max(x + w for x, y, w, h, a in target_boxes) + 12 * median_height)
+
+    glyph_colors = []
+    for label in range(1, len(stats)):
+        x, y, w, h, area = map(int, stats[label])
+        if area < 15 or min(w, h) < 3 or max(w, h) < 8:
+            continue
+        if abs(h - median_height) > 2.0:
+            continue
+        width_tolerance = max(3.0, median_width * 0.65)
+        if abs(w - median_width) > width_tolerance:
+            continue
+        center_x = x + w / 2.0
+        if not x_min <= center_x <= x_max:
+            continue
+        expected_baseline = slope * center_x + intercept
+        if abs((y + h) - expected_baseline) > 3.5:
+            continue
+        mask = labels[y:y + h, x:x + w] == label
+        if not np.any(mask):
+            continue
+        color, evidence = exact_color_medoid(source[y:y + h, x:x + w][mask])
+        glyph_colors.append((color, evidence, [x, y, w, h]))
+
+    if glyph_colors:
+        colors = np.asarray([entry[0] for entry in glyph_colors], dtype=np.int32)
+        evidence = np.asarray([entry[1] for entry in glyph_colors], dtype=np.int64)
+        distance = np.sum((colors[:, None, :] - colors[None, :, :]) ** 2, axis=2)
+        clusters = [
+            np.flatnonzero(distance[index] <= 14 * 14).tolist()
+            for index in range(len(glyph_colors))
+        ]
+        winning = max(
+            clusters,
+            key=lambda members: (len(members), int(evidence[members].sum())),
+        )
+        required = len(glyph_colors) // 2 + 1
+        if len(winning) >= required:
+            chosen = min(winning, key=lambda index: int(distance[index, winning].sum()))
+            color = tuple(map(int, colors[chosen]))
+            return color, {
+                "method": "batch_visual_row_majority_exact_source_color",
+                "chosen_bgr": list(color),
+                "glyph_votes": len(winning),
+                "glyph_candidates": len(glyph_colors),
+                "required_majority": required,
+                "row_angle_degrees": round(float(np.median([item["row_angle"] for item in group])), 4),
+                "source_color_medoid": True,
+                "all_candidates_are_source_colors": True,
+                "batch_shared": True,
+            }
+
+    # No reliable row majority: use a real source color from all selected
+    # original glyphs in this row, never an RGB-channel average.
+    pooled = []
+    for item in group:
+        x, y, w, h, _ = item["box"]
+        mask = labels[y:y + h, x:x + w] == item["label"]
+        if np.any(mask):
+            pooled.append(source[y:y + h, x:x + w][mask])
+    if not pooled:
+        raise RuntimeError("BATCH_ROW_COLOR_HAS_NO_ORIGINAL_INK_PIXELS")
+    color, _ = exact_color_medoid(np.concatenate(pooled, axis=0))
+    return color, {
+        "method": "batch_visual_row_selected_source_color_fallback",
+        "chosen_bgr": list(color),
+        "glyph_votes": 0,
+        "glyph_candidates": len(glyph_colors),
+        "required_majority": len(glyph_colors) // 2 + 1,
+        "source_color_medoid": True,
+        "all_candidates_are_source_colors": True,
+        "batch_shared": True,
+    }
+
+
+def replace_batch_from_bytes(
+    encoded_image,
+    requests_json,
+    threshold_block=25,
+    threshold_c=11,
+    inpaint_radius=2.0,
+):
+    """Replace an entire selection against one immutable scan and one repair pass."""
+    encoded = np.frombuffer(bytes(encoded_image), dtype=np.uint8)
+    source = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    if source is None:
+        raise RuntimeError("INPUT_DECODE_FAILED")
+    requests = json.loads(str(requests_json))
+    if not isinstance(requests, list) or not requests:
+        raise RuntimeError("BATCH_REQUESTS_EMPTY")
+    if threshold_block < 3 or threshold_block % 2 == 0:
+        raise RuntimeError("ADAPTIVE_THRESHOLD_BLOCK_SIZE_MUST_BE_ODD_AND_GE_3")
+    if inpaint_radius <= 0:
+        raise RuntimeError("BATCH_INPAINT_RADIUS_INVALID")
+
+    height, width = source.shape[:2]
+    gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+    binary = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV, int(threshold_block), int(threshold_c),
+    )
+    _, labels, stats, centers = cv2.connectedComponentsWithStats(binary, 8)
+    scan_context = {
+        "binary": binary,
+        "labels": labels,
+        "stats": stats,
+        "centers": centers,
+        "batch_shared_scan": True,
+    }
+
+    resolved = []
+    for index, request in enumerate(requests):
+        if not isinstance(request, dict):
+            raise RuntimeError(f"BATCH_REQUEST_INVALID index={index}")
+        anchor = tuple(map(float, request["target_anchor"]))
+        _, match = find_component_from_components(labels, stats, centers, anchor, 8.0)
+        _, label, box, center = match
+        resolved.append({
+            "index": index,
+            "request": request,
+            "target_anchor": anchor,
+            "target_match": match,
+            "label": int(label),
+            "box": tuple(map(int, box)),
+            "center": tuple(map(float, center)),
+            "row_projection": _anchor_row_projection(request)[0],
+            "row_angle": _anchor_row_projection(request)[1],
+        })
+    target_labels = [item["label"] for item in resolved]
+    if len(set(target_labels)) != len(target_labels):
+        raise RuntimeError(
+            "BATCH_TARGETS_RESOLVE_TO_DUPLICATE_SOURCE_GLYPHS: " +
+            json.dumps(target_labels)
+        )
+
+    # Plan and union every target cleanup mask before changing a single pixel.
+    repair_mask = np.zeros((height, width), dtype=np.uint8)
+    for item in resolved:
+        x, y, w, h, _ = item["box"]
+        left, top = max(0, x - 1), max(0, y - 1)
+        right, bottom = min(width, x + w + 1), min(height, y + h + 1)
+        core = (labels[top:bottom, left:right] == item["label"]).astype(np.uint8) * 255
+        support = cv2.dilate(core, np.ones((3, 3), np.uint8), iterations=1)
+        repair_mask[top:bottom, left:right] = np.maximum(
+            repair_mask[top:bottom, left:right], support
+        )
+
+    selected_mask = np.isin(labels, np.asarray(target_labels, dtype=np.int32))
+    neighbor_collision = (
+        (repair_mask > 0) & (labels > 0) & ~selected_mask
+    )
+    neighbor_collision_count = int(np.count_nonzero(neighbor_collision))
+    if neighbor_collision_count:
+        raise RuntimeError(
+            "BATCH_UNION_REPAIR_TOUCHES_UNSELECTED_GLYPH_PIXELS: " +
+            f"count={neighbor_collision_count}"
+        )
+
+    # Exactly one Telea pass removes all selected original glyphs together.
+    inpainted = cv2.inpaint(source, repair_mask, float(inpaint_radius), cv2.INPAINT_TELEA)
+    prepared_background = source.copy()
+    prepared_background[repair_mask > 0] = inpainted[repair_mask > 0]
+
+    all_digit_targets = all(
+        not bool(item["request"].get("is_vertical", False))
+        and bool(item["request"].get("is_digit_target", False))
+        and len(str(item["request"].get("replacement_text", ""))) == 1
+        and str(item["request"].get("replacement_text", "")) in "0123456789"
+        for item in resolved
+    )
+    row_color_by_index = {}
+    row_color_report_by_index = {}
+    if all_digit_targets and len(resolved) > 1:
+        for group in _group_batch_targets(resolved):
+            color, color_report = _choose_batch_group_color(source, labels, stats, group)
+            for item in group:
+                row_color_by_index[item["index"]] = color
+                row_color_report_by_index[item["index"]] = color_report
+
+    output = prepared_background.copy()
+    glyph_claimed = np.zeros((height, width), dtype=bool)
+    donor_alpha_cache = {}
+    reports = []
+    donor_boxes = []
+    total_glyph_overlay_pixels = 0
+
+    for item in resolved:
+        request = item["request"]
+        replacement_text = str(request.get("replacement_text", ""))
+        if not replacement_text:
+            raise RuntimeError(f"BATCH_EMPTY_REPLACEMENT index={item['index']}")
+        force_redraw = bool(request.get("force_redraw", False))
+        model_key = request.get("font_model_key")
+        model_data = None
+        if force_redraw:
+            if model_key is None or int(model_key) not in _BATCH_FONT_MODELS:
+                raise RuntimeError(
+                    f"BATCH_FONT_MODEL_NOT_REGISTERED target_index={item['index']} key={model_key}"
+                )
+            model_data = _BATCH_FONT_MODELS[int(model_key)]
+
+        donor_anchor_value = request.get("donor_anchor")
+        donor_anchor = (
+            tuple(map(float, donor_anchor_value))
+            if donor_anchor_value is not None else None
+        )
+        allow_cross_row = bool(request.get("allow_cross_row_donor", False))
+        row_color = row_color_by_index.get(item["index"])
+        if row_color is None and request.get("row_color_override") is not None:
+            row_color = tuple(map(int, request["row_color_override"]))
+
+        target_output, report = replace_one(
+            source=source,
+            target_anchor=item["target_anchor"],
+            donor_anchor=donor_anchor,
+            block_size=int(threshold_block),
+            threshold_c=int(threshold_c),
+            anchor_radius=8.0,
+            inpaint_radius=float(inpaint_radius),
+            allow_cross_row_donor=allow_cross_row,
+            replacement_text=replacement_text,
+            force_redraw=force_redraw,
+            font_model_data=model_data,
+            row_color_override=row_color,
+            scan_context=scan_context,
+            prepared_background=prepared_background,
+            prepared_repair_mask=repair_mask,
+            donor_alpha_cache=donor_alpha_cache,
+        )
+
+        # Extract only this target's glyph overlay relative to the shared,
+        # already-repaired background. No target re-applies cleanup from another.
+        overlay = np.any(target_output != prepared_background, axis=2)
+        overlay_pixels = int(np.count_nonzero(overlay))
+        if overlay_pixels <= 0:
+            raise RuntimeError(
+                f"BATCH_TARGET_RENDERED_NO_GLYPH_PIXELS index={item['index']} "
+                f"target={item['box']} replacement={replacement_text}"
+            )
+        conflict = glyph_claimed & overlay
+        if np.any(conflict):
+            conflicting_pixels = int(np.count_nonzero(conflict))
+            different = conflict & np.any(target_output != output, axis=2)
+            if np.any(different):
+                raise RuntimeError(
+                    "BATCH_GLYPH_OVERLAY_CONFLICT: " +
+                    f"target_index={item['index']} pixels={conflicting_pixels}"
+                )
+        output[overlay] = target_output[overlay]
+        glyph_claimed |= overlay
+        total_glyph_overlay_pixels += overlay_pixels
+
+        report["batch"] = {
+            "target_index": item["index"],
+            "target_count": len(resolved),
+            "shared_full_image_scan": True,
+            "shared_background_repair": True,
+            "union_repair_pixels": int(np.count_nonzero(repair_mask)),
+            "glyph_overlay_pixels": overlay_pixels,
+            "row_color_shared": item["index"] in row_color_by_index,
+            "row_color_group": row_color_report_by_index.get(item["index"]),
+        }
+        if donor_anchor is not None and "donor" in report:
+            donor_boxes.append(tuple(map(int, report["donor"]["bbox_xywh"])))
+        reports.append(report)
+
+    changed = np.any(output != source, axis=2)
+    allowed = (repair_mask > 0) | glyph_claimed
+    outside_allowed = int(np.count_nonzero(changed & ~allowed))
+    if outside_allowed:
+        raise RuntimeError(
+            "BATCH_FINAL_PIXEL_AUDIT_FAILED_OUTSIDE_ALLOWED_MASK: " +
+            f"outside={outside_allowed}"
+        )
+
+    donor_changed_pixels = 0
+    for x, y, w, h in donor_boxes:
+        donor_changed_pixels += int(np.count_nonzero(
+            np.any(output[y:y + h, x:x + w] != source[y:y + h, x:x + w], axis=2)
+        ))
+    if donor_changed_pixels:
+        raise RuntimeError(
+            f"BATCH_FINAL_PIXEL_AUDIT_CHANGED_DONOR_SOURCE: pixels={donor_changed_pixels}"
+        )
+
+    changed_pixels = int(np.count_nonzero(changed))
+    batch_report = {
+        "target_count": len(resolved),
+        "image_size": [width, height],
+        "full_image_segmentation_passes": 1,
+        "union_background_repair_passes": 1,
+        "union_repair_pixels": int(np.count_nonzero(repair_mask)),
+        "glyph_overlay_pixels": total_glyph_overlay_pixels,
+        "changed_pixels": changed_pixels,
+        "outside_allowed_mask_pixels": outside_allowed,
+        "unselected_neighbor_repair_overlap_pixels": neighbor_collision_count,
+        "donor_source_changed_pixels": donor_changed_pixels,
+        "target_component_ids": target_labels,
+        "processing_order_independent_design": True,
+        "pass": (
+            len(reports) == len(requests) and changed_pixels > 0 and
+            outside_allowed == 0 and neighbor_collision_count == 0 and
+            donor_changed_pixels == 0 and total_glyph_overlay_pixels > 0
+        ),
+    }
+    if not batch_report["pass"]:
+        raise RuntimeError("BATCH_FINAL_PIXEL_AUDIT_FAILED: " + json.dumps(batch_report))
+
+    ok, output_png = cv2.imencode(".png", output)
+    if not ok:
+        raise RuntimeError("OUTPUT_ENCODE_FAILED")
+    return {
+        "output_png": output_png.tobytes(),
+        "reports_json": json.dumps(
+            [json.dumps(report, ensure_ascii=False) for report in reports],
+            ensure_ascii=False,
+        ),
+        "batch_report_json": json.dumps(batch_report, ensure_ascii=False),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True)
