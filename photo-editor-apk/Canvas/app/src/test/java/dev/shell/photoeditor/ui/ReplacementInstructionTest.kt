@@ -104,4 +104,50 @@ class ReplacementInstructionTest {
             context = context,
             regionId = 1,
         )
+
+
+    @Test
+    fun separateLabelAndAmountRegionsShareSemanticRowContext() {
+        val labelRegion = OcrTextRegion(
+            id = 1,
+            text = "合计金额",
+            left = 8f,
+            top = 10f,
+            right = 45f,
+            bottom = 22f,
+        )
+        val amountCharacter = OcrCharacterRegion(
+            id = 2,
+            text = "5",
+            quadrilateral = listOf(
+                androidx.compose.ui.geometry.Offset(72f, 10f),
+                androidx.compose.ui.geometry.Offset(80f, 10f),
+                androidx.compose.ui.geometry.Offset(80f, 22f),
+                androidx.compose.ui.geometry.Offset(72f, 22f),
+            ),
+            confidence = 0.99f,
+            isVertical = false,
+            regionId = 3,
+        )
+        val amountRegion = OcrTextRegion(
+            id = 3,
+            text = "5.00",
+            left = 72f,
+            top = 10f,
+            right = 105f,
+            bottom = 22f,
+            characters = listOf(amountCharacter),
+        )
+        val hints = buildVisualCharacterHints(
+            regions = listOf(labelRegion, amountRegion),
+            imageWidth = 120,
+            imageHeight = 40,
+        )
+        val hint = hints.single { it.id == 2 }
+        assertTrue("Separate text boxes on one row must share semantic context: \${hint.context}",
+            hint.context.contains("合计金额"))
+        val instruction = successful("把合计金额里的5改成7")
+        val resolved = resolveReplacementInstruction(instruction, hints)
+        assertEquals(listOf(2), resolved.candidates.map { it.id })
+    }
 }

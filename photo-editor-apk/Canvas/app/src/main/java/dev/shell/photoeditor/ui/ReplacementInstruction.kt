@@ -223,6 +223,13 @@ internal fun buildVisualCharacterHints(
     imageHeight: Int,
 ): List<VisualCharacterHint> {
     require(imageWidth > 0 && imageHeight > 0) { "识别图片尺寸无效。" }
+    // PaddleOCR may place a row label and its value in separate text regions.
+    // Combine nearby regions on the same OCR row so a context such as “合计金额”
+    // can still locate a separately detected digit. This is semantic context only.
+    val contextByRegionId = groupOcrTextRegions(regions).flatMap { line ->
+        val lineContext = formatOcrTextLine(line)
+        line.regions.map { it.id to lineContext }
+    }.toMap()
     return regions.flatMap { region ->
         region.characters.mapNotNull { character ->
             if (character.quadrilateral.size != 4 || character.text.isBlank()) return@mapNotNull null
@@ -237,7 +244,7 @@ internal fun buildVisualCharacterHints(
                 normalizedCenterX = centerX,
                 normalizedCenterY = centerY,
                 confidence = character.confidence,
-                context = region.text,
+                context = contextByRegionId[region.id]?.takeIf(String::isNotBlank) ?: region.text,
                 regionId = region.id,
             )
         }

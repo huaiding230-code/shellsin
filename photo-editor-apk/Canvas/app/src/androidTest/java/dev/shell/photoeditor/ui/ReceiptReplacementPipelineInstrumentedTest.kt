@@ -11,6 +11,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.graphics.BitmapFactory
 import java.io.ByteArrayOutputStream
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -39,6 +40,66 @@ import kotlin.math.roundToInt
  *
  * Regression and user-approved receipt images are supplied as androidTest assets.
  */
+
+/** Legacy OCR fixture adapter used only by instrumentation tests. */
+internal fun captureTextCharacterSnapshotsFromOcr(
+    image: ImageBitmap,
+    characters: List<OcrCharacterRegion>,
+    referenceCharacters: List<OcrCharacterRegion>,
+    replacements: List<String>,
+): TextReplacementCaptureResult {
+    fun toHint(region: OcrCharacterRegion): VisualCharacterHint {
+        require(region.quadrilateral.size == 4) {
+            "OCR_TEST_FIXTURE_REQUIRES_FOUR_CORNERS: id=\${region.id}"
+        }
+        return VisualCharacterHint(
+            id = region.id,
+            text = region.text,
+            normalizedCenterX = region.quadrilateral.map { it.x }.average().toFloat() / image.width,
+            normalizedCenterY = region.quadrilateral.map { it.y }.average().toFloat() / image.height,
+            confidence = region.confidence,
+            context = "",
+            regionId = region.regionId,
+        )
+    }
+    return captureTextCharacterSnapshots(
+        image = image,
+        characters = characters.map(::toHint),
+        referenceCharacters = referenceCharacters.map(::toHint),
+        replacements = replacements,
+    )
+}
+
+/** Legacy OCR fixture adapter; the replacement core receives only pixel-scanner geometry. */
+internal fun PythonReferenceReplacement.replaceFromOcr(
+    context: Context,
+    source: Bitmap,
+    selectedCharacters: List<OcrCharacterRegion>,
+    referenceCharacters: List<OcrCharacterRegion>,
+    replacements: List<String>,
+    approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
+    crossRowImageGlyphSampleIdsByTargetId: Map<Int, List<Int>> = emptyMap(),
+    batchScan: PythonReferenceBatchScan,
+): PythonReferencePatch {
+    val selectedPixels = selectedCharacters.map { selected ->
+        batchScan.pixelCharactersByHintId[selected.id]
+            ?: error("PYTHON_TEST_ADAPTER_PIXEL_TARGET_MISSING: \${selected.id}")
+    }
+    val referencePixels = referenceCharacters.mapNotNull { reference ->
+        batchScan.pixelCharactersByHintId[reference.id]
+    }
+    return replace(
+        context = context,
+        source = source,
+        selectedCharacters = selectedPixels,
+        referenceCharacters = referencePixels,
+        replacements = replacements,
+        approvedImageGlyphSampleIdsByTargetId = approvedImageGlyphSampleIdsByTargetId,
+        crossRowImageGlyphSampleIdsByTargetId = crossRowImageGlyphSampleIdsByTargetId,
+        batchScan = batchScan,
+    )
+}
+
 @RunWith(AndroidJUnit4::class)
 class ReceiptReplacementPipelineInstrumentedTest {
     private fun toVisualHints(

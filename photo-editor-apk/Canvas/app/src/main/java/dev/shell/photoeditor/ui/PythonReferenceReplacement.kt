@@ -716,34 +716,3 @@ internal object PythonReferenceReplacement {
         }
     }
 }
-
-
-/** Test-only adapter. Execution still receives pixel-scanner geometry, never OCR geometry. */
-internal fun PythonReferenceReplacement.replaceFromOcr(
-    context: Context,
-    source: Bitmap,
-    selectedCharacters: List<OcrCharacterRegion>,
-    referenceCharacters: List<OcrCharacterRegion>,
-    replacements: List<String>,
-    approvedImageGlyphSampleIdsByTargetId: Map<Int, List<Int>>,
-    crossRowImageGlyphSampleIdsByTargetId: Map<Int, List<Int>> = emptyMap(),
-    batchScan: PythonReferenceBatchScan,
-): PythonReferencePatch {
-    val selectedPixels = selectedCharacters.map { selected ->
-        batchScan.pixelCharactersByHintId[selected.id]
-            ?: error("PYTHON_TEST_ADAPTER_PIXEL_TARGET_MISSING: ${selected.id}")
-    }
-    val referencePixels = referenceCharacters.mapNotNull { reference ->
-        batchScan.pixelCharactersByHintId[reference.id]
-    }
-    return replace(
-        context = context,
-        source = source,
-        selectedCharacters = selectedPixels,
-        referenceCharacters = referencePixels,
-        replacements = replacements,
-        approvedImageGlyphSampleIdsByTargetId = approvedImageGlyphSampleIdsByTargetId,
-        crossRowImageGlyphSampleIdsByTargetId = crossRowImageGlyphSampleIdsByTargetId,
-        batchScan = batchScan,
-    )
-}

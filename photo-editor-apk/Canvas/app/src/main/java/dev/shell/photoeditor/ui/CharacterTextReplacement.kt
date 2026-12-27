@@ -5596,33 +5596,3 @@ internal fun renderTextReplacementPatch(
         ),
     )
 }
-
-
-/** Test-only adapter: legacy OCR fixture boxes are reduced to normalized center anchors. */
-internal fun captureTextCharacterSnapshotsFromOcr(
-    image: ImageBitmap,
-    characters: List<OcrCharacterRegion>,
-    referenceCharacters: List<OcrCharacterRegion>,
-    replacements: List<String>,
-): TextReplacementCaptureResult {
-    fun toHint(region: OcrCharacterRegion): VisualCharacterHint {
-        require(region.quadrilateral.size == 4) {
-            "OCR_TEST_FIXTURE_REQUIRES_FOUR_CORNERS: id=${region.id}"
-        }
-        return VisualCharacterHint(
-            id = region.id,
-            text = region.text,
-            normalizedCenterX = region.quadrilateral.map { it.x }.average().toFloat() / image.width,
-            normalizedCenterY = region.quadrilateral.map { it.y }.average().toFloat() / image.height,
-            confidence = region.confidence,
-            context = "",
-            regionId = region.regionId,
-        )
-    }
-    return captureTextCharacterSnapshots(
-        image = image,
-        characters = characters.map(::toHint),
-        referenceCharacters = referenceCharacters.map(::toHint),
-        replacements = replacements,
-    )
-}

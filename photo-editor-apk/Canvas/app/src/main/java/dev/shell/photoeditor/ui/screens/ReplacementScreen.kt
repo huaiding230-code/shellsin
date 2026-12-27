@@ -44,7 +44,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.hypot
 
 @Composable
-fun ReplacementScreen(
+internal fun ReplacementScreen(
     imageBitmap: ImageBitmap,
     onFindTargets: suspend (String) -> ReplacementSearchResult,
     onApply: (ReplacementInstruction, List<VisualCharacterHint>, List<VisualCharacterHint>) -> Unit,

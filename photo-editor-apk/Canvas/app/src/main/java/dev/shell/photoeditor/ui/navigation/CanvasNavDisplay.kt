@@ -40,7 +40,7 @@ import dev.shell.photoeditor.ui.ReplacementSearchResult
 import dev.shell.photoeditor.ui.VisualCharacterHint
 
 @Composable
-fun CanvasNavDisplay(
+internal fun CanvasNavDisplay(
     navigationBackStack: SnapshotStateList<Screen>,
     bitmapWithOverlayActions: ImageBitmap,
     finalResultBitmap: ImageBitmap,
