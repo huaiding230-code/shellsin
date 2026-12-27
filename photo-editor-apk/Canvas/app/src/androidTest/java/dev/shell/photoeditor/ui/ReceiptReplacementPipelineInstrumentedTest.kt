@@ -1659,6 +1659,8 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 batchReport.contains("\"additional_full_image_segmentation_passes\": 0"))
             assertTrue("The batch report must record exactly one union Telea repair",
                 batchReport.contains("\"union_background_repair_passes\": 1"))
+            assertTrue("Source-derived exact ink colors must not trigger per-target full-image scans",
+                batchReport.contains("\"row_color_full_image_verifications\": 0"))
             assertTrue("The batch report must record all 100 targets",
                 batchReport.contains("\"target_count\": 100"))
             assertTrue("The 100 targets must map to 100 unique original pixel glyphs",
