@@ -25,7 +25,14 @@ def _tight_binary(mask):
     return result
 
 
-def extract_observed_glyphs(binary, observations, target_class="digit", excluded_character="7"):
+def extract_observed_glyphs(
+    binary,
+    observations,
+    target_class="digit",
+    excluded_character="7",
+    labels=None,
+):
+    """Extract peer glyphs, preferring exact final pixel-glyph IDs from capture."""
     height, width = binary.shape[:2]
     grouped = defaultdict(list)
     for item in observations:
@@ -48,7 +55,18 @@ def extract_observed_glyphs(binary, observations, target_class="digit", excluded
         right, bottom = min(width, x + w), min(height, y + h)
         if right-left < 2 or bottom-top < 7:
             continue
-        glyph = _tight_binary((binary[top:bottom, left:right] > 0).astype(np.uint8))
+
+        pixel_label = item.get("pixel_label")
+        if labels is not None and pixel_label is not None:
+            pixel_label = int(pixel_label)
+            if pixel_label <= 0:
+                continue
+            crop_labels = labels[top:bottom, left:right]
+            glyph_mask = (crop_labels == pixel_label).astype(np.uint8)
+        else:
+            glyph_mask = (binary[top:bottom, left:right] > 0).astype(np.uint8)
+
+        glyph = _tight_binary(glyph_mask)
         if glyph is not None:
             grouped[text].append(glyph)
     selected = []
@@ -107,7 +125,15 @@ def _normalize_sdf(mask):
     return cv2.remap(sdf,map_x,map_y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT,borderValue=-10.0)
 
 
-def build_font_library_model(font_library_bytes, binary, observations, top_count=TOP_FONTS, target_class="digit", target_character="7"):
+def build_font_library_model(
+    font_library_bytes,
+    binary,
+    observations,
+    top_count=TOP_FONTS,
+    target_class="digit",
+    target_character="7",
+    labels=None,
+):
     """Fit candidate typefaces to visible non-7 receipt glyphs, then fuse 7 SDFs."""
     library = np.load(io.BytesIO(bytes(font_library_bytes)), allow_pickle=False)
     charset = [str(c) for c in library['charset']]
@@ -130,7 +156,13 @@ def build_font_library_model(font_library_bytes, binary, observations, top_count
         decoded_cache[key]=result
         return result
 
-    observed=extract_observed_glyphs(binary, observations, target_class=target_class, excluded_character=target_character)
+    observed=extract_observed_glyphs(
+        binary,
+        observations,
+        target_class=target_class,
+        excluded_character=target_character,
+        labels=labels,
+    )
     char_types=len(set(c for c,_ in observed))
     min_types = 3 if target_class == "digit" else 6
     min_samples = 6 if target_class == "digit" else 12
