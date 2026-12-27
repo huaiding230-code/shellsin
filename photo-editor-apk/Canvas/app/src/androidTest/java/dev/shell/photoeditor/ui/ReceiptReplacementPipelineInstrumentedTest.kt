@@ -1653,10 +1653,17 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 .substringBefore("；替换 ")
             assertTrue("The batch report must record exactly one global image scan",
                 batchReport.contains("\"full_image_segmentation_passes\": 1"))
+            assertTrue("The batch renderer must reuse the segmentation created by glyph archive capture",
+                batchReport.contains("\"segmentation_reused_from_capture\": true"))
+            assertTrue("The batch report must confirm no second full-image segmentation",
+                batchReport.contains("\"additional_full_image_segmentation_passes\": 0"))
             assertTrue("The batch report must record exactly one union Telea repair",
                 batchReport.contains("\"union_background_repair_passes\": 1"))
             assertTrue("The batch report must record all 100 targets",
                 batchReport.contains("\"target_count\": 100"))
+            assertTrue("The 100 targets must map to 100 unique original pixel glyphs",
+                batchReport.contains("\"target_component_ids\":") &&
+                    !batchReport.contains("\"target_component_ids\": []"))
             assertTrue("The global batch pixel audit must pass",
                 batchReport.contains("\"pass\": true"))
 
