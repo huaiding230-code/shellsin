@@ -431,3 +431,302 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
     full_output=prepared_background.copy() if prepared_background is not None else cleaned.copy()
     full_output[top:top+dh,left:left+dw]=output
     return full_output,report
+
+
+def render_gpt_vector_path_replacement(
+    source, labels, stats, centers, target_label, target_box, target_match,
+    inpaint_radius=2.0, target_character="7", row_color_override=None,
+    prepared_background=None, prepared_repair_mask=None, prepared_row_style=None,
+    row_color_override_verified=False, prepared_repair_pixel_count=None,
+):
+    """Render a GPT-designed seven from a measured native-row vector path.
+
+    No bitmap donor or font model is copied. The seven skeleton is based on the
+    original receipt's visible native 7 shapes; width, height, baseline, ink
+    color and stroke are calibrated from the target's own visual row.
+    """
+    if str(target_character) != "7":
+        raise RuntimeError("GPT_VECTOR_PATH_ONLY_SUPPORTS_SEVEN")
+
+    image_h, image_w = source.shape[:2]
+    tx, ty, tw, th, target_area = map(int, target_box)
+
+    if row_color_override is None:
+        row_color, color_report = choose_row_color(
+            source, labels, stats, int(target_label), target_box
+        )
+    else:
+        row_color = tuple(map(int, row_color_override))
+        if len(row_color) != 3 or any(v < 0 or v > 255 for v in row_color):
+            raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_INVALID")
+        if not row_color_override_verified:
+            if not np.any(np.all(source == np.asarray(row_color, np.uint8), axis=2)):
+                raise RuntimeError("BATCH_ROW_COLOR_OVERRIDE_NOT_PRESENT_IN_ORIGINAL_SOURCE")
+        color_report = {
+            "method": "batch_shared_same_row_color_actual_source_color",
+            "chosen_bgr": list(row_color),
+            "all_candidates_are_source_colors": True,
+            "batch_shared": True,
+        }
+
+    if prepared_row_style is None:
+        reference_median, reference_mean, row_strokes = measure_target_row_width(
+            labels, stats, int(target_label), target_box
+        )
+        edge_profile, edge_report = build_edge_profile(
+            source, labels, stats, int(target_label), target_box, row_color
+        )
+    else:
+        reference_median = float(prepared_row_style["reference_row_median_px"])
+        reference_mean = float(prepared_row_style["reference_row_mean_px"])
+        row_strokes = prepared_row_style["row_strokes"]
+        edge_profile = prepared_row_style["edge_profile"]
+        edge_report = prepared_row_style["edge_report"]
+
+    # Use the median width of genuine same-row glyph cells. Keep the selected
+    # target's original height and top/baseline; never stretch a donor bitmap.
+    row_widths = []
+    row_geometry_samples = []
+    for label in range(1, len(stats)):
+        if label == int(target_label):
+            continue
+        x, y, w, h, area = map(int, stats[label])
+        if area < 15 or min(w, h) < 3 or max(w, h) < 8:
+            continue
+        if abs(y - ty) > 2 or abs(h - th) > 3:
+            continue
+        if not (tx - 12 * th <= x < tx + 12 * th):
+            continue
+        row_widths.append(w)
+        row_geometry_samples.append([x, y, w, h])
+    if len(row_widths) >= 3:
+        ink_width = max(5, int(round(float(np.median(row_widths)))))
+        width_method = "same_row_pixel_component_median"
+    else:
+        ink_width = max(5, int(tw))
+        width_method = "original_target_cell_fallback"
+    ink_height = max(7, int(th))
+    ink_left = int(round(tx + (tw - ink_width) * 0.5))
+    ink_top = int(ty)
+    left, top = ink_left - 1, ink_top - 1
+    right, bottom = ink_left + ink_width + 1, ink_top + ink_height + 1
+    if left < 0 or top < 0 or right > image_w or bottom > image_h:
+        raise RuntimeError("GPT_VECTOR_PATH_DESTINATION_OUT_OF_BOUNDS")
+
+    # The path is the consensus shape read from native 7 glyphs in the source
+    # document: full top bar and a diagonal descending to the lower-left.
+    normalized_path = ((0.08, 0.10), (0.92, 0.10), (0.40, 0.96))
+    supersample = 12
+    blur_sigma = 0.55
+
+    def render_path(path_stroke):
+        high_w = ink_width * supersample
+        high_h = ink_height * supersample
+        canvas = np.zeros((high_h, high_w), dtype=np.uint8)
+        points = np.asarray([
+            (
+                int(round(normalized_path[0][0] * (ink_width - 1) * supersample)),
+                int(round(normalized_path[0][1] * (ink_height - 1) * supersample)),
+            ),
+            (
+                int(round(normalized_path[1][0] * (ink_width - 1) * supersample)),
+                int(round(normalized_path[1][1] * (ink_height - 1) * supersample)),
+            ),
+            (
+                int(round(normalized_path[2][0] * (ink_width - 1) * supersample)),
+                int(round(normalized_path[2][1] * (ink_height - 1) * supersample)),
+            ),
+        ], dtype=np.int32)
+        cv2.polylines(
+            canvas, [points], False, 255,
+            max(1, int(round(float(path_stroke) * supersample))),
+            lineType=cv2.LINE_AA,
+        )
+        alpha = cv2.resize(
+            canvas, (ink_width, ink_height), interpolation=cv2.INTER_AREA
+        )
+        alpha = cv2.GaussianBlur(alpha, (0, 0), blur_sigma)
+        return np.clip(alpha, 0, 255).astype(np.uint8)
+
+    calibration = []
+    for path_stroke in np.arange(1.0, 4.001, 0.025):
+        candidate_alpha = render_path(float(path_stroke))
+        measured = stroke_stats(candidate_alpha >= 128)
+        if measured is None:
+            continue
+        loss = (
+            abs(float(measured["median"]) - float(reference_median)) +
+            0.25 * abs(float(measured["mean"]) - float(reference_mean))
+        )
+        calibration.append((
+            loss, float(path_stroke), candidate_alpha, measured
+        ))
+    if not calibration:
+        raise RuntimeError("GPT_VECTOR_PATH_STROKE_CALIBRATION_FAILED")
+    calibration.sort(key=lambda item: (item[0], item[1]))
+    calibration_loss, input_stroke, alpha, generated_stroke = calibration[0]
+
+    # Protect every unselected original glyph and its one-pixel antialias halo.
+    unselected_core = ((labels > 0) & (labels != int(target_label))).astype(np.uint8)
+    unselected_halo_full = cv2.dilate(
+        unselected_core, np.ones((3, 3), np.uint8), iterations=1
+    ) > 0
+    unselected_halo = unselected_halo_full[top:bottom, left:right]
+    alpha_blocked = int(np.count_nonzero((alpha > 0) & unselected_halo))
+    alpha = alpha.copy()
+    alpha[unselected_halo] = 0
+    if not np.any(alpha > 0):
+        raise RuntimeError("GPT_VECTOR_PATH_FULLY_BLOCKED_BY_NEIGHBOURS")
+
+    target_core = (
+        labels[ty:ty + th, tx:tx + tw] == int(target_label)
+    ).astype(np.uint8) * 255
+    target_support = cv2.dilate(
+        target_core, np.ones((3, 3), np.uint8), iterations=1
+    )
+    batch_patch_only = prepared_background is not None
+    if not batch_patch_only:
+        overlap = (
+            (target_support > 0) &
+            (labels[ty:ty + th, tx:tx + tw] > 0) &
+            (labels[ty:ty + th, tx:tx + tw] != int(target_label))
+        )
+        repair_neighbor_overlap = int(np.count_nonzero(overlap))
+        if repair_neighbor_overlap:
+            raise RuntimeError(
+                "TARGET_BACKGROUND_REPAIR_OVERLAPS_NEIGHBOR_GLYPH_PIXELS: " +
+                str(repair_neighbor_overlap)
+            )
+        repair_full = np.zeros((image_h, image_w), dtype=np.uint8)
+        repair_full[ty:ty + th, tx:tx + tw] = target_support
+        cleaned = cv2.inpaint(
+            source, repair_full, float(inpaint_radius), cv2.INPAINT_TELEA
+        )
+        output = cleaned[top:bottom, left:right].copy()
+        repair_patch = repair_full[top:bottom, left:right] > 0
+        repair_pixels = int(np.count_nonzero(repair_full))
+    else:
+        if prepared_background.shape != source.shape:
+            raise RuntimeError("PREPARED_BACKGROUND_IMAGE_SIZE_MISMATCH")
+        if prepared_repair_mask is None or prepared_repair_mask.shape != source.shape[:2]:
+            raise RuntimeError("PREPARED_REPAIR_MASK_MISSING_OR_INVALID")
+        repair_neighbor_overlap = 0
+        output = prepared_background[top:bottom, left:right].copy()
+        repair_patch = prepared_repair_mask[top:bottom, left:right] > 0
+        repair_pixels = (
+            int(prepared_repair_pixel_count)
+            if prepared_repair_pixel_count is not None
+            else int(np.count_nonzero(prepared_repair_mask))
+        )
+
+    foreground = np.asarray(row_color, dtype=np.float32).reshape(1, 1, 3)
+    alpha_f = alpha.astype(np.float32)[:, :, None] / 255.0
+    composite = alpha_f * foreground + (1.0 - alpha_f) * output.astype(np.float32)
+    output[:] = np.rint(composite).clip(0, 255).astype(np.uint8)
+
+    source_patch = source[top:bottom, left:right]
+    changed = np.any(output != source_patch, axis=2)
+    allowed = repair_patch | (alpha > 0)
+    outside = int(np.count_nonzero(changed & ~allowed))
+    neighbor_overlap = int(np.count_nonzero((alpha > 0) & unselected_halo))
+    overlay_pixels = int(np.count_nonzero(
+        np.any(output != (
+            prepared_background[top:bottom, left:right]
+            if batch_patch_only else source_patch
+        ), axis=2)
+    ))
+    target_intersection_left = max(tx, left)
+    target_intersection_top = max(ty, top)
+    target_intersection_right = min(tx + tw, right)
+    target_intersection_bottom = min(ty + th, bottom)
+    target_changed = int(np.count_nonzero(changed[
+        target_intersection_top - top:target_intersection_bottom - top,
+        target_intersection_left - left:target_intersection_right - left,
+    ]))
+    if outside or neighbor_overlap or overlay_pixels <= 0 or target_changed <= 0:
+        raise RuntimeError(
+            "GPT_VECTOR_PATH_PIXEL_AUDIT_FAILED: " + json.dumps({
+                "outside_allowed_mask_pixels": outside,
+                "neighbor_foreground_overlap_pixels": neighbor_overlap,
+                "glyph_overlay_pixels": overlay_pixels,
+                "target_region_changed_pixels": target_changed,
+            })
+        )
+
+    report = {
+        "replacement": {
+            "character": "7",
+            "method": "gpt_vector_path_same_row_calibrated",
+            "native_donor_used": False,
+            "bitmap_scaling_used": False,
+            "source_glyph_pixels_copied": 0,
+            "font_model_used": False,
+        },
+        "target": {
+            "bbox_xywh": [tx, ty, tw, th],
+            "target_anchor_distance_px": float(target_match[0]),
+        },
+        "replacement_geometry": {
+            "ink_bbox_xywh": [ink_left, ink_top, ink_width, ink_height],
+            "row_width_method": width_method,
+            "same_row_reference_boxes_xywh": row_geometry_samples,
+            "normalized_path": [list(p) for p in normalized_path],
+            "baseline_alignment": "target_original_bottom_edge",
+        },
+        "row_color": color_report,
+        "row_edge_profile": edge_report,
+        "stroke_calibration": {
+            "reference_row_median_px": round(float(reference_median), 4),
+            "reference_row_mean_px": round(float(reference_mean), 4),
+            "generated_median_px": round(float(generated_stroke["median"]), 4),
+            "generated_mean_px": round(float(generated_stroke["mean"]), 4),
+            "generated_p90_px": round(float(generated_stroke["p90"]), 4),
+            "selected_path_stroke_px": round(float(input_stroke), 4),
+            "supersample": supersample,
+            "blur_sigma_px": blur_sigma,
+            "calibration_loss": round(float(calibration_loss), 5),
+            "row_reference_glyphs": row_strokes,
+        },
+        "render": {
+            "supersample": supersample,
+            "ink_pixels": int(np.count_nonzero(alpha >= 128)),
+            "alpha_sum": round(float(alpha.sum()) / 255.0, 3),
+            "foreground_bgr": list(row_color),
+            "foreground_is_exact_source_color": True,
+            "alpha_quantiles": np.quantile(
+                alpha.astype(np.float32) / 255.0, [0.1, 0.25, 0.5, 0.75, 0.9]
+            ).round(3).tolist(),
+        },
+        "target_background_repair": {
+            "method": "Telea",
+            "radius_px": float(inpaint_radius),
+            "target_mask_pixels": int(np.count_nonzero(target_support)),
+            "batch_union_repair": bool(batch_patch_only),
+            "batch_union_repair_pixels": repair_pixels,
+            "target_repair_neighbor_overlap_pixels": repair_neighbor_overlap,
+            "patch_xyxy": [left, top, right, bottom],
+        },
+        "final_pixel_audit": {
+            "changed_pixels": int(np.count_nonzero(changed)),
+            "target_region_changed_pixels": target_changed,
+            "glyph_overlay_pixels": overlay_pixels,
+            "outside_allowed_mask_pixels": outside,
+            "neighbor_foreground_overlap_pixels": neighbor_overlap,
+            "neighbor_alpha_pixels_blocked": alpha_blocked,
+            "donor_source_changed_pixels": 0,
+            "donor_alpha_overlap_neighbor_pixels": 0,
+            "pass": outside == 0 and neighbor_overlap == 0 and overlay_pixels > 0,
+            "visual_review_required": True,
+        },
+        "render_patch": {
+            "patch_only": bool(batch_patch_only),
+            "patch_xyxy": [left, top, right, bottom],
+        },
+    }
+
+    if batch_patch_only:
+        return {"patch": output, "patch_xyxy": [left, top, right, bottom]}, report
+
+    full_output = cleaned.copy()
+    full_output[top:bottom, left:right] = output
+    return full_output, report
