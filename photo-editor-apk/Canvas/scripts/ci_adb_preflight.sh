@@ -26,5 +26,29 @@ for required_file in "${REQUIRED_FILES[@]}"; do
 done
 
 chmod +x "$PROJECT_DIR/gradlew"
+
+AVD_CONFIG="${ANDROID_AVD_HOME:-$HOME/.android/avd}/test.avd/config.ini"
+if [[ -f "$AVD_CONFIG" ]]; then
+  set_avd_setting() {
+    local key="$1"
+    local value="$2"
+    if grep -q "^$key=" "$AVD_CONFIG"; then
+      sed -i "s|^$key=.*|$key=$value|" "$AVD_CONFIG"
+    else
+      printf '%s=%s\\n' "$key" "$value" >> "$AVD_CONFIG"
+    fi
+  }
+  # Hosted runners expose four vCPUs; the previous AVD was capped at two.
+  set_avd_setting "hw.cpu.ncore" "4"
+  set_avd_setting "hw.ramSize" "4096"
+  set_avd_setting "vm.heapSize" "512"
+  # NFC is unused by Photo Editor and its API 37 HAL repeatedly restarted in CI.
+  set_avd_setting "hw.nfc" "no"
+  printf 'Configured AVD: 4 vCPUs, 4096 MiB RAM, 512 MiB VM heap, NFC disabled.\\n'
+else
+  printf 'Android AVD config not found before launch: %s\\n' "$AVD_CONFIG" >&2
+  exit 1
+fi
+
 printf 'Android E2E preflight passed: %s; %s required files present, including the original 974x1615 receipt.\\n' \
   "$PROJECT_DIR" "${#REQUIRED_FILES[@]}"

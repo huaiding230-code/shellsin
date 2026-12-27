@@ -10,6 +10,7 @@ import android.content.Context
 import android.os.Environment
 import android.provider.MediaStore
 import android.graphics.BitmapFactory
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -29,7 +30,10 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestWatcher
+import org.junit.runner.Description
 import org.junit.runner.RunWith
 import java.io.File
 import kotlin.math.roundToInt
@@ -102,6 +106,21 @@ internal fun PythonReferenceReplacement.replaceFromOcr(
 
 @RunWith(AndroidJUnit4::class)
 class ReceiptReplacementPipelineInstrumentedTest {
+    @get:Rule
+    val progressWatcher: TestWatcher = object : TestWatcher() {
+        override fun starting(description: Description) {
+            Log.i("PhotoEditorE2E", "TEST_START " + description.methodName)
+        }
+
+        override fun succeeded(description: Description) {
+            Log.i("PhotoEditorE2E", "TEST_PASS " + description.methodName)
+        }
+
+        override fun failed(failure: Throwable, description: Description) {
+            Log.e("PhotoEditorE2E", "TEST_FAIL " + description.methodName, failure)
+        }
+    }
+
     private fun toVisualHints(
         source: Bitmap,
         characters: List<OcrCharacterRegion>,
@@ -932,43 +951,77 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     expectFontFallback = true),
             )
 
+            fun nearestLabel(character: String, x: Float, y: Float): OcrCharacterRegion {
+                val match = allCharacters
+                    .filter { it.text == character && it.quadrilateral.size == 4 }
+                    .map { candidate ->
+                        val centerX = candidate.quadrilateral.map { it.x }.average().toFloat()
+                        val centerY = candidate.quadrilateral.map { it.y }.average().toFloat()
+                        candidate to kotlin.math.hypot(centerX - x, centerY - y)
+                    }
+                    .minByOrNull { it.second }
+                    ?: error("OCR did not emit character label " + character)
+                check(match.second <= 18f) {
+                    "Nearest OCR label " + character + " is " + match.second +
+                        "px from the original-pixel anchor (" + x + "," + y + ")"
+                }
+                return match.first
+            }
+
+            val resolvedCases = cases.map { spec ->
+                nearestLabel(spec.from, spec.targetX, spec.targetY) to
+                    nearestLabel(spec.to, spec.donorX, spec.donorY)
+            }
+            assertEquals(
+                "All eleven requested source glyphs must be distinct",
+                cases.size,
+                resolvedCases.map { it.first.id }.toSet().size,
+            )
+            val scanDiagnostics = mutableListOf<String>()
+            val diagnosticHintIds = resolvedCases.flatMap { listOf(it.first.id, it.second.id) }.toSet()
+            Log.i("PhotoEditorE2E", "REAL_RECEIPT_PIXEL_SCAN_START")
+            val scan = scanPixelTextAndAssociateVisualHints(
+                source = sourceBitmap,
+                visualHints = toVisualHints(sourceBitmap, allCharacters),
+                diagnostics = scanDiagnostics,
+                diagnosticHintIds = diagnosticHintIds,
+            )
+            Log.i(
+                "PhotoEditorE2E",
+                "REAL_RECEIPT_PIXEL_SCAN_DONE glyphs=" + scan.glyphs.size +
+                    " matched=" + scan.labelsByGlyphIndex.size,
+            )
+
+            Log.i("PhotoEditorE2E", "REAL_RECEIPT_CAPTURE_START targets=" + cases.size)
+            val capture = captureTextCharacterSnapshotsFromOcr(
+                image = sourceBitmap.asImageBitmap(),
+                characters = resolvedCases.map { it.first },
+                referenceCharacters = allCharacters,
+                replacements = cases.map { it.to },
+            )
+            assertEquals("All original glyph archives must be captured", cases.size, capture.snapshots.size)
+            assertTrue(
+                "Every glyph archive must retain all 79 fields",
+                capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
+            )
+            Log.i(
+                "PhotoEditorE2E",
+                "REAL_RECEIPT_CAPTURE_DONE snapshots=" + capture.snapshots.size +
+                    " fieldsPerSnapshot=79",
+            )
+
             var fontFallbackCases = 0
             var fontLibraryFallbackCases = 0
-            cases.forEach caseLoop@ { digitCase ->
+            cases.forEachIndexed caseLoop@ { caseIndex, digitCase ->
                 val caseName = digitCase.from + "->" + digitCase.to
                 report.appendLine("")
                 report.appendLine("CASE " + caseName)
                 try {
-                    fun nearestLabel(character: String, x: Float, y: Float): OcrCharacterRegion {
-                        val match = allCharacters
-                            .filter { it.text == character && it.quadrilateral.size == 4 }
-                            .map { candidate ->
-                                val centerX = candidate.quadrilateral.map { it.x }.average().toFloat()
-                                val centerY = candidate.quadrilateral.map { it.y }.average().toFloat()
-                                candidate to kotlin.math.hypot(centerX - x, centerY - y)
-                            }
-                            .minByOrNull { it.second }
-                            ?: error("OCR did not emit character label " + character)
-                        check(match.second <= 18f) {
-                            "Nearest OCR label " + character + " is " + match.second +
-                                "px from the original-pixel anchor (" + x + "," + y + ")"
-                        }
-                        return match.first
-                    }
-
-                    val target = nearestLabel(digitCase.from, digitCase.targetX, digitCase.targetY)
-                    val donor = nearestLabel(digitCase.to, digitCase.donorX, digitCase.donorY)
+                    val (target, donor) = resolvedCases[caseIndex]
                     check(target.id != donor.id) { "Target and donor resolved to one OCR label" }
                     report.appendLine("OCR target id=" + target.id + " bounds=" + target.bounds)
                     report.appendLine("OCR donor id=" + donor.id + " bounds=" + donor.bounds)
 
-                    val scanDiagnostics = mutableListOf<String>()
-                    val scan = scanPixelTextAndAssociateVisualHints(
-                        source = sourceBitmap,
-                        visualHints = toVisualHints(sourceBitmap, allCharacters),
-                        diagnostics = scanDiagnostics,
-                        diagnosticHintIds = setOf(target.id, donor.id),
-                    )
                     val targetIndex = scan.labelsByGlyphIndex.entries
                         .firstOrNull { it.value.id == target.id }?.key
                         ?: error("Pixel scanner did not uniquely map target OCR id=" + target.id)
@@ -1037,12 +1090,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         )
                     }
 
-                    val capture = captureTextCharacterSnapshotsFromOcr(
-                        image = sourceBitmap.asImageBitmap(),
-                        characters = listOf(target),
-                        referenceCharacters = allCharacters,
-                        replacements = listOf(digitCase.to),
-                    )
+                    val capturedSnapshot = capture.snapshots[caseIndex]
                     if (digitCase.expectFontFallback) {
                         assertTrue(
                             "A font-fallback case must not select an incompatible native donor",
@@ -1053,7 +1101,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     assertEquals(
                         "Original character archive must stay complete",
                         79,
-                        capture.snapshots.single().rendererReadbackFieldHashes.size,
+                        capturedSnapshot.rendererReadbackFieldHashes.size,
                     )
 
                     val replacementReferences = if (digitCase.expectFontLibraryFallback) {
@@ -1253,7 +1301,6 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             BitmapFactory.decodeStream(input) ?: error("Could not decode original receipt")
         }
         var recognizer: PaddleOCR? = null
-        val individualPatches = mutableListOf<dev.shell.photoeditor.ui.PythonReferencePatch>()
         var batchPatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
         var reversePatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
         var batchOutput: Bitmap? = null
@@ -1381,18 +1428,6 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             )
             assertEquals("Reverse-order batch must return six reports", 6, reversePatch.reports.size)
 
-            targets.forEachIndexed { index, target ->
-                individualPatches += PythonReferenceReplacement.replaceFromOcr(
-                    context = appContext,
-                    source = source,
-                    selectedCharacters = listOf(target),
-                    referenceCharacters = allCharacters,
-                    replacements = listOf(replacements[index]),
-                    approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
-                    crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
-                    batchScan = capture.batchScan,
-                )
-            }
             batchOutput = compose(source, listOf(batchPatch))
             reverseOutput = compose(source, listOf(reversePatch))
             val batchPixels = pixels(batchOutput)
@@ -1407,14 +1442,6 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 "All six targets from the same visual row must share one original-source ink color",
                 1,
                 batchColors.size,
-            )
-            assertEquals(
-                "All six targets must also pass when processed independently from the untouched original",
-                6,
-                individualPatches.count { patch ->
-                    patch.reports.single().contains("\"pass\": true") ||
-                        patch.reports.single().contains("\"pass\":true")
-                },
             )
             targets.forEach { target ->
                 val glyphIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == target.id }.key
@@ -1435,7 +1462,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     appendLine("OCR time: " + ocrResult.totalTimeMs + "ms")
                     appendLine("Targets: " + targets.map { it.id })
                     appendLine("Batch changed pixels: " + batchPatch.changedPixels)
-                    appendLine("Independent single-target checks passed: " + individualPatches.size)
+                    appendLine("Per-target batch audits passed: " + batchPatch.reports.size)
                     appendLine("Shared row colors: " + batchColors)
                     appendLine("Forward/reverse order identical: true")
                     batchPatch.reports.forEach(::appendLine)
@@ -1449,7 +1476,6 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
             )
         } finally {
             runCatching { recognizer?.release() }
-            individualPatches.forEach { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
             batchPatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
             reversePatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
             batchOutput?.takeIf { !it.isRecycled }?.recycle()

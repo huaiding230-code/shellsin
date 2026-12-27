@@ -15,11 +15,27 @@ adb -s "$SERIAL" shell getprop sys.boot_completed > "$OUT/emulator-boot-complete
 cd "$PROJECT_DIR"
 chmod +x ./gradlew
 
+LOGCAT_PID=""
+stop_progress_logcat() {
+  if [[ -n "${LOGCAT_PID:-}" ]]; then
+    kill "$LOGCAT_PID" 2>/dev/null || true
+    wait "$LOGCAT_PID" 2>/dev/null || true
+    LOGCAT_PID=""
+  fi
+}
+trap stop_progress_logcat EXIT INT TERM
+
+adb -s "$SERIAL" logcat -v threadtime \
+  -s PhotoEditorE2E:I ReceiptMultiDigit:I AndroidJUnitRunner:I AndroidRuntime:E \
+  > "$OUT/emulator-progress.log" 2>&1 &
+LOGCAT_PID=$!
+
 set +e
 ./gradlew --no-daemon connectedDebugAndroidTest \
-  -PincludeX86TestAbi=true --stacktrace 2>&1 | tee "$OUT/gradle-connectedAndroidTest.log"
+  -PincludeX86TestAbi=true --stacktrace --console=plain 2>&1 | tee "$OUT/gradle-connectedAndroidTest.log"
 TEST_EXIT=${PIPESTATUS[0]}
 set -e
+stop_progress_logcat
 
 # Gradle stores the useful per-test failure detail in these reports. Copy them
 # before returning the failing exit code so the GitHub artifact keeps the exact
