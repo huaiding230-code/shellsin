@@ -40,6 +40,7 @@ import org.opencv.core.Mat
 import org.opencv.core.CvType
 import org.opencv.core.Core
 import org.opencv.android.Utils
+import org.opencv.photo.Photo
 
 private fun Float.formatDiagnostic(decimals: Int = 2): String =
     java.lang.String.format(java.util.Locale.ROOT, "%.${decimals}f", this)
@@ -3068,6 +3069,7 @@ private data class SourceEdgeCoverageProfile(
     val distanceScale: Float,
     val solidThresholdAlpha: Int,
     val sourcePixelCoverage: FloatArray? = null,
+    val diagnosticSummary: String = "",
 ) {
     fun sample(signedDistancePx: Float): Int {
         if (coverageByHalfPixelBin.size == 1) {
@@ -3118,10 +3120,7 @@ private fun findMaskContour(
  */
 
 /**
- * 新字符使用整行统一边缘参数，而不是目标旧字或外部样本各自的边缘曲线。
- * meanEdgeCoverage 表示同行边缘像素平均覆盖；edgeBlurRadiusPx 决定过渡带宽。
- */
-private fun buildRowStyleEdgeCoverageProfile(
+ * 新字符使用整行统一边缘参数，而不是目标旧字或外部样本各private fun buildRowStyleEdgeCoverageProfile(
     snapshot: TextCharacterSnapshot,
 ): SourceEdgeCoverageProfile {
     val rowStyle = requireNotNull(snapshot.sourceReferenceContext) {
@@ -3130,29 +3129,267 @@ private fun buildRowStyleEdgeCoverageProfile(
     require(rowStyle.referenceCharacterCount > 0) {
         "整行没有可验证的字符样式参照，不能生成新字符"
     }
-    val meanEdge = rowStyle.meanEdgeCoverage.coerceIn(1f, 254f)
-    val outsideExtent = max(1f, rowStyle.edgeBlurRadiusPx.coerceAtLeast(0f) + 1f)
-    val firstBin = -max(2, kotlin.math.ceil(outsideExtent * 2f).toInt())
-    val lastBin = 0
-    val coverage = FloatArray(lastBin - firstBin + 1) { index ->
-        val distance = (firstBin + index) * 0.5f
-        when {
-            distance <= -outsideExtent -> 0f
-            distance < -0.5f -> {
-                val fraction = (distance + outsideExtent) /
-                    (outsideExtent - 0.5f).coerceAtLeast(0.5f)
-                meanEdge * fraction.coerceIn(0f, 1f)
-            }
-            distance <= 0f -> meanEdge
-            else -> 255f
+
+    // The row crop contains the original, unselected glyph pixels; selected cells are transparent.
+    // Estimate the actual background around each glyph, then measure a per-distance alpha profile.
+    val rowBitmap = rowStyle.crop.asAndroidBitmap()
+    require(!rowBitmap.isRecycled &&
+        rowBitmap.width == rowStyle.bounds.width &&
+        rowBitmap.height == rowStyle.bounds.height
+    ) { "整行像素参照图尺寸或生命周期异常" }
+    val width = rowBitmap.width
+    val height = rowBitmap.height
+    val pixelCount = width.toLong() * height
+    require(pixelCount in 1..Int.MAX_VALUE.toLong()) { "整行像素参照图尺寸无效" }
+    val count = pixelCount.toInt()
+    val rowPixels = IntArray(count)
+    rowBitmap.getPixels(rowPixels, 0, width, 0, 0, width, height)
+
+    val foreground = rowStyle.foregroundColor.toArgb()
+    val background = rowStyle.backgroundColor.toArgb()
+    val foregroundRed = ((foreground ushr 16) and 0xFF).toFloat()
+    val foregroundGreen = ((foreground ushr 8) and 0xFF).toFloat()
+    val foregroundBlue = (foreground and 0xFF).toFloat()
+    val backgroundRed = ((background ushr 16) and 0xFF).toFloat()
+    val backgroundGreen = ((background ushr 8) and 0xFF).toFloat()
+    val backgroundBlue = (background and 0xFF).toFloat()
+    val colorVectorRed = backgroundRed - foregroundRed
+    val colorVectorGreen = backgroundGreen - foregroundGreen
+    val colorVectorBlue = backgroundBlue - foregroundBlue
+    val colorVectorLengthSquared =
+        colorVectorRed * colorVectorRed +
+            colorVectorGreen * colorVectorGreen +
+            colorVectorBlue * colorVectorBlue
+    require(colorVectorLengthSquared > 1f) {
+        "整行前景色与背景色对比不足，无法标定新字符边缘"
+    }
+    val solidThresholdAlpha = (
+        sqrt(snapshot.sourceInkThreshold.toFloat() / colorVectorLengthSquared) * 255f
+    ).roundToInt().coerceIn(1, 254)
+
+    // First pass: find solid reference ink using the row's real foreground/background colors.
+    val roughMaskBytes = ByteArray(count)
+    var roughInkPixels = 0
+    for (index in rowPixels.indices) {
+        val pixel = rowPixels[index]
+        if (((pixel ushr 24) and 0xFF) == 0) continue
+        val red = ((pixel ushr 16) and 0xFF).toFloat()
+        val green = ((pixel ushr 8) and 0xFF).toFloat()
+        val blue = (pixel and 0xFF).toFloat()
+        val alpha = (
+            (backgroundRed - red) * colorVectorRed +
+                (backgroundGreen - green) * colorVectorGreen +
+                (backgroundBlue - blue) * colorVectorBlue
+            ) / colorVectorLengthSquared
+        if (alpha * 255f >= solidThresholdAlpha) {
+            roughMaskBytes[index] = 0xFF.toByte()
+            roughInkPixels++
         }
     }
-    return SourceEdgeCoverageProfile(
-        firstHalfPixelBin = firstBin,
-        coverageByHalfPixelBin = coverage,
-        outsideExtentPx = outsideExtent,
-        distanceScale = 1f,
-        solidThresholdAlpha = 128,
+    require(roughInkPixels >= 8) {
+        "整行参照图没有足够的真实墨迹像素，不能生成边缘覆盖率曲线"
+    }
+
+    // Fill transparent selected cells with the sampled paper color for the one-shot background estimate.
+    val safePixels = IntArray(count) { index ->
+        if (((rowPixels[index] ushr 24) and 0xFF) == 0) {
+            background or (0xFF shl 24)
+        } else {
+            rowPixels[index]
+        }
+    }
+    val safeBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    safeBitmap.setPixels(safePixels, 0, width, 0, 0, width, height)
+
+    val rgba = Mat()
+    val rgb = Mat()
+    val inkMask = Mat()
+    val dilatedMask = Mat()
+    val kernel = Mat()
+    val repairedRgb = Mat()
+    val repairedRgba = Mat()
+    val distanceInput = Mat()
+    val distanceOutput = Mat()
+    var backgroundBitmap: Bitmap? = null
+    try {
+        System.loadLibrary("opencv_java4")
+        Utils.bitmapToMat(safeBitmap, rgba)
+        Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
+        inkMask.create(height, width, CvType.CV_8UC1)
+        inkMask.put(0, 0, roughMaskBytes)
+        kernel.create(5, 5, CvType.CV_8UC1)
+        val dilationKernel = Imgproc.getStructuringElement(
+            Imgproc.MORPH_ELLIPSE,
+            CvSize(5.0, 5.0),
+        )
+        try {
+            Imgproc.dilate(inkMask, dilatedMask, dilationKernel)
+        } finally {
+            dilationKernel.release()
+        }
+        // Telea is used only on this small, temporary row crop; it is not a background service or cache.
+        Photo.inpaint(rgb, dilatedMask, repairedRgb, 4.0, Photo.INPAINT_TELEA)
+        Imgproc.cvtColor(repairedRgb, repairedRgba, Imgproc.COLOR_RGB2RGBA)
+        backgroundBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        Utils.matToBitmap(repairedRgba, backgroundBitmap)
+        val backgroundPixels = IntArray(count)
+        backgroundBitmap.getPixels(backgroundPixels, 0, width, 0, 0, width, height)
+
+        // Recover edge alpha from observed row pixels against the locally reconstructed paper.
+        val coverageByPixel = FloatArray(count)
+        val solidMask = BooleanArray(count)
+        var solidPixels = 0
+        for (index in rowPixels.indices) {
+            val observed = rowPixels[index]
+            if (((observed ushr 24) and 0xFF) == 0) continue
+            val localBackground = backgroundPixels[index]
+            val localRed = ((localBackground ushr 16) and 0xFF).toFloat()
+            val localGreen = ((localBackground ushr 8) and 0xFF).toFloat()
+            val localBlue = (localBackground and 0xFF).toFloat()
+            val localVectorRed = localRed - foregroundRed
+            val localVectorGreen = localGreen - foregroundGreen
+            val localVectorBlue = localBlue - foregroundBlue
+            val localLengthSquared =
+                localVectorRed * localVectorRed +
+                    localVectorGreen * localVectorGreen +
+                    localVectorBlue * localVectorBlue
+            if (localLengthSquared <= 1f) continue
+            val observedRed = ((observed ushr 16) and 0xFF).toFloat()
+            val observedGreen = ((observed ushr 8) and 0xFF).toFloat()
+            val observedBlue = (observed and 0xFF).toFloat()
+            val projectedAlpha = (
+                (localRed - observedRed) * localVectorRed +
+                    (localGreen - observedGreen) * localVectorGreen +
+                    (localBlue - observedBlue) * localVectorBlue
+                ) / localLengthSquared
+            val coverage = (projectedAlpha.coerceIn(0f, 1f) * 255f)
+            coverageByPixel[index] = coverage
+            if (coverage >= solidThresholdAlpha) {
+                solidMask[index] = true
+                solidPixels++
+            }
+        }
+        require(solidPixels >= 8) {
+            "同行原始像素无法恢复足够的实心笔画，不能标定新字符"
+        }
+
+        // Use the same inner/outer contour convention as final glyph compositing.
+        val contour = findMaskContour(solidMask, width, height)
+        require(contour.isNotEmpty()) { "同行参考字形没有可测量的边缘轮廓" }
+        val contourMask = BooleanArray(count)
+        contour.forEach { contourMask[it] = true }
+        val distanceBytes = ByteArray(count) { index ->
+            if (contourMask[index]) 0 else 0xFF.toByte()
+        }
+        distanceInput.create(height, width, CvType.CV_8UC1)
+        distanceInput.put(0, 0, distanceBytes)
+        Imgproc.distanceTransform(
+            distanceInput,
+            distanceOutput,
+            Imgproc.DIST_L2,
+            Imgproc.DIST_MASK_PRECISE,
+        )
+        val distances = FloatArray(count)
+        val distanceValuesRead = distanceOutput.get(0, 0, distances)
+        require(distanceValuesRead >= count) {
+            "同行边缘距离场读取不完整：$distanceValuesRead/$count"
+        }
+
+        // Bin actual pixels in half-pixel signed-distance steps. Medians suppress JPEG/paper noise.
+        val maximumOutsideDistance = max(2f, rowStyle.edgeBlurRadiusPx.coerceAtLeast(0f) + 2f)
+        val maximumInsideDistance = max(2f, rowStyle.strokeWidthPx.coerceAtLeast(1f) * 1.5f + 1f)
+        val firstBin = -kotlin.math.ceil(maximumOutsideDistance * 2f).toInt()
+        val lastBin = kotlin.math.ceil(maximumInsideDistance * 2f).toInt()
+        val buckets = Array(lastBin - firstBin + 1) { mutableListOf<Float>() }
+        for (index in rowPixels.indices) {
+            if (((rowPixels[index] ushr 24) and 0xFF) == 0) continue
+            val distance = distances[index]
+            if (!distance.isFinite()) continue
+            val signedDistance = if (solidMask[index]) {
+                distance + 0.5f
+            } else {
+                -distance - 0.5f
+            }
+            val bin = (signedDistance * 2f).roundToInt()
+            if (bin in firstBin..lastBin) {
+                buckets[bin - firstBin] += coverageByPixel[index]
+            }
+        }
+        val knownBins = buckets.indices.filter { buckets[it].size >= 4 }
+        require(knownBins.size >= 2) {
+            "同行原始像素的边缘距离样本不足，无法建立稳定覆盖率曲线"
+        }
+        val profile = FloatArray(buckets.size) { index ->
+            val values = buckets[index]
+            if (values.size >= 4) median(values, 0f) else Float.NaN
+        }
+        for (index in profile.indices) {
+            if (!profile[index].isNaN()) continue
+            val left = knownBins.lastOrNull { it < index }
+            val right = knownBins.firstOrNull { it > index }
+            profile[index] = when {
+                left == null && right == null -> 0f
+                left == null -> profile[right!!]
+                right == null -> profile[left]
+                else -> {
+                    val fraction = (index - left).toFloat() / (right - left)
+                    profile[left] * (1f - fraction) + profile[right] * fraction
+                }
+            }
+        }
+        var outsideExtent = 0f
+        for (index in profile.indices) {
+            val bin = firstBin + index
+            if (bin < 0 && profile[index] > 1f) {
+                outsideExtent = max(outsideExtent, -bin * 0.5f)
+            }
+        }
+        require(outsideExtent >= 0.5f) {
+            "同行参考像素没有可测量的半透明外缘"
+        }
+        val summary = buildString {
+            append("同行原始像素边缘剖面=PASS；")
+            append("有效墨迹=").append(roughInkPixels).append("px；")
+            append("实心像素=").append(solidPixels).append("px；")
+            append("距离分箱=").append(knownBins.size).append("组；")
+            append("外缘范围=").append(outsideExtent.formatDiagnostic(2)).append("px；")
+            append("覆盖率[−1.5,−1.0,−0.5,+0.5,+1.0]=")
+            listOf(-3, -2, -1, 1, 2).forEachIndexed { index, bin ->
+                if (index > 0) append("/")
+                val profileIndex = bin - firstBin
+                append(
+                    if (profileIndex in profile.indices) {
+                        profile[profileIndex].formatDiagnostic(1)
+                    } else {
+                        "NA"
+                    },
+                )
+            }
+        }
+        return SourceEdgeCoverageProfile(
+            firstHalfPixelBin = firstBin,
+            coverageByHalfPixelBin = profile,
+            outsideExtentPx = outsideExtent,
+            distanceScale = 1f,
+            solidThresholdAlpha = solidThresholdAlpha,
+            sourcePixelCoverage = null,
+            diagnosticSummary = summary,
+        )
+    } finally {
+        backgroundBitmap?.takeIf { !it.isRecycled }?.recycle()
+        safeBitmap.takeIf { !it.isRecycled }?.recycle()
+        rgba.release()
+        rgb.release()
+        inkMask.release()
+        dilatedMask.release()
+        kernel.release()
+        repairedRgb.release()
+        repairedRgba.release()
+        distanceInput.release()
+        distanceOutput.release()
+    }
+}
+olidThresholdAlpha = 128,
         sourcePixelCoverage = null,
     )
 }
@@ -5784,6 +6021,9 @@ internal fun renderTextReplacementPatch(
                 buildSourceEdgeCoverageProfile(snapshot)
             } else {
                 buildRowStyleEdgeCoverageProfile(snapshot)
+            }
+            edgeProfile.diagnosticSummary.takeIf { it.isNotBlank() }?.let {
+                reportChecks += "${label}：$it"
             }
             // OCR 样本已经保存真实边缘 alpha：直接合成，不再用平均覆盖率/模糊半径重建边缘。
             val useReferenceEdgeCoverage =
