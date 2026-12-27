@@ -806,14 +806,12 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         )
                     }
 
-                    val capture = try {
-                        captureTextCharacterSnapshots(
-                            image = sourceBitmap.asImageBitmap(),
-                            characters = listOf(target),
-                            referenceCharacters = allCharacters,
-                            replacements = listOf(digitCase.to),
-                        )
-                    }
+                    val capture = captureTextCharacterSnapshots(
+                        image = sourceBitmap.asImageBitmap(),
+                        characters = listOf(target),
+                        referenceCharacters = allCharacters,
+                        replacements = listOf(digitCase.to),
+                    )
                     if (digitCase.expectVectorRedraw) {
                         assertTrue(
                             "A vector-redraw case must not select an incompatible native donor",
