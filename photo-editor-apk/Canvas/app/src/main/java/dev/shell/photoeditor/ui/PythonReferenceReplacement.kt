@@ -344,7 +344,7 @@ internal object PythonReferenceReplacement {
                         ) return@forEach
                         val capturedLabel = batchScan?.componentLabelByOcrId?.get(region.id)
                         val capturedOffset = capturedLabel?.times(5)
-                        val bounds = if (capturedOffset != null) {
+                        val bounds = if (capturedOffset != null && batchScan != null) {
                             IntRect(
                                 batchScan.componentStats[capturedOffset],
                                 batchScan.componentStats[capturedOffset + 1],
