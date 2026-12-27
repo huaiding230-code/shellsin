@@ -309,7 +309,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   build-release-apk:
-    needs: [prepare-garnet-model, build]
+    needs: prepare-garnet-model
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
