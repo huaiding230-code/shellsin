@@ -1352,6 +1352,154 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
     }
 
     @Test
+    fun realReceiptSupportsNineTargetsInOneBatchWithoutOrderDependence() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        val testContext = instrumentation.context
+        val modelDirectory = ModelStorage.directory(appContext)
+        listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
+            testContext.assets.open("models/" + name).use { input ->
+                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
+            }
+        }
+        PythonReferenceReplacement.prepareRuntime(appContext)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+        val source = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
+            BitmapFactory.decodeStream(input) ?: error("Could not decode original receipt")
+        }
+        var recognizer: PaddleOCR? = null
+        var forward: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var reverse: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var forwardOutput: Bitmap? = null
+        var reverseOutput: Bitmap? = null
+        try {
+            recognizer = PaddleOCR.create(
+                appContext,
+                PaddleOCRConfig(
+                    detLimitSideLen = 64,
+                    detLimitType = "min",
+                    detMaxSideLimit = 4000,
+                    recBatchSize = 1,
+                ),
+                EngineConfig(numThreads = 2),
+                File(modelDirectory, "ocr_det.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.yml").absolutePath,
+            )
+            val ocrResult = recognizer.recognize(source)
+            val allCharacters = buildOcrTextRegions(ocrResult.results).flatMap { it.characters }
+            val targets = allCharacters.asSequence()
+                .filter {
+                    it.text == "0" && !it.isVertical && it.quadrilateral.size == 4 &&
+                        it.bounds.width in 9..13 && it.bounds.height in 18..24
+                }
+                .sortedWith(
+                    compareBy<OcrCharacterRegion> { it.quadrilateral.map { p -> p.y }.average() }
+                        .thenBy { it.quadrilateral.map { p -> p.x }.average() },
+                )
+                .distinctBy { it.id }
+                .take(9)
+                .toList()
+            assertEquals(
+                "The real receipt must provide nine distinct original zero glyphs for the batch-size regression",
+                9,
+                targets.size,
+            )
+            val replacements = "123456789".map(Char::toString)
+            assertEquals(9, replacements.size)
+            val capture = captureTextCharacterSnapshots(
+                image = source.asImageBitmap(),
+                characters = targets,
+                referenceCharacters = allCharacters,
+                replacements = replacements,
+            )
+            assertEquals("Nine selected characters must produce nine archives", 9, capture.snapshots.size)
+            assertTrue(
+                "Every selected character must preserve the full original archive",
+                capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
+            )
+            forward = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = source,
+                selectedCharacters = targets,
+                referenceCharacters = allCharacters,
+                replacements = replacements,
+                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+            )
+            assertEquals("The nine-target call must return nine per-target reports", 9, forward!!.reports.size)
+            forward!!.reports.forEachIndexed { index, entry ->
+                assertTrue(
+                    "Nine-target batch case " + targets[index].id + " failed: " + entry,
+                    entry.contains("\"pass\": true") || entry.contains("\"pass\":true"),
+                )
+            }
+            reverse = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = source,
+                selectedCharacters = targets.reversed(),
+                referenceCharacters = allCharacters,
+                replacements = replacements.reversed(),
+                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+            )
+            assertEquals("The reverse-order call must return nine per-target reports", 9, reverse!!.reports.size)
+
+            fun compose(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
+                val output = source.copy(Bitmap.Config.ARGB_8888, true)
+                    ?: error("Could not allocate nine-target comparison image")
+                val patchBitmap = patch.bitmap.asAndroidBitmap()
+                try {
+                    android.graphics.Canvas(output).drawBitmap(
+                        patchBitmap,
+                        patch.offset.x.toFloat(),
+                        patch.offset.y.toFloat(),
+                        android.graphics.Paint().apply {
+                            isFilterBitmap = false
+                            isAntiAlias = false
+                        },
+                    )
+                } finally {
+                    patchBitmap.recycle()
+                }
+                return output
+            }
+            forwardOutput = compose(forward!!)
+            reverseOutput = compose(reverse!!)
+            val forwardPixels = IntArray(source.width * source.height)
+            val reversePixels = IntArray(source.width * source.height)
+            forwardOutput!!.getPixels(forwardPixels, 0, source.width, 0, 0, source.width, source.height)
+            reverseOutput!!.getPixels(reversePixels, 0, source.width, 0, 0, source.width, source.height)
+            assertTrue(
+                "Nine-target output must not depend on selected-character order",
+                forwardPixels.contentEquals(reversePixels),
+            )
+            assertTrue("A nine-target batch must produce actual pixel changes", forward!!.changedPixels > 0)
+            persistBitmapToSharedPictures(appContext, "receipt-real-nine-target-batch.png", forwardOutput!!)
+            persistTextToSharedDownloads(
+                appContext,
+                "receipt-real-nine-target-batch-report.txt",
+                buildString {
+                    appendLine("Real receipt nine-target batch: PASS")
+                    appendLine("Target count: 9")
+                    appendLine("Original target IDs: " + targets.map { it.id })
+                    appendLine("Replacements: " + replacements.joinToString(""))
+                    appendLine("Changed pixels: " + forward!!.changedPixels)
+                    appendLine("Forward/reverse identical: true")
+                    forward!!.reports.forEach(::appendLine)
+                },
+            )
+        } finally {
+            runCatching { recognizer?.release() }
+            forward?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            reverse?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            forwardOutput?.takeIf { !it.isRecycled }?.recycle()
+            reverseOutput?.takeIf { !it.isRecycled }?.recycle()
+            source.recycle()
+        }
+    }
+
+    @Test
     fun replacesFiveWithSixThroughTheProductionAndroidPipeline() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
