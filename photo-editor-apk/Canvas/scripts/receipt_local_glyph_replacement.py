@@ -484,6 +484,7 @@ def replace_one(
     allow_cross_row_donor: bool = False,
     replacement_text: str = "",
     force_redraw: bool = False,
+    font_model_data: dict | None = None,
 ):
     if block_size < 3 or block_size % 2 == 0:
         raise ValueError("ADAPTIVE_THRESHOLD_BLOCK_SIZE_MUST_BE_ODD_AND_GE_3")
@@ -498,20 +499,33 @@ def replace_one(
     _, all_labels, all_stats, _ = cv2.connectedComponentsWithStats(binary, 8)
 
     if force_redraw:
-        if replacement_text != "7":
+        if replacement_text not in "0123456789" or len(replacement_text) != 1:
             raise RuntimeError(
-                f"NO_NATIVE_DONOR_AND_NO_VECTOR_REDRAW_FOR_CHARACTER: {replacement_text!r}"
+                f"FONT_FALLBACK_UNSUPPORTED_CHARACTER: {replacement_text!r}"
             )
-        return redraw_missing_seven(
+        if font_model_data is None:
+            raise RuntimeError(
+                f"FONT_MODEL_REQUIRED_FOR_MISSING_NATIVE_DONOR: digit={replacement_text}"
+            )
+        import receipt7_render_runtime as render_runtime
+        model_sdf = font_model_data["model_sdf"]
+        model_height = float(font_model_data["model_height_px"])
+        model_report = json.loads(str(font_model_data["model_report_json"]))
+        model_source = str(font_model_data["model_source"])
+        return render_runtime.render_sdf_replacement(
             source=source,
-            all_labels=all_labels,
-            all_stats=all_stats,
+            labels=all_labels,
+            stats=all_stats,
+            centers=_,
             target_label=target_label,
             target_box=target_box,
             target_match=target_match,
-            block_size=block_size,
-            threshold_c=threshold_c,
+            model_sdf=model_sdf,
+            model_height=model_height,
+            model_report=model_report,
+            source_method=model_source,
             inpaint_radius=inpaint_radius,
+            target_character=replacement_text,
         )
 
     if donor_anchor is None:
@@ -646,6 +660,7 @@ def replace_from_bytes(
     allow_cross_row_donor=False,
     replacement_text="",
     force_redraw=False,
+    font_model_data=None,
 ):
     """Android/Chaquopy entry point: OCR coordinates are anchors, not glyph masks."""
     encoded = np.frombuffer(bytes(encoded_image), dtype=np.uint8)
@@ -663,6 +678,7 @@ def replace_from_bytes(
         allow_cross_row_donor=bool(allow_cross_row_donor),
         replacement_text=str(replacement_text),
         force_redraw=bool(force_redraw),
+        font_model_data=font_model_data,
     )
     ok, output_png = cv2.imencode(".png", output)
     if not ok:
