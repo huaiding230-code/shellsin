@@ -793,7 +793,8 @@ def replace_one(
             f"count={repair_neighbor_overlap}; target={target_box}"
         )
 
-    if prepared_background is None:
+    batch_patch_only = prepared_background is not None
+    if not batch_patch_only:
         repair_crop = source[patch_top:patch_bottom, patch_left:patch_right].copy()
         repaired = cv2.inpaint(repair_crop, target_support, inpaint_radius, cv2.INPAINT_TELEA)
         output = source.copy()
@@ -802,15 +803,25 @@ def replace_one(
         allowed = np.zeros((height, width), dtype=bool)
         allowed[patch_top:patch_bottom, patch_left:patch_right] |= target_support > 0
         background_repair_pixels = int(np.count_nonzero(target_support))
+        destination = output[
+            patch_top:patch_top + alpha_height,
+            patch_left:patch_left + alpha_width,
+        ]
     else:
         if prepared_background.shape != source.shape:
             raise RuntimeError("PREPARED_BACKGROUND_IMAGE_SIZE_MISMATCH")
         if prepared_repair_mask is None or prepared_repair_mask.shape != source.shape[:2]:
             raise RuntimeError("PREPARED_REPAIR_MASK_MISSING_OR_INVALID")
-        output = prepared_background.copy()
-        allowed = prepared_repair_mask > 0
+        output = prepared_background[
+            patch_top:patch_bottom,
+            patch_left:patch_right,
+        ].copy()
+        allowed = prepared_repair_mask[
+            patch_top:patch_bottom,
+            patch_left:patch_right,
+        ] > 0
         background_repair_pixels = int(np.count_nonzero(prepared_repair_mask))
-        repair_neighbor_overlap = 0
+        destination = output[:alpha_height, :alpha_width]
 
     if row_color_override is not None:
         row_color = row_color_override
@@ -824,39 +835,73 @@ def replace_one(
         row_color, color_report = choose_same_row_color(
             source, all_labels, all_stats, target_label, target_box
         )
-    destination = output[
-        patch_top:patch_top + alpha_height,
-        patch_left:patch_left + alpha_width,
-    ]
     alpha_float = donor_alpha.astype(np.float32)[:, :, None] / 255.0
     foreground = np.asarray(row_color, dtype=np.float32).reshape(1, 1, 3)
     composite = np.rint(
         alpha_float * foreground + (1.0 - alpha_float) * destination.astype(np.float32)
     ).clip(0, 255).astype(np.uint8)
     destination[donor_alpha > 0] = composite[donor_alpha > 0]
-    allowed[
-        patch_top:patch_top + alpha_height,
-        patch_left:patch_left + alpha_width,
-    ] |= donor_alpha > 0
 
-    changed = np.any(output != source, axis=2)
-    outside_allowed = int(np.count_nonzero(changed & ~allowed))
-    sx, sy, sw, sh, _ = donor_box
-    donor_changed = int(np.count_nonzero(
-        np.any(output[sy:sy + sh, sx:sx + sw] != source[sy:sy + sh, sx:sx + sw], axis=2)
-    ))
-    target_changed = int(np.count_nonzero(
-        changed[ty:ty + th, tx:tx + tw]
-    ))
-    glyph_overlay_pixels = int(np.count_nonzero(
-        np.any(
-            output[patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width] !=
-            (prepared_background if prepared_background is not None else source)[
-                patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width
-            ],
-            axis=2,
-        )
-    ))
+    if batch_patch_only:
+        allowed[:alpha_height, :alpha_width] |= donor_alpha > 0
+        source_patch = source[patch_top:patch_bottom, patch_left:patch_right]
+        changed = np.any(output != source_patch, axis=2)
+        outside_allowed = int(np.count_nonzero(changed & ~allowed))
+        target_local_left = tx - patch_left
+        target_local_top = ty - patch_top
+        target_changed = int(np.count_nonzero(
+            changed[
+                target_local_top:target_local_top + th,
+                target_local_left:target_local_left + tw,
+            ]
+        ))
+        glyph_overlay_pixels = int(np.count_nonzero(
+            np.any(
+                output != prepared_background[patch_top:patch_bottom, patch_left:patch_right],
+                axis=2,
+            )
+        ))
+        donor_changed = 0
+        donor_left = max(dx, patch_left)
+        donor_top = max(dy, patch_top)
+        donor_right = min(dx + dw, patch_right)
+        donor_bottom = min(dy + dh, patch_bottom)
+        if donor_right > donor_left and donor_bottom > donor_top:
+            local = (
+                donor_top - patch_top,
+                donor_left - patch_left,
+                donor_bottom - patch_top,
+                donor_right - patch_left,
+            )
+            donor_changed = int(np.count_nonzero(np.any(
+                output[local[0]:local[2], local[1]:local[3]] !=
+                source[donor_top:donor_bottom, donor_left:donor_right],
+                axis=2,
+            )))
+        output_result = {
+            "patch": output,
+            "patch_xyxy": [patch_left, patch_top, patch_right, patch_bottom],
+        }
+    else:
+        allowed[
+            patch_top:patch_top + alpha_height,
+            patch_left:patch_left + alpha_width,
+        ] |= donor_alpha > 0
+        changed = np.any(output != source, axis=2)
+        outside_allowed = int(np.count_nonzero(changed & ~allowed))
+        sx, sy, sw, sh, _ = donor_box
+        donor_changed = int(np.count_nonzero(
+            np.any(output[sy:sy + sh, sx:sx + sw] != source[sy:sy + sh, sx:sx + sw], axis=2)
+        ))
+        target_changed = int(np.count_nonzero(changed[ty:ty + th, tx:tx + tw]))
+        glyph_overlay_pixels = int(np.count_nonzero(
+            np.any(
+                output[patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width] !=
+                source[patch_top:patch_top + alpha_height, patch_left:patch_left + alpha_width],
+                axis=2,
+            )
+        ))
+        output_result = output
 
     report = {
         "image_size": [width, height],
@@ -911,10 +956,14 @@ def replace_one(
             ),
             "visual_review_required": True,
         },
+        "render_patch": {
+            "patch_only": bool(batch_patch_only),
+            "patch_xyxy": [patch_left, patch_top, patch_right, patch_bottom],
+        },
     }
     if not report["final_pixel_audit"]["pass"]:
         raise RuntimeError("FINAL_PIXEL_AUDIT_FAILED: " + json.dumps(report["final_pixel_audit"]))
-    return output, report
+    return output_result, report
 
 def replace_from_bytes(
     encoded_image,
