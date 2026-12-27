@@ -168,7 +168,11 @@ def row_geometry(stats,centers,target_label,target_box):
 
 
 def _morphological_skeleton(mask):
-    work=(mask>0).astype(np.uint8)*255
+    # A tight glyph crop can be entirely foreground (for example, a narrow
+    # one-pixel "1"). Pad it with background so erosion always progresses.
+    work=cv2.copyMakeBorder(
+        (mask>0).astype(np.uint8)*255,1,1,1,1,cv2.BORDER_CONSTANT,value=0
+    )
     skeleton=np.zeros_like(work)
     element=cv2.getStructuringElement(cv2.MORPH_CROSS,(3,3))
     while cv2.countNonZero(work):
@@ -176,22 +180,25 @@ def _morphological_skeleton(mask):
         opened=cv2.dilate(eroded,element)
         skeleton=cv2.bitwise_or(skeleton,cv2.subtract(work,opened))
         work=eroded
-    return skeleton>0
+    return skeleton[1:-1,1:-1]>0
 
 
 def stroke_stats(mask):
     solid=(mask>0).astype(np.uint8)
     if int(solid.sum())<1: return None
     sk=_morphological_skeleton(solid)
-    dt=cv2.distanceTransform(solid,cv2.DIST_L2,cv2.DIST_MASK_PRECISE)
+    padded=cv2.copyMakeBorder(
+        solid,1,1,1,1,cv2.BORDER_CONSTANT,value=0
+    )
+    dt=cv2.distanceTransform(padded,cv2.DIST_L2,cv2.DIST_MASK_PRECISE)
     if np.any(sk):
-        widths=2.0*dt[sk]
+        widths=2.0*dt[1:-1,1:-1][sk]
         sample_method='morphological_skeleton'
     else:
         # Very thin or fragmented glyphs can disappear during cross-kernel
         # skeletonization. Their original foreground distance samples still
         # provide a measured stroke-width estimate without borrowing a font.
-        widths=2.0*dt[solid>0]
+        widths=2.0*dt[1:-1,1:-1][solid>0]
         sample_method='original_foreground_distance_fallback'
     if len(widths)==0: return None
     return {'median':float(np.median(widths)),'mean':float(np.mean(widths)),
