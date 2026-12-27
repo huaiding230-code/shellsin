@@ -22,6 +22,7 @@ private data class PixelHintCandidate(
     val glyphIndex: Int,
     val distance: Float,
     val tolerance: Float,
+    val anchorInsideCell: Boolean,
 )
 
 /**
@@ -50,6 +51,12 @@ internal fun associateVisualHintsWithPixelGlyphs(
         val glyphIndex: Int,
         val center: Offset,
         val tolerance: Float,
+        val advanceAxis: Offset,
+        val crossAxis: Offset,
+        val minAdvance: Float,
+        val maxAdvance: Float,
+        val minCross: Float,
+        val maxCross: Float,
     )
     val glyphAnchors = glyphs.mapIndexedNotNull { glyphIndex, glyph ->
         val cell = glyph.cell
@@ -65,6 +72,12 @@ internal fun associateVisualHintsWithPixelGlyphs(
             glyphIndex = glyphIndex,
             center = pixelCellCenter(cell),
             tolerance = max(14f, max(spanAlong, spanCross) * 1.35f),
+            advanceAxis = cell.advanceAxis,
+            crossAxis = cell.crossAxis,
+            minAdvance = cell.minAdvance,
+            maxAdvance = cell.maxAdvance,
+            minCross = cell.minCross,
+            maxCross = cell.maxCross,
         )
     }
 
@@ -100,16 +113,27 @@ internal fun associateVisualHintsWithPixelGlyphs(
                 glyphAnchor.center.x - anchor.x,
                 glyphAnchor.center.y - anchor.y,
             )
-            if (distance <= glyphAnchor.tolerance) {
+            val anchorAlong =
+                anchor.x * glyphAnchor.advanceAxis.x + anchor.y * glyphAnchor.advanceAxis.y
+            val anchorCross =
+                anchor.x * glyphAnchor.crossAxis.x + anchor.y * glyphAnchor.crossAxis.y
+            val anchorInsideCell =
+                anchorAlong >= glyphAnchor.minAdvance - 0.5f &&
+                    anchorAlong <= glyphAnchor.maxAdvance + 0.5f &&
+                    anchorCross >= glyphAnchor.minCross - 0.5f &&
+                    anchorCross <= glyphAnchor.maxCross + 0.5f
+            if (anchorInsideCell || distance <= glyphAnchor.tolerance) {
                 PixelHintCandidate(
                     hint = hint,
                     glyphIndex = glyphAnchor.glyphIndex,
                     distance = distance,
                     tolerance = glyphAnchor.tolerance,
+                    anchorInsideCell = anchorInsideCell,
                 )
             } else null
         }.sortedWith(
-            compareBy<PixelHintCandidate> { it.distance }
+            compareByDescending<PixelHintCandidate> { it.anchorInsideCell }
+                .thenBy { it.distance }
                 .thenByDescending { it.hint.confidence }
                 .thenBy { it.glyphIndex },
         )
@@ -128,7 +152,9 @@ internal fun associateVisualHintsWithPixelGlyphs(
     val proposed = candidatesByHint.values.mapNotNull { candidates ->
         val best = candidates.firstOrNull() ?: return@mapNotNull null
         val second = candidates.getOrNull(1)
+        val oneContainingCell = candidates.count { it.anchorInsideCell } == 1
         if (second != null &&
+            !oneContainingCell &&
             second.distance - best.distance < ambiguityMargin(best)
         ) {
             ambiguousNearestHintIds += best.hint.id
@@ -146,13 +172,22 @@ internal fun associateVisualHintsWithPixelGlyphs(
     // semantic label. A near-equal collision is rejected instead of guessing.
     byGlyph.toSortedMap().forEach { (glyphIndex, candidates) ->
         val ordered = candidates.sortedWith(
-            compareBy<PixelHintCandidate> { it.distance }
+            compareByDescending<PixelHintCandidate> { it.hint.id in diagnosticHintIds }
+                .thenByDescending { it.anchorInsideCell }
+                .thenBy { it.distance }
                 .thenByDescending { it.hint.confidence }
                 .thenBy { it.hint.id },
         )
         val best = ordered.first()
         val second = ordered.getOrNull(1)
+        val bothAreSelectedTargets = second != null &&
+            best.hint.id in diagnosticHintIds &&
+            second.hint.id in diagnosticHintIds
+        val neitherIsSelectedTarget = second != null &&
+            best.hint.id !in diagnosticHintIds &&
+            second.hint.id !in diagnosticHintIds
         if (second != null &&
+            (bothAreSelectedTargets || neitherIsSelectedTarget) &&
             second.distance - best.distance < ambiguityMargin(best)
         ) {
             collisionGlyphCount++
