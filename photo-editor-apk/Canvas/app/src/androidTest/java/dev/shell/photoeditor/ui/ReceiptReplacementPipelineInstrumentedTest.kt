@@ -644,6 +644,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     replacements = listOf(replacement),
                         approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                         crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
                 )
                 val pythonReport = patch.reports.joinToString("\n")
                 assertTrue("Python pixel audit failed for $original->$replacement: $pythonReport",
@@ -925,6 +926,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         replacements = listOf(digitCase.to),
 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                     crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
                     )
                     val patchReport = patch.reports.joinToString("\n")
                     assertTrue(
@@ -1210,6 +1212,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = replacements,
                 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
             )
             assertEquals("Production batch must return six per-target reports", 6, batchPatch!!.reports.size)
             batchPatch!!.reports.forEachIndexed { index, text ->
@@ -1231,6 +1234,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = replacements.reversed(),
                 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
             )
             assertEquals("Reverse-order batch must return six reports", 6, reversePatch!!.reports.size)
 
@@ -1243,6 +1247,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                     replacements = listOf(replacements[index]),
                     approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                     crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
                 )
             }
             batchOutput = compose(source, listOf(batchPatch!!))
@@ -1386,6 +1391,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = replacements,
                 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
             )
             assertEquals(2, forward!!.reports.size)
             forward!!.reports.forEach { entry ->
@@ -1402,6 +1408,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = replacements.reversed(),
                 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
             )
             assertEquals(2, reverse!!.reports.size)
             fun compose(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
@@ -1512,6 +1519,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = replacements,
                 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
             )
             assertEquals("The ten-target call must return ten per-target reports", 10, forward!!.reports.size)
             forward!!.reports.forEachIndexed { index, entry ->
@@ -1528,6 +1536,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = replacements.reversed(),
                 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
             )
             assertEquals("The reverse-order call must return ten per-target reports", 10, reverse!!.reports.size)
 
@@ -1631,6 +1640,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = replacements,
                 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
             )
             assertEquals("The atomic batch must return 100 target reports", 100, forward!!.reports.size)
             forward!!.reports.forEachIndexed { index, report ->
@@ -1658,6 +1668,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = replacements.reversed(),
                 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
             )
             assertEquals("Reverse-order batch must also return 100 reports", 100, reverse!!.reports.size)
 
@@ -1758,6 +1769,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = replacements,
                 approvedImageGlyphSampleIdsByTargetId = forcedNoDonor,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
             )
             assertEquals("Every target must have a SDF fallback report", 3, forward!!.reports.size)
             forward!!.reports.forEach { report ->
@@ -1785,6 +1797,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = replacements.reversed(),
                 approvedImageGlyphSampleIdsByTargetId = forcedNoDonor,
                 crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
             )
             assertEquals("Reverse fallback batch must also return three reports", 3, reverse!!.reports.size)
 
@@ -1914,6 +1927,7 @@ approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTar
                 replacements = listOf("6"),
 approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
                     crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
+                    batchScan = capture.batchScan,
             )
             patchBitmap = pythonPatch.bitmap.asAndroidBitmap()
             outputBitmap = Bitmap.createBitmap(
