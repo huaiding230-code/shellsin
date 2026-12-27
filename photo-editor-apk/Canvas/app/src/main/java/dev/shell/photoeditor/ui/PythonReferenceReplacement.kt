@@ -289,8 +289,17 @@ internal object PythonReferenceReplacement {
                     batchScan,
                 )
             }
+            // A missing native seven follows the GPT visual path renderer.
+            // Other missing digits continue to use the fitted font-library SDF.
+            val plannedVectorFallback = effectiveSelectedCharacters.indices.map { index ->
+                plannedDigitToDigit[index] &&
+                    replacements[index] == "7" &&
+                    plannedSamples[index] == null
+            }
             val plannedFontFallback = effectiveSelectedCharacters.indices.map { index ->
-                plannedDigitToDigit[index] && plannedSamples[index] == null
+                plannedDigitToDigit[index] &&
+                    plannedSamples[index] == null &&
+                    !plannedVectorFallback[index]
             }
             data class FontRowTarget(
                 val index: Int,
@@ -504,13 +513,14 @@ internal object PythonReferenceReplacement {
                 }
                 val sample = plannedSamples[index]
                 val redrawWithoutDonor = sample == null
+                val vectorPathFallback = plannedVectorFallback[index]
                 require(!redrawWithoutDonor || digitToDigit) {
-                    "PYTHON_REFERENCE_NO_SAFE_NATIVE_DONOR_AND_NO_DIGIT_FONT_FALLBACK: " +
+                    "PYTHON_REFERENCE_NO_SAFE_NATIVE_DONOR_AND_NO_DIGIT_REDRAW_PATH: " +
                         "target=${target.text}#${target.id}; replacement=$replacement"
                 }
 
                 var fontModelKey: Int? = null
-                if (redrawWithoutDonor) {
+                if (redrawWithoutDonor && !vectorPathFallback) {
                     val fallbackModule = checkNotNull(fontFallbackModule) {
                         "PYTHON_REFERENCE_FONT_FALLBACK_MODULE_MISSING"
                     }
@@ -583,7 +593,11 @@ internal object PythonReferenceReplacement {
                         )
                         .put("allow_cross_row_donor", allowCrossRowDonor)
                         .put("replacement_text", replacement)
-                        .put("force_redraw", redrawWithoutDonor)
+                        .put("force_redraw", redrawWithoutDonor && !vectorPathFallback)
+                        .put(
+                            "render_mode",
+                            if (vectorPathFallback) "gpt_vector_7" else JSONObject.NULL,
+                        )
                         .put("font_model_key", fontModelKey ?: JSONObject.NULL)
                         .put("target_component_label", targetComponentLabel ?: JSONObject.NULL)
                         .put("donor_component_label", donorComponentLabel ?: JSONObject.NULL),
