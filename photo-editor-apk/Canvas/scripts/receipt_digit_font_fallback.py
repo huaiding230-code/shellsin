@@ -57,16 +57,19 @@ def register_capture_scan(
         )
     scan_id = _NEXT_FONT_FALLBACK_SCAN_ID
     _NEXT_FONT_FALLBACK_SCAN_ID += 1
+    label_matrix = labels.reshape((height, width))
     _MIN_FONT_FALLBACK_SCANS[scan_id] = {
         "labels_payload": label_payload,
         "stats_payload": stats_payload,
         "centers_payload": center_payload,
-        "labels": labels.reshape((height, width)),
+        "labels": label_matrix,
+        "binary": (label_matrix > 0).astype(np.uint8) * 255,
         "stats": stats.reshape((rows, 5)),
         "centers": centers.reshape((rows, 2)),
         "image_width": width,
         "image_height": height,
         "component_rows": rows,
+        "resolved_observation_cache": {},
     }
     return scan_id
 
@@ -304,6 +307,7 @@ def build_digit_model_from_bytes(
 
     if captured_scan is not None:
         labels = captured_scan["labels"]
+        binary = captured_scan["binary"]
         stats = captured_scan["stats"]
         centers = captured_scan["centers"]
         image_width = int(captured_scan["image_width"])
@@ -381,10 +385,20 @@ def build_digit_model_from_bytes(
         # can be the canonical row anchor for a shared model cache key and may
         # intentionally be several glyph-widths from this particular target.
         target_height = int(target_box[3])
-        binary = (labels > 0).astype(np.uint8) * 255
-        resolved = _resolve_captured_glyph_observations(
-            labels, stats, observations, excluded_ids
+        observation_cache_key = (
+            json.dumps(observations, sort_keys=True, ensure_ascii=False),
+            tuple(sorted(excluded_ids)),
         )
+        resolved_cache = captured_scan.get("resolved_observation_cache")
+        if resolved_cache is None:
+            resolved_cache = {}
+            captured_scan["resolved_observation_cache"] = resolved_cache
+        resolved = resolved_cache.get(observation_cache_key)
+        if resolved is None:
+            resolved = _resolve_captured_glyph_observations(
+                labels, stats, observations, excluded_ids
+            )
+            resolved_cache[observation_cache_key] = resolved
         scan_method = "reused_final_capture_glyph_labels"
     else:
         source = cv2.imdecode(np.frombuffer(bytes(encoded_image), dtype=np.uint8), cv2.IMREAD_COLOR)
