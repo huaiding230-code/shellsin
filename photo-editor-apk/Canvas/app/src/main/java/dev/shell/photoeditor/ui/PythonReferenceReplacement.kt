@@ -295,8 +295,16 @@ internal object PythonReferenceReplacement {
             fun fontModelCacheKey(target: OcrCharacterRegion, replacement: String, index: Int): String {
                 val rowGroup = fontRowGroupByTargetIndex[index]
                     ?: error("PYTHON_REFERENCE_FONT_ROW_GROUP_MISSING: index=$index")
+                val capturedLabel = batchScan?.componentLabelByOcrId?.get(target.id)
+                val capturedOffset = capturedLabel?.times(5)
+                val pixelWidth = capturedOffset?.let {
+                    batchScan?.componentStats?.get(it + 2)
+                } ?: target.bounds.width
+                val pixelHeight = capturedOffset?.let {
+                    batchScan?.componentStats?.get(it + 3)
+                } ?: target.bounds.height
                 return replacement + ":" +
-                    target.bounds.width + "x" + target.bounds.height +
+                    pixelWidth + "x" + pixelHeight +
                     ":visualRow=" + rowGroup
             }
             val modelAnchorPoints = mutableMapOf<String, MutableList<androidx.compose.ui.geometry.Offset>>()
