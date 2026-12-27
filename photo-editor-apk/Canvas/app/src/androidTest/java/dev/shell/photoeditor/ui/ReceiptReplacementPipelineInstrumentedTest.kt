@@ -1016,7 +1016,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
 
     @Test
-    fun realUserReceiptReplacesMultipleDigitPairsThroughProductionAndroidPipeline() = runBlocking {
+    fun realUserReceiptReplacesMultipleDigitPairsThroughProductionAndroidPipeline(): Unit = runBlocking {
         val testContext = InstrumentationRegistry.getInstrumentation().context
         assertTrue(
             "Required original receipt fixture missing: real-photo test must not be skipped",
@@ -1492,7 +1492,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
 
     @Test
-    fun realReceiptSixDigitBatchIsOrderIndependentAndSharesRowColor() = runBlocking {
+    fun realReceiptSixDigitBatchIsOrderIndependentAndSharesRowColor(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
@@ -1691,7 +1691,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun realReceiptBatchUsesFontLibraryForBothMissingSevenTargets() = runBlocking {
+    fun realReceiptBatchUsesFontLibraryForBothMissingSevenTargets(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
@@ -1820,7 +1820,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun realReceiptSupportsTenTargetsInOneBatchWithoutOrderDependence() = runBlocking {
+    fun realReceiptSupportsTenTargetsInOneBatchWithoutOrderDependence(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
@@ -1987,7 +1987,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun multipleReceiptPhotosRunTheSameMultiTargetPipelineOnAndroid() = runBlocking {
+    fun multipleReceiptPhotosRunTheSameMultiTargetPipelineOnAndroid(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
@@ -2144,7 +2144,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun oneHundredOriginalGlyphsUseOneScanOneRepairAndOrderIndependentMerge() = runBlocking {
+    fun oneHundredOriginalGlyphsUseOneScanOneRepairAndOrderIndependentMerge(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         PythonReferenceReplacement.prepareRuntime(appContext)
@@ -2287,7 +2287,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun sameRowMissingGlyphFallbackSharesOneOriginalEdgeProfileAndIsOrderIndependent() = runBlocking {
+    fun sameRowMissingGlyphFallbackSharesOneOriginalEdgeProfileAndIsOrderIndependent(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         PythonReferenceReplacement.prepareRuntime(appContext)
@@ -2428,7 +2428,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun replacesFiveWithSixThroughTheProductionAndroidPipeline() = runBlocking {
+    fun replacesFiveWithSixThroughTheProductionAndroidPipeline(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
