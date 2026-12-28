@@ -313,21 +313,69 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         blocked=int(np.count_nonzero(raw_support&neighbour_protection))
         alpha=raw_alpha.copy()
         alpha[neighbour_protection]=0.0
-        st=stroke_stats(alpha>=0.5)
+        solid=(alpha>=0.5).astype(np.uint8)
+        st=stroke_stats(solid)
         if not st: continue
+        geometry_report=None
+        if str(target_character) == "1":
+            # A width statistic alone can be fooled by a tiny surviving flag.
+            # Require the complete generated numeral: one connected glyph,
+            # near-full vertical coverage, visible top flag and bottom foot,
+            # and a continuous narrow stem through the middle.
+            component_count, component_labels, component_stats, _ = (
+                cv2.connectedComponentsWithStats(solid, 8)
+            )
+            if component_count != 2:
+                continue
+            gx, gy, gw, gh, ink_area = map(int, component_stats[1])
+            row_widths=np.count_nonzero(solid,axis=1)
+            occupied_rows=int(np.count_nonzero(row_widths))
+            top_rows=row_widths[:max(2,int(round(dh*0.28)))]
+            bottom_rows=row_widths[int(round(dh*0.78)):]
+            middle_rows=row_widths[int(round(dh*0.34)):max(int(round(dh*0.72)),int(round(dh*0.34))+1)]
+            top_span=int(top_rows.max(initial=0))
+            foot_span=int(bottom_rows.max(initial=0))
+            stem_median=float(np.median(middle_rows[middle_rows>0])) if np.any(middle_rows>0) else 0.0
+            min_ink=max(18,int(round(dh*1.4)))
+            min_end_span=max(3,int(round(dw*0.40)))
+            if (
+                occupied_rows < int(np.ceil(dh*0.80))
+                or ink_area < min_ink
+                or top_span < min_end_span
+                or foot_span < min_end_span
+                or not len(middle_rows)
+                or np.any(middle_rows == 0)
+                or stem_median < 1.0
+                or stem_median > 3.0
+                or int(middle_rows.max(initial=0)) > 4
+            ):
+                continue
+            geometry_report={
+                "connected_components":component_count-1,
+                "occupied_rows":occupied_rows,
+                "vertical_coverage":round(occupied_rows/max(dh,1),4),
+                "ink_pixels":ink_area,
+                "top_flag_span_px":top_span,
+                "bottom_foot_span_px":foot_span,
+                "stem_median_width_px":round(stem_median,4),
+                "complete_glyph":True,
+            }
         loss=abs(st['median']-ref_median)+0.25*abs(st['mean']-ref_mean)
         raw_support_count=max(1,int(np.count_nonzero(raw_support)))
         blocked_fraction=blocked/raw_support_count
         # Prefer a calibration that naturally clears the neighbour halo; the
         # explicit alpha mask remains the final guarantee against pixel bleed.
         loss+=0.25*ref_median*blocked_fraction
-        options.append((loss,float(offset),alpha,st,blocked))
+        options.append((loss,float(offset),alpha,st,blocked,geometry_report))
     if not options:
+        reason=("SDF_TARGET_ONE_COMPLETE_GLYPH_GEOMETRY_NOT_FOUND"
+                if str(target_character) == "1" else
+                "SDF_RENDER_COLLIDES_WITH_NEIGHBOURS_OR_HAS_NO_SAFE_STROKES")
         raise RuntimeError(
-            'SDF_RENDER_COLLIDES_WITH_NEIGHBOURS_OR_HAS_NO_SAFE_STROKES: ' +
+            reason + ': ' +
             f'target={target_box}; neighbour_pixels={int(np.count_nonzero(neighbour_protection))}'
         )
-    loss,offset,alpha,generated,neighbor_alpha_blocked=min(
+    loss,offset,alpha,generated,neighbor_alpha_blocked,one_geometry=min(
         options,key=lambda row:(row[0],row[4])
     )
     median_error=abs(float(generated['median'])-float(ref_median))
@@ -416,7 +464,9 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         'source_glyph_pixels_copied':0,'model_reference_height_px':float(model_height),
         'model':model_report},
         'target':{'bbox_xywh':[tx,ty,tw,th],'target_anchor_distance_px':float(target_match[0])},
-        'replacement_geometry':geometry_report,'row_color':color_report,'row_edge_profile':edge_report,
+        'replacement_geometry':geometry_report,
+        'generated_one_geometry':one_geometry if str(target_character) == "1" else None,
+        'row_color':color_report,'row_edge_profile':edge_report,
         'target_background_repair':{
             'method':'Telea','radius_px':inpaint_radius,
             'target_mask_pixels':int(np.count_nonzero(support)),
