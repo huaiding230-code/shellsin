@@ -511,6 +511,22 @@ private fun captureTextCharacterSnapshotsImpl(
     val originalVisualHints = (characters + referenceCharacters).distinctBy { it.id }
     val selectedHintIds = characters.mapTo(mutableSetOf()) { it.id }
 
+    // Numeric-only edits use the independently validated GPT foreground mask.
+    // Other text classes retain the existing multiscale RGB segmentation path.
+    val useGptAdaptiveMask = precomputedPixelScan == null && characters.indices.all { index ->
+        val sourceGrapheme = singleGrapheme(characters[index].text)
+        val replacementGrapheme = singleGrapheme(replacements[index])
+        sourceGrapheme != null && replacementGrapheme != null &&
+            Character.isDigit(sourceGrapheme.codePointAt(0)) &&
+            Character.isDigit(replacementGrapheme.codePointAt(0))
+    }
+    val foregroundMaskOverride = if (useGptAdaptiveMask) {
+        diagnostics += "数字替换前景提取：使用 GPT 参考算法原样生成掩码；灰度 Adaptive Gaussian；blockSize=25；C=11；THRESH_BINARY_INV；8 邻域。"
+        createGptAdaptiveForegroundMask(source)
+    } else {
+        null
+    }
+
     // 先独立执行 PixelTextScanner 全图像素分割；视觉锚点仅在字形完成后作语义映射。
     val scanDiagnostics = diagnostics
     val pythonScan = if (precomputedPixelScan != null) {
@@ -529,6 +545,7 @@ private fun captureTextCharacterSnapshotsImpl(
                 visualHints = originalVisualHints,
                 diagnostics = scanDiagnostics,
                 diagnosticHintIds = selectedHintIds,
+                foregroundMaskOverride = foregroundMaskOverride,
             )
         } catch (failure: Throwable) {
             throw TextReplacementCaptureException(
