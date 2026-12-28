@@ -162,7 +162,7 @@ def prepare_reference_image(source_path: Path):
     # Compute each glyph's stroke geometry once per immutable image. The previous
     # implementation re-ran skeletonization/distance transforms for every target
     # against the full inventory, multiplying work by the batch size.
-    stroke_cache = {g.label: stroke_profile(component_mask(labels, g)) for g in inventory}
+    stroke_cache = {}
     return {
         'source_path': str(source_path),
         'source_sha256': sha256_file(Path(source_path)),
@@ -483,6 +483,18 @@ def stroke_profile(mask):
     }
 
 
+def cached_stroke_profile(labels, glyph: Glyph, cache: dict | None = None):
+    """Compute an immutable source glyph's stroke profile on first actual use."""
+    if cache is None:
+        cache = {}
+    profile = cache.get(glyph.label)
+    if profile is None:
+        profile = stroke_profile(component_mask(labels, glyph))
+        if profile is not None:
+            cache[glyph.label] = profile
+    return profile
+
+
 
 
 def target_cell_geometry(target: Glyph, stats, own_target_labels: set[int]):
@@ -696,8 +708,8 @@ def choose_document_pixel_donor(replacement: str, target: Glyph, inventory: list
     receipt's photographic blur and edge profile, unlike a low-resolution SDF
     raster that can introduce visibly stair-stepped edges.
     """
-    cache = stroke_cache or {}
-    refs = [cache.get(g.label) or stroke_profile(component_mask(labels, g)) for g in row_ref_glyphs]
+    cache = stroke_cache if stroke_cache is not None else {}
+    refs = [cached_stroke_profile(labels, g, cache) for g in row_ref_glyphs]
     refs = [x for x in refs if x]
     if not refs:
         return None, None
@@ -710,7 +722,7 @@ def choose_document_pixel_donor(replacement: str, target: Glyph, inventory: list
         max_width_delta = max(2, int(round(target.h * 0.40)))
         if abs(g.h - target.h) > 2 or abs(g.w - target.w) > max_width_delta:
             continue
-        profile = cache.get(g.label) or stroke_profile(component_mask(labels, g))
+        profile = cached_stroke_profile(labels, g, cache)
         if not profile:
             continue
         med_err = abs(float(profile['median']) - ref_med)
@@ -843,8 +855,8 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     # being rasterized twice at the final 10-11 px glyph size.
     scale = 4
     sdf_hi = cv2.resize(model, (target_w * scale, target_h * scale), interpolation=cv2.INTER_CUBIC)
-    cache = stroke_cache or {}
-    ref = [cache.get(g.label) or stroke_profile(component_mask(labels, g)) for g in row_ref_glyphs]
+    cache = stroke_cache if stroke_cache is not None else {}
+    ref = [cached_stroke_profile(labels, g, cache) for g in row_ref_glyphs]
     ref = [r for r in ref if r]
     if not ref:
         raise RuntimeError('ROW_STROKE_REFERENCE_MISSING')
@@ -904,7 +916,7 @@ def single_native_glyph_sdf(donor: Glyph, target: Glyph, inventory, labels, targ
 
 
 def choose_single_document_shape_donor(replacement: str, target: Glyph, inventory: list[Glyph],
-                                       row_ref_glyphs: list[Glyph], excluded_labels: set[int],
+                                       labels, row_ref_glyphs: list[Glyph], excluded_labels: set[int],
                                        cell_width: int, stroke_cache=None):
     """Choose one real document glyph as a topology source even if its weight differs.
 
@@ -912,14 +924,10 @@ def choose_single_document_shape_donor(replacement: str, target: Glyph, inventor
     is too heavy/light to copy as pixels can still supply character topology. Its
     stroke weight, colour and antialias profile are reconstructed from the target row.
     """
-    refs = [stroke_cache.get(g.label) if stroke_cache else None for g in row_ref_glyphs]
-    # The row reference distribution is measured from actual untouched glyph masks.
-    row_profiles = []
-    for glyph, profile in zip(row_ref_glyphs, refs):
-        if profile is None:
-            # caller's mask is supplied via the glyph inventory in the function below
-            continue
-        row_profiles.append(profile)
+    cache = stroke_cache if stroke_cache is not None else {}
+    # The row reference distribution is measured only for this target row.
+    row_profiles = [cached_stroke_profile(labels, glyph, cache) for glyph in row_ref_glyphs]
+    row_profiles = [profile for profile in row_profiles if profile is not None]
     target_h = int(target.h)
     candidates = []
     for glyph in inventory:
@@ -938,7 +946,7 @@ def choose_single_document_shape_donor(replacement: str, target: Glyph, inventor
         compression = expected_width / max(float(glyph.w), 1.0)
         if compression < 0.78 or compression > 1.22:
             continue
-        profile = stroke_cache.get(glyph.label) if stroke_cache else None
+        profile = cached_stroke_profile(labels, glyph, cache)
         if profile is None:
             continue
         if row_profiles:
@@ -1268,8 +1276,8 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         target_alpha_report['alpha_reference_glyph_box'] = list(alpha_reference_glyph.box)
         target_alpha_report['alpha_reference_is_same_row_replacement'] = bool(same_row_replacement_refs)
         if pixel_donor is not None:
-            donor_profile = stroke_cache.get(pixel_donor.label) or stroke_profile(component_mask(labels, pixel_donor))
-            row_profiles = [stroke_cache.get(g.label) or stroke_profile(component_mask(labels, g)) for g in row_refs]
+            donor_profile = cached_stroke_profile(labels, pixel_donor, stroke_cache)
+            row_profiles = [cached_stroke_profile(labels, g, stroke_cache) for g in row_refs]
             row_profiles = [v for v in row_profiles if v]
             row_med = float(np.median([v['median'] for v in row_profiles])) if row_profiles else 0.0
             row_mean = float(np.median([v['mean'] for v in row_profiles])) if row_profiles else 0.0
@@ -1379,7 +1387,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                 # A single real glyph is stronger shape evidence than an unrelated
                 # typeface. Use its topology, then reconstruct row weight/colour/AA.
                 shape_donor, shape_donor_report = choose_single_document_shape_donor(
-                    replacement, tg, inventory, style_refs, target_labels,
+                    replacement, tg, inventory, labels, style_refs, target_labels,
                     int(cell['cell_width']), stroke_cache=stroke_cache
                 )
                 if shape_donor is not None:
@@ -1458,19 +1466,24 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     union=np.zeros(source.shape[:2],np.uint8)
     protected=np.zeros(source.shape[:2],np.uint8)
     target_set={g.label for g in target_glyphs}
+    image_h,image_w=source.shape[:2]
+    protect_kernel=np.ones((3,3),np.uint8)
     for label in range(1,len(stats)):
         if label in target_set: continue
         x,y,w,h,area=map(int,stats[label])
         if area<4 or h<4: continue
-        local=np.zeros(source.shape[:2],np.uint8)
-        local[y:y+h,x:x+w]=(labels[y:y+h,x:x+w]==label).astype(np.uint8)*255
-        protected=cv2.bitwise_or(protected,cv2.dilate(local,np.ones((3,3),np.uint8),iterations=1))
+        left,top=max(0,x-1),max(0,y-1)
+        right,bottom=min(image_w,x+w+1),min(image_h,y+h+1)
+        roi=(labels[top:bottom,left:right]==label).astype(np.uint8)*255
+        expanded=cv2.dilate(roi,protect_kernel,iterations=1)
+        protected[top:bottom,left:right]=np.maximum(protected[top:bottom,left:right],expanded)
     for g in target_glyphs:
-        local=np.zeros(source.shape[:2],np.uint8)
-        local[g.y:g.y+g.h,g.x:g.x+g.w]=(labels[g.y:g.y+g.h,g.x:g.x+g.w]==g.label).astype(np.uint8)*255
-        support=cv2.dilate(local,np.ones((3,3),np.uint8),iterations=1)
-        support[protected>0]=0
-        union=cv2.bitwise_or(union,support)
+        left,top=max(0,g.x-1),max(0,g.y-1)
+        right,bottom=min(image_w,g.x+g.w+1),min(image_h,g.y+g.h+1)
+        local=(labels[top:bottom,left:right]==g.label).astype(np.uint8)*255
+        support=cv2.dilate(local,protect_kernel,iterations=1)
+        support[protected[top:bottom,left:right]>0]=0
+        union[top:bottom,left:right]=np.maximum(union[top:bottom,left:right],support)
     repaired=cv2.inpaint(source,union,2.0,cv2.INPAINT_TELEA) if np.any(union) else source.copy()
     output=repaired.copy()
     claim=np.zeros(source.shape[:2],np.uint8)
@@ -1486,14 +1499,10 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         h,w=alpha.shape
         x1,y1=max(0,x0),max(0,y0); x2,y2=min(source.shape[1],x0+w),min(source.shape[0],y0+h)
         mask=(alpha[y1-y0:y2-y0,x1-x0:x2-x0] > 8).astype(np.uint8)
-        protected_raw=np.zeros((y2-y1,x2-x1),np.uint8)
-        for lab in range(1,len(stats)):
-            if lab in target_set: continue
-            xx,yy,ww,hh,area=map(int,stats[lab])
-            if area<3: continue
-            ax0,ay0=max(x1,xx),max(y1,yy); ax1,ay1=min(x2,xx+ww),min(y2,yy+hh)
-            if ax1<=ax0 or ay1<=ay0: continue
-            protected_raw[ay0-y1:ay1-y1,ax0-x1:ax1-x1] |= (labels[ay0:ay1,ax0:ax1]==lab).astype(np.uint8)
+        patch_labels=labels[y1:y2,x1:x2]
+        protected_raw=(patch_labels>0) & ~np.isin(
+            patch_labels, np.fromiter(target_set,dtype=np.int32)
+        )
         overlaps=int(np.count_nonzero(mask & protected_raw))
         collision_records.append({'target_index':plan['glyph'].label,'overlap_pixels':overlaps})
         if overlaps:
@@ -1560,9 +1569,21 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     if outside!=0 or donor_changed!=0 or not audit['all_targets_have_pixels']:
         raise RuntimeError(f'PIXEL_AUDIT_FAILED {audit}')
 
-    # Strict per-character OCR readback. One row OCR; every result must bind
-    # uniquely to the original target's position and equal the requested digit.
-    strict, strict_ocr_report = strict_batch_ocr(output, plans)
+    # Android runs its mandatory final PaddleOCR readback in CanvasApp after
+    # the pixel patch is composited. Desktop regression has no APK PaddleOCR,
+    # so it must report that gate as pending rather than calling Tesseract or
+    # failing before the Android-side strict OCR check can run.
+    android_ocr_pending = bool(prepared.get('android_paddleocr_verification', False))
+    if android_ocr_pending:
+        strict = [{'expected': str(plan['replacement']), 'actual': None, 'pass': None,
+                   'reason': 'PENDING_ANDROID_PADDLEOCR_READBACK'} for plan in plans]
+        strict_ocr_report = {'method': 'APK_PaddleOCR_external_strict_readback',
+                             'status': 'PENDING_ANDROID_PADDLEOCR',
+                             'targets': len(plans)}
+        strict_ok = True  # CanvasApp performs the mandatory exact-character OCR gate.
+    else:
+        strict, strict_ocr_report = strict_batch_ocr(output, plans)
+        strict_ok = all(x['pass'] for x in strict)
     # Save even on OCR rejection for visual diagnosis, but final pass requires all exact.
     if output_path is not None:
         output_path.parent.mkdir(parents=True,exist_ok=True)
@@ -1590,17 +1611,6 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         item['render_origin_xy'] = [int(plan['origin'][0]), int(plan['origin'][1])]
         item['render_mode'] = plan['mode']
         render_report_items.append(item)
-    android_ocr_pending = bool(prepared.get('android_paddleocr_verification', False))
-    if android_ocr_pending:
-        strict = [{'expected': str(plan['replacement']), 'actual': None, 'pass': None,
-                   'reason': 'PENDING_ANDROID_PADDLEOCR_READBACK'} for plan in plans]
-        strict_ocr_report = {'method': 'APK_PaddleOCR_external_strict_readback',
-                             'status': 'PENDING_ANDROID_PADDLEOCR',
-                             'targets': len(plans)}
-        strict_ok = True  # Pixel stage only; CanvasApp performs the mandatory final OCR gate.
-    else:
-        strict, strict_ocr_report = strict_batch_ocr(output, plans)
-        strict_ok = all(x['pass'] for x in strict)
     report={
         'algorithm':'gpt_independent_reference_v4_native_glyph_local_core_color_alpha_rowfit_strict',
         'source_file':(source_path.name if source_path is not None else '<android-bitmap>'),'source_sha256':(sha256_file(source_path) if source_path is not None else prepared.get('source_sha256')),'source_size':[source.shape[1],source.shape[0]],
@@ -1687,7 +1697,7 @@ def prepare_reference_image_from_android(source: np.ndarray, ocr_hints: list[dic
     inventory.sort(key=lambda g: (g.baseline, g.x, g.label))
     if not inventory:
         raise RuntimeError('ANDROID_OCR_HINT_INVENTORY_EMPTY')
-    stroke_cache = {g.label: stroke_profile(component_mask(labels, g)) for g in inventory}
+    stroke_cache = {}
     return {
         'source_path': '<android-bitmap>',
         'source_sha256': source_sha256,
