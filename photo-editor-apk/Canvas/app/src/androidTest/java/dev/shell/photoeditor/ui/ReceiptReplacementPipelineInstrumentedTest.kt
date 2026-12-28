@@ -701,18 +701,17 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun bundledPythonReferenceRunsOpenCvPixelReplacementOnAndroid() {
+    fun bundledGptReferencePipelineRunsOnAndroid(): Unit = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        // Match production load order: import cv2 before the Android OpenCV AAR.
         PythonReferenceReplacement.prepareRuntime(context)
         assertTrue("Chaquopy Python runtime failed to start", Python.isStarted())
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
 
         val source = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888)
+        var patch: PythonReferencePatch? = null
+        var output: Bitmap? = null
         try {
             source.eraseColor(android.graphics.Color.WHITE)
-
-            // A printed 5 and 6 with identical height/baseline but different real ink geometry.
             for (y in 15 until 31) {
                 for (x in 20 until 27) {
                     val inFive =
@@ -720,7 +719,6 @@ class ReceiptReplacementPipelineInstrumentedTest {
                             (x in 20..21 && y in 15..21) ||
                             (x in 25..26 && y in 22..30)
                     if (inFive) source.setPixel(x, y, android.graphics.Color.BLACK)
-
                     val inSix =
                         y in 15..16 || y in 22..23 || y in 29..30 ||
                             (x in 20..21 && y in 15..30) ||
@@ -728,63 +726,70 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     if (inSix) source.setPixel(x + 22, y, android.graphics.Color.BLACK)
                 }
             }
-
-            val encoded = ByteArrayOutputStream().use { stream ->
-                check(source.compress(Bitmap.CompressFormat.PNG, 100, stream))
-                stream.toByteArray()
-            }
-
-            val result = Python.getInstance()
-                .getModule("receipt_local_glyph_replacement")
-                .callAttr(
-                    "replace_from_bytes",
-                    encoded,
-                    23.5,
-                    23.0,
-                    45.5,
-                    23.0,
-                    25,
-                    11,
-                    2.0,
+            fun hint(id: Int, text: String, left: Float, top: Float, right: Float, bottom: Float) =
+                VisualCharacterHint(
+                    id = id,
+                    text = text,
+                    normalizedCenterX = ((left + right) * 0.5f) / source.width,
+                    normalizedCenterY = ((top + bottom) * 0.5f) / source.height,
+                    confidence = 1f,
+                    context = "synthetic-row",
+                    regionId = 1,
                 )
-            val outputBytes = result.callAttr("__getitem__", "output_png")
-                .toJava(ByteArray::class.java)
-            val report = result.callAttr("__getitem__", "report_json").toString()
-            val output = BitmapFactory.decodeByteArray(outputBytes, 0, outputBytes.size)
-                ?: error("Python reference did not return a decodable output PNG")
+            val target = hint(1, "5", 20f, 15f, 27f, 31f)
+            val donor = hint(2, "6", 42f, 15f, 49f, 31f)
+            patch = PythonReferenceReplacement.replaceWithGptReference(
+                context = context,
+                source = source,
+                selectedCharacters = listOf(target),
+                referenceCharacters = listOf(donor),
+                replacements = listOf("6"),
+            )
+            assertEquals(1, patch.sourceArchives.size)
+            assertNotNull("GPT bridge must record the native donor bounds", patch.sourceArchives.single().donorBounds)
+            val audit = patch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
+            assertTrue("GPT bridge must perform one full-image segmentation", audit.contains("\"scan_count\": 1"))
+            assertTrue("GPT bridge must perform one union background repair", audit.contains("\"repair_pass_count\": 1"))
+            assertTrue("GPT source donor must remain unchanged", audit.contains("\"donor_source_modified_pixels\": 0"))
+            assertTrue("GPT pixel audit must pass", audit.contains("\"pass\": true"))
+
+            output = source.copy(Bitmap.Config.ARGB_8888, true)
+                ?: error("Could not allocate GPT bridge output")
+            val overlay = patch.bitmap.asAndroidBitmap()
             try {
-                assertEquals(source.width, output.width)
-                assertEquals(source.height, output.height)
-                assertTrue(
-                    "Python OpenCV/NumPy did not report a passing pixel audit: $report",
-                    report.contains("\"pass\": true") || report.contains("\"pass\":true"),
+                android.graphics.Canvas(output).drawBitmap(
+                    overlay,
+                    patch.offset.x.toFloat(),
+                    patch.offset.y.toFloat(),
+                    android.graphics.Paint().apply {
+                        isFilterBitmap = false
+                        isAntiAlias = false
+                        isDither = false
+                    },
                 )
-                val targetChanged = (15 until 31).any { y ->
-                    (20 until 27).any { x ->
-                        output.getPixel(x, y) != source.getPixel(x, y)
-                    }
-                }
-                assertTrue(
-                    "The source 5 and sample 6 fixtures must differ after Python replacement",
-                    targetChanged,
-                )
-                for (y in 15 until 31) {
-                    for (x in 42 until 49) {
-                        assertEquals(
-                            "The same-row sample 6 must remain untouched",
-                            source.getPixel(x, y),
-                            output.getPixel(x, y),
-                        )
-                    }
-                }
             } finally {
-                output.recycle()
+                overlay.recycle()
             }
+            for (y in 15 until 31) {
+                for (x in 42 until 49) {
+                    assertEquals("Original donor pixel must be untouched", source.getPixel(x, y), output.getPixel(x, y))
+                }
+            }
+            assertTrue("GPT bridge must alter target pixels", (15 until 31).any { y ->
+                (20 until 27).any { x -> output.getPixel(x, y) != source.getPixel(x, y) }
+            })
         } finally {
+            patch?.let { value ->
+                runCatching { value.bitmap.asAndroidBitmap().recycle() }
+                value.sourceArchives.forEach { archive ->
+                    runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+                }
+            }
+            output?.takeIf { !it.isRecycled }?.recycle()
             source.recycle()
         }
     }
-
 
     @Test
     fun pythonReferenceAlgorithmReplacesSevenDigitPairsWithoutOcrInput() {
