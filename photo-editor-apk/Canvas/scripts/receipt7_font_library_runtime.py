@@ -7,6 +7,8 @@ import cv2
 import numpy as np
 
 X_SCALES = (0.45, 0.55, 0.65, 0.70, 0.85, 1.00, 1.15, 1.30)
+# Search row-matched oblique shear jointly with width and pen weight.
+SHEAR_SCALES = (-0.14, -0.07, 0.0, 0.07, 0.14)
 WEIGHTS = (-1, 0, 1)
 # Keep one coherent fitted typeface: median-fusing unrelated target glyph contours
 # creates broken flags/feet on small digits such as 1.
@@ -83,7 +85,7 @@ def extract_observed_glyphs(
     return selected
 
 
-def _template_transform(base, target_height, xscale, weight):
+def _template_transform(base, target_height, xscale, weight, shear=0.0):
     yy, xx = np.where(base > 0)
     if len(xx) == 0:
         return np.zeros((target_height, 1), dtype=np.uint8)
@@ -95,8 +97,23 @@ def _template_transform(base, target_height, xscale, weight):
         rendered = cv2.dilate(rendered.astype(np.uint8), np.ones((3,3), np.uint8), iterations=1) > 0
     elif weight < 0:
         rendered = cv2.erode(rendered.astype(np.uint8), np.ones((3,3), np.uint8), iterations=1) > 0
+    shear = float(shear)
+    if abs(shear) > 1e-5 and target_height > 1:
+        # x' = x + shear*y. Expand the canvas instead of clipping either end.
+        total_shift = shear * float(target_height - 1)
+        left_pad = int(np.ceil(max(0.0, -total_shift))) + 1
+        right_pad = int(np.ceil(max(0.0, total_shift))) + 1
+        matrix = np.asarray([[1.0, shear, float(left_pad)], [0.0, 1.0, 0.0]], dtype=np.float32)
+        shifted = cv2.warpAffine(
+            rendered.astype(np.uint8) * 255,
+            matrix,
+            (int(rendered.shape[1] + left_pad + right_pad), int(target_height)),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        rendered = shifted > 127
     return rendered.astype(np.uint8)
-
 
 def _centered_iou(first, second):
     h1, w1 = first.shape
@@ -181,22 +198,32 @@ def build_font_library_model(
         best=None
         for xs in X_SCALES:
             for weight in WEIGHTS:
-                grouped=defaultdict(list)
-                cache={}
-                for character, actual in observed:
-                    ci=char_index.get(character)
-                    if ci is None:
+                for shear in SHEAR_SCALES:
+                    grouped=defaultdict(list)
+                    cache={}
+                    for character, actual in observed:
+                        ci=char_index.get(character)
+                        if ci is None:
+                            continue
+                        key=(character,actual.shape[0])
+                        if key not in cache:
+                            cache[key]=_template_transform(
+                                template_get(fi,ci), actual.shape[0], xs, weight, shear
+                            )
+                        grouped[character].append(_centered_iou(actual,cache[key]))
+                    if len(grouped)<min_types:
                         continue
-                    key=(character,actual.shape[0])
-                    if key not in cache:
-                        cache[key]=_template_transform(template_get(fi,ci),actual.shape[0],xs,weight)
-                    grouped[character].append(_centered_iou(actual,cache[key]))
-                if len(grouped)<min_types:
-                    continue
-                score=float(np.mean([np.median(values) for values in grouped.values()]))
-                if best is None or score>best['train_iou']:
-                    best={'font_index':int(fi),'name':metadata[fi]['name'],'train_iou':score,
-                          'xscale':float(xs),'weight':int(weight),'matched_char_types':len(grouped)}
+                    score=float(np.mean([np.median(values) for values in grouped.values()]))
+                    if best is None or score>best['train_iou']:
+                        best={
+                            'font_index':int(fi),
+                            'name':metadata[fi]['name'],
+                            'train_iou':score,
+                            'xscale':float(xs),
+                            'weight':int(weight),
+                            'shear':float(shear),
+                            'matched_char_types':len(grouped),
+                        }
         if best is not None:
             results.append(best)
     if len(results)<min(3,top_count):
@@ -242,6 +269,7 @@ def build_font_library_model(
                 target_reference_height,
                 float(candidate["xscale"]),
                 int(candidate["weight"]),
+                float(candidate.get("shear", 0.0)),
             )
             yy, xx = np.where(target_mask > 0)
             if len(xx) < 8:
@@ -280,6 +308,8 @@ def build_font_library_model(
             item_report = {
                 "name": str(candidate["name"]),
                 "train_iou": round(float(candidate["train_iou"]), 4),
+                "shear_slope": round(float(candidate.get("shear", 0.0)), 4),
+                "slant_angle_degrees": round(float(np.degrees(np.arctan(float(candidate.get("shear", 0.0))))), 3),
                 "natural_width_px": int(target_mask.shape[1]),
                 "peer_digit_median_width_px": round(peer_digit_width, 3),
                 "width_ratio_to_peer_digits": round(width_ratio, 4),
@@ -351,7 +381,7 @@ def build_font_library_model(
     models=[]
     for candidate in chosen:
         glyph7=template_get(candidate['font_index'],char_index[target_character])
-        rendered=_template_transform(glyph7,MODEL_HEIGHT,candidate['xscale'],candidate['weight'])
+        rendered=_template_transform(glyph7,MODEL_HEIGHT,candidate['xscale'],candidate['weight'],candidate.get('shear',0.0))
         models.append(_normalize_sdf(rendered))
     if target_character != "1":
         model=np.median(np.stack(models,axis=0),axis=0).astype(np.float32)
@@ -362,6 +392,8 @@ def build_font_library_model(
         'training_char_types':char_types,'training_glyph_samples':len(observed),
         'native_target_pixels_used_for_font_selection_or_generation':False,
         'selected_candidates':chosen,'candidate_scores':results,'consensus_fonts':len(chosen),
+        'fitted_shear_slope':round(float(chosen[0].get('shear',0.0)),4) if chosen else 0.0,
+        'fitted_slant_angle_degrees':round(float(np.degrees(np.arctan(float(chosen[0].get('shear',0.0))))),3) if chosen else 0.0,
         'target_shape_selection':target_shape_selection,
         'model_reference_height_px':model_reference_height,'canonical_sdf_size':[CANONICAL_W,CANONICAL_H]}
     return model,report
