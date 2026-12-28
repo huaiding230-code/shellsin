@@ -389,7 +389,13 @@ def main() -> None:
         "draw_fallback": True,
         "allow_cross_row_donor": True,
     }]
-    logged_anchor_hints = [{
+    # The real app always sends the complete OCR inventory as reference hints.
+    # Keep those peer glyphs available to fit the '9' style; mark only the
+    # logged failing '1' as selected. Passing only one hint here incorrectly
+    # deprived the font fitter of the surrounding receipt's measured typeface.
+    logged_anchor_hints = [
+        {**hint, "selected": False} for hint in OCR_HINTS
+    ] + [{
         "id": 635,
         "text": "1",
         "anchor_xy": [546.0, 725.5],
