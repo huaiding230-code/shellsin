@@ -1940,6 +1940,52 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 "REAL_RECEIPT_35_ONES_TO_35_NINES_STRICT_PASS count=35; " +
                     strictChecks.joinToString(" | ") + "; image=${thirtyFivePreview.absolutePath}",
             )
+
+            // Reproduce the user's exact 1 -> 8 stress case on the same immutable
+            // receipt. This must use distinct document 8 samples when available;
+            // unsupported targets may use the font synthesis fallback, but every
+            // output still has to pass the same pixel audit and exact PaddleOCR
+            // positional readback. A successful render call alone is not a pass.
+            val thirtyFiveEightsPatch = PythonReferenceReplacement.replaceWithGptReference(
+                context = appContext,
+                source = source,
+                selectedCharacters = selectedHints,
+                referenceCharacters = referenceHints,
+                replacements = List(35) { "8" },
+            )
+            try {
+                assertEquals("Every 1->8 target needs a source-pixel archive", 35, thirtyFiveEightsPatch.sourceArchives.size)
+                assertEquals("Every 1->8 target needs a rendered output region", 35, thirtyFiveEightsPatch.verificationBounds.size)
+                val eightsAudit = thirtyFiveEightsPatch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                    ?: error("GPT_REFERENCE_35_ONES_TO_EIGHTS_GLOBAL_AUDIT_MISSING")
+                assertTrue("1->8 batch must use one full-image component scan", eightsAudit.contains("\"scan_count\": 1"))
+                assertGlobalPixelAudit("35-target 1->8 batch", eightsAudit, 35)
+                val eightsStrictChecks = verifyRenderedReplacementCharacters(
+                    context = appContext,
+                    source = source,
+                    patch = thirtyFiveEightsPatch,
+                    replacements = List(35) { "8" },
+                )
+                assertEquals("All 35 replacement positions need OCR readback", 35, eightsStrictChecks.size)
+                assertTrue(
+                    "All 35 generated eights must pass exact PaddleOCR readback",
+                    eightsStrictChecks.all { it.contains("严格字符核验 PASS") },
+                )
+                val thirtyFiveEightsPreview = File(appContext.cacheDir, "receipt-35-ones-to-8.png")
+                thirtyFiveEightsPreview.outputStream().buffered().use { output ->
+                    check(thirtyFiveEightsPatch.bitmap.asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, output))
+                }
+                Log.i(
+                    "PhotoEditorE2E",
+                    "REAL_RECEIPT_35_ONES_TO_35_EIGHTS_STRICT_PASS count=35; " +
+                        eightsStrictChecks.joinToString(" | ") + "; image=${thirtyFiveEightsPreview.absolutePath}",
+                )
+            } finally {
+                runCatching { thirtyFiveEightsPatch.bitmap.asAndroidBitmap().recycle() }
+                thirtyFiveEightsPatch.sourceArchives.forEach { archive ->
+                    runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+                }
+            }
         } finally {
             runCatching { recognizer?.release() }
             patch?.let { result ->
