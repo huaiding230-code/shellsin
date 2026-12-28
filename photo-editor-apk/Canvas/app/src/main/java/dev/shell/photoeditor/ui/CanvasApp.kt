@@ -257,6 +257,179 @@ private fun separatorBetweenRegions(
     }
 }
 
+private fun pointInsidePixelCell(point: Offset, quadrilateral: List<Offset>): Boolean {
+    if (quadrilateral.size != 4) return false
+    var inside = false
+    var previous = quadrilateral.last()
+    for (current in quadrilateral) {
+        val crosses = (current.y > point.y) != (previous.y > point.y)
+        if (crosses) {
+            val intersectionX = (previous.x - current.x) *
+                (point.y - current.y) / (previous.y - current.y) + current.x
+            if (point.x < intersectionX) inside = !inside
+        }
+        previous = current
+    }
+    return inside
+}
+
+/**
+ * Run a second, semantic OCR pass over the fully composited result. Pixel-mask
+ * audits alone cannot prove that a requested character was actually rendered.
+ * Every output OCR character must map uniquely inside its original pixel cell.
+ */
+private fun verifyRenderedReplacementCharacters(
+    context: android.content.Context,
+    source: android.graphics.Bitmap,
+    patch: PythonReferencePatch,
+    targets: List<ReplacementPixelCharacter>,
+    replacements: List<String>,
+): List<String> {
+    require(!source.isRecycled) { "STRICT_CHARACTER_VERIFY_SOURCE_RECYCLED" }
+    require(targets.isNotEmpty() && targets.size == replacements.size) {
+        "STRICT_CHARACTER_VERIFY_TARGET_COUNT_MISMATCH"
+    }
+
+    val output = source.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
+        ?: error("STRICT_CHARACTER_VERIFY_OUTPUT_ALLOCATION_FAILED")
+    try {
+        val patchBitmap = patch.bitmap.asAndroidBitmap()
+        check(!patchBitmap.isRecycled) { "STRICT_CHARACTER_VERIFY_PATCH_RECYCLED" }
+        android.graphics.Canvas(output).drawBitmap(
+            patchBitmap,
+            patch.offset.x.toFloat(),
+            patch.offset.y.toFloat(),
+            android.graphics.Paint().apply {
+                isFilterBitmap = false
+                isAntiAlias = false
+                isDither = false
+            },
+        )
+
+        PythonReferenceReplacement.prepareRuntime(context)
+        check(OpenCVUtils.init(context)) {
+            "STRICT_CHARACTER_VERIFY_OPENCV_INITIALIZATION_FAILED"
+        }
+        val modelDirectory = ModelStorage.directory(context)
+        val detector = java.io.File(modelDirectory, "ocr_det.onnx")
+        val recognizerModel = java.io.File(modelDirectory, "ocr_rec.onnx")
+        val recognizerConfig = java.io.File(modelDirectory, "ocr_rec.yml")
+        val invalidModels = listOf(detector, recognizerModel, recognizerConfig)
+            .filterNot { it.isFile && it.length() > 0L }
+        check(invalidModels.isEmpty()) {
+            "STRICT_CHARACTER_VERIFY_OCR_MODELS_MISSING: " +
+                invalidModels.joinToString { "${it.name}(${it.length()} bytes)" }
+        }
+
+        var recognizer: PaddleOCR? = null
+        val recognizedCharacters = try {
+            recognizer = PaddleOCR.create(
+                context,
+                PaddleOCRConfig(
+                    detLimitSideLen = 64,
+                    detLimitType = "min",
+                    detMaxSideLimit = 4000,
+                    recBatchSize = 1,
+                ),
+                EngineConfig(numThreads = 2),
+                detector.absolutePath,
+                recognizerModel.absolutePath,
+                recognizerConfig.absolutePath,
+            )
+            val result = recognizer.recognize(output)
+            buildOcrTextRegions(result.results).flatMap { it.characters }
+        } finally {
+            runCatching { recognizer?.release() }
+        }
+
+        val usedOutputIds = mutableSetOf<Int>()
+        val checks = targets.indices.map { index ->
+            val target = targets[index]
+            val expected = replacements[index]
+            require(singleGrapheme(expected) == expected) {
+                "STRICT_CHARACTER_VERIFY_EXPECTED_VALUE_NOT_SINGLE_GRAPHEME: " +
+                    "target=${target.text}#${target.id}; expected=$expected"
+            }
+            require(target.quadrilateral.size == 4) {
+                "STRICT_CHARACTER_VERIFY_TARGET_PIXEL_CELL_INVALID: " +
+                    "${target.text}#${target.id}; corners=${target.quadrilateral.size}"
+            }
+
+            val center = Offset(
+                target.quadrilateral.map { it.x }.average().toFloat(),
+                target.quadrilateral.map { it.y }.average().toFloat(),
+            )
+            val cellCharacters = recognizedCharacters.filter { candidate ->
+                candidate.isVertical == target.isVertical &&
+                    pointInsidePixelCell(
+                        Offset(
+                            candidate.quadrilateral.map { it.x }.average().toFloat(),
+                            candidate.quadrilateral.map { it.y }.average().toFloat(),
+                        ),
+                        target.quadrilateral,
+                    )
+            }
+            if (cellCharacters.size != 1) {
+                val nearby = recognizedCharacters
+                    .sortedBy { candidate ->
+                        val candidateCenterX = candidate.quadrilateral.map { it.x }.average().toFloat()
+                        val candidateCenterY = candidate.quadrilateral.map { it.y }.average().toFloat()
+                        kotlin.math.hypot(candidateCenterX - center.x, candidateCenterY - center.y)
+                    }
+                    .take(5)
+                    .joinToString(" | ") { candidate ->
+                        val candidateCenterX = candidate.quadrilateral.map { it.x }.average().toFloat()
+                        val candidateCenterY = candidate.quadrilateral.map { it.y }.average().toFloat()
+                        val distance = kotlin.math.hypot(
+                            candidateCenterX - center.x,
+                            candidateCenterY - center.y,
+                        )
+                        "${candidate.text}#${candidate.id}@(${candidateCenterX},${candidateCenterY})" +
+                            " distance=${java.lang.String.format(java.util.Locale.ROOT, "%.2f", distance)}"
+                    }
+                val reason = if (cellCharacters.isEmpty()) {
+                    "目标像素字格内没有识别到输出字符"
+                } else {
+                    "目标像素字格内识别到多个候选字符，无法唯一核验"
+                }
+                throw IllegalStateException(
+                    "STRICT_CHARACTER_VERIFY_FAILED: target=${target.text}#${target.id}; " +
+                        "expected=$expected; reason=$reason; " +
+                        "cell=${target.quadrilateral}; candidates=" +
+                        cellCharacters.joinToString { "${it.text}#${it.id}" } +
+                        "; nearestOutputCharacters=$nearby"
+                )
+            }
+
+            val actual = cellCharacters.single()
+            check(usedOutputIds.add(actual.id)) {
+                "STRICT_CHARACTER_VERIFY_FAILED: output OCR character reused by multiple targets; " +
+                    "target=${target.text}#${target.id}; expected=$expected; " +
+                    "output=${actual.text}#${actual.id}"
+            }
+            if (actual.text != expected) {
+                throw IllegalStateException(
+                    "STRICT_CHARACTER_VERIFY_FAILED: target=${target.text}#${target.id}; " +
+                        "expected=$expected; actual=${actual.text}; " +
+                        "outputOcrId=${actual.id}; confidence=${actual.confidence}; " +
+                        "reason=目标像素字格内识别到的字符与请求字符不一致。"
+                )
+            }
+            check(actual.confidence.isFinite() && actual.confidence > 0f) {
+                "STRICT_CHARACTER_VERIFY_FAILED: target=${target.text}#${target.id}; " +
+                    "expected=$expected; actual=${actual.text}; " +
+                    "confidence=${actual.confidence}; reason=输出 OCR 置信度无效。"
+            }
+            "严格字符核验 PASS：${target.text}#${target.id} -> $expected；" +
+                "输出 OCR=${actual.text}；confidence=${actual.confidence}；" +
+                "目标像素字格内唯一匹配。"
+        }
+        return checks
+    } finally {
+        output.recycle()
+    }
+}
+
 @OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun CanvasApp(
@@ -410,6 +583,7 @@ fun CanvasApp(
         ocrScope.launch {
             var replacementStage = "读取字符信息"
             var captureDiagnosticsForLog = ""
+            var uncommittedPatch: PythonReferencePatch? = null
             try {
                 // 在清理背景之前，先采集原字符的像素、位置、颜色、字形和重绘参数。
                 val captureResult = withContext(Dispatchers.Default) {
@@ -438,6 +612,18 @@ fun CanvasApp(
                         batchScan = captureResult.batchScan,
                     )
                 }
+                uncommittedPatch = pythonReplacement
+
+                replacementStage = "严格字符核验"
+                val semanticVerification = withContext(Dispatchers.Default) {
+                    verifyRenderedReplacementCharacters(
+                        context = context,
+                        source = sourceImage.asAndroidBitmap(),
+                        patch = pythonReplacement,
+                        targets = captureResult.selectedPixelCharacters,
+                        replacements = replacements,
+                    )
+                }
                 val pythonReportText = buildString {
                     appendLine("执行引擎：APK 内置 Python 3.10 + OpenCV/NumPy")
                     appendLine("算法源码：receipt_local_glyph_replacement.py（与本地 Python 参考脚本共用）")
@@ -448,7 +634,9 @@ fun CanvasApp(
                         "范围=${pythonReplacement.bitmap.width}×${pythonReplacement.bitmap.height}；" +
                         "偏移=${pythonReplacement.offset}")
                     pythonReplacement.reports.forEach(::appendLine)
-                    appendLine("最终像素审计：Python 参考函数已完成边界外像素与样本完整性检查；未通过会直接抛错。")
+                    appendLine("严格字符核验：对最终合成图重新执行 APK PaddleOCR；每个目标字格只允许一个输出字符，且识别文字必须与期望完全一致。")
+                    semanticVerification.forEach(::appendLine)
+                    appendLine("最终状态：像素审计与严格字符核验均已通过。")
                 }
                 val reportText = pythonReportText
 
@@ -493,6 +681,8 @@ fun CanvasApp(
                         originalCharacters = replacementPlan,
                     )
                 )
+                // The history action now owns the patch bitmap; do not recycle it.
+                uncommittedPatch = null
                 navigationBackStack.removeLastOrNull()
                 ocrResultImage = null
                 ocrRegions = emptyList()
@@ -549,6 +739,9 @@ fun CanvasApp(
                 }
                 textReplacementError = true
             } finally {
+                uncommittedPatch?.let { pending ->
+                    runCatching { pending.bitmap.asAndroidBitmap().recycle() }
+                }
                 textReplacementLoading = false
             }
         }
