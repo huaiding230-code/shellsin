@@ -85,6 +85,25 @@ data class TextGlyphReference(
     val isVertical: Boolean,
 )
 
+/**
+ * 原始 GPT 像素引擎在背景修复前保存的单字源档案。
+ * 字形边界、组件掩码与 alpha 都来自 GPT 独立像素扫描，不从 OCR 框推导。
+ */
+data class GptSourceGlyphArchive(
+    val originalText: String,
+    val replacementText: String,
+    val componentLabel: Int,
+    val componentArea: Int,
+    val sourceBounds: IntRect,
+    val renderedBounds: IntRect,
+    val donorBounds: IntRect?,
+    val originalCrop: ImageBitmap,
+    val sourceComponentMask: ByteArray,
+    val sourceEdgeAlphaBounds: IntRect,
+    val sourceEdgeAlpha: ByteArray,
+    val sourceAlphaReport: String,
+)
+
 data class TextCharacterSnapshot(
     val schemaVersion: Int,
     val originalText: String,
