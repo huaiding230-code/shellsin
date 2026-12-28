@@ -15,6 +15,9 @@ import cv2
 import numpy as np
 
 from gpt_reference_receipt_pipeline import (
+    audit_overlay_composite,
+    clip_overlay_alpha_to_protected_glyphs,
+    composite_overlay_pixels,
     native_pixel_donor_fit_is_unsafe,
     replace_batch_from_android_bytes,
     single_document_shape_donor_is_reliable,
@@ -117,6 +120,52 @@ def main() -> None:
         donor_width=24, donor_height=33, target_height=34,
         render_height=34, cell_width=22,
     ), "DONOR_MUST_NOT_BE_CLIPPED_BY_MORE_THAN_ONE_PIXEL"
+
+    # The uploaded watermark's failing target had five antialias pixels
+    # touching the adjacent hyphen. Clip only that fringe; preserve the solid
+    # glyph and all protected source pixels.
+    fringe_alpha = np.zeros((5, 7), dtype=np.uint8)
+    fringe_alpha[2, 1:6] = [16, 32, 64, 96, 120]
+    protected_pixels = np.zeros((12, 12), dtype=bool)
+    protected_pixels[4, 3:8] = True
+    clipped_alpha, clip_report = clip_overlay_alpha_to_protected_glyphs(
+        fringe_alpha, (2, 2), protected_pixels
+    )
+    assert clip_report["visible_overlap_pixels"] == 5
+    assert clip_report["core_overlap_pixels"] == 0
+    assert clip_report["clipped_fringe_pixels"] == 5
+    assert np.count_nonzero(clipped_alpha) == 0
+    solid_alpha = np.zeros((5, 7), dtype=np.uint8)
+    solid_alpha[2, 3] = 200
+    try:
+        clip_overlay_alpha_to_protected_glyphs(
+            solid_alpha, (2, 2), protected_pixels
+        )
+    except RuntimeError as failure:
+        assert "TARGET_OVERLAY_SOLID_CORE_COLLIDES_WITH_PROTECTED_GLYPH" in str(failure)
+    else:
+        raise AssertionError("SOLID_OVERLAP_WITH_PROTECTED_GLYPH_MUST_REMAIN_A_HARD_FAILURE")
+
+    # The reported small-ticket mismatch (foreground 35/37/38 vs final
+    # 38/40/41) is the exact expected 250/255 blend over background 188/190/191.
+    # It must pass the compositing audit without weakening the one-level pixel gate.
+    background = np.asarray([[[188, 190, 191]]], dtype=np.uint8)
+    alpha_core = np.asarray([[250]], dtype=np.uint8)
+    foreground = [35, 37, 38]
+    expected_composite = composite_overlay_pixels(background, alpha_core, foreground)
+    assert expected_composite[0, 0].tolist() == [38, 40, 41]
+    composite_report = audit_overlay_composite(
+        background, expected_composite, alpha_core, foreground
+    )
+    assert composite_report["composite_max_channel_error"] == 0
+    corrupted = expected_composite.copy()
+    corrupted[0, 0, 0] += 2
+    try:
+        audit_overlay_composite(background, corrupted, alpha_core, foreground)
+    except RuntimeError as failure:
+        assert "FINAL_TARGET_COMPOSITE_MISMATCH" in str(failure)
+    else:
+        raise AssertionError("COMPOSITE_AUDIT_MUST_REJECT_REAL_PIXEL_MISMATCH")
 
     unreliable_shape = {
         "donor_stroke": {

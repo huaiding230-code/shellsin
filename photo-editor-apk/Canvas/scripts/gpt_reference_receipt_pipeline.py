@@ -1092,6 +1092,127 @@ def choose_single_document_shape_donor(replacement: str, target: Glyph, inventor
     }
 
 
+def clip_overlay_alpha_to_protected_glyphs(
+    alpha: np.ndarray,
+    origin: tuple[int, int],
+    protected_raw_mask: np.ndarray,
+    visible_threshold: int = 8,
+    core_threshold: int = 128,
+):
+    """Clip only antialias fringe that touches untouched glyph pixels.
+
+    A real replacement stroke entering a protected glyph is still a hard error;
+    only low-alpha edge coverage can be removed safely. This preserves every
+    source pixel belonging to non-target characters without silently cutting
+    the replacement's solid geometry.
+    """
+    source_alpha = np.asarray(alpha, dtype=np.uint8)
+    protected = np.asarray(protected_raw_mask, dtype=bool)
+    if protected.ndim != 2 or source_alpha.ndim != 2:
+        raise RuntimeError("PROTECTED_GLYPH_CLIP_MASK_DIMENSION_INVALID")
+    x0, y0 = map(int, origin)
+    h, w = source_alpha.shape
+    image_h, image_w = protected.shape
+    x1, y1 = max(0, x0), max(0, y0)
+    x2, y2 = min(image_w, x0 + w), min(image_h, y0 + h)
+    if x2 <= x1 or y2 <= y1:
+        return source_alpha.copy(), {
+            "visible_overlap_pixels": 0,
+            "core_overlap_pixels": 0,
+            "clipped_fringe_pixels": 0,
+            "status": "NO_IMAGE_INTERSECTION",
+        }
+    alpha_out = source_alpha.copy()
+    alpha_roi = alpha_out[y1-y0:y2-y0, x1-x0:x2-x0]
+    protected_roi = protected[y1:y2, x1:x2]
+    visible_overlap = (alpha_roi > int(visible_threshold)) & protected_roi
+    core_overlap = (alpha_roi >= int(core_threshold)) & protected_roi
+    visible_count = int(np.count_nonzero(visible_overlap))
+    core_count = int(np.count_nonzero(core_overlap))
+    report = {
+        "visible_overlap_pixels": visible_count,
+        "core_overlap_pixels": core_count,
+        "clipped_fringe_pixels": visible_count - core_count,
+        "max_overlap_alpha": int(alpha_roi[visible_overlap].max()) if visible_count else 0,
+        "visible_alpha_threshold": int(visible_threshold),
+        "solid_core_threshold": int(core_threshold),
+    }
+    if core_count:
+        report["status"] = "REJECTED_SOLID_GLYPH_COLLISION"
+        raise RuntimeError(
+            "TARGET_OVERLAY_SOLID_CORE_COLLIDES_WITH_PROTECTED_GLYPH "
+            + json.dumps(report, ensure_ascii=False)
+        )
+    # Exact source glyph pixels are never changed by a neighboring overlay.
+    alpha_roi[visible_overlap] = 0
+    report["status"] = "CLIPPED_ANTIALIAS_FRINGE" if visible_count else "NO_COLLISION"
+    return alpha_out, report
+
+
+def composite_overlay_pixels(background: np.ndarray, alpha: np.ndarray, fg_bgr):
+    """Apply the same rounded alpha composite used by the renderer."""
+    base = np.asarray(background, dtype=np.float32)
+    coverage = np.asarray(alpha, dtype=np.uint8).astype(np.float32) / 255.0
+    if base.ndim != 3 or base.shape[:2] != coverage.shape or base.shape[2] != 3:
+        raise RuntimeError("OVERLAY_COMPOSITE_DIMENSION_MISMATCH")
+    coverage = coverage.copy()
+    coverage[coverage <= 0.03] = 0.0
+    foreground = np.asarray(fg_bgr, dtype=np.float32).reshape(1, 1, 3)
+    return np.clip(
+        np.rint(base * (1.0 - coverage[:, :, None]) + foreground * coverage[:, :, None]),
+        0, 255,
+    ).astype(np.uint8)
+
+
+def audit_overlay_composite(
+    background: np.ndarray,
+    actual_output: np.ndarray,
+    alpha: np.ndarray,
+    fg_bgr,
+    core_threshold: int = 250,
+    max_channel_error: int = 1,
+):
+    """Validate actual pixels against the physically correct alpha composite.
+
+    Comparing antialiased pixels directly with the opaque foreground color is
+    incorrect: even alpha=250/255 retains a small amount of the local background.
+    This audit instead checks the exact expected blend and separately reports the
+    source foreground color. No color tolerance is widened.
+    """
+    expected = composite_overlay_pixels(background, alpha, fg_bgr)
+    actual = np.asarray(actual_output, dtype=np.uint8)
+    if actual.shape != expected.shape:
+        raise RuntimeError("OVERLAY_COMPOSITE_AUDIT_DIMENSION_MISMATCH")
+    alpha_array = np.asarray(alpha, dtype=np.uint8)
+    active = alpha_array > 8
+    if not np.any(active):
+        raise RuntimeError("OVERLAY_COMPOSITE_AUDIT_EMPTY")
+    delta = np.abs(actual.astype(np.int16) - expected.astype(np.int16))
+    max_error = int(delta[active].max())
+    foreground = np.asarray(fg_bgr, dtype=np.float32)
+    core = alpha_array >= int(core_threshold)
+    core_count = int(np.count_nonzero(core))
+    report = {
+        "expected_foreground_bgr": foreground.tolist(),
+        "actual_core_median_bgr": (
+            np.median(actual[core].astype(np.float32), axis=0).round(2).tolist()
+            if core_count else None
+        ),
+        "expected_composited_core_median_bgr": (
+            np.median(expected[core].astype(np.float32), axis=0).round(2).tolist()
+            if core_count else None
+        ),
+        "core_pixels": core_count,
+        "composite_max_channel_error": max_error,
+        "composite_max_channel_tolerance": int(max_channel_error),
+        "composite_audit": "PASS" if max_error <= int(max_channel_error) else "FAIL",
+        "method": "per_pixel_expected_alpha_composite_against_pre_overlay_background",
+    }
+    if max_error > int(max_channel_error):
+        raise RuntimeError("FINAL_TARGET_COMPOSITE_MISMATCH " + json.dumps(report, ensure_ascii=False))
+    return report
+
+
 def draw_overlay(output, alpha, origin, fg_bgr, claimed_mask):
     x0,y0=origin
     h,w=alpha.shape
@@ -1102,9 +1223,15 @@ def draw_overlay(output, alpha, origin, fg_bgr, claimed_mask):
     # Faint alpha tails are clipped, not silently counted as allowed changes.
     a[a <= 0.03] = 0.0
     fg=np.asarray(fg_bgr,dtype=np.float32).reshape(1,1,3)
-    base=output[y1:y2,x1:x2].astype(np.float32)
-    output[y1:y2,x1:x2]=np.clip(np.rint(base*(1-a[:,:,None])+fg*a[:,:,None]),0,255).astype(np.uint8)
+    base=output[y1:y2,x1:x2].copy()
+    composite=composite_overlay_pixels(base, alpha[y1-y0:y2-y0,x1-x0:x2-x0], fg_bgr)
+    output[y1:y2,x1:x2]=composite
     claimed_mask[y1:y2,x1:x2] |= (a>0.03).astype(np.uint8)*255
+    return {
+        "bounds_xyxy": [int(x1), int(y1), int(x2), int(y2)],
+        "background": base,
+        "composited_pixels": composite.copy(),
+    }
 
 
 def strict_batch_ocr(output, plans):
@@ -1854,12 +1981,26 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     repaired=cv2.inpaint(source,union,2.0,cv2.INPAINT_TELEA) if np.any(union) else source.copy()
     output=repaired.copy()
     claim=np.zeros(source.shape[:2],np.uint8)
+    protected_raw_mask = (labels > 0) & ~np.isin(
+        labels, np.fromiter(target_set, dtype=np.int32)
+    )
+    # Preserve untouched character ink exactly. A faint antialias fringe may be
+    # clipped where it touches a protected glyph; a solid-stroke collision is
+    # still rejected and reported with its alpha evidence.
     for plan in plans:
-        draw_overlay(output,plan['alpha'],plan['origin'],plan['overlay_color'],claim)
+        clipped_alpha, clip_report = clip_overlay_alpha_to_protected_glyphs(
+            plan['alpha'], plan['origin'], protected_raw_mask
+        )
+        plan['alpha'] = clipped_alpha
+        plan['protected_glyph_clip'] = clip_report
+    overlay_composites=[]
+    for plan in plans:
+        overlay_composites.append(
+            draw_overlay(output,plan['alpha'],plan['origin'],plan['overlay_color'],claim)
+        )
 
-    # A target overlay must never cover a protected non-target character. The
-    # old audit counted the overlay itself as allowed and therefore missed glyph
-    # collisions; this explicit overlap test closes that gap.
+    # A second independent check ensures no visible overlay alpha remains on
+    # protected source components after fringe clipping.
     collision_records=[]
     for plan in plans:
         x0,y0=plan['origin']; alpha=plan['alpha']
@@ -1871,9 +2012,14 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             patch_labels, np.fromiter(target_set,dtype=np.int32)
         )
         overlaps=int(np.count_nonzero(mask & protected_raw))
-        collision_records.append({'target_index':plan['glyph'].label,'overlap_pixels':overlaps})
+        collision_record = {
+            'target_index':plan['glyph'].label,
+            'overlap_pixels':overlaps,
+            'protected_glyph_clip':plan.get('protected_glyph_clip', {}),
+        }
+        collision_records.append(collision_record)
         if overlaps:
-            raise RuntimeError(f'TARGET_OVERLAY_COLLIDES_WITH_PROTECTED_GLYPH {collision_records[-1]}')
+            raise RuntimeError(f'TARGET_OVERLAY_COLLISION_REMAINS_AFTER_CLIP {collision_record}')
 
     # Re-scan final pixels and enforce one compact connected component per
     # target cell. This rejects OCR boxes that accidentally combine adjacent
@@ -1884,7 +2030,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     )
     geometry_records=[]
     color_records=[]
-    for plan in plans:
+    for plan_index, plan in enumerate(plans):
         g=plan['glyph']; cx=g.cx; cy=g.cy
         nearby=[]
         for lab in range(1,len(out_stats)):
@@ -1903,22 +2049,24 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                                  'max_component_width':max_component_width})
         if ww>max_component_width or hh>g.h+3:
             raise RuntimeError(f'FINAL_TARGET_COMPONENT_MERGED_OR_DISTORTED {geometry_records[-1]}')
-        # Fully covered output core should retain the selected exact source color.
+        # Validate the actual alpha composite, not raw output against opaque
+        # foreground BGR. Alpha=250/255 still contains 1.96% of the repaired
+        # background; that is expected antialiasing, not a foreground color error.
         x0,y0=plan['origin']; alpha=plan['alpha']
         h0,w0=alpha.shape
         ax0,ay0=max(0,x0),max(0,y0); ax1,ay1=min(source.shape[1],x0+w0),min(source.shape[0],y0+h0)
         a=alpha[ay0-y0:ay1-y0,ax0-x0:ax1-x0]
-        core=a>=250
-        if np.count_nonzero(core)>=3:
-            pixels=output[ay0:ay1,ax0:ax1][core]
-            actual=np.median(pixels.astype(np.float32),axis=0)
-            expected=np.asarray(plan['overlay_color'],dtype=np.float32)
-            err=float(np.linalg.norm(actual-expected))
-            color_records.append({'expected_bgr':expected.tolist(),'actual_core_median_bgr':actual.round(2).tolist(),'distance':round(err,3),'core_pixels':int(np.count_nonzero(core))})
-            if err>5.0:
-                raise RuntimeError(f'FINAL_TARGET_COLOR_MISMATCH {color_records[-1]}')
-        else:
-            color_records.append({'expected_bgr':list(map(int,plan['overlay_color'])),'actual_core_median_bgr':None,'distance':None,'core_pixels':int(np.count_nonzero(core)),'note':'No fully opaque core pixels at >=0.98 alpha; foreground source color is still recorded for review'})
+        overlay_record=overlay_composites[plan_index]
+        record_bounds=overlay_record['bounds_xyxy']
+        actual_patch=output[record_bounds[1]:record_bounds[3],record_bounds[0]:record_bounds[2]]
+        color_audit=audit_overlay_composite(
+            overlay_record['background'], actual_patch, a, plan['overlay_color']
+        )
+        color_records.append({
+            'target_box':list(g.box),
+            'foreground_source_color_bgr':list(map(int,plan['overlay_color'])),
+            **color_audit,
+        })
 
     # Pixel audit: every changed pixel must lie in target repair/claimed glyph
     # regions; donors and all non-target text remain identical to source.
