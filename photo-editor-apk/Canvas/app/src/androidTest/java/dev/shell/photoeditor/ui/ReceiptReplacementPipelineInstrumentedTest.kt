@@ -549,157 +549,6 @@ class ReceiptReplacementPipelineInstrumentedTest {
         }
     }
 
-    @Ignore("Legacy Kotlin scanner/semantic mapper is not used by the production GPT replacement path.")
-    @Test
-    fun pythonReferenceScannerKeepsExactEightConnectedComponentPixels() {
-        val bitmap = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888)
-        try {
-            bitmap.eraseColor(android.graphics.Color.WHITE)
-
-            // Two same-row horizontal components with known native pixel geometry.
-            // Their advance direction is intentionally unambiguous; this test is about
-            // exact source-pixel ownership, not inferring text flow from tall bar shapes.
-            for (y in 20 until 24) {
-                for (x in 20 until 36) bitmap.setPixel(x, y, android.graphics.Color.BLACK)
-                for (x in 42 until 58) bitmap.setPixel(x, y, android.graphics.Color.BLACK)
-            }
-
-            // Three diagonal pixels must remain one 8-connected component.
-            bitmap.setPixel(70, 8, android.graphics.Color.BLACK)
-            bitmap.setPixel(71, 9, android.graphics.Color.BLACK)
-            bitmap.setPixel(72, 10, android.graphics.Color.BLACK)
-
-            fun label(id: Int, text: String, left: Float): OcrCharacterRegion =
-                OcrCharacterRegion(
-                    id = id,
-                    text = text,
-                    quadrilateral = listOf(
-                        androidx.compose.ui.geometry.Offset(left, 20f),
-                        androidx.compose.ui.geometry.Offset(left + 16f, 20f),
-                        androidx.compose.ui.geometry.Offset(left + 16f, 24f),
-                        androidx.compose.ui.geometry.Offset(left, 24f),
-                    ),
-                    confidence = 1f,
-                    isVertical = false,
-                    regionId = 0,
-                )
-
-            val appContext = InstrumentationRegistry.getInstrumentation().targetContext
-            // Match production load order: Chaquopy cv2 before OpenCV JNI.
-            PythonReferenceReplacement.prepareRuntime(appContext)
-            assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
-            val diagnostics = mutableListOf<String>()
-            val scan = scanPixelTextAndAssociateVisualHints(
-                source = bitmap,
-                visualHints = toVisualHints(bitmap, listOf(label(1, "5", 20f), label(2, "6", 42f))),
-                diagnostics = diagnostics,
-            )
-
-            assertEquals("Only the three expected connected components should exist", 3, scan.componentCount)
-            assertEquals("Every qualifying component must retain its own pixel cell", 3, scan.glyphs.size)
-            assertEquals("Both OCR anchors must map directly to their source components", 2, scan.labelsByGlyphIndex.size)
-
-            val targetIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == 1 }.key
-            val sampleIndex = scan.labelsByGlyphIndex.entries.first { it.value.id == 2 }.key
-            val target = scan.glyphs[targetIndex]
-            val sample = scan.glyphs[sampleIndex]
-
-            assertEquals(64, target.cell.sourceInkPixelIndices.size)
-            assertEquals(64, sample.cell.sourceInkPixelIndices.size)
-            val expectedTargetPixels = (20 until 24).flatMap { y ->
-                (20 until 36).map { x -> y * bitmap.width + x }
-            }.toIntArray()
-            val expectedSamplePixels = (20 until 24).flatMap { y ->
-                (42 until 58).map { x -> y * bitmap.width + x }
-            }.toIntArray()
-            assertTrue(
-                "Target cell must own exactly its original 64 source pixels",
-                expectedTargetPixels.contentEquals(target.cell.sourceInkPixelIndices.sortedArray()),
-            )
-            assertTrue(
-                "Sample cell must own exactly its original 64 source pixels",
-                expectedSamplePixels.contentEquals(sample.cell.sourceInkPixelIndices.sortedArray()),
-            )
-            assertEquals("Same baseline digits must be grouped into one row", target.lineId, sample.lineId)
-            assertTrue(
-                "Diagonal pixels should be one 8-connected component",
-                scan.glyphs.any { it.cell.sourceInkPixelIndices.size == 3 },
-            )
-            assertTrue(
-                "The scanner must report the Python adaptive-threshold parameters",
-                diagnostics.any { it.contains("全局 Otsu") && it.contains("局部网格") },
-            )
-        } finally {
-            bitmap.recycle()
-        }
-    }
-
-
-    @Ignore("Legacy Kotlin scanner/semantic mapper is not used by the production GPT replacement path.")
-    @Test
-    fun ocrLabelsNeverChangeIndependentPixelGlyphSegmentation() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        PythonReferenceReplacement.prepareRuntime(context)
-        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
-        val (source, labels) = createSyntheticDigitReceipt()
-        try {
-            val independentDiagnostics = mutableListOf<String>()
-            val independent = scanWholeImageForGlyphs(source, independentDiagnostics)
-            val mappedDiagnostics = mutableListOf<String>()
-            val mapped = scanPixelTextAndAssociateVisualHints(
-                source = source,
-                visualHints = toVisualHints(source, labels),
-                diagnostics = mappedDiagnostics,
-            )
-            assertEquals("OCR labels must not add or remove pixel glyphs", independent.size, mapped.glyphs.size)
-            independent.indices.forEach { index ->
-                assertEquals(
-                    "OCR must not change pixel-derived character bounds",
-                    independent[index].cell.cropBounds,
-                    mapped.glyphs[index].cell.cropBounds,
-                )
-                assertTrue(
-                    "OCR must not change original source ink ownership",
-                    independent[index].cell.sourceInkPixelIndices.contentEquals(
-                        mapped.glyphs[index].cell.sourceInkPixelIndices,
-                    ),
-                )
-                assertEquals(
-                    "OCR must not change pixel-derived reading rows",
-                    independent[index].lineId,
-                    mapped.glyphs[index].lineId,
-                )
-            }
-
-            val semanticallyChangedLabels = labels.map { label ->
-                label.copy(
-                    text = "Q",
-                    confidence = 0f,
-                    quadrilateral = label.quadrilateral.map {
-                        androidx.compose.ui.geometry.Offset(it.x + 1000f, it.y + 1000f)
-                    },
-                )
-            }
-            val remappedDiagnostics = mutableListOf<String>()
-            val remapped = scanPixelTextAndAssociateVisualHints(
-                source = source,
-                visualHints = toVisualHints(source, semanticallyChangedLabels),
-                diagnostics = remappedDiagnostics,
-            )
-            assertEquals("OCR text may change labels, never segmentation count", independent.size, remapped.glyphs.size)
-            independent.indices.forEach { index ->
-                assertTrue(
-                    "Changing OCR-recognized characters must not alter any pixel glyph",
-                    independent[index].cell.sourceInkPixelIndices.contentEquals(
-                        remapped.glyphs[index].cell.sourceInkPixelIndices,
-                    ),
-                )
-            }
-        } finally {
-            source.recycle()
-        }
-    }
-
     @Test
     fun bundledGptReferencePipelineRunsOnAndroid(): Unit = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -1244,10 +1093,12 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 replacements = replacements,
             )
             assertEquals(6, forward.sourceArchives.size)
+            val gptAudit = forward.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
             assertTrue(
-                "GPT six-target batch must use one component scan and one union repair",
-                forward.reports.first().contains("\"scan_count\": 1") &&
-                    forward.reports.first().contains("\"repair_pass_count\": 1"),
+                "GPT six-target batch must use one component scan and one union repair: $gptAudit",
+                gptAudit.contains("\"scan_count\": 1") &&
+                    gptAudit.contains("\"repair_pass_count\": 1"),
             )
             val strictChecks = verifyRenderedReplacementCharacters(
                 context = appContext,
@@ -1390,10 +1241,11 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 replacements = replacements,
             )
             assertEquals(2, forward.sourceArchives.size)
+            val gptAudit = forward.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
             assertTrue(
-                "Both missing-seven targets must use GPT vector paths",
-                forward.reports.first().contains("\"render_mode\": \"draw7\"") &&
-                    forward.reports.first().split("\"render_mode\": \"draw7\"").size - 1 == 2,
+                "Both missing-seven targets must use GPT vector paths: $gptAudit",
+                gptAudit.split("\"render_mode\": \"draw7\"").size - 1 == 2,
             )
             val strictChecks = verifyRenderedReplacementCharacters(
                 context = appContext,
@@ -1642,28 +1494,40 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         "$fixtureName OCR detection tensor exceeded the bounded pixel budget: ${ocrResult.detInputShape}",
                         detectionPixels in 1L..3_145_728L,
                     )
+                    // OCR detections outside the bitmap are not editable targets or donors.
+                    // Keep the exact source bounds; never widen the pixel-anchor radius to hide them.
                     val allCharacters = buildOcrTextRegions(ocrResult.results)
                         .flatMap { it.characters }
-                        .filter { it.quadrilateral.size == 4 && !it.isVertical && it.text.length == 1 }
+                        .filter { character ->
+                            if (character.quadrilateral.size != 4 || character.isVertical ||
+                                character.text.length != 1
+                            ) {
+                                false
+                            } else {
+                                val centerX = character.quadrilateral.map { it.x }.average().toFloat()
+                                val centerY = character.quadrilateral.map { it.y }.average().toFloat()
+                                centerX.isFinite() && centerY.isFinite() &&
+                                    centerX >= 0f && centerX < source.width &&
+                                    centerY >= 0f && centerY < source.height &&
+                                    character.bounds.left >= 0 && character.bounds.top >= 0 &&
+                                    character.bounds.right <= source.width &&
+                                    character.bounds.bottom <= source.height
+                            }
+                        }
                     val digits = allCharacters.filter { it.text.single() in '0'..'9' }
                         .sortedWith(
                             compareBy<OcrCharacterRegion> { it.quadrilateral.map { p -> p.y }.average() }
                                 .thenBy { it.quadrilateral.map { p -> p.x }.average() },
                         )
                     val selected = mutableListOf<OcrCharacterRegion>()
-                    val reservedDonorIds = mutableSetOf<Int>()
+                    val selectedIdsForStress = mutableSetOf<Int>()
                     digits.forEach { candidate ->
-                        if (selected.size >= 5 || candidate.id in reservedDonorIds) {
+                        if (selected.size >= 5 || !selectedIdsForStress.add(candidate.id)) {
                             return@forEach
                         }
-                        val replacement = ((candidate.text.single().digitToInt() + 1) % 10).toString()
-                        val donor = digits.firstOrNull {
-                            it.id != candidate.id &&
-                                it.id !in selected.map { selectedTarget -> selectedTarget.id }.toSet() &&
-                                it.text == replacement
-                        } ?: return@forEach
+                        // Exercise native same-row donors and document/font SDF fallback.
+                        // Do not require a conveniently located donor from a different row.
                         selected += candidate
-                        reservedDonorIds += donor.id
                     }
                     assertTrue(
                         "$fixtureName must provide at least three distinct target/donor digit pairs; " +
@@ -2036,139 +1900,5 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
     @Ignore("Legacy Kotlin scanner/semantic mapper is not used by the production GPT replacement path.")
     @Test
-    fun semanticAssociationUsesPixelCellCenterForAsymmetricGlyphInk() {
-        val firstPixels = (8..10).flatMap { y ->
-            (0..1).map { x -> y * 50 + x }
-        }.toIntArray()
-        val secondPixels = (8..10).flatMap { y ->
-            (20..21).map { x -> y * 50 + x }
-        }.toIntArray()
 
-        fun glyph(
-            left: Int,
-            right: Int,
-            pixels: IntArray,
-        ) = ScannedImageGlyph(
-            cell = GlyphSampleCell(
-                cropBounds = androidx.compose.ui.unit.IntRect(left, 0, right, 20),
-                advanceAxis = androidx.compose.ui.geometry.Offset(1f, 0f),
-                crossAxis = androidx.compose.ui.geometry.Offset(0f, 1f),
-                minAdvance = left.toFloat(),
-                maxAdvance = right.toFloat(),
-                minCross = 0f,
-                maxCross = 20f,
-                isVertical = false,
-                sourceInkPixelIndices = pixels,
-            ),
-            lineId = 0,
-            inkStart = left.toFloat(),
-            inkEnd = right.toFloat(),
-        )
-
-        val glyphs = listOf(
-            glyph(0, 20, firstPixels),
-            glyph(20, 40, secondPixels),
-        )
-        val hint = VisualCharacterHint(
-            id = 9101,
-            text = "5",
-            normalizedCenterX = 14f / 50f,
-            normalizedCenterY = 10f / 30f,
-            confidence = 1f,
-            context = "receipt",
-            regionId = 1,
-        )
-        val diagnostics = mutableListOf<String>()
-        val association = associateVisualHintsWithPixelGlyphs(
-            glyphs = glyphs,
-            hints = listOf(hint),
-            sourceWidth = 50,
-            sourceHeight = 30,
-            diagnostics = diagnostics,
-        )
-
-        assertEquals(
-            "The semantic anchor must map to the pixel cell center, not the nearest ink centroid",
-            9101,
-            association.labelsByGlyphIndex[0]?.id,
-        )
-        assertTrue(
-            "The association report must record a unique pixel-cell mapping",
-            diagnostics.any { it.contains("唯一映射=1") },
-        )
-    }
-
-    @Ignore("Legacy Kotlin scanner/semantic mapper is not used by the production GPT replacement path.")
-    @Test
-    fun visualSemanticHintsCannotChangePixelGlyphSegmentation() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
-        val (source, labels) = createSyntheticDigitReceipt()
-        try {
-            val diagnostics = mutableListOf<String>()
-            val glyphs = scanWholeImageForGlyphs(source, diagnostics)
-            assertTrue("Pixel-only scan returned no glyphs: $diagnostics", glyphs.isNotEmpty())
-
-            val hints = labels.map { label ->
-                VisualCharacterHint(
-                    id = label.id,
-                    text = label.text,
-                    normalizedCenterX =
-                        label.quadrilateral.map { it.x }.average().toFloat() / source.width,
-                    normalizedCenterY =
-                        label.quadrilateral.map { it.y }.average().toFloat() / source.height,
-                    confidence = label.confidence,
-                    context = "",
-                    regionId = label.regionId,
-                )
-            }
-            fun geometry(values: List<ScannedImageGlyph>) = values.map { glyph ->
-                listOf(
-                    glyph.lineId.toString(),
-                    glyph.cell.cropBounds.toString(),
-                    glyph.cell.advanceAxis.toString(),
-                    glyph.cell.crossAxis.toString(),
-                    glyph.cell.minAdvance.toString(),
-                    glyph.cell.maxAdvance.toString(),
-                    glyph.cell.minCross.toString(),
-                    glyph.cell.maxCross.toString(),
-                    glyph.cell.sourceInkPixelIndices.toList().joinToString(","),
-                )
-            }
-
-            val originalGeometry = geometry(glyphs)
-            val firstAssociation = associateVisualHintsWithPixelGlyphs(
-                glyphs = glyphs,
-                hints = hints,
-                sourceWidth = source.width,
-                sourceHeight = source.height,
-                diagnostics = diagnostics,
-            )
-            val deliberatelyShiftedHints = hints.map { hint ->
-                hint.copy(
-                    normalizedCenterX = (hint.normalizedCenterX + 0.17f).coerceIn(0f, 1f),
-                    normalizedCenterY = (hint.normalizedCenterY + 0.11f).coerceIn(0f, 1f),
-                )
-            }
-            val secondAssociation = associateVisualHintsWithPixelGlyphs(
-                glyphs = glyphs,
-                hints = deliberatelyShiftedHints,
-                sourceWidth = source.width,
-                sourceHeight = source.height,
-                diagnostics = diagnostics,
-            )
-
-            assertEquals("Normal semantic association changed pixel glyph geometry", originalGeometry,
-                geometry(firstAssociation.glyphs))
-            assertEquals("Moved OCR anchors changed pixel glyph geometry", originalGeometry,
-                geometry(secondAssociation.glyphs))
-            assertEquals(
-                "Semantic stage must not split or merge any pixel runs",
-                glyphs.size,
-                firstAssociation.glyphs.size,
-            )
-        } finally {
-            source.recycle()
-        }
-    }
 }
