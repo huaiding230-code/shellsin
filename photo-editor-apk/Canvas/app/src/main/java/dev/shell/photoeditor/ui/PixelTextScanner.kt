@@ -1457,16 +1457,11 @@ internal fun scanWholeImageForGlyphs(
                 (typicalAdvance * 0.72f * projectionScale).roundToInt(),
             )
 
-            // Sparse mask noise must not bridge the real blank gaps between
-            // adjacent receipt digits. Suppress only low-density valley evidence;
-            // sourceInkIndices and the final output mask remain untouched.
-            val projectionNoiseFloor = max(1.5f, typicalCrossSpan * 0.075f)
             fun smoothedColumnInk(bin: Int): Float {
                 val left = columnInkCounts.getOrElse(bin - 1) { 0 }
                 val center = columnInkCounts.getOrElse(bin) { 0 }
                 val right = columnInkCounts.getOrElse(bin + 1) { 0 }
-                val smoothed = (left + center * 2f + right) * 0.25f
-                return if (smoothed < projectionNoiseFloor) 0f else smoothed
+                return (left + center * 2f + right) * 0.25f
             }
 
             // 若两个字符粘连导致投影没有完全断开，再寻找“低墨迹谷”。
