@@ -26,6 +26,10 @@ import com.paddle.ocr.postprocess.CTCDecoder
 import com.paddle.ocr.postprocess.BoxSorter
 import com.paddle.ocr.postprocess.QuadTextCrop
 import com.paddle.ocr.util.BitmapUtils
+import org.opencv.core.Core
+import org.opencv.core.Mat
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 
 class OCREngine(
     context: Context,
@@ -75,7 +79,61 @@ class OCREngine(
         }
     }
 
+    private fun preparePhotoOcrInput(source: Mat): Mat {
+        val hsv = Mat()
+        val meanSaturation = try {
+            Imgproc.cvtColor(source, hsv, Imgproc.COLOR_BGR2HSV)
+            Core.mean(hsv).`val`[1]
+        } finally {
+            hsv.release()
+        }
+        // Flat UI screenshots stay byte-for-byte unchanged. Colourful camera
+        // photos (such as faded thermal receipts) get luminance-only CLAHE so
+        // faint printed dates survive both detection and recognition.
+        if (meanSaturation < 24.0) return source
+
+        val lab = Mat()
+        val mergedLab = Mat()
+        val output = Mat()
+        val channels = mutableListOf<Mat>()
+        val clahe = Imgproc.createCLAHE(2.0, Size(8.0, 8.0))
+        try {
+            Imgproc.cvtColor(source, lab, Imgproc.COLOR_BGR2Lab)
+            Core.split(lab, channels)
+            val originalLightness = channels[0]
+            val enhancedLightness = Mat()
+            try {
+                clahe.apply(originalLightness, enhancedLightness)
+            } catch (t: Throwable) {
+                enhancedLightness.release()
+                throw t
+            }
+            originalLightness.release()
+            channels[0] = enhancedLightness
+            Core.merge(channels, mergedLab)
+            Imgproc.cvtColor(mergedLab, output, Imgproc.COLOR_Lab2BGR)
+            return output
+        } catch (t: Throwable) {
+            output.release()
+            throw t
+        } finally {
+            channels.forEach { it.release() }
+            lab.release()
+            mergedLab.release()
+            clahe.collectGarbage()
+        }
+    }
+
     private fun run(srcMat: org.opencv.core.Mat): OCREngineResult {
+        val ocrInput = preparePhotoOcrInput(srcMat)
+        return try {
+            runPipeline(ocrInput)
+        } finally {
+            if (ocrInput !== srcMat) ocrInput.release()
+        }
+    }
+
+    private fun runPipeline(srcMat: org.opencv.core.Mat): OCREngineResult {
         val totalStart = System.currentTimeMillis()
         val detResult = detectionEngine.detect(srcMat)
         val boxes = detResult.boxes

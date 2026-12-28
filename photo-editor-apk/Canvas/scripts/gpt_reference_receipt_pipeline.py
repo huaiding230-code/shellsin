@@ -66,14 +66,83 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def scan_components(image: np.ndarray, block_size: int = 25, c: int = 11):
+def scan_components(image: np.ndarray, block_size: int = 25, c: int = 11,
+                    polarity: str = 'dark_on_light'):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    if polarity not in ('dark_on_light', 'light_on_dark'):
+        raise RuntimeError(f'PIXEL_SCAN_POLARITY_UNSUPPORTED: {polarity!r}')
+    threshold_type = (cv2.THRESH_BINARY_INV if polarity == 'dark_on_light'
+                      else cv2.THRESH_BINARY)
     binary = cv2.adaptiveThreshold(
         gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY_INV, block_size, c,
+        threshold_type, block_size, c,
     )
     count, labels, stats, centers = cv2.connectedComponentsWithStats(binary, 8)
     return binary, labels, stats, centers, count - 1
+
+
+def infer_selected_text_polarity(source: np.ndarray, ocr_hints: list[dict]):
+    """Infer foreground polarity from selected OCR anchors, not image-wide brightness."""
+    gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    height, width = gray.shape
+    votes = []
+    details = []
+    for hint in ocr_hints:
+        if not hint.get('selected', False):
+            continue
+        try:
+            ax, ay = map(float, hint['anchor_xy'])
+        except Exception:
+            continue
+        cx, cy = int(round(ax)), int(round(ay))
+        left, right = max(0, cx - 16), min(width, cx + 17)
+        top, bottom = max(0, cy - 16), min(height, cy + 17)
+        patch = gray[top:bottom, left:right]
+        py, px = np.ogrid[top:bottom, left:right]
+        distance = np.hypot(px - ax, py - ay)
+        inner = patch[distance <= 8.0]
+        ring = patch[(distance > 8.0) & (distance <= 15.0)]
+        if inner.size < 12 or ring.size < 20:
+            continue
+        background = float(np.median(ring))
+        low = float(np.percentile(inner, 10))
+        high = float(np.percentile(inner, 90))
+        dark_contrast = background - low
+        light_contrast = high - background
+        strongest = max(dark_contrast, light_contrast)
+        if strongest < 18.0:
+            vote = 'inconclusive'
+        elif light_contrast >= dark_contrast * 1.35:
+            vote = 'light_on_dark'
+        elif dark_contrast >= light_contrast * 1.35:
+            vote = 'dark_on_light'
+        else:
+            vote = 'inconclusive'
+        if vote != 'inconclusive':
+            votes.append(vote)
+        details.append({
+            'id': hint.get('id'), 'text': str(hint.get('text', '')),
+            'anchor_xy': [round(ax, 2), round(ay, 2)],
+            'ring_background_median': round(background, 2),
+            'inner_p10': round(low, 2), 'inner_p90': round(high, 2),
+            'dark_contrast': round(dark_contrast, 2),
+            'light_contrast': round(light_contrast, 2), 'vote': vote,
+        })
+    if not votes:
+        return 'dark_on_light', {
+            'method': 'selected_anchor_local_polarity',
+            'status': 'NO_CONFIDENT_VOTE_DEFAULT_DARK_ON_LIGHT',
+            'votes': details,
+        }
+    if len(set(votes)) != 1:
+        raise RuntimeError('ANDROID_SELECTED_TEXT_POLARITY_CONFLICT: ' +
+                           json.dumps(details, ensure_ascii=False))
+    return votes[0], {
+        'method': 'selected_anchor_local_polarity',
+        'status': 'CONSENSUS',
+        'polarity': votes[0],
+        'votes': details,
+    }
 
 
 def resolve_component(labels, stats, centers, anchor_xy, radius=9.0):
@@ -956,6 +1025,12 @@ def choose_single_document_shape_donor(replacement: str, target: Glyph, inventor
         med_err = abs(float(profile['median']) - row_med) if row_med else 0.0
         mean_err = abs(float(profile['mean']) - row_mean) if row_mean else 0.0
         baseline_delta = abs(float(glyph.baseline) - float(target.baseline))
+        # Shape evidence must be from the target visual row or a genuinely
+        # adjacent row of the same scale. Never borrow the status-bar clock
+        # merely because its character, height and aspect ratio happen to fit.
+        max_shape_source_baseline_delta = max(4.0, min(35.0, target_h * 1.30))
+        if baseline_delta > max_shape_source_baseline_delta:
+            continue
         # Shape evidence is preferred by size/aspect and proximity; unlike a pixel
         # donor, stroke mismatch is not a rejection because render_sdf recalibrates it.
         score = (height_delta * 2.0 + abs(expected_width - int(cell_width)) * 0.35
@@ -1116,10 +1191,33 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
     target_class = 'digit' if replacement.isdigit() else ('letter' if replacement.isascii() and replacement.isalpha() else None)
     if target_class is None:
         raise RuntimeError(f'FONT_LIBRARY_UNSUPPORTED_CHARACTER_CLASS character={replacement!r}')
+    same_row = [
+        g for g in inventory
+        if abs(float(g.baseline) - float(target.baseline)) <= 2.2
+        and abs(int(g.h) - int(target.h)) <= 2
+        and abs(float(g.cx) - float(target.cx)) <= 12.0 * max(1, int(target.h))
+    ]
+    distinct_row_chars = {g.char for g in same_row if g.char != replacement}
+    if len(same_row) >= 6 and len(distinct_row_chars) >= 3:
+        fit_glyphs = same_row
+        fit_scope = 'same_visual_row'
+    else:
+        nearby_style = [
+            g for g in inventory
+            if abs(float(g.baseline) - float(target.baseline)) <= 35.0
+            and abs(int(g.h) - int(target.h)) <= 1
+            and abs(float(g.cx) - float(target.cx)) <= 12.0 * max(1, int(target.h))
+        ]
+        if len(nearby_style) >= 6 and len({g.char for g in nearby_style if g.char != replacement}) >= 3:
+            fit_glyphs = nearby_style
+            fit_scope = 'adjacent_same_size_rows'
+        else:
+            fit_glyphs = inventory
+            fit_scope = 'whole_image_last_resort'
     observations = [{
         'text': g.char, 'x': int(g.x), 'y': int(g.y), 'w': int(g.w), 'h': int(g.h),
         'pixel_label': int(g.label),
-    } for g in inventory]
+    } for g in fit_glyphs]
     model, font_report = font_runtime.build_font_library_model(
         bytes(font_library_bytes), binary, observations,
         top_count=font_runtime.TOP_FONTS,
@@ -1134,7 +1232,9 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
     font_report['best_font_fit_iou'] = round(best_score, 4)
     font_report['target_glyph_aspect_ratio'] = round(aspect, 4)
     font_report['candidate_target_aspect_ratios'] = candidate_aspects
-    font_report['target_row_style_source_glyphs'] = len([g for g in inventory if g.label != target.label and g.char != replacement])
+    font_report['target_row_style_source_glyphs'] = len([g for g in fit_glyphs if g.label != target.label and g.char != replacement])
+    font_report['font_fit_scope'] = fit_scope
+    font_report['font_fit_source_boxes'] = [list(g.box) for g in fit_glyphs]
     font_report['target_color_source'] = 'target_original_medial_core_exact_source_pixel'
     return model, aspect, font_report
 
@@ -1713,7 +1813,10 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     # Re-scan final pixels and enforce one compact connected component per
     # target cell. This rejects OCR boxes that accidentally combine adjacent
     # digits even when their textual label happens to match.
-    _, out_labels, out_stats, out_centers, _ = scan_components(output)
+    _, out_labels, out_stats, out_centers, _ = scan_components(
+        output, block_size=25, c=11,
+        polarity=prepared.get('segmentation_polarity', 'dark_on_light'),
+    )
     geometry_records=[]
     color_records=[]
     for plan in plans:
@@ -1861,10 +1964,14 @@ def rejection_probe(source_path: Path, anchors: list[tuple[float,float]], label:
 # geometry and pixel audit. Final OCR is delegated to CanvasApp's PaddleOCR gate.
 # ---------------------------------------------------------------------------
 
-def prepare_reference_image_from_android(source: np.ndarray, ocr_hints: list[dict], source_sha256: str):
+def prepare_reference_image_from_android(source: np.ndarray, ocr_hints: list[dict], source_sha256: str,
+                                         block_size: int = 25, threshold_c: int = 11):
     if source is None or source.ndim != 3 or source.shape[2] != 3:
         raise RuntimeError('ANDROID_SOURCE_IMAGE_INVALID')
-    binary, labels, stats, centers, component_count = scan_components(source)
+    polarity, polarity_report = infer_selected_text_polarity(source, ocr_hints)
+    binary, labels, stats, centers, component_count = scan_components(
+        source, block_size=block_size, c=threshold_c, polarity=polarity
+    )
     by_label = {}
     selected_failures = []
     for hint in ocr_hints:
@@ -1912,6 +2019,8 @@ def prepare_reference_image_from_android(source: np.ndarray, ocr_hints: list[dic
         'inventory': inventory,
         'stroke_profiles': stroke_cache,
         'scan_count': 1,
+        'segmentation_polarity': polarity,
+        'polarity_diagnostics': polarity_report,
         'android_paddleocr_verification': True,
     }
 
@@ -1954,7 +2063,10 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
         raise RuntimeError('ANDROID_BATCH_REQUESTS_EMPTY')
     if not isinstance(hints, list) or not hints:
         raise RuntimeError('ANDROID_OCR_HINTS_EMPTY')
-    prepared = prepare_reference_image_from_android(source, hints, hashlib.sha256(raw).hexdigest())
+    prepared = prepare_reference_image_from_android(
+        source, hints, hashlib.sha256(raw).hexdigest(),
+        block_size=int(block_size), threshold_c=int(threshold_c),
+    )
     normalized = []
     for index, request in enumerate(requests):
         if not isinstance(request, dict):
@@ -2092,9 +2204,14 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
         'source_size': [int(source.shape[1]), int(source.shape[0])],
         'source_sha256': prepared['source_sha256'],
         'component_count': int(prepared['component_count']),
-        'segmentation': {'method': 'adaptive_gaussian_inverse_8_connected_components',
-                         'block_size': int(block_size), 'C': int(threshold_c),
-                         'scan_count': 1, 'connected_components': int(prepared['component_count'])},
+        'segmentation': {
+            'method': 'adaptive_gaussian_8_connected_components',
+            'polarity': prepared.get('segmentation_polarity', 'dark_on_light'),
+            'polarity_diagnostics': prepared.get('polarity_diagnostics', {}),
+            'threshold_type': ('THRESH_BINARY_INV' if prepared.get('segmentation_polarity', 'dark_on_light') == 'dark_on_light' else 'THRESH_BINARY'),
+            'block_size': int(block_size), 'C': int(threshold_c),
+            'scan_count': 1, 'connected_components': int(prepared['component_count']),
+        },
         'background_repair': {'method': 'Telea', 'radius_px': float(inpaint_radius),
                               'repair_pass_count': len(rows), 'union_mask_pixels': repair_pixels_total},
         'target_count': len(normalized),
