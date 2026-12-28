@@ -570,36 +570,20 @@ fun CanvasApp(
             var pythonDiagnosticsForFailure = ""
             var uncommittedPatch: PythonReferencePatch? = null
             try {
-                // 在清理背景之前，先采集原字符的像素、位置、颜色、字形和重绘参数。
-                val captureResult = withContext(Dispatchers.Default) {
-                    captureTextCharacterSnapshots(
-                        image = sourceImage,
-                        characters = targetsToReplace,
+                replacementStage = "GPT 参考像素替换"
+                val pythonReplacement = withContext(Dispatchers.Default) {
+                    PythonReferenceReplacement.replaceWithGptReference(
+                        context = context,
+                        source = sourceImage.asAndroidBitmap(),
+                        selectedCharacters = targetsToReplace,
                         referenceCharacters = referenceCharacters,
                         replacements = replacements,
                     )
                 }
-                val replacementPlan = captureResult.snapshots
-                captureDiagnosticsForLog = captureResult.diagnostics.joinToString("\n")
-
-                replacementStage = "Python 参考字符替换"
-                val pythonReplacement = withContext(Dispatchers.Default) {
-                    PythonReferenceReplacement.replace(
-                        context = context,
-                        source = sourceImage.asAndroidBitmap(),
-                        selectedCharacters = captureResult.selectedPixelCharacters,
-                        referenceCharacters = captureResult.referencePixelCharacters,
-                        replacements = replacements,
-                        approvedImageGlyphSampleIdsByTargetId =
-                            captureResult.approvedImageGlyphSampleIdsByTargetId,
-                        crossRowImageGlyphSampleIdsByTargetId =
-                            captureResult.crossRowImageGlyphSampleIdsByTargetId,
-                        batchScan = captureResult.batchScan,
-                    )
-                }
                 uncommittedPatch = pythonReplacement
+                captureDiagnosticsForLog = pythonReplacement.reports.joinToString("\n")
                 pythonDiagnosticsForFailure = buildString {
-                    appendLine("Python 像素阶段完成；变化像素=${pythonReplacement.changedPixels}")
+                    appendLine("GPT 像素阶段完成；变化像素=${pythonReplacement.changedPixels}")
                     pythonReplacement.reports.forEach(::appendLine)
                 }
 
@@ -609,29 +593,21 @@ fun CanvasApp(
                         context = context,
                         source = sourceImage.asAndroidBitmap(),
                         patch = pythonReplacement,
-                        targets = captureResult.selectedPixelCharacters,
                         replacements = replacements,
                     )
                 }
                 val pythonReportText = buildString {
-                    appendLine("执行引擎：APK 内置 Python 3.10 + OpenCV/NumPy")
-                    appendLine("算法源码：receipt_local_glyph_replacement.py（与本地 Python 参考脚本共用）")
-                    appendLine(
-                        if (captureDiagnosticsForLog.contains("数字替换前景提取：使用 GPT")) {
-                            "前景提取：数字对数字替换使用 GPT 灰度 Adaptive Gaussian；blockSize=25；C=11；THRESH_BINARY_INV"
-                        } else {
-                            "前景提取：原有三尺度 RGB 局部背景阈值；方向、行列与字符格由 PixelTextScanner 生成"
-                        },
-                    )
-                    appendLine("字符定位：8 邻域 connectedComponentsWithStats；OCR 中心锚点只作像素锚点")
-                    appendLine("背景修复与重绘：Python Telea + 原始样本 alpha 覆盖率")
-                    appendLine("Python 像素补丁：变化像素=${pythonReplacement.changedPixels}；" +
+                    appendLine("执行引擎：GPT 原始视觉像素参考算法；APK 仅提供 OCR 语义锚点、界面和撤销/重做。")
+                    appendLine("字符分割：灰度 Adaptive Gaussian；blockSize=25；C=11；THRESH_BINARY_INV；8 邻域连通组件。")
+                    appendLine("几何与渲染：GPT 原始像素组件决定目标/供体边界、行样式、原生尺寸 alpha、矢量缺字回退。")
+                    appendLine("背景修复：所有目标共用一次 union mask 与一次 Telea 修复；同行使用原图真实颜色 medoid。")
+                    appendLine("GPT 像素补丁：变化像素=${pythonReplacement.changedPixels}；" +
                         "范围=${pythonReplacement.bitmap.width}×${pythonReplacement.bitmap.height}；" +
                         "偏移=${pythonReplacement.offset}")
                     pythonReplacement.reports.forEach(::appendLine)
-                    appendLine("严格字符核验：对最终合成图重新执行 APK PaddleOCR；每个目标字格只允许一个输出字符，且识别文字必须与期望完全一致。")
+                    appendLine("严格字符核验：对最终合成图重新执行 APK PaddleOCR；每个 GPT 绘制框只允许一个输出字符，且识别文字必须与期望完全一致。")
                     semanticVerification.forEach(::appendLine)
-                    appendLine("最终状态：像素审计与严格字符核验均已通过。")
+                    appendLine("最终状态：GPT 像素审计与严格字符核验均已通过。")
                 }
                 val reportText = pythonReportText
 
@@ -673,7 +649,8 @@ fun CanvasApp(
                         text = replacements.joinToString(separator = ""),
                         patchBitmap = pythonReplacement.bitmap,
                         patchOffset = pythonReplacement.offset,
-                        originalCharacters = replacementPlan,
+                        originalCharacters = emptyList(),
+                        gptSourceGlyphArchives = pythonReplacement.sourceArchives,
                     )
                 )
                 // The history action now owns the patch bitmap; do not recycle it.
