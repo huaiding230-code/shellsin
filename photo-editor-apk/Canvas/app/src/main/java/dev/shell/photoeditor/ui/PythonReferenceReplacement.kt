@@ -253,7 +253,7 @@ internal object PythonReferenceReplacement {
                         .put("name", "target_${index + 1}_${target.text}_${target.id}")
                         .put("source", checkNotNull(singleGrapheme(target.text)))
                         .put("target_anchor_xy", JSONArray().put(anchorX.toDouble()).put(anchorY.toDouble()))
-                        .put("anchor_radius", 8.0)
+                        .put("anchor_radius", 10.0)
                         .put("replacement", replacements[index])
                         .put("mode", "native")
                         .put("draw_fallback", true)

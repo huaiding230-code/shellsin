@@ -375,6 +375,49 @@ def main() -> None:
     )
     assert mapped_failed_anchor[0].char == "1"
 
+    # The production request path previously sent radius=8 even though the
+    # preliminary semantic inventory used radius=10. Exercise the exact same
+    # failing anchor through the complete renderer with that old caller value;
+    # the Android adapter must clamp both mapping stages to the same 10px floor.
+    logged_anchor_request = [{
+        "name": "Logged 1 to 9 anchor radius regression",
+        "source": "1",
+        "target_anchor_xy": [546.0, 725.5],
+        "anchor_radius": 8.0,
+        "replacement": "9",
+        "mode": "native",
+        "draw_fallback": True,
+        "allow_cross_row_donor": True,
+    }]
+    logged_anchor_hints = [{
+        "id": 635,
+        "text": "1",
+        "anchor_xy": [546.0, 725.5],
+        "confidence": 0.99,
+        "selected": True,
+    }]
+    logged_anchor_result = replace_batch_from_android_bytes(
+        source_bytes,
+        json.dumps(logged_anchor_request),
+        json.dumps(logged_anchor_hints),
+        25,
+        11,
+        2.0,
+        FONT_LIBRARY.read_bytes(),
+    )
+    logged_anchor_image = cv2.imdecode(
+        np.frombuffer(logged_anchor_result["output_png"], np.uint8), cv2.IMREAD_COLOR
+    )
+    logged_anchor_report = json.loads(logged_anchor_result["report_json"])
+    logged_anchor_archives = json.loads(logged_anchor_result["target_geometry_json"])
+    assert logged_anchor_image is not None, "LOGGED_ANCHOR_RENDER_OUTPUT_DECODE_FAILED"
+    assert logged_anchor_report["target_count"] == 1
+    assert logged_anchor_report["final_pixel_audit"]["pass"] is True
+    assert logged_anchor_report["final_pixel_audit"]["outside_allowed_pixels"] == 0
+    assert logged_anchor_report["final_pixel_audit"]["donor_source_changed_pixels"] == 0
+    assert len(logged_anchor_archives) == 1
+    assert np.any(logged_anchor_image != original), "LOGGED_ANCHOR_RENDER_NO_PIXELS_CHANGED"
+
 
     # Actual same-photo failure reproduction using the Android-reported anchors.
     reproduction_image, reproduction_report, reproduction_archives = run(

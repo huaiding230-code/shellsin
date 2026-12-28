@@ -75,6 +75,11 @@ internal fun ReplacementScreen(
         ?: currentResult?.candidates.orEmpty().map { listOf(it) }
     val candidates = candidateGroups.flatten()
     val selected = candidates.filter { it.id in selectedIds }
+    val allCandidateIds = remember(candidateGroups) {
+        candidateGroups.asSequence().flatten().mapTo(mutableSetOf()) { it.id }
+    }
+    val allCandidatesSelected = allCandidateIds.isNotEmpty() &&
+        selectedIds.containsAll(allCandidateIds)
     val selectedGroupCount = candidateGroups.count { group ->
         group.isNotEmpty() && group.all { it.id in selectedIds }
     }
@@ -266,6 +271,25 @@ internal fun ReplacementScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "已选 $selectedGroupCount/${candidateGroups.size} 组",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(
+                    onClick = {
+                        selectedIds = if (allCandidatesSelected) emptySet() else allCandidateIds
+                    },
+                    enabled = allCandidateIds.isNotEmpty() && !isSearching && !isProcessing,
+                ) {
+                    Text(if (allCandidatesSelected) "取消全选" else "全选")
+                }
+            }
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp),

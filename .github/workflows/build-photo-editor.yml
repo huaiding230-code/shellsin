@@ -353,4 +353,95 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  android-instrumentation:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
 
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Set up Python runtime for Chaquopy
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10.22"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
+
+      - name: Install Android 17 SDK
+        run: sdkmanager --channel=1 "platforms;android-37.0" "build-tools;37.0.0"
+
+      - name: Download OCR models from the build job
+        uses: actions/download-artifact@v7
+        with:
+          name: photo-editor-model-ocr
+          path: ${{ runner.temp }}/photo-editor-models
+
+      - name: Prepare Android instrumentation assets
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y fonts-dejavu-core fonts-liberation2 fonts-lato fonts-roboto-unhinted fonts-noto-mono fonts-croscore fonts-noto-core
+          python -m pip install Pillow==12.3.0 numpy==1.26.4
+          python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
+            --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
+          test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
+          mkdir -p photo-editor-apk/Canvas/app/src/androidTest/assets/models
+          mkdir -p photo-editor-apk/Canvas/app/src/androidTest/assets/regression
+          cp "${RUNNER_TEMP}/photo-editor-models/ocr_det.onnx" photo-editor-apk/Canvas/app/src/androidTest/assets/models/
+          cp "${RUNNER_TEMP}/photo-editor-models/ocr_rec.onnx" photo-editor-apk/Canvas/app/src/androidTest/assets/models/
+          cp "${RUNNER_TEMP}/photo-editor-models/ocr_rec.yml" photo-editor-apk/Canvas/app/src/androidTest/assets/models/
+          cp photo-editor-apk/Canvas/testdata/regression/images/user_receipt_5618.png \
+            photo-editor-apk/Canvas/app/src/androidTest/assets/regression/
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run real-receipt Android batch tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            mkdir -p "${RUNNER_TEMP}/photo-editor-visual-audit"
+            cd photo-editor-apk/Canvas
+            chmod +x gradlew
+            ./gradlew --no-daemon -PincludeX86TestAbi=true connectedDebugAndroidTest \
+              -Pandroid.testInstrumentationRunnerArguments.class=dev.shell.photoeditor.ui.ReceiptReplacementPipelineInstrumentedTest#realReceiptReplacesThirtyFiveOnesWithNinesAsOneStrictBatch \
+              --stacktrace
+            adb exec-out run-as dev.shell.photoeditor.dev cat cache/receipt-6-ones-to-9.png \
+              > "${RUNNER_TEMP}/photo-editor-visual-audit/receipt-6-ones-to-9.png"
+            adb exec-out run-as dev.shell.photoeditor.dev cat cache/receipt-35-ones-to-9.png \
+              > "${RUNNER_TEMP}/photo-editor-visual-audit/receipt-35-ones-to-9.png"
+            test -s "${RUNNER_TEMP}/photo-editor-visual-audit/receipt-6-ones-to-9.png"
+            test -s "${RUNNER_TEMP}/photo-editor-visual-audit/receipt-35-ones-to-9.png"
+
+      - name: Upload Android visual audit outputs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: photo-editor-android-real-receipt-visual-audit
+          path: |
+            ${{ runner.temp }}/photo-editor-visual-audit/**
+            photo-editor-apk/Canvas/app/build/reports/androidTests/connected/**
+            photo-editor-apk/Canvas/app/build/outputs/androidTest-results/connected/**
+          if-no-files-found: warn
+          retention-days: 14

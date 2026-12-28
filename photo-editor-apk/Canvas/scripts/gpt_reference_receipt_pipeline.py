@@ -16,6 +16,10 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Iterable
 
+# Android OCR centers can be offset from asymmetric receipt glyphs. Keep the
+# semantic-hint and replacement-request mapping radii in one conservative floor.
+ANDROID_MIN_ANCHOR_RADIUS_PX = 10.0
+
 import cv2
 import numpy as np
 try:
@@ -2333,7 +2337,10 @@ def prepare_reference_image_from_android(source: np.ndarray, ocr_hints: list[dic
             if hint.get('selected', False):
                 selected_failures.append(f"SELECTED_OCR_ANCHOR_INVALID id={hint.get('id')}")
             continue
-        radius = float(hint.get('anchor_radius', 10.0))
+        radius = max(
+            ANDROID_MIN_ANCHOR_RADIUS_PX,
+            float(hint.get('anchor_radius', ANDROID_MIN_ANCHOR_RADIUS_PX)),
+        )
         try:
             _, label, box, center = resolve_component(labels, stats, centers, anchor, radius=radius)
         except RuntimeError as failure:
@@ -2380,7 +2387,11 @@ def _android_target_row_groups(targets, prepared):
     rows = []
     for request_index, item in enumerate(targets):
         anchor = tuple(map(float, item['anchor']))
-        _, label, box, _ = resolve_component(labels, stats, centers, anchor, radius=float(item.get('radius', 9.0)))
+        radius = max(
+            ANDROID_MIN_ANCHOR_RADIUS_PX,
+            float(item.get('radius', ANDROID_MIN_ANCHOR_RADIUS_PX)),
+        )
+        _, label, box, _ = resolve_component(labels, stats, centers, anchor, radius=radius)
         glyph = inventory_by_label.get(int(label))
         if glyph is None:
             raise RuntimeError(f"ANDROID_TARGET_NOT_IN_OCR_PIXEL_INVENTORY index={request_index} label={label}")
@@ -2424,7 +2435,10 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
             'source': str(request.get('source', '')),
             'replacement': str(request.get('replacement', '')),
             'anchor': request.get('target_anchor_xy', request.get('anchor')),
-            'radius': float(request.get('anchor_radius', 9.0)),
+            'radius': max(
+                ANDROID_MIN_ANCHOR_RADIUS_PX,
+                float(request.get('anchor_radius', ANDROID_MIN_ANCHOR_RADIUS_PX)),
+            ),
         })
         if not normalized[-1]['source'] or len(normalized[-1]['source']) != 1:
             raise RuntimeError(f'ANDROID_BATCH_SOURCE_CHARACTER_INVALID index={index}')

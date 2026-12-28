@@ -1835,6 +1835,58 @@ class ReceiptReplacementPipelineInstrumentedTest {
             recognizer.release()
             recognizer = null
 
+            val sixTargets = targets.take(6)
+            assertEquals(6, sixTargets.map { it.id }.toSet().size)
+            val sixPatch = PythonReferenceReplacement.replaceWithGptReference(
+                context = appContext,
+                source = source,
+                selectedCharacters = selectedHints.take(6),
+                referenceCharacters = referenceHints + toVisualHints(
+                    source,
+                    targets.drop(6),
+                ),
+                replacements = List(6) { "9" },
+            )
+            try {
+                assertEquals("All six selected ones must be archived", 6, sixPatch.sourceArchives.size)
+                assertEquals("All six selected ones must be rendered", 6, sixPatch.verificationBounds.size)
+                val sixAudit = sixPatch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                    ?: error("GPT_REFERENCE_6_TARGET_GLOBAL_AUDIT_MISSING")
+                assertTrue("Six-target batch must use one full-image scan: $sixAudit", sixAudit.contains("\"scan_count\": 1"))
+                assertTrue(
+                    "Six-target batch must not modify unselected pixels or donors: $sixAudit",
+                    sixAudit.contains("\"outside_allowed_mask_pixels\": 0") &&
+                        sixAudit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0") &&
+                        sixAudit.contains("\"donor_source_modified_pixels\": 0") &&
+                        sixAudit.contains("\"pass\": true"),
+                )
+                val sixStrictChecks = verifyRenderedReplacementCharacters(
+                    context = appContext,
+                    source = source,
+                    patch = sixPatch,
+                    replacements = List(6) { "9" },
+                )
+                assertEquals(6, sixStrictChecks.size)
+                assertTrue(
+                    "All six generated nines must pass exact PaddleOCR readback",
+                    sixStrictChecks.all { it.contains("严格字符核验 PASS") },
+                )
+                val sixPreview = File(appContext.cacheDir, "receipt-6-ones-to-9.png")
+                sixPreview.outputStream().buffered().use { output ->
+                    check(sixPatch.bitmap.asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, output))
+                }
+                Log.i(
+                    "PhotoEditorE2E",
+                    "REAL_RECEIPT_6_ONES_TO_6_NINES_STRICT_PASS count=6; " +
+                        sixStrictChecks.joinToString(" | ") + "; image=${sixPreview.absolutePath}",
+                )
+            } finally {
+                runCatching { sixPatch.bitmap.asAndroidBitmap().recycle() }
+                sixPatch.sourceArchives.forEach { archive ->
+                    runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+                }
+            }
+
             val replacements = List(35) { "9" }
             patch = PythonReferenceReplacement.replaceWithGptReference(
                 context = appContext,
@@ -1866,9 +1918,14 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 "All 35 generated nines must pass exact PaddleOCR readback",
                 strictChecks.all { it.contains("严格字符核验 PASS") },
             )
+            val thirtyFivePreview = File(appContext.cacheDir, "receipt-35-ones-to-9.png")
+            thirtyFivePreview.outputStream().buffered().use { output ->
+                check(patch!!.bitmap.asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, output))
+            }
             Log.i(
                 "PhotoEditorE2E",
-                "REAL_RECEIPT_35_ONES_TO_35_NINES_STRICT_PASS count=35; " + strictChecks.joinToString(" | "),
+                "REAL_RECEIPT_35_ONES_TO_35_NINES_STRICT_PASS count=35; " +
+                    strictChecks.joinToString(" | ") + "; image=${thirtyFivePreview.absolutePath}",
             )
         } finally {
             runCatching { recognizer?.release() }
