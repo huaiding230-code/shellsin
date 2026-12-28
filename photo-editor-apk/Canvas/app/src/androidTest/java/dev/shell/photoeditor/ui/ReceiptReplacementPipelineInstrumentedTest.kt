@@ -1614,14 +1614,14 @@ class ReceiptReplacementPipelineInstrumentedTest {
             File(modelDirectory, "ocr_rec.yml").absolutePath,
         )
         val fixtureNames = listOf("dot_matrix_delivery.jpg", "thermal_vote_sample.jpg")
-        val report = StringBuilder()
+        val reports = StringBuilder()
         try {
             fixtureNames.forEach { fixtureName ->
                 val source = testContext.assets.open("regression/" + fixtureName).use { input ->
                     BitmapFactory.decodeStream(input)
-                        ?: error("Could not decode receipt fixture: " + fixtureName)
+                        ?: error("Could not decode receipt fixture: $fixtureName")
                 }
-                var patch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+                var patch: PythonReferencePatch? = null
                 var output: Bitmap? = null
                 try {
                     val ocrResult = recognizer.recognize(source)
@@ -1629,119 +1629,119 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     val detectionWidth = ocrResult.detInputShape.getOrNull(3) ?: 0
                     val detectionPixels = detectionHeight.toLong() * detectionWidth.toLong()
                     assertTrue(
-                        fixtureName + " OCR detection tensor exceeded the bounded pixel budget: " +
-                            ocrResult.detInputShape,
+                        "$fixtureName OCR detection tensor exceeded the bounded pixel budget: ${ocrResult.detInputShape}",
                         detectionPixels in 1L..3_145_728L,
                     )
-                    val allCharacters = buildOcrTextRegions(ocrResult.results).flatMap { it.characters }
-                    val selected = allCharacters.asSequence()
-                        .filter {
-                            it.text.length == 1 && it.text[0] in '0'..'9' &&
-                                !it.isVertical && it.quadrilateral.size == 4
-                        }
-                        .distinctBy { it.id }
+                    val allCharacters = buildOcrTextRegions(ocrResult.results)
+                        .flatMap { it.characters }
+                        .filter { it.quadrilateral.size == 4 && !it.isVertical && it.text.length == 1 }
+                    val digits = allCharacters.filter { it.text.single() in '0'..'9' }
                         .sortedWith(
                             compareBy<OcrCharacterRegion> { it.quadrilateral.map { p -> p.y }.average() }
                                 .thenBy { it.quadrilateral.map { p -> p.x }.average() },
                         )
-                        .take(5)
-                        .toList()
+                    val selected = mutableListOf<OcrCharacterRegion>()
+                    val reservedDonorIds = mutableSetOf<Int>()
+                    digits.forEach { candidate ->
+                        if (selected.size >= 5 || candidate.id in reservedDonorIds) {
+                            return@forEach
+                        }
+                        val replacement = ((candidate.text.single().digitToInt() + 1) % 10).toString()
+                        val donor = digits.firstOrNull {
+                            it.id != candidate.id &&
+                                it.id !in selected.map { selectedTarget -> selectedTarget.id }.toSet() &&
+                                it.text == replacement
+                        } ?: return@forEach
+                        selected += candidate
+                        reservedDonorIds += donor.id
+                    }
                     assertTrue(
-                        fixtureName + " must expose at least three OCR-located digits; found=" +
-                            selected.size + "; allCharacters=" + allCharacters.size,
+                        "$fixtureName must provide at least three distinct target/donor digit pairs; " +
+                            "characters=${digits.size}; eligible=${selected.size}; " +
+                            "recognized=${allCharacters.joinToString(" ") { it.text }}",
                         selected.size >= 3,
                     )
+                    val selectedIds = selected.mapTo(mutableSetOf()) { it.id }
                     val replacements = selected.map {
                         ((it.text.single().digitToInt() + 1) % 10).toString()
                     }
-                    val capture = captureTextCharacterSnapshotsFromOcr(
-                        image = source.asImageBitmap(),
-                        characters = selected,
-                        referenceCharacters = allCharacters,
-                        replacements = replacements,
+                    val selectedHints = toVisualHints(source, selected)
+                    val referenceHints = toVisualHints(
+                        source,
+                        allCharacters.filter { it.id !in selectedIds },
                     )
-                    assertEquals(
-                        fixtureName + " must archive every selected original glyph",
-                        selected.size,
-                        capture.snapshots.size,
-                    )
-                    assertTrue(
-                        fixtureName + " must preserve the complete 79-field glyph archive",
-                        capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
-                    )
-                    patch = PythonReferenceReplacement.replaceFromOcr(
+                    patch = PythonReferenceReplacement.replaceWithGptReference(
                         context = appContext,
                         source = source,
-                        selectedCharacters = selected,
-                        referenceCharacters = allCharacters,
+                        selectedCharacters = selectedHints,
+                        referenceCharacters = referenceHints,
                         replacements = replacements,
-                        approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
-                        crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
-                        batchScan = capture.batchScan,
                     )
-                    assertEquals(
-                        fixtureName + " multi-target call must return one report per target",
-                        selected.size,
-                        patch.reports.size,
-                    )
-                    patch.reports.forEachIndexed { index, entry ->
-                        assertTrue(
-                            fixtureName + " target " + selected[index].id + " failed: " + entry,
-                            entry.contains("\"pass\": true") || entry.contains("\"pass\":true"),
-                        )
-                    }
-                    val batchReport = patch.reports.first()
-                        .substringAfter("批量总审计=")
-                        .substringBefore("；替换 ")
+                    assertEquals("$fixtureName GPT source archive count mismatch", selected.size, patch.sourceArchives.size)
+                    val audit = patch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                        ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING: $fixtureName")
+                    assertTrue("$fixtureName GPT segmentation did not run once", audit.contains("\"scan_count\": 1"))
+                    assertTrue("$fixtureName GPT union repair did not run once", audit.contains("\"repair_pass_count\": 1"))
                     assertTrue(
-                        fixtureName + " must reuse the capture scan",
-                        batchReport.contains("\"segmentation_reused_from_capture\": true"),
+                        "$fixtureName GPT pixel audit failed: $audit",
+                        audit.contains("\"outside_allowed_mask_pixels\": 0") &&
+                            audit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0") &&
+                            audit.contains("\"donor_source_modified_pixels\": 0") &&
+                            audit.contains("\"pass\": true"),
                     )
+                    val strictChecks = verifyRenderedReplacementCharacters(
+                        context = appContext,
+                        source = source,
+                        patch = patch,
+                        replacements = replacements,
+                    )
+                    assertEquals("$fixtureName strict OCR count mismatch", selected.size, strictChecks.size)
                     assertTrue(
-                        fixtureName + " must use one shared union background repair",
-                        batchReport.contains("\"union_background_repair_passes\": 1"),
+                        "$fixtureName generated characters did not exactly match requested output: " +
+                            strictChecks.joinToString(" | "),
+                        strictChecks.all { it.contains("严格字符核验 PASS") },
                     )
+
                     output = source.copy(Bitmap.Config.ARGB_8888, true)
-                        ?: error("Could not allocate receipt output for " + fixtureName)
-                    val patchBitmap = patch.bitmap.asAndroidBitmap()
+                        ?: error("Could not allocate GPT output for $fixtureName")
+                    val overlay = patch.bitmap.asAndroidBitmap()
                     try {
                         android.graphics.Canvas(output).drawBitmap(
-                            patchBitmap,
+                            overlay,
                             patch.offset.x.toFloat(),
                             patch.offset.y.toFloat(),
                             android.graphics.Paint().apply {
                                 isFilterBitmap = false
                                 isAntiAlias = false
+                                isDither = false
                             },
                         )
                     } finally {
-                        patchBitmap.recycle()
+                        overlay.recycle()
                     }
-                    assertTrue(
-                        fixtureName + " must change pixels through the production renderer",
-                        patch.changedPixels > 0,
+                    persistBitmapToSharedPictures(appContext, "receipt-gpt-matrix-${fixtureName.substringBeforeLast('.')}.png", output)
+                    reports.appendLine(
+                        "$fixtureName: GPT STRICT PASS; image=${source.width}x${source.height}; " +
+                            "targets=${selected.size}; changedPixels=${patch.changedPixels}",
                     )
-                    val outputName = "receipt-matrix-" + fixtureName.substringBeforeLast('.') + ".png"
-                    persistBitmapToSharedPictures(appContext, outputName, output)
-                    report.appendLine(
-                        fixtureName + ": PASS; image=" + source.width + "x" + source.height +
-                            "; OCR input=" + detectionWidth + "x" + detectionHeight +
-                            "; OCR characters=" + allCharacters.size +
-                            "; targets=" + selected.size +
-                            "; changed pixels=" + patch.changedPixels,
-                    )
-                    patch.reports.forEach(report::appendLine)
+                    strictChecks.forEach(reports::appendLine)
+                    patch.reports.forEach(reports::appendLine)
                 } finally {
-                    patch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+                    patch?.let { value ->
+                        runCatching { value.bitmap.asAndroidBitmap().recycle() }
+                        value.sourceArchives.forEach { archive ->
+                            runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+                        }
+                    }
                     output?.takeIf { !it.isRecycled }?.recycle()
                     source.recycle()
                 }
             }
-            persistTextToSharedDownloads(appContext, "receipt-matrix-report.txt", report.toString())
-            assertEquals("Both independent receipt photos must pass", 2, fixtureNames.size)
         } finally {
             runCatching { recognizer.release() }
         }
+        persistTextToSharedDownloads(appContext, "receipt-gpt-matrix-report.txt", reports.toString())
+        assertEquals("Both independent receipt photos must pass", 2, fixtureNames.size)
     }
 
     @Test
