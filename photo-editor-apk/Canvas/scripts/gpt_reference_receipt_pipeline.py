@@ -1687,7 +1687,7 @@ def prepare_reference_image_from_android(source: np.ndarray, ocr_hints: list[dic
         item = Glyph(char, x, y, w, h, int(label), float(center[0]), float(center[1]), confidence)
         previous = by_label.get(int(label))
         priority = (bool(hint.get('selected', False)), confidence)
-        previous_priority = (-1, -1.0) if previous is None else (bool(previous.get('_selected', False)), previous.conf)
+        previous_priority = (-1, -1.0) if previous is None else (bool(getattr(previous, '_selected', False)), previous.conf)
         if previous is None or priority > previous_priority:
             by_label[int(label)] = item
             item._selected = bool(hint.get('selected', False))
