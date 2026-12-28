@@ -1662,8 +1662,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
             BitmapFactory.decodeStream(input) ?: error("Could not decode original receipt")
         }
         var recognizer: PaddleOCR? = null
-        var forward: dev.shell.photoeditor.ui.PythonReferencePatch? = null
-        var reverse: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var forward: PythonReferencePatch? = null
+        var reverse: PythonReferencePatch? = null
         var forwardOutput: Bitmap? = null
         var reverseOutput: Bitmap? = null
         try {
@@ -1680,12 +1680,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 File(modelDirectory, "ocr_rec.onnx").absolutePath,
                 File(modelDirectory, "ocr_rec.yml").absolutePath,
             )
-            val ocrResult = recognizer.recognize(source)
-            val allCharacters = buildOcrTextRegions(ocrResult.results).flatMap { it.characters }
+            val allCharacters = buildOcrTextRegions(recognizer.recognize(source).results)
+                .flatMap { it.characters }
             val targets = allCharacters.asSequence()
-                .filter {
-                    it.text == "0" && !it.isVertical && it.quadrilateral.size == 4
-                }
+                .filter { it.text == "0" && !it.isVertical && it.quadrilateral.size == 4 }
                 .sortedWith(
                     compareBy<OcrCharacterRegion> { it.quadrilateral.map { p -> p.y }.average() }
                         .thenBy { it.quadrilateral.map { p -> p.x }.average() },
@@ -1693,119 +1691,92 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 .distinctBy { it.id }
                 .take(10)
                 .toList()
-            assertEquals(
-                "The real receipt must provide ten distinct original zero glyphs for the batch-size regression",
-                10,
-                targets.size,
-            )
+            assertEquals("The source receipt must provide ten distinct zero glyphs", 10, targets.size)
             val replacements = "1234567890".map(Char::toString)
-            assertEquals(10, replacements.size)
-            val capture = captureTextCharacterSnapshotsFromOcr(
-                image = source.asImageBitmap(),
-                characters = targets,
-                referenceCharacters = allCharacters,
-                replacements = replacements,
+            val selectedHints = toVisualHints(source, targets)
+            val referenceHints = toVisualHints(
+                source,
+                allCharacters.filter { it.id !in targets.map { t -> t.id }.toSet() },
             )
-            assertEquals("Ten selected characters must produce ten archives", 10, capture.snapshots.size)
-            assertTrue(
-                "Every selected character must preserve the full original archive",
-                capture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
-            )
-            forward = PythonReferenceReplacement.replaceFromOcr(
-                context = appContext,
-                source = source,
-                selectedCharacters = targets,
-                referenceCharacters = allCharacters,
-                replacements = replacements,
-                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
-                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
-                    batchScan = capture.batchScan,
-            )
-            assertEquals("The ten-target call must return ten per-target reports", 10, forward.reports.size)
-            forward.reports.forEachIndexed { index, entry ->
-                assertTrue(
-                    "Ten-target batch case " + targets[index].id + " failed: " + entry,
-                    entry.contains("\"pass\": true") || entry.contains("\"pass\":true"),
-                )
-            }
-            val batchReport = forward.reports.first()
-                .substringAfter("批量总审计=")
-                .substringBefore("；替换 ")
-            val blockedNeighbourPixels = Regex(
-                "\"unselected_neighbor_repair_blocked_pixels\"\\s*:\\s*(\\d+)",
-            ).find(batchReport)?.groupValues?.get(1)?.toIntOrNull() ?: -1
-            assertTrue(
-                "The real ten-target receipt must exercise neighbour-mask clipping",
-                blockedNeighbourPixels > 0,
-            )
-            assertTrue(
-                "The union repair mask must not overlap unselected glyph halos",
-                batchReport.contains("\"unselected_neighbor_repair_overlap_pixels\": 0"),
-            )
-            assertTrue(
-                "No unselected glyph or antialias halo pixel may be modified",
-                batchReport.contains("\"unselected_neighbor_modified_pixels\": 0"),
-            )
-            reverse = PythonReferenceReplacement.replaceFromOcr(
-                context = appContext,
-                source = source,
-                selectedCharacters = targets.reversed(),
-                referenceCharacters = allCharacters,
-                replacements = replacements.reversed(),
-                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
-                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
-                    batchScan = capture.batchScan,
-            )
-            assertEquals("The reverse-order call must return ten per-target reports", 10, reverse.reports.size)
+            recognizer.release()
+            recognizer = null
 
-            fun compose(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
+            forward = PythonReferenceReplacement.replaceWithGptReference(
+                context = appContext,
+                source = source,
+                selectedCharacters = selectedHints,
+                referenceCharacters = referenceHints,
+                replacements = replacements,
+            )
+            assertEquals("GPT must archive ten source pixel components", 10, forward.sourceArchives.size)
+            assertEquals("GPT must report ten render verification regions", 10, forward.verificationBounds.size)
+            val audit = forward.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
+            assertTrue("Ten-target GPT must use one full-image scan", audit.contains("\"scan_count\": 1"))
+            assertTrue("Ten-target GPT must use one union repair", audit.contains("\"repair_pass_count\": 1"))
+            val strictChecks = verifyRenderedReplacementCharacters(
+                context = appContext,
+                source = source,
+                patch = forward,
+                replacements = replacements,
+            )
+            assertEquals(10, strictChecks.size)
+            assertTrue(
+                "All ten generated digits must be recognized exactly",
+                strictChecks.all { it.contains("严格字符核验 PASS") },
+            )
+
+            reverse = PythonReferenceReplacement.replaceWithGptReference(
+                context = appContext,
+                source = source,
+                selectedCharacters = selectedHints.reversed(),
+                referenceCharacters = referenceHints,
+                replacements = replacements.reversed(),
+            )
+            fun compose(patch: PythonReferencePatch): Bitmap {
                 val output = source.copy(Bitmap.Config.ARGB_8888, true)
                     ?: error("Could not allocate ten-target comparison image")
-                val patchBitmap = patch.bitmap.asAndroidBitmap()
+                val overlay = patch.bitmap.asAndroidBitmap()
                 try {
                     android.graphics.Canvas(output).drawBitmap(
-                        patchBitmap,
+                        overlay,
                         patch.offset.x.toFloat(),
                         patch.offset.y.toFloat(),
                         android.graphics.Paint().apply {
                             isFilterBitmap = false
                             isAntiAlias = false
+                            isDither = false
                         },
                     )
                 } finally {
-                    patchBitmap.recycle()
+                    overlay.recycle()
                 }
                 return output
             }
             forwardOutput = compose(forward)
             reverseOutput = compose(reverse)
-            val forwardPixels = IntArray(source.width * source.height)
-            val reversePixels = IntArray(source.width * source.height)
-            forwardOutput.getPixels(forwardPixels, 0, source.width, 0, 0, source.width, source.height)
-            reverseOutput.getPixels(reversePixels, 0, source.width, 0, 0, source.width, source.height)
+            val first = IntArray(source.width * source.height)
+            val second = IntArray(source.width * source.height)
+            forwardOutput.getPixels(first, 0, source.width, 0, 0, source.width, source.height)
+            reverseOutput.getPixels(second, 0, source.width, 0, 0, source.width, source.height)
             assertTrue(
-                "Ten-target output must not depend on selected-character order",
-                forwardPixels.contentEquals(reversePixels),
+                "Ten-target GPT output must be pixel-identical when selected order is reversed",
+                first.contentEquals(second),
             )
-            assertTrue("A ten-target batch must produce actual pixel changes", forward.changedPixels > 0)
-            persistBitmapToSharedPictures(appContext, "receipt-real-ten-target-batch.png", forwardOutput)
-            persistTextToSharedDownloads(
-                appContext,
-                "receipt-real-ten-target-batch-report.txt",
-                buildString {
-                    appendLine("Real receipt ten-target batch: PASS")
-                    appendLine("Target count: 10")
-                    appendLine("Original target IDs: " + targets.map { it.id })
-                    appendLine("Replacements: " + replacements.joinToString(""))
-                    appendLine("Changed pixels: " + forward.changedPixels)
-                    appendLine("Forward/reverse identical: true")
-                    forward.reports.forEach(::appendLine)
-                },
+            Log.i(
+                "PhotoEditorE2E",
+                "REAL_RECEIPT_TEN_TARGET_GPT_STRICT_PASS " + strictChecks.joinToString(" | "),
             )
         } finally {
             runCatching { recognizer?.release() }
             forward?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
             reverse?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            forward?.sourceArchives?.forEach { archive ->
+                runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+            }
+            reverse?.sourceArchives?.forEach { archive ->
+                runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+            }
             forwardOutput?.takeIf { !it.isRecycled }?.recycle()
             reverseOutput?.takeIf { !it.isRecycled }?.recycle()
             source.recycle()
