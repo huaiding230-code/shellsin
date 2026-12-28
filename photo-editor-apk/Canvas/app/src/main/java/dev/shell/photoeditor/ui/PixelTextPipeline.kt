@@ -142,6 +142,121 @@ internal fun associateVisualHintsWithPixelGlyphs(
 
     val noCandidateHintCount = candidatesByHint.values.count { it.isEmpty() }
     val ambiguousNearestHintIds = mutableSetOf<Int>()
+
+    val jointAssignments = LinkedHashMap<Int, VisualCharacterHint>()
+    val jointlyHandledHintIds = mutableSetOf<Int>()
+    val jointlyReservedGlyphIndices = mutableSetOf<Int>()
+    val selectedHints = validHints.filter { it.id in diagnosticHintIds }
+
+    // OCR can place two neighbouring character centres almost on top of each other.
+    // Group the selected anchors by their OCR visual row, then align the whole
+    // ordered sequence against the pixel-derived cells on one scanner row.
+    val selectedByContext = selectedHints.groupBy { it.context.trim() }
+    selectedByContext.values.forEach { contextHints ->
+        if (contextHints.size < 2) return@forEach
+        val spanX = contextHints.maxOf { it.normalizedCenterX } -
+            contextHints.minOf { it.normalizedCenterX }
+        val spanY = contextHints.maxOf { it.normalizedCenterY } -
+            contextHints.minOf { it.normalizedCenterY }
+        val horizontal = spanX >= spanY
+        val crossCoordinate: (VisualCharacterHint) -> Float =
+            if (horizontal) ({ it.normalizedCenterY }) else ({ it.normalizedCenterX })
+        val alongCoordinate: (VisualCharacterHint) -> Float =
+            if (horizontal) ({ it.normalizedCenterX }) else ({ it.normalizedCenterY })
+        val rowClusters = mutableListOf<MutableList<VisualCharacterHint>>()
+        contextHints.sortedBy(crossCoordinate).forEach { hint ->
+            val rowIndex = rowClusters.mapIndexedNotNull { index, row ->
+                val center = row.map(crossCoordinate).average().toFloat()
+                val delta = kotlin.math.abs(crossCoordinate(hint) - center)
+                if (delta <= 0.014f) index to delta else null
+            }.minByOrNull { it.second }?.first
+            if (rowIndex == null) rowClusters += mutableListOf(hint)
+            else rowClusters[rowIndex] += hint
+        }
+
+        rowClusters.filter { it.size >= 2 }.forEach { rowHints ->
+            jointlyHandledHintIds += rowHints.map { it.id }
+            val possibleLines = rowHints.map { hint ->
+                candidatesByHint[hint.id].orEmpty().map { glyphs[it.glyphIndex].lineId }.toSet()
+            }.reduceOrNull { common, next -> common intersect next }.orEmpty()
+            if (possibleLines.isEmpty()) {
+                diagnostics += "选中字串联合像素映射失败：同一 OCR 行没有覆盖全部目标的公共像素行。"
+                return@forEach
+            }
+
+            data class OrderedPath(
+                val cost: Double,
+                val candidates: List<PixelHintCandidate>,
+            )
+            var bestPath: OrderedPath? = null
+            possibleLines.sorted().forEach { lineId ->
+                val lineGlyphs = glyphs.indices.filter { glyphs[it].lineId == lineId }
+                val directionGlyph = lineGlyphs.firstOrNull()?.let { glyphs[it] }
+                    ?: return@forEach
+                val axis = directionGlyph.cell.advanceAxis
+                val orderedHints = rowHints.sortedWith(
+                    compareBy<VisualCharacterHint> {
+                        (it.normalizedCenterX * sourceWidth) * axis.x +
+                            (it.normalizedCenterY * sourceHeight) * axis.y
+                    }.thenBy { it.id },
+                )
+                var paths = candidatesByHint[orderedHints.first().id].orEmpty()
+                    .filter { glyphs[it.glyphIndex].lineId == lineId }
+                    .map { candidate ->
+                        OrderedPath(
+                            cost = candidate.distance.toDouble() /
+                                candidate.tolerance.coerceAtLeast(1f).toDouble() +
+                                if (candidate.anchorInsideCell) 0.0 else 0.15,
+                            candidates = listOf(candidate),
+                        )
+                    }
+                for (hintIndex in 1 until orderedHints.size) {
+                    val nextCandidates = candidatesByHint[orderedHints[hintIndex].id].orEmpty()
+                        .filter { glyphs[it.glyphIndex].lineId == lineId }
+                    val nextPaths = nextCandidates.mapNotNull { candidate ->
+                        val currentGlyph = glyphs[candidate.glyphIndex]
+                        paths.asSequence().filter { path ->
+                            val previousGlyph = glyphs[path.candidates.last().glyphIndex]
+                            previousGlyph.inkEnd <= currentGlyph.inkStart + 0.25f
+                        }.minByOrNull { it.cost }?.let { previous ->
+                            OrderedPath(
+                                cost = previous.cost +
+                                    candidate.distance.toDouble() /
+                                        candidate.tolerance.coerceAtLeast(1f).toDouble() +
+                                    if (candidate.anchorInsideCell) 0.0 else 0.15,
+                                candidates = previous.candidates + candidate,
+                            )
+                        }
+                    }
+                    paths = nextPaths
+                    if (paths.isEmpty()) break
+                }
+                val linePath = paths.minByOrNull { it.cost }
+                if (linePath != null && (bestPath == null || linePath.cost < bestPath!!.cost)) {
+                    bestPath = linePath
+                }
+            }
+
+            val resolvedPath = bestPath?.takeIf { it.candidates.size == rowHints.size }
+            if (resolvedPath == null) {
+                diagnostics += "选中字串联合像素映射失败：无法按原文字顺序分配互不重叠的真实像素字格；停止替换。"
+            } else {
+                val orderedHints = rowHints.sortedWith(
+                    compareBy<VisualCharacterHint> { hint ->
+                        val first = glyphs[resolvedPath.candidates.first().glyphIndex].cell.advanceAxis
+                        hint.normalizedCenterX * sourceWidth * first.x +
+                            hint.normalizedCenterY * sourceHeight * first.y
+                    }.thenBy { it.id },
+                )
+                resolvedPath.candidates.forEachIndexed { index, candidate ->
+                    val hint = orderedHints[index]
+                    jointAssignments[candidate.glyphIndex] = hint
+                    jointlyReservedGlyphIndices += candidate.glyphIndex
+                    diagnostics += "选中字串联合映射成功：${hint.text}#${hint.id} -> pixelGlyph#${candidate.glyphIndex}；按同行阅读顺序联合消解锚点冲突。"
+                }
+            }
+        }
+    }
     fun ambiguityMargin(candidate: PixelHintCandidate): Float =
         max(1f, min(candidate.tolerance * 0.08f, 2f))
 
@@ -150,6 +265,8 @@ internal fun associateVisualHintsWithPixelGlyphs(
     // tiny differences between the nearest and second-nearest cells are common on
     // photographed receipts and should not discard otherwise valid semantic anchors.
     val proposed = candidatesByHint.values.mapNotNull { candidates ->
+        val hint = candidates.firstOrNull()?.hint ?: return@mapNotNull null
+        if (hint.id in jointlyHandledHintIds) return@mapNotNull null
         val best = candidates.firstOrNull() ?: return@mapNotNull null
         val second = candidates.getOrNull(1)
         val oneContainingCell = candidates.count { it.anchorInsideCell } == 1
@@ -163,8 +280,10 @@ internal fun associateVisualHintsWithPixelGlyphs(
             best
         }
     }
-    val byGlyph = proposed.groupBy { it.glyphIndex }
+    val byGlyph = proposed.filter { it.glyphIndex !in jointlyReservedGlyphIndices }
+        .groupBy { it.glyphIndex }
     val assignments = LinkedHashMap<Int, VisualCharacterHint>()
+    assignments.putAll(jointAssignments)
     val ambiguousCollisionHintIds = mutableSetOf<Int>()
     var collisionGlyphCount = 0
 

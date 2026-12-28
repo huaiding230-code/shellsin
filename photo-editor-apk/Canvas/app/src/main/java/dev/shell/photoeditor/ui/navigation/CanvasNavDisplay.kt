@@ -52,7 +52,7 @@ internal fun CanvasNavDisplay(
     onRedo: () -> Unit,
     currentCategory: EditMode.Category?,
     onCategorySelected: (EditMode.Category?) -> Unit,
-    onFindReplacementTargets: suspend (String, ImageBitmap) -> ReplacementSearchResult,
+    onFindReplacementTargets: suspend (String, String, ImageBitmap) -> ReplacementSearchResult,
     onApplyTextReplacement: (ImageBitmap, ReplacementInstruction, List<VisualCharacterHint>, List<VisualCharacterHint>) -> Unit,
     isReplacementProcessing: Boolean,
     modifier: Modifier = Modifier,
@@ -129,8 +129,8 @@ internal fun CanvasNavDisplay(
 
                 EditMode.REPLACE_TEXT -> ReplacementScreen(
                     imageBitmap = finalResultBitmap,
-                    onFindTargets = { command ->
-                        onFindReplacementTargets(command, finalResultBitmap)
+                    onFindTargets = { sourceText, replacementText ->
+                        onFindReplacementTargets(sourceText, replacementText, finalResultBitmap)
                     },
                     onApply = { instruction, selected, references ->
                         onApplyTextReplacement(finalResultBitmap, instruction, selected, references)

@@ -555,10 +555,11 @@ fun CanvasApp(
     }
 
     suspend fun findReplacementTargets(
-        command: String,
+        sourceText: String,
+        replacementText: String,
         sourceImage: ImageBitmap,
     ): ReplacementSearchResult {
-        val instruction = when (val parsed = ReplacementInstructionParser.parse(command)) {
+        val instruction = when (val parsed = ReplacementInstructionParser.parseFields(sourceText, replacementText)) {
             is InstructionParseResult.Success -> parsed.instruction
             is InstructionParseResult.Error -> {
                 return ReplacementSearchResult(

@@ -104,6 +104,34 @@ internal object ReplacementInstructionParser {
         )
     }
 
+    fun parseFields(sourceText: String, replacementText: String): InstructionParseResult {
+        val source = sourceText.trim()
+        val replacement = replacementText.trim()
+        if (source.isEmpty()) return InstructionParseResult.Error("请输入原字符。")
+        if (replacement.isEmpty()) return InstructionParseResult.Error("请输入改成什么字符。")
+
+        val sourceGraphemes = graphemes(source)
+        val replacementGraphemes = graphemes(replacement)
+        if (sourceGraphemes.isEmpty() || replacementGraphemes.isEmpty()) {
+            return InstructionParseResult.Error("原字符和新字符不能为空。")
+        }
+        if (sourceGraphemes.size != replacementGraphemes.size) {
+            return InstructionParseResult.Error(
+                "原字符有 ${sourceGraphemes.size} 个字格，新字符有 ${replacementGraphemes.size} 个字格；请保持数量一致。"
+            )
+        }
+        return InstructionParseResult.Success(
+            ReplacementInstruction(
+                sourceText = sourceGraphemes.joinToString(""),
+                replacementText = replacementGraphemes.joinToString(""),
+                contextText = null,
+                occurrence = ReplacementOccurrence.UNSPECIFIED,
+                occurrenceIndex = null,
+                originalCommand = "$source → $replacement",
+            )
+        )
+    }
+
     private fun cleanReplacement(value: String): String = stripClause(
         value.trim().trimEnd('。', '，', ',', ';', '；', '!')
     )
@@ -172,6 +200,7 @@ internal data class ReplacementSearchResult(
     val initialSelectionIds: Set<Int>,
     val error: String? = null,
     val matchCount: Int = candidates.size,
+    val candidateGroups: List<List<VisualCharacterHint>> = candidates.map { listOf(it) },
 )
 
 /** Find either a single glyph or a complete, consecutive source string on one visual row. */
@@ -302,6 +331,7 @@ internal fun resolveReplacementInstruction(
         references = hints,
         initialSelectionIds = initial,
         matchCount = selectedGroups.size,
+        candidateGroups = selectedGroups,
     )
 }
 

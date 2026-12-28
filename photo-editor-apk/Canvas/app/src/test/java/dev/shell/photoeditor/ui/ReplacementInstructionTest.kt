@@ -80,6 +80,35 @@ class ReplacementInstructionTest {
     }
 
     @Test
+    fun parsesWordStyleFindAndReplaceFields() {
+        val instruction = (ReplacementInstructionParser.parseFields("26", "97")
+            as InstructionParseResult.Success).instruction
+        assertEquals("26", instruction.sourceText)
+        assertEquals("97", instruction.replacementText)
+        assertEquals(null, instruction.contextText)
+    }
+
+    @Test
+    fun resolvesWholeMatchAsOneResultGroup() {
+        val hints = listOf(
+            hint(1, "2", "合计：26", 0.20f),
+            hint(2, "6", "合计：26", 0.22f),
+            hint(3, "2", "商品：26", 0.70f),
+            hint(4, "6", "商品：26", 0.72f),
+        ).mapIndexed { index, item ->
+            item.copy(normalizedCenterY = if (index < 2) 0.3f else 0.7f)
+        }
+        val instruction = (ReplacementInstructionParser.parseFields("26", "97")
+            as InstructionParseResult.Success).instruction
+        val resolved = resolveReplacementInstruction(instruction, hints)
+        assertEquals(2, resolved.candidateGroups.size)
+        assertEquals(listOf("26", "26"), resolved.candidateGroups.map { group ->
+            group.joinToString("") { it.text }
+        })
+        assertEquals(4, resolved.candidates.size)
+    }
+
+    @Test
     fun acceptsEqualLengthMultiCharacterReceiptAmountReplacement() {
         val instruction = successful("把460000.00改成123456.78")
         assertEquals("460000.00", instruction.sourceText)

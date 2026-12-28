@@ -51,13 +51,14 @@ import kotlin.math.hypot
 @Composable
 internal fun ReplacementScreen(
     imageBitmap: ImageBitmap,
-    onFindTargets: suspend (String) -> ReplacementSearchResult,
+    onFindTargets: suspend (String, String) -> ReplacementSearchResult,
     onApply: (ReplacementInstruction, List<VisualCharacterHint>, List<VisualCharacterHint>) -> Unit,
     isProcessing: Boolean,
     onCancel: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var command by remember(imageBitmap) { mutableStateOf("") }
+    var sourceText by remember(imageBitmap) { mutableStateOf("") }
+    var replacementText by remember(imageBitmap) { mutableStateOf("") }
     var result by remember(imageBitmap) { mutableStateOf<ReplacementSearchResult?>(null) }
     var selectedIds by remember(imageBitmap) { mutableStateOf<Set<Int>>(emptySet()) }
     var isSearching by remember(imageBitmap) { mutableStateOf(false) }
@@ -69,8 +70,14 @@ internal fun ReplacementScreen(
     BackHandler(enabled = !isProcessing, onBack = onCancel)
 
     val currentResult = result
-    val candidates = currentResult?.candidates.orEmpty()
+    val candidateGroups = currentResult?.candidateGroups
+        ?.takeIf { it.isNotEmpty() }
+        ?: currentResult?.candidates.orEmpty().map { listOf(it) }
+    val candidates = candidateGroups.flatten()
     val selected = candidates.filter { it.id in selectedIds }
+    val selectedGroupCount = candidateGroups.count { group ->
+        group.isNotEmpty() && group.all { it.id in selectedIds }
+    }
 
     fun toggleCandidateAt(viewPosition: Offset, info: ImageInformation) {
         if (!info.imageViewRect.contains(viewPosition)) return
@@ -86,11 +93,11 @@ internal fun ReplacementScreen(
             nearest.normalizedCenterY * imageBitmap.height - imagePoint.y,
         )
         if (distance <= maxOf(24f, imageBitmap.width * 0.035f)) {
-            selectedIds = if (nearest.id in selectedIds) {
-                selectedIds - nearest.id
-            } else {
-                selectedIds + nearest.id
-            }
+            val groupIds = candidateGroups.firstOrNull { group ->
+                group.any { it.id == nearest.id }
+            }.orEmpty().map { it.id }.toSet()
+            val alreadySelected = groupIds.isNotEmpty() && groupIds.all { it in selectedIds }
+            selectedIds = if (alreadySelected) selectedIds - groupIds else selectedIds + groupIds
         }
     }
 
@@ -98,27 +105,40 @@ internal fun ReplacementScreen(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text("输入要修改的内容", style = MaterialTheme.typography.titleMedium)
-        Text(
-            "例如：把460000.00改成123456.78，或把合计金额里的5改成7。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        OutlinedTextField(
-            value = command,
-            onValueChange = {
-                command = it
-                result = null
-                selectedIds = emptySet()
-                searchError = null
-            },
+        Text("文字替换", style = MaterialTheme.typography.titleMedium)
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("修改指令") },
-            placeholder = { Text("把460000.00改成123456.78") },
-            enabled = !isSearching && !isProcessing,
-            minLines = 1,
-            maxLines = 3,
-        )
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = sourceText,
+                onValueChange = {
+                    sourceText = it
+                    result = null
+                    selectedIds = emptySet()
+                    searchError = null
+                },
+                modifier = Modifier.weight(1f),
+                label = { Text("原字符") },
+                placeholder = { Text("例如 26") },
+                enabled = !isSearching && !isProcessing,
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = replacementText,
+                onValueChange = {
+                    replacementText = it
+                    result = null
+                    selectedIds = emptySet()
+                    searchError = null
+                },
+                modifier = Modifier.weight(1f),
+                label = { Text("改成") },
+                placeholder = { Text("例如 97") },
+                enabled = !isSearching && !isProcessing,
+                singleLine = true,
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -132,7 +152,7 @@ internal fun ReplacementScreen(
                         selectedIds = emptySet()
                         searchError = null
                         try {
-                            val found = onFindTargets(command)
+                            val found = onFindTargets(sourceText.trim(), replacementText.trim())
                             result = found
                             selectedIds = found.initialSelectionIds
                             searchError = found.error
@@ -145,7 +165,7 @@ internal fun ReplacementScreen(
                         }
                     }
                 },
-                enabled = command.isNotBlank() && !isSearching && !isProcessing,
+                enabled = sourceText.isNotBlank() && replacementText.isNotBlank() && !isSearching && !isProcessing,
             ) { Text("查找目标") }
             if (isSearching || isProcessing) {
                 CircularProgressIndicator(modifier = Modifier.height(26.dp))
@@ -242,15 +262,7 @@ internal fun ReplacementScreen(
                 )
             }
             Text(
-                text = if (instruction != null &&
-                    dev.shell.photoeditor.ui.ReplacementInstructionParser.graphemes(instruction.sourceText).size > 1
-                ) {
-                    "找到 ${currentResult.matchCount} 组连续字符，每组 ${dev.shell.photoeditor.ui.ReplacementInstructionParser.graphemes(instruction.sourceText).size} 个字格；默认选中唯一匹配组，可逐字确认。"
-                } else if (candidates.size > 1) {
-                    "找到 ${candidates.size} 个候选。点选图片中的字符或下方条目，确认实际要修改的位置。"
-                } else {
-                    "已定位到一个候选，请确认后执行。"
-                },
+                text = "找到 ${candidateGroups.size} 组匹配；每组作为一个完整字符串选择。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -258,14 +270,19 @@ internal fun ReplacementScreen(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                items(candidates, key = { it.id }) { candidate ->
-                    val checked = candidate.id in selectedIds
+                items(
+                    candidateGroups,
+                    key = { group -> group.joinToString("-") { it.id.toString() } },
+                ) { group ->
+                    val groupIds = group.map { it.id }.toSet()
+                    val checked = groupIds.isNotEmpty() && groupIds.all { it in selectedIds }
+                    val matchedText = group.joinToString("") { it.text }
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable(enabled = !isProcessing) {
-                                selectedIds = if (checked) selectedIds - candidate.id
-                                else selectedIds + candidate.id
+                                selectedIds = if (checked) selectedIds - groupIds
+                                else selectedIds + groupIds
                             },
                     ) {
                         Row(
@@ -274,15 +291,15 @@ internal fun ReplacementScreen(
                         ) {
                             Checkbox(
                                 checked = checked,
-                                onCheckedChange = { selectedIds =
-                                    if (it) selectedIds + candidate.id else selectedIds - candidate.id
+                                onCheckedChange = {
+                                    selectedIds = if (it) selectedIds + groupIds else selectedIds - groupIds
                                 },
                                 enabled = !isProcessing,
                             )
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("目标字符：${candidate.text}")
+                                Text("匹配：$matchedText → ${instruction?.replacementText.orEmpty()}")
                                 Text(
-                                    candidate.context.ifBlank { "OCR 识别行未提供上下文" },
+                                    group.firstOrNull()?.context?.ifBlank { "未提供文字行上下文" }.orEmpty(),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -293,7 +310,7 @@ internal fun ReplacementScreen(
             }
         } else {
             Text(
-                text = "先输入指令并查找。OCR 只帮助识别文字和大致位置，实际字形边界由像素算法重新扫描原图。",
+                text = "填写原字符和新字符后查找匹配项。",
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -317,7 +334,7 @@ internal fun ReplacementScreen(
                 },
                 enabled = ready,
             ) {
-                Text("确认替换（${selected.size}）")
+                Text("替换已选匹配（$selectedGroupCount）")
             }
         }
     }
