@@ -199,7 +199,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun realReceiptTeaServiceFee2400To3579RequiresStrictOutputOcrMatch(): Unit {
+    fun realReceiptTeaServiceFee2400To3579RequiresStrictOutputOcrMatch(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
