@@ -1141,12 +1141,21 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
 
 
 def _match_synthesized_alpha_profile(alpha: np.ndarray, target_quantiles: list[float], replacement: str):
-    """Match generated raster AA q10/q50/q90 to original row-edge evidence."""
-    solid = (np.asarray(alpha) >= 128).astype(np.uint8)
+    """Match synthesized edge coverage to the measured target without changing its color or core geometry.
+
+    Start with the original gamma-only calibration. If its three quantiles cannot
+    all match, search a tiny Gaussian edge-softening range, measure the resulting
+    stroke distribution, then apply a monotonic piecewise quantile transfer.
+    The transfer is anchored at alpha=0.5 so the binary ink support is unchanged.
+    No tolerance is widened; failure remains strict when no candidate fits both
+    the AA profile and the stroke-width distribution.
+    """
+    source_alpha = np.asarray(alpha, dtype=np.uint8)
+    solid = source_alpha >= 128
     if not np.any(solid):
         raise RuntimeError(f'SYNTHESIZED_GLYPH_EMPTY character={replacement!r}')
-    skeleton = skeletonize(solid > 0)
-    values = np.asarray(alpha, dtype=np.float32)[skeleton] / 255.0
+    skeleton = skeletonize(solid)
+    values = source_alpha.astype(np.float32)[skeleton] / 255.0
     values = values[(values > 0.02) & (values <= 1.0)]
     if values.size < 3:
         raise RuntimeError(f'SYNTHESIZED_GLYPH_AA_EVIDENCE_INSUFFICIENT character={replacement!r} samples={values.size}')
@@ -1154,24 +1163,112 @@ def _match_synthesized_alpha_profile(alpha: np.ndarray, target_quantiles: list[f
     target_q = np.asarray(target_quantiles, dtype=np.float32)
     if target_q.shape != (3,) or np.any(target_q <= 0.02) or source_q[0] <= 0.02:
         raise RuntimeError(f'SYNTHESIZED_GLYPH_AA_REFERENCE_INVALID character={replacement!r} source={source_q.tolist()} target={target_q.tolist()}')
-    gamma = math.log(float(target_q[0])) / math.log(float(source_q[0])) if source_q[0] < 0.999 else 1.0
-    if not math.isfinite(gamma) or gamma <= 0.0:
-        raise RuntimeError(f'SYNTHESIZED_GLYPH_AA_CALIBRATION_INVALID character={replacement!r} gamma={gamma}')
-    adjusted = np.clip(np.rint(np.power(np.clip(alpha.astype(np.float32) / 255.0, 0.0, 1.0), gamma) * 255.0), 0, 255).astype(np.uint8)
-    predicted = np.power(source_q, gamma)
-    errors = np.abs(predicted - target_q)
     tolerances = np.asarray([0.025, 0.035, 0.060], dtype=np.float32)
-    if np.any(errors > tolerances):
-        raise RuntimeError(f'SYNTHESIZED_GLYPH_AA_PROFILE_MISMATCH character={replacement!r} gamma={gamma:.4f} source={source_q.tolist()} target={target_q.tolist()} predicted={predicted.tolist()} errors={errors.tolist()} tolerances={tolerances.tolist()}')
-    return adjusted, {
-        'method': 'synthesized_centerline_alpha_q10_q50_q90_match',
-        'source_centerline_alpha_q10_q50_q90': [round(float(v), 4) for v in source_q],
-        'target_centerline_alpha_q10_q50_q90': [round(float(v), 4) for v in target_q],
-        'predicted_centerline_alpha_q10_q50_q90': [round(float(v), 4) for v in predicted],
-        'absolute_quantile_errors': [round(float(v), 4) for v in errors],
-        'strict_quantile_tolerances': [0.025, 0.035, 0.060],
-        'gamma': round(float(gamma), 4),
-    }
+    gamma = math.log(float(target_q[0])) / math.log(float(source_q[0])) if source_q[0] < 0.999 else 1.0
+    if math.isfinite(gamma) and gamma > 0.0:
+        adjusted = np.clip(np.rint(np.power(np.clip(source_alpha.astype(np.float32) / 255.0, 0.0, 1.0), gamma) * 255.0), 0, 255).astype(np.uint8)
+        predicted = np.quantile(adjusted[skeleton].astype(np.float32) / 255.0, [0.10, 0.50, 0.90])
+        errors = np.abs(predicted - target_q)
+        if not np.any(errors > tolerances):
+            return adjusted, {
+                'method': 'synthesized_centerline_alpha_q10_q50_q90_gamma_match',
+                'source_centerline_alpha_q10_q50_q90': [round(float(v), 4) for v in source_q],
+                'target_centerline_alpha_q10_q50_q90': [round(float(v), 4) for v in target_q],
+                'predicted_centerline_alpha_q10_q50_q90': [round(float(v), 4) for v in predicted],
+                'absolute_quantile_errors': [round(float(v), 4) for v in errors],
+                'strict_quantile_tolerances': [0.025, 0.035, 0.060],
+                'gamma': round(float(gamma), 4),
+                'foreground_colour_modified': False,
+            }
+    else:
+        errors = np.full(3, np.inf, dtype=np.float32)
+
+    base_stroke = stroke_profile(solid)
+    if base_stroke is None:
+        raise RuntimeError(f'SYNTHESIZED_GLYPH_STROKE_PROFILE_MISSING character={replacement!r}')
+    last_reason = (
+        f'gamma={gamma:.4f}; source={source_q.tolist()}; target={target_q.tolist()}; '
+        f'errors={errors.tolist()}; tolerances={tolerances.tolist()}'
+    )
+    for sigma in (0.08, 0.12, 0.16, 0.20, 0.24, 0.28, 0.32, 0.36, 0.40, 0.45, 0.50):
+        softened = cv2.GaussianBlur(
+            source_alpha, (0, 0), sigmaX=float(sigma), sigmaY=float(sigma),
+            borderType=cv2.BORDER_REPLICATE,
+        )
+        softened_solid = softened >= 128
+        soft_stroke = stroke_profile(softened_solid)
+        if soft_stroke is None:
+            continue
+        stroke_delta = {
+            key: abs(float(soft_stroke[key]) - float(base_stroke[key]))
+            for key in ('median', 'mean', 'p90')
+        }
+        stroke_tolerances = {'median': 0.30, 'mean': 0.35, 'p90': 0.50}
+        if any(stroke_delta[key] > stroke_tolerances[key] for key in stroke_tolerances):
+            continue
+        soft_skeleton = skeletonize(softened_solid)
+        soft_values = softened.astype(np.float32)[soft_skeleton] / 255.0
+        soft_values = soft_values[(soft_values > 0.02) & (soft_values <= 1.0)]
+        if soft_values.size < 3:
+            continue
+        soft_q = np.quantile(soft_values, [0.10, 0.50, 0.90]).astype(np.float32)
+        # A monotonic transfer can only distinguish measured quantiles when their
+        # source levels are distinct. Retain the original 50% coverage pivot so
+        # thresholded ink geometry is exactly unchanged by the transfer itself.
+        if float(soft_q[0]) <= 0.50:
+            continue
+        x_points = np.asarray([0.0, 0.50, *soft_q.tolist(), 1.0], dtype=np.float32)
+        y_points = np.asarray([0.0, 0.50, *target_q.tolist(), 1.0], dtype=np.float32)
+        xp: list[float] = []
+        yp: list[float] = []
+        incompatible = False
+        for x_value, y_value in zip(x_points, y_points):
+            if xp and float(x_value) <= xp[-1] + 1e-5:
+                # Duplicate source levels may share a mapping only when their
+                # measured target levels are already within the strict tolerance.
+                if abs(float(y_value) - yp[-1]) > float(tolerances[min(len(xp)-1, 2)]):
+                    incompatible = True
+                    break
+                yp[-1] = max(yp[-1], float(y_value))
+            else:
+                xp.append(float(x_value))
+                yp.append(float(y_value))
+        if incompatible or len(xp) < 4:
+            continue
+        normalized = softened.astype(np.float32) / 255.0
+        mapped = np.interp(normalized, np.asarray(xp, np.float32), np.asarray(yp, np.float32))
+        output = np.rint(mapped * 255.0).clip(0, 255).astype(np.uint8)
+        # The 0.5 pivot must preserve every thresholded source-ink pixel.
+        if not np.array_equal(output >= 128, softened_solid):
+            continue
+        predicted = np.quantile(output[soft_skeleton].astype(np.float32) / 255.0, [0.10, 0.50, 0.90])
+        quantile_errors = np.abs(predicted - target_q)
+        if np.any(quantile_errors > tolerances):
+            last_reason = (
+                f'sigma={sigma}; source={soft_q.tolist()}; target={target_q.tolist()}; '
+                f'predicted={predicted.tolist()}; errors={quantile_errors.tolist()}'
+            )
+            continue
+        return output, {
+            'method': 'strict_target_quantile_guided_edge_softening_and_monotonic_transfer',
+            'source_centerline_alpha_q10_q50_q90': [round(float(v), 4) for v in soft_q],
+            'target_centerline_alpha_q10_q50_q90': [round(float(v), 4) for v in target_q],
+            'predicted_centerline_alpha_q10_q50_q90': [round(float(v), 4) for v in predicted],
+            'absolute_quantile_errors': [round(float(v), 4) for v in quantile_errors],
+            'strict_quantile_tolerances': [0.025, 0.035, 0.060],
+            'edge_softening_sigma_px': float(sigma),
+            'stroke_distribution_before_softening': {key: round(float(base_stroke[key]), 4) for key in ('median', 'mean', 'p90')},
+            'stroke_distribution_after_softening': {key: round(float(soft_stroke[key]), 4) for key in ('median', 'mean', 'p90')},
+            'stroke_distribution_absolute_errors': {key: round(float(stroke_delta[key]), 4) for key in stroke_delta},
+            'stroke_distribution_strict_tolerances': stroke_tolerances,
+            'thresholded_ink_geometry_preserved_after_transfer': True,
+            'foreground_colour_modified': False,
+            'gamma_baseline_error': [round(float(v), 4) for v in errors],
+        }
+    raise RuntimeError(
+        f'SYNTHESIZED_GLYPH_AA_PROFILE_MISMATCH character={replacement!r}; '
+        f'no_strict_edge_softening_candidate; {last_reason}'
+    )
 
 
 def replace_batch(source_path: Path | None, targets: list[dict], output_path: Path | None, prepared=None,
@@ -1901,15 +1998,3 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
         'row_reports': row_reports,
         'pixel_audit': final_audit,
         'final_pixel_audit': final_audit,
-        'strict_ocr': [{'expected': t['replacement'], 'actual': None, 'pass': None,
-                        'reason': 'PENDING_ANDROID_PADDLEOCR_READBACK'} for t in normalized],
-        'strict_ocr_report': {'method': 'APK_PaddleOCR_external_strict_readback',
-                              'status': 'PENDING_ANDROID_PADDLEOCR', 'targets': len(normalized)},
-        'strict_ocr_pending': True,
-        'pass': final_audit['pass'],
-    }
-    return {
-        'output_png': output_png.tobytes(),
-        'report_json': json.dumps(report, ensure_ascii=False),
-        'target_geometry_json': json.dumps(archives, ensure_ascii=False),
-    }
