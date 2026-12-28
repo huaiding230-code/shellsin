@@ -752,9 +752,10 @@ internal object PythonReferenceReplacement {
             } else {
                 "[]"
             }
-            val excludedObservationIdsJson = JSONArray().apply {
-                selectedIds.sorted().forEach { put(it) }
-            }.toString()
+            // The font fitter excludes the replacement character itself and
+            // the target-1 path excludes source 7. A selected source digit such
+            // as 9 may still contribute style measurements; it is never copied.
+            val excludedObservationIdsJson = "[]"
             val fontFallbackModule = if (needsFontFallback) {
                 Python.getInstance().getModule("receipt_digit_font_fallback").also {
                     fontFallbackPythonModule = it
