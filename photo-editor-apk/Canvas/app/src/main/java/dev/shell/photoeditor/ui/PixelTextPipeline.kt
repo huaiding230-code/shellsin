@@ -161,8 +161,6 @@ internal fun associateVisualHintsWithPixelGlyphs(
         val horizontal = spanX >= spanY
         val crossCoordinate: (VisualCharacterHint) -> Float =
             if (horizontal) ({ it.normalizedCenterY }) else ({ it.normalizedCenterX })
-        val alongCoordinate: (VisualCharacterHint) -> Float =
-            if (horizontal) ({ it.normalizedCenterX }) else ({ it.normalizedCenterY })
         val rowClusters = mutableListOf<MutableList<VisualCharacterHint>>()
         contextHints.sortedBy(crossCoordinate).forEach { hint ->
             val rowIndex = rowClusters.mapIndexedNotNull { index, row ->

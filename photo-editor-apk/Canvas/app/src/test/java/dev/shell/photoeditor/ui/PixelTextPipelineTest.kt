@@ -26,8 +26,8 @@ class PixelTextPipelineTest {
         )
 
         val glyphs = listOf(
-            glyph(0f, 20f, 0f, intArrayOf(502, 503, 504)),
-            glyph(20f, 40f, 20f, intArrayOf(522, 523, 524)),
+            glyph(0f, 20f, 0f, intArrayOf(502, 503, 602, 603, 702, 703)),
+            glyph(20f, 40f, 20f, intArrayOf(522, 523, 622, 623, 722, 723)),
         )
         val hints = listOf(
             VisualCharacterHint(1, "2", 0.29f, 0.20f, 0.99f, "金额26", 11),
