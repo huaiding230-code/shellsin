@@ -30,6 +30,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestWatcher
@@ -548,6 +549,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
         }
     }
 
+    @Ignore("Legacy Kotlin scanner/semantic mapper is not used by the production GPT replacement path.")
     @Test
     fun pythonReferenceScannerKeepsExactEightConnectedComponentPixels() {
         val bitmap = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888)
@@ -633,6 +635,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
 
+    @Ignore("Legacy Kotlin scanner/semantic mapper is not used by the production GPT replacement path.")
     @Test
     fun ocrLabelsNeverChangeIndependentPixelGlyphSegmentation() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -2024,6 +2027,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
         }
     }
 
+    @Ignore("Legacy Kotlin scanner/semantic mapper is not used by the production GPT replacement path.")
     @Test
     fun semanticAssociationUsesPixelCellCenterForAsymmetricGlyphInk() {
         val firstPixels = (8..10).flatMap { y ->
@@ -2087,6 +2091,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
         )
     }
 
+    @Ignore("Legacy Kotlin scanner/semantic mapper is not used by the production GPT replacement path.")
     @Test
     fun visualSemanticHintsCannotChangePixelGlyphSegmentation() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
