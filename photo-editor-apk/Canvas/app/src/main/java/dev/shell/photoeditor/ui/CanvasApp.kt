@@ -538,13 +538,8 @@ fun CanvasApp(
         referenceCharacters: List<VisualCharacterHint>,
     ) {
         if (textReplacementLoading || selectedCharacters.isEmpty()) return
-        val orderedSelectedCharacters = selectedCharacters.sortedWith(
-            compareBy<VisualCharacterHint> { it.normalizedCenterY }
-                .thenBy { it.normalizedCenterX }
-                .thenBy { it.id },
-        )
         val changedGlyphs = try {
-            mapChangedGlyphsToReplacement(instruction, orderedSelectedCharacters)
+            mapChangedGlyphsToReplacement(instruction, selectedCharacters)
         } catch (failure: IllegalArgumentException) {
             textReplacementErrorMessage = failure.message ?: "所选字符与替换指令不匹配。"
             textReplacementError = true

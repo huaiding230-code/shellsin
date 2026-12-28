@@ -139,6 +139,30 @@ class ReplacementInstructionTest {
     }
 
     @Test
+    fun mapsSlightlyTiltedDateSequenceLeftToRight() {
+        val instruction = (ReplacementInstructionParser.parseFields("2026", "1359")
+            as InstructionParseResult.Success).instruction
+        val hints = listOf(
+            hint(1, "2", "水印 2026", 0.20f).copy(normalizedCenterY = 0.503f),
+            hint(2, "0", "水印 2026", 0.30f).copy(normalizedCenterY = 0.507f),
+            hint(3, "2", "水印 2026", 0.40f).copy(normalizedCenterY = 0.500f),
+            hint(4, "6", "水印 2026", 0.50f).copy(normalizedCenterY = 0.504f),
+        )
+
+        val resolved = resolveReplacementInstruction(instruction, hints)
+        assertEquals(1, resolved.matchCount)
+        assertEquals("2026", resolved.candidateGroups.single().joinToString("") { it.text })
+        assertEquals(
+            listOf("1", "3", "5", "9"),
+            mapReplacementTextToSelection(instruction, resolved.candidates.reversed()),
+        )
+        assertEquals(
+            listOf(1, 2, 3, 4),
+            mapChangedGlyphsToReplacement(instruction, resolved.candidates.reversed()).map { it.first.id },
+        )
+    }
+
+    @Test
     fun rejectsDifferentSourceAndReplacementCharacterCounts() {
         assertTrue(
             ReplacementInstructionParser.parse("把金额中的460000.00改成1234567.89")

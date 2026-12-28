@@ -962,6 +962,38 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     }
 
 
+def single_document_shape_donor_is_reliable(report: dict | None) -> tuple[bool, dict]:
+    """Reject a one-sample shape donor when its stroke profile has no stable shaft."""
+    report = report or {}
+    stroke = report.get('donor_stroke') or {}
+    if stroke.get('measurement') != 'skeleton_all_centerline_fallback':
+        return True, {'reason': 'STABLE_INTERIOR_SKELETON_PROFILE'}
+    row = report.get('target_row_stroke_reference') or {}
+    try:
+        donor_median = float(stroke['median'])
+        donor_mean = float(stroke['mean'])
+        row_median = float(row['median'])
+        row_mean = float(row['mean'])
+    except (KeyError, TypeError, ValueError):
+        return False, {'reason': 'UNSTABLE_DONOR_PROFILE_AND_MISSING_ROW_REFERENCE'}
+    median_tolerance = max(0.35, row_median * 0.12)
+    mean_tolerance = max(0.35, row_mean * 0.12)
+    errors = {
+        'median': abs(donor_median - row_median),
+        'mean': abs(donor_mean - row_mean),
+    }
+    tolerances = {'median': median_tolerance, 'mean': mean_tolerance}
+    reliable = all(errors[key] <= tolerances[key] for key in errors)
+    return reliable, {
+        'reason': 'FALLBACK_SKELETON_PROFILE_WITHIN_ROW_TOLERANCE' if reliable
+                  else 'FALLBACK_SKELETON_PROFILE_MISMATCH',
+        'donor_stroke': {'median': donor_median, 'mean': donor_mean},
+        'target_row_stroke': {'median': row_median, 'mean': row_mean},
+        'absolute_errors': errors,
+        'strict_tolerances': tolerances,
+    }
+
+
 def single_native_glyph_sdf(donor: Glyph, target: Glyph, inventory, labels, target_width: int | None = None):
     """Build a high-resolution SDF from one real document glyph, preserving its topology."""
     mask = component_mask(labels, donor)
@@ -1370,6 +1402,27 @@ def _match_synthesized_alpha_profile(alpha: np.ndarray, target_quantiles: list[f
     )
 
 
+def native_pixel_donor_fit_is_unsafe(
+    donor_width: int,
+    donor_height: int,
+    target_height: int,
+    render_height: int,
+    cell_width: int,
+) -> bool:
+    """Use a real same-row bitmap donor for harmless one-pixel geometry differences.
+
+    fit_native_alpha_to_cell already supports at most one pixel of width/height
+    correction. Rejecting a one-pixel height delta here needlessly routes a real
+    glyph through SDF erosion, which can erase small features such as the top flag
+    on a photographed digit '1'.
+    """
+    return (
+        abs(int(donor_height) - int(render_height)) > 1
+        or abs(int(target_height) - int(render_height)) > 1
+        or int(donor_width) > int(cell_width) + 1
+    )
+
+
 def replace_batch(source_path: Path | None, targets: list[dict], output_path: Path | None, prepared=None,
                   font_library_bytes: bytes = b''):
     prepared = prepared if prepared is not None else prepare_reference_image(source_path)
@@ -1552,10 +1605,9 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             donor_is_same_row_style_source = (donor_selection_report.get('same_visual_row_donor') or
                                                donor_selection_report.get('near_same_style_row_donor'))
             exact_native_geometry = (pixel_donor.w == tg.w and pixel_donor.h == tg.h)
-            native_fit_unsafe = (
-                abs(int(pixel_donor.h) - int(render_height)) > 0 or
-                abs(int(tg.h) - int(render_height)) > 0 or
-                int(pixel_donor.w) > int(cell['cell_width'])
+            native_fit_unsafe = native_pixel_donor_fit_is_unsafe(
+                pixel_donor.w, pixel_donor.h, tg.h,
+                render_height, int(cell['cell_width']),
             )
             needs_shape_sdf = (
                 native_fit_unsafe or
@@ -1691,6 +1743,19 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                         'method': 'prefer_same_document_fitted_font_for_missing_seven',
                         'reason': 'single_document_seven_has_unmatched_aspect_ratio',
                     }
+                if shape_donor is not None:
+                    shape_reliable, shape_quality_report = single_document_shape_donor_is_reliable(
+                        shape_donor_report
+                    )
+                    shape_donor_report = dict(shape_donor_report or {})
+                    shape_donor_report['shape_donor_quality'] = shape_quality_report
+                    if not shape_reliable:
+                        document_failure = (
+                            'SINGLE_DOCUMENT_SHAPE_DONOR_REJECTED '
+                            + json.dumps(shape_quality_report, ensure_ascii=False)
+                        )
+                        shape_donor_report['rejected_reason'] = document_failure
+                        shape_donor = None
                 if shape_donor is not None:
                     natural_width = int(shape_donor_report['render_width_from_source_aspect_ratio'])
                     if natural_width > int(cell['cell_width']) + 1:

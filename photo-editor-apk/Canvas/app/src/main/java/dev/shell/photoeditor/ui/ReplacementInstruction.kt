@@ -193,6 +193,43 @@ internal data class VisualCharacterHint(
     val regionId: Int = -1,
 )
 
+private const val VISUAL_ROW_CENTER_TOLERANCE = 0.014f
+
+/** Group OCR hints into visual rows, then read each row strictly left-to-right. */
+internal fun groupVisualCharacterRows(
+    characters: List<VisualCharacterHint>,
+): List<List<VisualCharacterHint>> {
+    if (characters.isEmpty()) return emptyList()
+    val clusters = mutableListOf<MutableList<VisualCharacterHint>>()
+    characters.sortedWith(
+        compareBy<VisualCharacterHint> { it.normalizedCenterY }
+            .thenBy { it.normalizedCenterX }
+            .thenBy { it.id },
+    ).forEach { hint ->
+        val matchingRow = clusters.mapIndexedNotNull { index, row ->
+            val centerY = row.map { it.normalizedCenterY }.average().toFloat()
+            val delta = kotlin.math.abs(hint.normalizedCenterY - centerY)
+            if (delta <= VISUAL_ROW_CENTER_TOLERANCE) index to delta else null
+        }.minByOrNull { it.second }?.first
+        if (matchingRow == null) clusters += mutableListOf(hint)
+        else clusters[matchingRow] += hint
+    }
+    return clusters.sortedBy { row ->
+        row.map { it.normalizedCenterY }.average()
+    }.map { row ->
+        row.sortedWith(
+            compareBy<VisualCharacterHint> { it.normalizedCenterX }
+                .thenBy { it.normalizedCenterY }
+                .thenBy { it.id },
+        )
+    }
+}
+
+/** Flatten visual rows in reading order; same-row horizontal position is authoritative. */
+internal fun sortVisualCharactersInReadingOrder(
+    characters: List<VisualCharacterHint>,
+): List<VisualCharacterHint> = groupVisualCharacterRows(characters).flatten()
+
 internal data class ReplacementSearchResult(
     val instruction: ReplacementInstruction?,
     val candidates: List<VisualCharacterHint>,
@@ -237,20 +274,8 @@ internal fun resolveReplacementInstruction(
             .sortedWith(compareBy<VisualCharacterHint> { it.normalizedCenterY }.thenBy { it.normalizedCenterX })
             .map { listOf(it) }
     } else {
-        val rowTolerance = 0.014f
-        val rows = contextual.groupBy { normalize(it.context) }.values.flatMap { contextHints ->
-            val clusters = mutableListOf<MutableList<VisualCharacterHint>>()
-            contextHints.sortedBy { it.normalizedCenterY }.forEach { hint ->
-                val matchingRow = clusters.mapIndexedNotNull { index, row ->
-                    val centerY = row.map { it.normalizedCenterY }.average().toFloat()
-                    val delta = kotlin.math.abs(hint.normalizedCenterY - centerY)
-                    if (delta <= rowTolerance) index to delta else null
-                }.minByOrNull { it.second }?.first
-                if (matchingRow == null) clusters += mutableListOf(hint)
-                else clusters[matchingRow] += hint
-            }
-            clusters
-        }
+        val rows = contextual.groupBy { normalize(it.context) }.values
+            .flatMap(::groupVisualCharacterRows)
 
         val sequences = mutableListOf<List<VisualCharacterHint>>()
         rows.forEach { row ->
@@ -265,7 +290,7 @@ internal fun resolveReplacementInstruction(
                 val textMatches = candidate.map { it.text } == sourceGraphemes
                 val ySpan = candidate.maxOf { it.normalizedCenterY } -
                     candidate.minOf { it.normalizedCenterY }
-                if (textMatches && ySpan <= rowTolerance) {
+                if (textMatches && ySpan <= VISUAL_ROW_CENTER_TOLERANCE) {
                     sequences += candidate.toList()
                     // Matches are non-overlapping so "ALL" can never select a glyph twice.
                     start += sourceGraphemes.size
@@ -351,11 +376,7 @@ internal fun mapReplacementTextToSelection(
         "请选择完整的一组“${instruction.sourceText}”字符，不要只选其中一部分。"
     }
 
-    val ordered = selectedCharacters.sortedWith(
-        compareBy<VisualCharacterHint> { it.normalizedCenterY }
-            .thenBy { it.normalizedCenterX }
-            .thenBy { it.id },
-    )
+    val ordered = sortVisualCharactersInReadingOrder(selectedCharacters)
     val groups = ordered.chunked(sourceGraphemes.size)
     groups.forEach { group ->
         require(group.map { it.text } == sourceGraphemes) {
@@ -377,11 +398,7 @@ internal fun mapChangedGlyphsToReplacement(
     instruction: ReplacementInstruction,
     selectedCharacters: List<VisualCharacterHint>,
 ): List<Pair<VisualCharacterHint, String>> {
-    val ordered = selectedCharacters.sortedWith(
-        compareBy<VisualCharacterHint> { it.normalizedCenterY }
-            .thenBy { it.normalizedCenterX }
-            .thenBy { it.id },
-    )
+    val ordered = sortVisualCharactersInReadingOrder(selectedCharacters)
     val mapped = mapReplacementTextToSelection(instruction, ordered)
     return ordered.zip(mapped).filter { (target, replacement) ->
         target.text != replacement

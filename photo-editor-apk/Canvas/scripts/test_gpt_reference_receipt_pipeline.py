@@ -14,7 +14,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from gpt_reference_receipt_pipeline import replace_batch_from_android_bytes
+from gpt_reference_receipt_pipeline import (
+    native_pixel_donor_fit_is_unsafe,
+    replace_batch_from_android_bytes,
+    single_document_shape_donor_is_reliable,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = ROOT / "testdata" / "regression" / "images" / "user_receipt_5618.png"
@@ -97,6 +101,33 @@ def run(requests: list[dict]) -> tuple[np.ndarray, dict, list[dict]]:
 
 def main() -> None:
     import hashlib
+
+    # Regression: the photographed watermark's native '1' is 13x33 while
+    # the edited date row is 34 px high. A one-pixel correction must keep the
+    # real antialiased glyph instead of rebuilding its short top flag through SDF.
+    assert not native_pixel_donor_fit_is_unsafe(
+        donor_width=13, donor_height=33, target_height=34,
+        render_height=34, cell_width=22,
+    ), "ONE_PIXEL_NATIVE_DONOR_MUST_REMAIN_NATIVE"
+    assert native_pixel_donor_fit_is_unsafe(
+        donor_width=13, donor_height=31, target_height=34,
+        render_height=34, cell_width=22,
+    ), "LARGE_HEIGHT_MISMATCH_MUST_REJECT_NATIVE_DONOR"
+    assert native_pixel_donor_fit_is_unsafe(
+        donor_width=24, donor_height=33, target_height=34,
+        render_height=34, cell_width=22,
+    ), "DONOR_MUST_NOT_BE_CLIPPED_BY_MORE_THAN_ONE_PIXEL"
+
+    unreliable_shape = {
+        "donor_stroke": {
+            "median": 6.0, "mean": 4.9075,
+            "measurement": "skeleton_all_centerline_fallback",
+        },
+        "target_row_stroke_reference": {"median": 4.0, "mean": 4.0715},
+    }
+    reliable, quality = single_document_shape_donor_is_reliable(unreliable_shape)
+    assert not reliable, "UNRELIABLE_SINGLE_GLYPH_SHAPE_MUST_FALL_BACK_TO_FONT_LIBRARY"
+    assert quality["reason"] == "FALLBACK_SKELETON_PROFILE_MISMATCH"
 
     assert IMAGE.is_file(), f"REAL_RECEIPT_FIXTURE_MISSING: {IMAGE}"
     assert FONT_LIBRARY.is_file() and FONT_LIBRARY.stat().st_size > 0, (
