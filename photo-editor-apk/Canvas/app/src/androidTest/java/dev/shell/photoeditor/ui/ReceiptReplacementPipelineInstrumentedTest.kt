@@ -198,6 +198,121 @@ class ReceiptReplacementPipelineInstrumentedTest {
         }
     }
 
+    @Test
+    fun realReceiptTeaServiceFee2400To3579RequiresStrictOutputOcrMatch(): Unit {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        val testContext = instrumentation.context
+        val modelDirectory = ModelStorage.directory(appContext)
+        listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
+            testContext.assets.open("models/" + name).use { input ->
+                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
+            }
+        }
+
+        PythonReferenceReplacement.prepareRuntime(appContext)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+        val source = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
+            BitmapFactory.decodeStream(input) ?: error("Could not decode original user receipt")
+        }
+        var recognizer: PaddleOCR? = null
+        var patch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        try {
+            assertEquals(974, source.width)
+            assertEquals(1615, source.height)
+            recognizer = PaddleOCR.create(
+                appContext,
+                PaddleOCRConfig(
+                    detLimitSideLen = 64,
+                    detLimitType = "min",
+                    detMaxSideLimit = 4000,
+                    recBatchSize = 1,
+                ),
+                EngineConfig(numThreads = 2),
+                File(modelDirectory, "ocr_det.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.yml").absolutePath,
+            )
+            val ocrResult = recognizer.recognize(source)
+            val ocrRegions = buildOcrTextRegions(ocrResult.results)
+            val receiptLines = groupOcrTextRegions(ocrRegions)
+            val feeLine = receiptLines.firstOrNull { line ->
+                formatOcrTextLine(line).contains("Tea Service Fee", ignoreCase = true)
+            } ?: error(
+                "STRICT_TARGET_SELECTION_FAILED: PaddleOCR did not identify the Tea Service Fee row; " +
+                    "lines=" + receiptLines.joinToString(" | ") { formatOcrTextLine(it) },
+            )
+            val lineCharacters = feeLine.regions
+                .flatMap { it.characters }
+                .filter { !it.isVertical && it.quadrilateral.size == 4 }
+                .sortedBy { it.bounds.left }
+            val matches = lineCharacters.windowed(4).filter { window ->
+                window.map { it.text } == listOf("2", "4", "0", "0")
+            }
+            assertEquals(
+                "STRICT_TARGET_SELECTION_FAILED: expected one exact consecutive 2400 sequence in Tea Service Fee; " +
+                    "line=" + formatOcrTextLine(feeLine) + "; characters=" +
+                    lineCharacters.joinToString(" ") { "${it.text}#${it.id}@${it.bounds}" },
+                1,
+                matches.size,
+            )
+            val targets = matches.single()
+            assertEquals(4, targets.map { it.id }.toSet().size)
+            recognizer.release()
+            recognizer = null
+
+            // The production capture path must choose GPT's exact 25/11 adaptive
+            // foreground mask for this digit-to-digit transaction.
+            val replacements = listOf("3", "5", "7", "9")
+            val capture = captureTextCharacterSnapshotsFromOcr(
+                image = source.asImageBitmap(),
+                characters = targets,
+                referenceCharacters = ocrRegions.flatMap { it.characters },
+                replacements = replacements,
+            )
+            assertEquals(4, capture.snapshots.size)
+            assertTrue(
+                "Numeric capture did not use the GPT adaptive mask",
+                capture.diagnostics.any { it.contains("使用 GPT 参考算法原样生成掩码") },
+            )
+
+            val replacement = PythonReferenceReplacement.replace(
+                context = appContext,
+                source = source,
+                selectedCharacters = capture.selectedPixelCharacters,
+                referenceCharacters = capture.referencePixelCharacters,
+                replacements = replacements,
+                approvedImageGlyphSampleIdsByTargetId =
+                    capture.approvedImageGlyphSampleIdsByTargetId,
+                crossRowImageGlyphSampleIdsByTargetId =
+                    capture.crossRowImageGlyphSampleIdsByTargetId,
+                batchScan = capture.batchScan,
+            )
+            patch = replacement
+
+            val strictChecks = verifyRenderedReplacementCharacters(
+                context = appContext,
+                source = source,
+                patch = replacement,
+                targets = capture.selectedPixelCharacters,
+                replacements = replacements,
+            )
+            assertEquals(4, strictChecks.size)
+            assertTrue(
+                "Every requested output character must be explicitly OCR-verified",
+                strictChecks.all { it.contains("严格字符核验 PASS") },
+            )
+            Log.i(
+                "PhotoEditorE2E",
+                "TEA_SERVICE_FEE_2400_TO_3579_STRICT_PASS " + strictChecks.joinToString(" | "),
+            )
+        } finally {
+            runCatching { recognizer?.release() }
+            patch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            source.recycle()
+        }
+    }
+
     private fun toVisualHints(
         source: Bitmap,
         characters: List<OcrCharacterRegion>,
