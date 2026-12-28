@@ -411,10 +411,40 @@ def build_digit_model_from_bytes(
         )
         _, target_match = _find_component(binary, (float(target_x), float(target_y)))
         _, target_label, target_box, _ = target_match
-        target_height = int(target_box[3])
+        target_x0, target_y0, target_width, target_height = map(int, target_box[:4])
         resolved, _, _, _ = _resolve_observation_components(binary, observations, excluded_ids)
         labels = None
         scan_method = "font_fallback_internal_scan"
+    # Font matching uses the selected digit's visual line, not unrelated rows.
+    # Lowercase letters share its baseline even though their glyph boxes are shorter.
+    target_baseline = float(target_y0 + target_height)
+    target_center_x = float(target_x0 + target_width * 0.5)
+    same_row_tolerance = max(3.0, target_height * 0.18)
+    horizontal_limit = max(120.0, target_height * 12.0)
+    same_row = [
+        entry for entry in resolved
+        if abs(float(entry["y"] + entry["h"]) - target_baseline) <= same_row_tolerance
+        and abs(float(entry["x"] + entry["w"] * 0.5) - target_center_x) <= horizontal_limit
+    ]
+    same_row_types = {entry["text"] for entry in same_row if entry["text"] != target_character}
+    if len(same_row) >= 6 and len(same_row_types) >= 3:
+        font_observations = same_row
+        font_fit_scope = "same_visual_row"
+    else:
+        nearby_style = [
+            entry for entry in resolved
+            if abs(float(entry["y"] + entry["h"]) - target_baseline) <= 35.0
+            and abs(int(entry["h"]) - target_height) <= max(2, int(round(target_height * 0.20)))
+            and abs(float(entry["x"] + entry["w"] * 0.5) - target_center_x) <= horizontal_limit
+        ]
+        nearby_types = {entry["text"] for entry in nearby_style if entry["text"] != target_character}
+        if len(nearby_style) >= 6 and len(nearby_types) >= 3:
+            font_observations = nearby_style
+            font_fit_scope = "adjacent_same_size_rows"
+        else:
+            font_observations = resolved
+            font_fit_scope = "whole_image_last_resort"
+
     document_samples = [entry for entry in resolved if entry["text"] == target_character]
     document_model = _build_document_digit_model(document_samples, target_height)
     if document_model is not None:
@@ -437,20 +467,20 @@ def build_digit_model_from_bytes(
         model, font_report = font_runtime.build_font_library_model(
             bytes(font_library_bytes),
             binary,
-            resolved,
+            font_observations,
             top_count=font_runtime.TOP_FONTS,
             target_class="alnum",
             target_character=target_character,
             labels=labels,
         )
-        font_report["font_fit_sample_scope"] = "same_row_ascii_alphanumeric_excluding_target_character"
+        font_report["font_fit_sample_scope"] = font_fit_scope + "_ascii_alphanumeric_excluding_target_character"
     except RuntimeError as failure:
         if not str(failure).startswith("FONT_FIT_INSUFFICIENT_PEER_SAMPLES"):
             raise
         model, font_report = font_runtime.build_font_library_model(
             bytes(font_library_bytes),
             binary,
-            resolved,
+            font_observations,
             top_count=font_runtime.TOP_FONTS,
             target_class="digit",
             target_character=target_character,
