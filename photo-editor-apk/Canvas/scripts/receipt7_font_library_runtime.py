@@ -322,6 +322,10 @@ def build_font_library_model(
         target_shape_selection["method"] = "peer_fitted_font_with_flag_foot_and_row_stroke_constraints"
         target_shape_selection["candidate_count"] = len(candidate_geometry)
         target_shape_selection["compatible_candidate_count"] = len(compatible)
+        target_shape_selection["reference_height_px"] = int(target_reference_height)
+        target_shape_selection["target_glyph_aspect_ratio"] = round(
+            float(selected_mask.shape[1]) / max(float(selected_mask.shape[0]), 1.0), 6
+        )
     else:
         chosen = results[:min(top_count, len(results))]
 
