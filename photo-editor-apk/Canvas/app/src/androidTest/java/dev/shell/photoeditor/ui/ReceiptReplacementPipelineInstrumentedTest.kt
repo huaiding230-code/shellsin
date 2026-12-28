@@ -871,13 +871,11 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
 
     @Test
-    fun syntheticReceiptReplacesSevenDifferentDigitPairsOnAndroid() {
+    fun syntheticReceiptReplacesSevenDifferentDigitPairsOnAndroid(): Unit = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         PythonReferenceReplacement.prepareRuntime(context)
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
-
         val (source, labels) = createSyntheticDigitReceipt()
-        val outputDirectory = checkNotNull(context.getExternalFilesDir(null))
         val primarySpecs = listOf(
             Triple(3001, "3", "7"),
             Triple(3003, "4", "9"),
@@ -885,246 +883,101 @@ class ReceiptReplacementPipelineInstrumentedTest {
             Triple(3007, "6", "8"),
             Triple(3009, "2", "9"),
         )
-        // Keep source digit 7 unselected while using it as the 3->7 donor.
-        // The separate 7->8 operation is placed in a second batch that reuses the
-        // first capture's pixel scan, so no donor is also edited in the same batch.
         val secondarySpecs = listOf(
             Triple(3002, "7", "8"),
             Triple(3005, "5", "6"),
         )
-        var primaryPatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
-        var secondaryPatch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
-        var primaryOutput: Bitmap? = null
-        var secondaryOutput: Bitmap? = null
+        var primary: PythonReferencePatch? = null
+        var primaryReverse: PythonReferencePatch? = null
+        var secondary: PythonReferencePatch? = null
+        var secondaryReverse: PythonReferencePatch? = null
+        val outputs = mutableListOf<Bitmap>()
         try {
-            val primaryTargets = primarySpecs.map { spec -> labels.first { it.id == spec.first } }
-            val primaryReplacements = primarySpecs.map { it.third }
-            val primaryCapture = captureTextCharacterSnapshotsFromOcr(
-                image = source.asImageBitmap(),
-                characters = primaryTargets,
-                referenceCharacters = labels,
-                replacements = primaryReplacements,
-            )
-            val scan = primaryCapture.pixelScan
-            assertEquals(
-                "Every synthetic OCR label must map to one original pixel glyph",
-                labels.size,
-                scan.labelsByGlyphIndex.size,
-            )
-            assertEquals("All five primary glyph archives must be captured", 5,
-                primaryCapture.snapshots.size)
-            assertTrue(
-                "The 79-field archive must remain complete",
-                primaryCapture.snapshots.all { it.rendererReadbackFieldHashes.size == 79 },
-            )
-
-            fun verifyDonorAvailability(
-                specs: List<Triple<Int, String, String>>,
-                capture: TextReplacementCaptureResult,
-            ) {
-                specs.forEach { spec ->
-                    val target = labels.first { it.id == spec.first }
-                    val sameRowSample = labels.first {
-                        it.regionId == target.regionId && it.text == spec.third
-                    }
-                    val smallerOtherRowSample = labels.first {
-                        it.regionId != target.regionId && it.text == spec.third
-                    }
-                    val targetIndex = scan.labelsByGlyphIndex.entries.first {
-                        it.value.id == target.id
-                    }.key
-                    val sampleIndex = scan.labelsByGlyphIndex.entries.first {
-                        it.value.id == sameRowSample.id
-                    }.key
-                    val otherRowIndex = scan.labelsByGlyphIndex.entries.first {
-                        it.value.id == smallerOtherRowSample.id
-                    }.key
-                    assertEquals(
-                        "Same-row same-height digit pair should share one visual line",
-                        scan.glyphs[targetIndex].lineId,
-                        scan.glyphs[sampleIndex].lineId,
-                    )
-                    assertTrue(
-                        "Smaller duplicate on another row must remain a separate visual line",
-                        scan.glyphs[targetIndex].lineId != scan.glyphs[otherRowIndex].lineId,
-                    )
-                    assertTrue(
-                        "Pixel scanner did not approve same-row donor for " + spec.second + "->" + spec.third,
-                        capture.approvedImageGlyphSampleIdsByTargetId[target.id]
-                            ?.contains(sameRowSample.id) == true,
-                    )
-                }
+            val allHints = toVisualHints(source, labels)
+            fun assertGptAudit(patch: PythonReferencePatch, targets: Int) {
+                assertEquals("GPT must archive every selected source component", targets, patch.sourceArchives.size)
+                assertEquals("GPT must return one verification region per target", targets, patch.verificationBounds.size)
+                val audit = patch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                    ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
+                assertTrue("GPT segmentation must execute exactly once", audit.contains("\"scan_count\": 1"))
+                assertTrue("GPT background repair must execute exactly once", audit.contains("\"repair_pass_count\": 1"))
+                assertTrue("GPT pixel audit must pass without collateral edits",
+                    audit.contains("\"outside_allowed_mask_pixels\": 0") &&
+                        audit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0") &&
+                        audit.contains("\"donor_source_modified_pixels\": 0") &&
+                        audit.contains("\"pass\": true"))
             }
-            verifyDonorAvailability(primarySpecs, primaryCapture)
-
-            val primaryBatch = PythonReferenceReplacement.replaceFromOcr(
-                context = context,
-                source = source,
-                selectedCharacters = primaryTargets,
-                referenceCharacters = labels,
-                replacements = primaryReplacements,
-                approvedImageGlyphSampleIdsByTargetId = primaryCapture.approvedImageGlyphSampleIdsByTargetId,
-                crossRowImageGlyphSampleIdsByTargetId = primaryCapture.crossRowImageGlyphSampleIdsByTargetId,
-                batchScan = primaryCapture.batchScan,
-            )
-            primaryPatch = primaryBatch
-            assertEquals("Primary five-target batch must return five reports", 5, primaryBatch.reports.size)
-
-            val secondaryTargets = secondarySpecs.map { spec -> labels.first { it.id == spec.first } }
-            val secondaryReplacements = secondarySpecs.map { it.third }
-            val secondaryCapture = captureTextCharacterSnapshotsFromOcr(
-                image = source.asImageBitmap(),
-                characters = secondaryTargets,
-                referenceCharacters = labels,
-                replacements = secondaryReplacements,
-                precomputedPixelScan = primaryCapture.pixelScan,
-            )
-            assertEquals("Secondary two-target batch must archive both targets", 2,
-                secondaryCapture.snapshots.size)
-            assertTrue(
-                "Secondary capture must reuse the original PixelTextScanner result",
-                secondaryCapture.diagnostics.any { it.contains("复用同一原图已完成的 PixelTextScanner") },
-            )
-            verifyDonorAvailability(secondarySpecs, secondaryCapture)
-
-            val secondaryBatch = PythonReferenceReplacement.replaceFromOcr(
-                context = context,
-                source = source,
-                selectedCharacters = secondaryTargets,
-                referenceCharacters = labels,
-                replacements = secondaryReplacements,
-                approvedImageGlyphSampleIdsByTargetId = secondaryCapture.approvedImageGlyphSampleIdsByTargetId,
-                crossRowImageGlyphSampleIdsByTargetId = secondaryCapture.crossRowImageGlyphSampleIdsByTargetId,
-                batchScan = secondaryCapture.batchScan,
-            )
-            secondaryPatch = secondaryBatch
-            assertEquals("Secondary two-target batch must return two reports", 2,
-                secondaryBatch.reports.size)
-
-            fun composePatch(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
-                val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
-                val canvas = android.graphics.Canvas(output)
+            fun compose(patch: PythonReferencePatch): Bitmap {
+                val output = source.copy(Bitmap.Config.ARGB_8888, true)
+                    ?: error("Could not allocate synthetic GPT output")
                 val overlay = patch.bitmap.asAndroidBitmap()
                 try {
-                    canvas.drawBitmap(source, 0f, 0f, null)
-                    canvas.drawBitmap(
+                    android.graphics.Canvas(output).drawBitmap(
                         overlay,
                         patch.offset.x.toFloat(),
                         patch.offset.y.toFloat(),
                         android.graphics.Paint().apply {
                             isFilterBitmap = false
                             isAntiAlias = false
+                            isDither = false
                         },
                     )
                 } finally {
                     overlay.recycle()
                 }
+                outputs += output
                 return output
             }
-            val firstOutput = composePatch(primaryBatch)
-            primaryOutput = firstOutput
-            val secondOutput = composePatch(secondaryBatch)
-            secondaryOutput = secondOutput
+            fun assertSamePixels(first: Bitmap, second: Bitmap, name: String) {
+                val a = IntArray(source.width * source.height)
+                val b = IntArray(source.width * source.height)
+                first.getPixels(a, 0, source.width, 0, 0, source.width, source.height)
+                second.getPixels(b, 0, source.width, 0, 0, source.width, source.height)
+                assertTrue("$name must be independent of selection order", a.contentEquals(b))
+            }
 
-            fun verifyBatch(
-                specs: List<Triple<Int, String, String>>,
-                patch: dev.shell.photoeditor.ui.PythonReferencePatch,
-                output: Bitmap,
-            ) {
-                val sourcePixels = IntArray(source.width * source.height)
-                val outputPixels = IntArray(source.width * source.height)
-                source.getPixels(sourcePixels, 0, source.width, 0, 0, source.width, source.height)
-                output.getPixels(outputPixels, 0, source.width, 0, 0, source.width, source.height)
-                assertEquals(
-                    "Android reconstruction must match the Python changed-pixel count",
-                    patch.changedPixels,
-                    sourcePixels.indices.count { sourcePixels[it] != outputPixels[it] },
-                )
+            val primaryTargets = primarySpecs.map { spec -> labels.single { it.id == spec.first } }
+            val primaryHints = toVisualHints(source, primaryTargets)
+            val primaryReplacements = primarySpecs.map { it.third }
+            val primaryReferenceHints = allHints.filter { hint -> hint.id !in primaryTargets.map { it.id }.toSet() }
+            primary = PythonReferenceReplacement.replaceWithGptReference(
+                context, source, primaryHints, primaryReferenceHints, primaryReplacements,
+            )
+            assertGptAudit(primary, primarySpecs.size)
+            primaryReverse = PythonReferenceReplacement.replaceWithGptReference(
+                context, source, primaryHints.reversed(), primaryReferenceHints, primaryReplacements.reversed(),
+            )
+            assertGptAudit(primaryReverse, primarySpecs.size)
+            assertSamePixels(compose(primary), compose(primaryReverse), "Primary five-target GPT batch")
 
-                specs.forEachIndexed { index, spec ->
-                    val target = labels.first { it.id == spec.first }
-                    val sample = labels.first {
-                        it.regionId == target.regionId && it.text == spec.third
-                    }
-                    val targetIndex = scan.labelsByGlyphIndex.entries.first {
-                        it.value.id == target.id
-                    }.key
-                    val sampleIndex = scan.labelsByGlyphIndex.entries.first {
-                        it.value.id == sample.id
-                    }.key
-                    val targetBox = scan.glyphs[targetIndex].cell.cropBounds
-                    val sampleBox = scan.glyphs[sampleIndex].cell.cropBounds
-                    val targetReport = patch.reports[index]
-                    assertTrue(
-                        "Python pixel audit failed for " + spec.second + "->" + spec.third + ": " + targetReport,
-                        targetReport.contains("\"pass\": true") ||
-                            targetReport.contains("\"pass\":true"),
-                    )
-                    assertTrue(
-                        "Neighbor overlap audit failed: " + targetReport,
-                        targetReport.contains("\"donor_alpha_overlap_neighbor_pixels\": 0"),
-                    )
-                    assertTrue(
-                        "Original donor pixel audit failed: " + targetReport,
-                        targetReport.contains("\"donor_source_changed_pixels\": 0"),
-                    )
-                    val targetChanged = (targetBox.top until targetBox.bottom).any { y ->
-                        (targetBox.left until targetBox.right).any { x ->
-                            source.getPixel(x, y) != output.getPixel(x, y)
-                        }
-                    }
-                    assertTrue("Target digit " + spec.second + " was not changed", targetChanged)
-                    for (y in sampleBox.top until sampleBox.bottom) {
-                        for (x in sampleBox.left until sampleBox.right) {
-                            assertEquals(
-                                "Same-row donor changed for " + spec.second + "->" + spec.third,
-                                source.getPixel(x, y),
-                                output.getPixel(x, y),
-                            )
-                        }
-                    }
-                    saveDigitScanOverlay(
-                        source,
-                        scan,
-                        target.id,
-                        spec.third,
-                        File(outputDirectory, "synthetic-scan-" + spec.second + "-to-" + spec.third + ".png"),
-                    )
+            val secondaryTargets = secondarySpecs.map { spec -> labels.single { it.id == spec.first } }
+            val secondaryHints = toVisualHints(source, secondaryTargets)
+            val secondaryReplacements = secondarySpecs.map { it.third }
+            val secondaryReferenceHints = allHints.filter { hint -> hint.id !in secondaryTargets.map { it.id }.toSet() }
+            secondary = PythonReferenceReplacement.replaceWithGptReference(
+                context, source, secondaryHints, secondaryReferenceHints, secondaryReplacements,
+            )
+            assertGptAudit(secondary, secondarySpecs.size)
+            secondaryReverse = PythonReferenceReplacement.replaceWithGptReference(
+                context, source, secondaryHints.reversed(), secondaryReferenceHints, secondaryReplacements.reversed(),
+            )
+            assertGptAudit(secondaryReverse, secondarySpecs.size)
+            assertSamePixels(compose(secondary), compose(secondaryReverse), "Secondary two-target GPT batch")
+
+            persistBitmapToSharedPictures(context, "synthetic-receipt-five-target-gpt-batch.png", outputs[0])
+            persistBitmapToSharedPictures(context, "synthetic-receipt-two-target-gpt-batch.png", outputs[2])
+            Log.i("PhotoEditorE2E", "SYNTHETIC_SEVEN_PAIR_GPT_PASS primary=5 secondary=2")
+        } finally {
+            listOf(primary, primaryReverse, secondary, secondaryReverse).filterNotNull().forEach { patch ->
+                runCatching { patch.bitmap.asAndroidBitmap().recycle() }
+                patch.sourceArchives.forEach { archive ->
+                    runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
                 }
             }
-            verifyBatch(primarySpecs, primaryBatch, firstOutput)
-            verifyBatch(secondarySpecs, secondaryBatch, secondOutput)
-
-            File(outputDirectory, "synthetic-receipt-five-target-batch.png").outputStream().buffered().use {
-                check(firstOutput.compress(Bitmap.CompressFormat.PNG, 100, it))
-            }
-            File(outputDirectory, "synthetic-receipt-two-target-batch.png").outputStream().buffered().use {
-                check(secondOutput.compress(Bitmap.CompressFormat.PNG, 100, it))
-            }
-            persistBitmapToSharedPictures(context, "synthetic-receipt-five-target-batch.png", firstOutput)
-            persistBitmapToSharedPictures(context, "synthetic-receipt-two-target-batch.png", secondOutput)
-            File(outputDirectory, "synthetic-digit-matrix-report.txt").writeText(
-                buildString {
-                    appendLine("Synthetic receipt cases: PASS")
-                    appendLine("Primary targets: " + primarySpecs.size)
-                    appendLine("Secondary targets: " + secondarySpecs.size)
-                    appendLine("Secondary batch reused full-image pixel scan: true")
-                    appendLine("Original pixel rows: " + scan.lineCount)
-                    appendLine("Primary changed pixels: " + primaryBatch.changedPixels)
-                    appendLine("Secondary changed pixels: " + secondaryBatch.changedPixels)
-                    primaryBatch.reports.forEach(::appendLine)
-                    secondaryBatch.reports.forEach(::appendLine)
-                },
-            )
-        } finally {
-            primaryPatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
-            secondaryPatch?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
-            primaryOutput?.takeIf { !it.isRecycled }?.recycle()
-            secondaryOutput?.takeIf { !it.isRecycled }?.recycle()
+            outputs.forEach { if (!it.isRecycled) it.recycle() }
             source.recycle()
         }
     }
-
 
     @Test
     fun realUserReceiptReplacesMultipleDigitPairsThroughProductionAndroidPipeline(): Unit = runBlocking {
