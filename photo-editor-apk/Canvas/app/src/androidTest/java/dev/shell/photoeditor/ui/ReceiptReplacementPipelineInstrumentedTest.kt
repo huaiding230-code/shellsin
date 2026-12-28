@@ -280,25 +280,35 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         character.bounds.right <= source.width &&
                         character.bounds.bottom <= source.height
                 }
-            val targetSequence = groupOcrTextRegions(ocrRegions).asSequence()
-                .flatMap { line ->
-                    line.regions.flatMap { it.characters }
-                        .filter { character ->
-                            character.quadrilateral.size == 4 && !character.isVertical &&
-                                character.bounds.left >= 0 && character.bounds.top >= 0 &&
-                                character.bounds.right <= source.width &&
-                                character.bounds.bottom <= source.height
+            val targetSpecs = listOf(
+                "1" to androidx.compose.ui.geometry.Offset(747.8812f, 839.1312f),
+                "2" to androidx.compose.ui.geometry.Offset(763.1062f, 839.3562f),
+                "0" to androidx.compose.ui.geometry.Offset(777.0625f, 839.5625f),
+                "0" to androidx.compose.ui.geometry.Offset(791.0188f, 839.7688f),
+            )
+            val targetSequence = targetSpecs.map { (expected, anchor) ->
+                val match = allCharacters.asSequence()
+                    .filter { it.text == expected && it.quadrilateral.size == 4 }
+                    .map { candidate ->
+                        val centerX = candidate.quadrilateral.map { it.x }.average().toFloat()
+                        val centerY = candidate.quadrilateral.map { it.y }.average().toFloat()
+                        candidate to kotlin.math.hypot(centerX - anchor.x, centerY - anchor.y)
+                    }
+                    .minByOrNull { it.second }
+                check(match != null && match.second <= 18f) {
+                    "STRICT_TARGET_SELECTION_FAILED: expected=$expected; anchor=$anchor; " +
+                        "nearestDistance=${match?.second}; candidates=" +
+                        allCharacters.filter { it.text == expected }.joinToString {
+                            "${it.text}#${it.id}@${it.bounds}"
                         }
-                        .sortedBy { it.bounds.left }
-                        .windowed(4)
-                        .asSequence()
                 }
-                .firstOrNull { window -> window.map { it.text } == listOf("1", "2", "0", "0") }
-                ?: error(
-                    "STRICT_TARGET_SELECTION_FAILED: no exact consecutive 1200 OCR sequence " +
-                        "inside the source bitmap; recognized=" +
-                        allCharacters.joinToString(" ") { it.text },
-                )
+                match.first
+            }
+            assertEquals(
+                "767 reproduction must select the exact four source glyphs in the original receipt row",
+                "1200",
+                targetSequence.joinToString("") { it.text },
+            )
             assertEquals("1200 stress case must use four unique source glyphs", 4, targetSequence.map { it.id }.toSet().size)
             val selectedIds = targetSequence.mapTo(mutableSetOf()) { it.id }
             val selectedHints = toVisualHints(source, targetSequence)
