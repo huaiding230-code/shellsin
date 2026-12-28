@@ -361,6 +361,11 @@ def gpt_replace_batch(
         })
 
     all_target_labels = {plan["target_label"] for plan in plans}
+    # These caches live only for this one replacement transaction. Font models
+    # depend on the replacement grapheme and immutable source OCR evidence, not
+    # on the target position; document SDF models also depend on target height.
+    document_sdf_model_cache = {}
+    font_sdf_model_cache = {}
 
     def make_sdf_fallback(plan):
         replacement = plan["replacement"]
@@ -368,13 +373,16 @@ def gpt_replace_batch(
             plan["mode"] = "draw7"
             plan["sdf_fallback_reason"] = "missing_same_row_native_donor_use_gpt_vector_7"
             return
-        document_model = build_document_glyph_sdf_model(
-            replacement,
-            int(plan["target_box"][3]),
-            glyphs,
-            labels,
-            all_target_labels,
-        )
+        document_key = (replacement, int(plan["target_box"][3]))
+        if document_key not in document_sdf_model_cache:
+            document_sdf_model_cache[document_key] = build_document_glyph_sdf_model(
+                replacement,
+                int(plan["target_box"][3]),
+                glyphs,
+                labels,
+                all_target_labels,
+            )
+        document_model = document_sdf_model_cache[document_key]
         if document_model is not None:
             model, model_height, model_report = document_model
             plan.update({
@@ -386,9 +394,11 @@ def gpt_replace_batch(
                 "sdf_fallback_reason": "no_safe_same_row_native_donor",
             })
             return
-        font_model = build_font_library_glyph_sdf_model(
-            replacement, font_library_bytes, binary, labels, glyphs, all_target_labels
-        )
+        if replacement not in font_sdf_model_cache:
+            font_sdf_model_cache[replacement] = build_font_library_glyph_sdf_model(
+                replacement, font_library_bytes, binary, labels, glyphs, all_target_labels
+            )
+        font_model = font_sdf_model_cache[replacement]
         if font_model is not None:
             model, model_height, model_report, model_source = font_model
             plan.update({
@@ -868,6 +878,12 @@ def gpt_replace_batch(
         "donor_policy": "same_visual_row_only; document_sdf_or_fitted_ascii_font_fallback",
         "target_count": len(plans),
         "donor_alpha_cache_entries": len(donor_alpha_cache),
+        "document_sdf_model_cache_entries": sum(
+            model is not None for model in document_sdf_model_cache.values()
+        ),
+        "font_sdf_model_cache_entries": sum(
+            model is not None for model in font_sdf_model_cache.values()
+        ),
         "visual_row_count": len(row_groups),
         "targets": per_target,
         "final_pixel_audit": audit,
