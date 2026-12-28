@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import random
 import shutil
 import tempfile
+import time
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import numpy as np
@@ -62,11 +65,38 @@ def download_verified_google_asset(url: str, expected_blob_sha: str, label: str)
         url,
         headers={"User-Agent": "PhotoEditor-GoogleFonts-Builder/1.0"},
     )
-    try:
-        with urlopen(request, timeout=45) as response:
-            content = response.read(16 * 1024 * 1024 + 1)
-    except Exception as exc:
-        raise RuntimeError(f"GOOGLE_FONT_DOWNLOAD_FAILED: {label}: {exc}") from exc
+    content = None
+    last_error = None
+    retryable_statuses = {408, 425, 429, 500, 502, 503, 504}
+    for attempt in range(5):
+        try:
+            with urlopen(request, timeout=45) as response:
+                content = response.read(16 * 1024 * 1024 + 1)
+            break
+        except HTTPError as exc:
+            last_error = exc
+            if exc.code not in retryable_statuses:
+                break
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        except (URLError, TimeoutError, ConnectionError, OSError) as exc:
+            last_error = exc
+            retry_after = None
+        if attempt < 4:
+            try:
+                server_delay = float(retry_after) if retry_after else 0.0
+            except (TypeError, ValueError):
+                server_delay = 0.0
+            backoff = min(1.5 * (2 ** attempt), 12.0)
+            delay = max(backoff, min(server_delay, 20.0)) + random.uniform(0.15, 0.95)
+            print(
+                f"Temporary Google Fonts download failure for {label}; "
+                f"retry {attempt + 2}/5 in {delay:.1f}s: {last_error}"
+            )
+            time.sleep(delay)
+    if content is None:
+        raise RuntimeError(
+            f"GOOGLE_FONT_DOWNLOAD_FAILED_AFTER_RETRIES: {label}: {last_error}"
+        ) from last_error
     if len(content) > 16 * 1024 * 1024:
         raise RuntimeError(f"GOOGLE_FONT_ASSET_TOO_LARGE: {label}")
     actual_blob_sha = git_blob_sha(content)
