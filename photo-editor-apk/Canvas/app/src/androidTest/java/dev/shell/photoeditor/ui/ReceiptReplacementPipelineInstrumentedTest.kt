@@ -236,7 +236,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun realReceipt1200To3456UsesSameRowDonorsOrDocumentSdfAndStrictOcr(): Unit = runBlocking {
+    fun realReceipt1200To3456UsesExactCrossRowNativeDonorsAndStrictAlphaMatch(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
@@ -335,8 +335,20 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 gptAudit.contains("\"scan_count\": 1"))
             assertTrue("1200→3456 must use one union Telea repair: $gptAudit",
                 gptAudit.contains("\"repair_pass_count\": 1"))
-            assertTrue("1200→3456 must not borrow a glyph from another visual row: $gptAudit",
-                !gptAudit.contains("\"same_visual_row\": false"))
+            val exactCrossRowDonors = Regex("\"cross_row_exact_geometry_native\": true")
+                .findAll(gptAudit).count()
+            val crossRowAlphaMatches = Regex("\"cross_row_alpha_profile_match\": \\{")
+                .findAll(gptAudit).count()
+            assertEquals(
+                "The 5 and 6 must use exact-size native donors from the original receipt",
+                2,
+                exactCrossRowDonors,
+            )
+            assertEquals(
+                "Both cross-row donors must match original target alpha coverage",
+                2,
+                crossRowAlphaMatches,
+            )
             assertTrue("1200→3456 pixel audit must pass without collateral changes: $gptAudit",
                 gptAudit.contains("\"outside_allowed_mask_pixels\": 0") &&
                     gptAudit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0") &&
@@ -1815,8 +1827,36 @@ class ReceiptReplacementPipelineInstrumentedTest {
                                     character.bounds.bottom <= source.height
                             }
                         }
-                    val digits = allCharacters.filter { it.text.single() in '0'..'9' }
-                        .sortedWith(
+                    val anchorProbePixels = IntArray(source.width * source.height)
+                    source.getPixels(
+                        anchorProbePixels, 0, source.width, 0, 0, source.width, source.height,
+                    )
+                    fun hasVisibleInkNear(anchor: androidx.compose.ui.geometry.Offset): Boolean {
+                        val centerX = anchor.x.toInt()
+                        val centerY = anchor.y.toInt()
+                        val radius = 10
+                        var inkPixels = 0
+                        for (y in (centerY - radius).coerceAtLeast(0) until (centerY + radius + 1).coerceAtMost(source.height)) {
+                            for (x in (centerX - radius).coerceAtLeast(0) until (centerX + radius + 1).coerceAtMost(source.width)) {
+                                val pixel = anchorProbePixels[y * source.width + x]
+                                val red = android.graphics.Color.red(pixel)
+                                val green = android.graphics.Color.green(pixel)
+                                val blue = android.graphics.Color.blue(pixel)
+                                val luminance = (red * 299 + green * 587 + blue * 114) / 1000
+                                if (luminance < 210) inkPixels++
+                            }
+                        }
+                        return inkPixels >= 3
+                    }
+                    val digits = allCharacters.filter { character ->
+                        character.text.single() in '0'..'9' &&
+                            hasVisibleInkNear(
+                                androidx.compose.ui.geometry.Offset(
+                                    character.quadrilateral.map { it.x }.average().toFloat(),
+                                    character.quadrilateral.map { it.y }.average().toFloat(),
+                                ),
+                            )
+                    }.sortedWith(
                             compareBy<OcrCharacterRegion> { it.quadrilateral.map { p -> p.y }.average() }
                                 .thenBy { it.quadrilateral.map { p -> p.x }.average() },
                         )

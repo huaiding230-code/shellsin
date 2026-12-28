@@ -256,7 +256,7 @@ internal object PythonReferenceReplacement {
                         .put("replacement", replacements[index])
                         .put("mode", "native")
                         .put("draw_fallback", true)
-                        .put("allow_cross_row_donor", false),
+                        .put("allow_cross_row_donor", true),
                 )
             }
         }

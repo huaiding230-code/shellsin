@@ -75,7 +75,16 @@ def measure_local_stroke_width(mask: np.ndarray) -> float:
         return 0.0
     return float(2.0 * np.median(ridges))
 
-def choose_donor(replacement: str, target_box: tuple[int, int, int, int, int], target_label: int, target_labels: set[int], ocr_glyphs: list[OcrGlyph], labels: np.ndarray, allow_cross_row: bool=False) -> tuple[int, tuple[int, int, int, int, int], dict[str, Any]] | None:
+def choose_donor(
+    replacement: str,
+    target_box: tuple[int, int, int, int, int],
+    target_label: int,
+    target_labels: set[int],
+    ocr_glyphs: list[OcrGlyph],
+    labels: np.ndarray,
+    allow_cross_row: bool = False,
+) -> tuple[int, tuple[int, int, int, int, int], dict[str, Any]] | None:
+    """Prefer same-row donors; permit exact-size same-image cross-row numeric donors."""
     tx, ty, tw, th, _ = target_box
     target_stroke = measure_stroke_width(component_mask(labels, target_label, target_box))
     tolerance_h = max(1, round(th * 0.08))
@@ -88,19 +97,54 @@ def choose_donor(replacement: str, target_box: tuple[int, int, int, int, int], t
         dx, dy, dw, dh, area = glyph.box
         if abs(dh - th) > tolerance_h:
             continue
-        if not allow_cross_row and abs(dy - ty) > 1:
+        same_visual_row = abs(dy - ty) <= 1 and abs(dh - th) <= 2
+        if not same_visual_row and not allow_cross_row:
+            continue
+        # Never resize a cross-row donor: its actual ink dimensions must equal
+        # the target character's dimensions exactly.
+        if not same_visual_row and (dw != tw or dh != th):
             continue
         donor_stroke = measure_stroke_width(component_mask(labels, glyph.component_label, glyph.box))
         stroke_delta = abs(donor_stroke - target_stroke)
-        if stroke_delta > 1.15:
+        stroke_tolerance = 1.15 if same_visual_row else max(0.55, float(target_stroke) * 0.20)
+        if stroke_delta > stroke_tolerance:
             continue
-        same_row = abs(dy - ty) <= 2 and abs(dh - th) <= 2
-        score = (0.0 if same_row else 3.0) + abs(dh - th) * 4.0 + stroke_delta * 7.0 + abs(dw - tw) * 0.25 + abs(dy - ty) * 0.002 + abs(dx - tx) * 0.0005
-        candidates.append((score, glyph.component_label, glyph.box, {'ocr_text': glyph.text, 'ocr_anchor_xy': [round(glyph.anchor[0], 3), round(glyph.anchor[1], 3)], 'same_visual_row': same_row, 'height_delta_px': dh - th, 'width_delta_px': dw - tw, 'stroke_width_target_px': round(target_stroke, 3), 'stroke_width_donor_px': round(donor_stroke, 3), 'stroke_delta_px': round(stroke_delta, 3), 'score': round(score, 4)}))
+        score = (
+            (0.0 if same_visual_row else 3.0)
+            + abs(dh - th) * 4.0
+            + stroke_delta * 7.0
+            + abs(dw - tw) * 0.25
+            + abs(dy - ty) * 0.002
+            + abs(dx - tx) * 0.0005
+        )
+        candidates.append((
+            score, glyph.component_label, glyph.box,
+            {
+                "ocr_text": glyph.text,
+                "ocr_anchor_xy": [round(glyph.anchor[0], 3), round(glyph.anchor[1], 3)],
+                "same_visual_row": same_visual_row,
+                "cross_row_exact_geometry_native": bool(
+                    not same_visual_row and dw == tw and dh == th
+                ),
+                "height_delta_px": dh - th,
+                "width_delta_px": dw - tw,
+                "stroke_width_target_px": round(target_stroke, 3),
+                "stroke_width_donor_px": round(donor_stroke, 3),
+                "stroke_delta_px": round(stroke_delta, 3),
+                "stroke_tolerance_px": round(stroke_tolerance, 3),
+                "native_scale": [1.0, 1.0],
+                "score": round(score, 4),
+            },
+        ))
     if not candidates:
         return None
     candidates.sort(key=lambda item: (item[0], item[1]))
     _, label, box, report = candidates[0]
+    report["source"] = (
+        "same_row_native_donor"
+        if report["same_visual_row"]
+        else "same_image_cross_row_exact_geometry_native_donor"
+    )
     return (label, box, report)
 
 def group_targets_by_visual_row(targets: list[dict[str, Any]]):
@@ -596,7 +640,9 @@ def gpt_replace_batch(
             # Cross-row candidates are shape-training evidence for SDF, never bitmap donors.
             found = choose_donor(
                 replacement, target_box, target_label, all_target_labels,
-                glyphs, labels, allow_cross_row=False,
+                glyphs,
+                labels,
+                allow_cross_row=bool(request.get("allow_cross_row_donor", False)) and replacement.isdigit(),
             )
             if found is None:
                 make_sdf_fallback(plan)
@@ -645,6 +691,21 @@ def gpt_replace_batch(
                 source, labels, label, plan["donor_box"], inpaint_radius
             )
         alpha, alpha_report = donor_alpha_cache[label]
+        if plan.get("donor_semantic", {}).get("cross_row_exact_geometry_native"):
+            target_alpha, target_alpha_report = recover_source_alpha(
+                source, labels, plan["target_label"], plan["target_box"], inpaint_radius
+            )
+            alpha, alpha_match_report = match_cross_row_donor_alpha_to_target(
+                alpha, alpha_report, plan["donor_box"], label,
+                target_alpha, target_alpha_report, plan["target_box"],
+                plan["target_label"], labels,
+            )
+            plan["cross_row_alpha_profile_match"] = alpha_match_report
+            alpha_report = {
+                **alpha_report,
+                "cross_row_alpha_profile_match": alpha_match_report,
+                "target_original_alpha_report": target_alpha_report,
+            }
         plan["donor_alpha"] = alpha
         plan["donor_alpha_report"] = alpha_report
         tx, ty, tw, th, _ = plan["target_box"]
@@ -980,6 +1041,7 @@ def gpt_replace_batch(
             "donor_destination_bbox_xywh": plan.get("donor_destination_bbox_xywh"),
             "rendered_bbox_xywh": rendered_bbox,
             "donor_alpha_report": plan.get("donor_alpha_report"),
+            "cross_row_alpha_profile_match": plan.get("cross_row_alpha_profile_match"),
             "draw7_geometry": plan.get("draw7_geometry"),
             "donor_semantic": plan.get("donor_semantic"),
             "native_rejected_reason": plan.get("native_rejected_reason"),
@@ -1117,6 +1179,88 @@ def recover_source_alpha(source: np.ndarray, labels: np.ndarray, label: int, box
     alpha[support == 0] = 0
     alpha_u8 = np.rint(alpha * 255).astype(np.uint8)
     return (alpha_u8, {'source_bbox_xywh': [x, y, width, height], 'core_pixels': int(np.count_nonzero(core)), 'support_pixels': int(np.count_nonzero(support)), 'nonzero_alpha_pixels': int(np.count_nonzero(alpha_u8)), 'foreground_estimate_bgr_for_alpha_only': np.rint(foreground).astype(int).tolist(), 'crop_xyxy': [left, top, right, bottom]})
+
+def _centerline_alpha_quantiles(alpha, alpha_report, labels, glyph_box, glyph_label):
+    """Measure recovered alpha on a real source component's medial centerline."""
+    import receipt7_render_runtime as render_runtime
+
+    x, y, w, h, _ = map(int, glyph_box)
+    crop = alpha_report.get("crop_xyxy")
+    if not isinstance(crop, (list, tuple)) or len(crop) != 4:
+        raise RuntimeError("CROSS_ROW_ALPHA_CROP_ORIGIN_MISSING")
+    crop_left, crop_top, _, _ = map(int, crop)
+    core = labels[y:y + h, x:x + w] == int(glyph_label)
+    if core.shape != (h, w) or not np.any(core):
+        raise RuntimeError("CROSS_ROW_ALPHA_CORE_MASK_INVALID")
+    skeleton = render_runtime._morphological_skeleton(core.astype(np.uint8))
+    if not np.any(skeleton):
+        raise RuntimeError("CROSS_ROW_ALPHA_CENTERLINE_MISSING")
+    local_left, local_top = x - crop_left, y - crop_top
+    patch = alpha[local_top:local_top + h, local_left:local_left + w]
+    if patch.shape != (h, w):
+        raise RuntimeError(
+            f"CROSS_ROW_ALPHA_PATCH_SIZE_MISMATCH expected={(h, w)} actual={patch.shape}"
+        )
+    values = patch[skeleton].astype(np.float32) / 255.0
+    values = values[(values > 0.02) & (values <= 1.0)]
+    if values.size < 3:
+        raise RuntimeError(f"CROSS_ROW_ALPHA_EVIDENCE_INSUFFICIENT samples={values.size}")
+    return np.quantile(values, [0.10, 0.50, 0.90]).astype(np.float32)
+
+
+def match_cross_row_donor_alpha_to_target(
+    donor_alpha, donor_alpha_report, donor_box, donor_label,
+    target_alpha, target_alpha_report, target_box, target_label, labels,
+):
+    """Match q10/q50/q90 to the original target; do not change foreground colour."""
+    donor_q = _centerline_alpha_quantiles(
+        donor_alpha, donor_alpha_report, labels, donor_box, donor_label
+    )
+    target_q = _centerline_alpha_quantiles(
+        target_alpha, target_alpha_report, labels, target_box, target_label
+    )
+    if float(donor_q[0]) <= 0.05 or float(target_q[0]) <= 0.05:
+        raise RuntimeError(
+            "CROSS_ROW_ALPHA_Q10_TOO_LOW: "
+            f"donor={donor_q.tolist()}; target={target_q.tolist()}"
+        )
+    if float(donor_q[0]) >= 0.999 and float(target_q[0]) >= 0.999:
+        gamma = 1.0
+    elif float(donor_q[0]) >= 0.999 or float(target_q[0]) >= 0.999:
+        raise RuntimeError(
+            "CROSS_ROW_ALPHA_PROFILE_INCOMPATIBLE: "
+            f"donor={donor_q.tolist()}; target={target_q.tolist()}"
+        )
+    else:
+        gamma = float(np.log(float(target_q[0])) / np.log(float(donor_q[0])))
+    if not 0.45 <= gamma <= 2.20:
+        raise RuntimeError(
+            "CROSS_ROW_ALPHA_GAMMA_OUT_OF_RANGE: "
+            f"gamma={gamma:.4f}; donor={donor_q.tolist()}; target={target_q.tolist()}"
+        )
+    normalized = np.clip(donor_alpha.astype(np.float32) / 255.0, 0.0, 1.0)
+    adjusted = np.rint(np.power(normalized, gamma) * 255.0).clip(0, 255).astype(np.uint8)
+    predicted_q = np.power(donor_q, gamma)
+    errors = np.abs(predicted_q - target_q)
+    tolerances = np.asarray([0.025, 0.035, 0.060], dtype=np.float32)
+    if np.any(errors > tolerances):
+        raise RuntimeError(
+            "CROSS_ROW_ALPHA_PROFILE_MATCH_FAILED: "
+            f"predicted={predicted_q.tolist()}; target={target_q.tolist()}; "
+            f"errors={errors.tolist()}; tolerances={tolerances.tolist()}"
+        )
+    return adjusted, {
+        "method": "target_original_centerline_alpha_profile_gamma_match",
+        "donor_centerline_alpha_q10_q50_q90": [round(float(v), 4) for v in donor_q],
+        "target_original_centerline_alpha_q10_q50_q90": [round(float(v), 4) for v in target_q],
+        "predicted_output_centerline_alpha_q10_q50_q90": [round(float(v), 4) for v in predicted_q],
+        "absolute_quantile_errors": [round(float(v), 4) for v in errors],
+        "strict_quantile_tolerances": [0.025, 0.035, 0.060],
+        "gamma": round(float(gamma), 4),
+        "native_geometry_scale": [1.0, 1.0],
+        "foreground_colour_modified": False,
+    }
+
 
 def build_ocr_glyphs_from_anchors(ocr_hints, labels, stats, centers, radius=10.0):
     by_label = {}
