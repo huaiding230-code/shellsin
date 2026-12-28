@@ -122,7 +122,7 @@ def _resolve_observation_components(
     used_labels: set[int] = set()
     for item in observations:
         character = str(item.get("text", ""))
-        if len(character) != 1 or character not in DIGITS:
+        if len(character) != 1 or not character.isascii() or not character.isalnum():
             continue
         try:
             item_id = int(item.get("id", -1))
@@ -229,7 +229,7 @@ def _resolve_captured_glyph_observations(labels, stats, observations, excluded_i
     used_labels = set()
     for item in observations:
         character = str(item.get("text", ""))
-        if len(character) != 1 or character not in DIGITS:
+        if len(character) != 1 or not character.isascii() or not character.isalnum():
             continue
         try:
             item_id = int(item.get("id", -1))
@@ -433,15 +433,31 @@ def build_digit_model_from_bytes(
             f"FONT_FALLBACK_NO_DOCUMENT_SAMPLES_AND_NO_FONT_LIBRARY: digit={target_character}; "
             f"samples={len(document_samples)}"
         )
-    model, font_report = font_runtime.build_font_library_model(
-        bytes(font_library_bytes),
-        binary,
-        resolved,
-        top_count=font_runtime.TOP_FONTS,
-        target_class="digit",
-        target_character=target_character,
-        labels=labels,
-    )
+    try:
+        model, font_report = font_runtime.build_font_library_model(
+            bytes(font_library_bytes),
+            binary,
+            resolved,
+            top_count=font_runtime.TOP_FONTS,
+            target_class="alnum",
+            target_character=target_character,
+            labels=labels,
+        )
+        font_report["font_fit_sample_scope"] = "same_row_ascii_alphanumeric_excluding_target_character"
+    except RuntimeError as failure:
+        if not str(failure).startswith("FONT_FIT_INSUFFICIENT_PEER_SAMPLES"):
+            raise
+        model, font_report = font_runtime.build_font_library_model(
+            bytes(font_library_bytes),
+            binary,
+            resolved,
+            top_count=font_runtime.TOP_FONTS,
+            target_class="digit",
+            target_character=target_character,
+            labels=labels,
+        )
+        font_report["font_fit_sample_scope"] = "digit_only_fallback_insufficient_alphanumeric_peers"
+    font_report["source_target_glyph_pixels_used_for_model"] = False
     best_score = max(
         (float(item["train_iou"]) for item in font_report.get("candidate_scores", [])),
         default=0.0,
