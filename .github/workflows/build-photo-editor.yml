@@ -145,6 +145,7 @@ jobs:
         working-directory: photo-editor-apk/Canvas
         run: |
           set -euo pipefail
+          python scripts/test_digit_target_geometry.py
           chmod +x gradlew
           ./gradlew --no-daemon testDebugUnitTest
 
