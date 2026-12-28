@@ -330,6 +330,30 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
     loss,offset,alpha,generated,neighbor_alpha_blocked=min(
         options,key=lambda row:(row[0],row[4])
     )
+    median_error=abs(float(generated['median'])-float(ref_median))
+    mean_error=abs(float(generated['mean'])-float(ref_mean))
+    median_tolerance=max(0.50,float(ref_median)*0.20)
+    mean_tolerance=max(0.55,float(ref_mean)*0.22)
+    stroke_style_pass=(
+        median_error<=median_tolerance and mean_error<=mean_tolerance
+    )
+    stroke_style_audit={
+        'pass':stroke_style_pass,
+        'reference_median_px':round(float(ref_median),4),
+        'reference_mean_px':round(float(ref_mean),4),
+        'generated_median_px':round(float(generated['median']),4),
+        'generated_mean_px':round(float(generated['mean']),4),
+        'median_error_px':round(median_error,4),
+        'mean_error_px':round(mean_error,4),
+        'median_tolerance_px':round(median_tolerance,4),
+        'mean_tolerance_px':round(mean_tolerance,4),
+        'measurement':'padded_morphological_skeleton_distance_transform',
+    }
+    if not stroke_style_pass:
+        raise RuntimeError(
+            'GPT_SDF_STROKE_STYLE_MISMATCH: ' +
+            str(stroke_style_audit)
+        )
     if not np.any(alpha>0):
         raise RuntimeError('SDF_RENDER_EMPTY_ALPHA')
 
@@ -409,6 +433,7 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
             'reference_row_mean_px':round(ref_mean,4),'selected_sdf_offset_px':offset,
             'generated_median_px':round(generated['median'],4),'generated_mean_px':round(generated['mean'],4),
             'generated_p90_px':round(generated['p90'],4),'tuning_loss':round(loss,5),
+            'stroke_style_audit':stroke_style_audit,
             'row_reference_glyphs':row_strokes},
         'render':{'supersample':SUPERSAMPLE,'ink_pixels':int(np.count_nonzero(alpha>=0.5)),
             'alpha_sum':round(float(alpha.sum()),3),'foreground_bgr':list(row_color),
