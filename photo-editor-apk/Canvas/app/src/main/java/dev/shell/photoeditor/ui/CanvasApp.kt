@@ -421,8 +421,8 @@ internal suspend fun verifyRenderedReplacementCharacters(
                     "confidence=${actual.confidence}; reason=输出 OCR 置信度无效。"
             }
             "严格字符核验 PASS：${target.text}#${target.id} -> $expected；" +
-                "输出 OCR=${actual.text}；confidence=${actual.confidence}；" +
-                "目标像素字格内唯一匹配。"
+                "输出 OCR=${actual.text}#${actual.id}；bbox=${actual.bounds}；" +
+                "confidence=${actual.confidence}；目标像素字格内唯一匹配。"
         }
         return checks
     } finally {
@@ -583,6 +583,7 @@ fun CanvasApp(
         ocrScope.launch {
             var replacementStage = "读取字符信息"
             var captureDiagnosticsForLog = ""
+            var pythonDiagnosticsForFailure = ""
             var uncommittedPatch: PythonReferencePatch? = null
             try {
                 // 在清理背景之前，先采集原字符的像素、位置、颜色、字形和重绘参数。
@@ -613,6 +614,10 @@ fun CanvasApp(
                     )
                 }
                 uncommittedPatch = pythonReplacement
+                pythonDiagnosticsForFailure = buildString {
+                    appendLine("Python 像素阶段完成；变化像素=${pythonReplacement.changedPixels}")
+                    pythonReplacement.reports.forEach(::appendLine)
+                }
 
                 replacementStage = "严格字符核验"
                 val semanticVerification = withContext(Dispatchers.Default) {
@@ -718,6 +723,13 @@ fun CanvasApp(
                     appendLine()
                     appendLine("扫描与字素关联诊断：")
                     appendLine(captureDiagnosticsForLog.ifBlank { "扫描未完成或未产生诊断记录。" })
+                    appendLine()
+                    appendLine("Python 像素阶段诊断：")
+                    appendLine(
+                        pythonDiagnosticsForFailure.ifBlank {
+                            "Python 替换阶段尚未完成，未产生像素补丁审计。"
+                        },
+                    )
                     generateSequence(failure.cause) { it.cause }.forEachIndexed { index, cause ->
                         appendLine("Cause ${index + 1}：${cause.javaClass.name}: ${cause.message}")
                     }
