@@ -150,7 +150,9 @@ def resolve_component(labels, stats, centers, anchor_xy, radius=9.0):
     cand = []
     for label in range(1, len(stats)):
         x, y, w, h, area = map(int, stats[label])
-        if area < 3 or w < 2 or h < 4:
+        # A one-pixel vertical stroke is valid source ink (notably receipt digit '1').
+        # Keep the area/height gates for noise, but never reject it by width alone.
+        if area < 3 or w < 1 or h < 4:
             continue
         cx, cy = map(float, centers[label])
         d = math.hypot(cx - ax, cy - ay)
@@ -199,7 +201,8 @@ def ocr_glyph_inventory(image, labels, stats, centers):
         y = max(0, int(round((h_small - y2) * inv_scale)))
         w = min(w_img - x, int(round((x2 - x1) * inv_scale)))
         hh = min(h_img - y, int(round((y2 - y1) * inv_scale)))
-        if w < 2 or hh < 5:
+        # Preserve OCR boxes for thin, one-pixel receipt digits such as '1'.
+        if w < 1 or hh < 5:
             continue
         anchor = (x + w / 2.0, y + hh / 2.0)
         try:
@@ -602,7 +605,9 @@ def protected_glyph_component_labels(labels: np.ndarray, stats):
     ignored_background = []
     for label in range(1, len(stats)):
         x, y, w, h, area = map(int, stats[label])
-        if area < 4 or w < 2 or h < 3:
+        # One-pixel vertical glyphs still protect their original ink and block
+        # neighboring renders; area/height distinguish them from isolated noise.
+        if area < 4 or w < 1 or h < 3:
             continue
         if is_background_like_component(
             x, y, w, h, area, image_width, image_height
@@ -641,7 +646,9 @@ def target_cell_geometry(target: Glyph, stats, own_target_labels: set[int]):
         if label in own_target_labels:
             continue
         x, y, w, h, area = map(int, stats[label])
-        if area < 4 or w < 2 or h < 3:
+        # One-pixel vertical glyphs still protect their original ink and block
+        # neighboring renders; area/height distinguish them from isolated noise.
+        if area < 4 or w < 1 or h < 3:
             continue
         if is_background_like_component(x, y, w, h, area, image_width, image_height):
             continue
