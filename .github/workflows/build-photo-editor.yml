@@ -419,28 +419,7 @@ jobs:
           profile: pixel_5
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
           disable-animations: true
-          script: |
-            set -euo pipefail
-            mkdir -p "${RUNNER_TEMP}/photo-editor-visual-audit"
-            PROJECT_DIR="${GITHUB_WORKSPACE}/photo-editor-apk/Canvas"
-            echo "GITHUB_WORKSPACE=${GITHUB_WORKSPACE}"
-            echo "Android test project directory=${PROJECT_DIR}"
-            test -f "${PROJECT_DIR}/gradlew" || {
-              echo "Gradle wrapper missing at ${PROJECT_DIR}/gradlew"
-              ls -la "${GITHUB_WORKSPACE}/photo-editor-apk" "${PROJECT_DIR}" || true
-              exit 1
-            }
-            cd "${PROJECT_DIR}"
-            chmod +x ./gradlew
-            ./gradlew --no-daemon -PincludeX86TestAbi=true connectedDebugAndroidTest \
-              -Pandroid.testInstrumentationRunnerArguments.class=dev.shell.photoeditor.ui.ReceiptReplacementPipelineInstrumentedTest#realReceiptReplacesThirtyFiveOnesWithNinesAsOneStrictBatch \
-              --stacktrace
-            adb exec-out run-as dev.shell.photoeditor.dev cat cache/receipt-6-ones-to-9.png \
-              > "${RUNNER_TEMP}/photo-editor-visual-audit/receipt-6-ones-to-9.png"
-            adb exec-out run-as dev.shell.photoeditor.dev cat cache/receipt-35-ones-to-9.png \
-              > "${RUNNER_TEMP}/photo-editor-visual-audit/receipt-35-ones-to-9.png"
-            test -s "${RUNNER_TEMP}/photo-editor-visual-audit/receipt-6-ones-to-9.png"
-            test -s "${RUNNER_TEMP}/photo-editor-visual-audit/receipt-35-ones-to-9.png"
+          script: bash -lc 'set -euo pipefail; PROJECT_DIR="$GITHUB_WORKSPACE/photo-editor-apk/Canvas"; OUTPUT_DIR="$RUNNER_TEMP/photo-editor-visual-audit"; echo "GITHUB_WORKSPACE=$GITHUB_WORKSPACE"; echo "Android test project directory=$PROJECT_DIR"; test -f "$PROJECT_DIR/gradlew"; mkdir -p "$OUTPUT_DIR"; cd "$PROJECT_DIR"; chmod +x ./gradlew; ./gradlew --no-daemon -PincludeX86TestAbi=true connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.shell.photoeditor.ui.ReceiptReplacementPipelineInstrumentedTest#realReceiptReplacesThirtyFiveOnesWithNinesAsOneStrictBatch --stacktrace; adb exec-out run-as dev.shell.photoeditor.dev cat cache/receipt-6-ones-to-9.png > "$OUTPUT_DIR/receipt-6-ones-to-9.png"; adb exec-out run-as dev.shell.photoeditor.dev cat cache/receipt-35-ones-to-9.png > "$OUTPUT_DIR/receipt-35-ones-to-9.png"; test -s "$OUTPUT_DIR/receipt-6-ones-to-9.png"; test -s "$OUTPUT_DIR/receipt-35-ones-to-9.png"'
 
       - name: Upload Android visual audit outputs
         if: always()
