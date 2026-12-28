@@ -278,7 +278,7 @@ private fun pointInsidePixelCell(point: Offset, quadrilateral: List<Offset>): Bo
  * audits alone cannot prove that a requested character was actually rendered.
  * Every output OCR character must map uniquely inside its original pixel cell.
  */
-internal fun verifyRenderedReplacementCharacters(
+internal suspend fun verifyRenderedReplacementCharacters(
     context: android.content.Context,
     source: android.graphics.Bitmap,
     patch: PythonReferencePatch,
