@@ -204,6 +204,7 @@ def build_font_library_model(
     results.sort(key=lambda item:item['train_iou'],reverse=True)
 
     target_shape_selection = None
+    model_reference_height = MODEL_HEIGHT
     if target_character == "1":
         # The number 1 must be generated as a complete printed glyph, not as a
         # bare stem. Rank font candidates using only peer glyphs from the same
@@ -257,6 +258,19 @@ def build_font_library_model(
                  [np.flatnonzero(line) for line in bottom_band] if len(row)),
                 default=0,
             )
+            # Prefer a real tapered numeral-one flag: its first ink row is
+            # narrow, then expands into the upper bowl/shaft connection. This
+            # rejects fonts whose "1" begins as a blunt horizontal slab.
+            row_widths = np.count_nonzero(target_mask, axis=1)
+            top_profile = row_widths[:max(3, int(round(target_reference_height * 0.28)))]
+            nonzero_top = top_profile[top_profile > 0]
+            top_lead_width = int(nonzero_top[0]) if len(nonzero_top) else 0
+            top_peak_width = int(nonzero_top.max(initial=0))
+            tapered_flag = (
+                top_lead_width <= max(2, int(round(target_mask.shape[1] * 0.30)))
+                and top_peak_width >= max(4, int(round(target_mask.shape[1] * 0.50)))
+                and top_peak_width - top_lead_width >= 2
+            )
             profile = render_runtime.stroke_stats(target_mask)
             if profile is None:
                 continue
@@ -270,6 +284,9 @@ def build_font_library_model(
                 "peer_digit_median_width_px": round(peer_digit_width, 3),
                 "width_ratio_to_peer_digits": round(width_ratio, 4),
                 "top_flag_span_px": top_span,
+                "top_lead_width_px": top_lead_width,
+                "top_peak_width_px": top_peak_width,
+                "tapered_top_flag": tapered_flag,
                 "bottom_foot_span_px": bottom_span,
                 "target_stroke": {
                     "median": round(float(profile["median"]), 4),
@@ -292,6 +309,7 @@ def build_font_library_model(
                 width_ratio <= 0.93
                 and top_span >= 3
                 and bottom_span >= 3
+                and tapered_flag
                 and median_error <= 0.35
                 and mean_error <= 0.45
             ):
@@ -313,10 +331,11 @@ def build_font_library_model(
         selected_template = template_get(
             int(selected_candidate["font_index"]), char_index[target_character]
         )
-        selected_render = _template_transform(
-            selected_template, MODEL_HEIGHT,
-            float(selected_candidate["xscale"]), int(selected_candidate["weight"])
-        )
+        # Build the SDF at the actual target row height. A fixed 24px
+        # intermediate followed by a second resize destroys 1-2px flag detail
+        # in small receipts even when the font template itself is correct.
+        model_reference_height = int(target_reference_height)
+        selected_render = selected_mask
         model = _normalize_sdf(selected_render)
         chosen = [dict(selected_candidate)]
         target_shape_selection["method"] = "peer_fitted_font_with_flag_foot_and_row_stroke_constraints"
@@ -344,7 +363,7 @@ def build_font_library_model(
         'native_target_pixels_used_for_font_selection_or_generation':False,
         'selected_candidates':chosen,'candidate_scores':results,'consensus_fonts':len(chosen),
         'target_shape_selection':target_shape_selection,
-        'model_reference_height_px':MODEL_HEIGHT,'canonical_sdf_size':[CANONICAL_W,CANONICAL_H]}
+        'model_reference_height_px':model_reference_height,'canonical_sdf_size':[CANONICAL_W,CANONICAL_H]}
     return model,report
 
 
