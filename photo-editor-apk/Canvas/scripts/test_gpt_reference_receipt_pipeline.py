@@ -81,6 +81,16 @@ OCR_HINTS = [
     {"text": "9", "anchor_xy": [727.5, 171.0], "confidence": 0.98},
 ]
 
+# OCR semantics for the Android-reported 10320.00 row. The selected pixel
+# components are still resolved from the original full-resolution scan; these
+# hints only bind the expected source character to each exact anchor.
+OCR_HINTS.extend([
+    {"text": "1", "anchor_xy": [717.58, 500.50], "confidence": 0.99, "selected": True},
+    {"text": "0", "anchor_xy": [734.01, 500.50], "confidence": 0.99, "selected": True},
+    {"text": "3", "anchor_xy": [747.70, 500.50], "confidence": 0.99, "selected": True},
+    {"text": "2", "anchor_xy": [761.39, 500.50], "confidence": 0.99, "selected": True},
+])
+
 EXPECTED_TARGET_BOXES = [
     [735, 1211, 11, 20],
     [748, 1211, 12, 20],
