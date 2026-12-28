@@ -507,7 +507,7 @@ def build_digit_model_from_bytes(
     font_report["segmentation_source"] = scan_method
     return {
         "model_sdf": model,
-        "model_height_px": float(font_runtime.MODEL_HEIGHT),
+        "model_height_px": float(font_report.get("model_reference_height_px", font_runtime.MODEL_HEIGHT)),
         "model_report_json": json.dumps(font_report, ensure_ascii=False),
         "model_source": "font_library_fitted_sdf",
     }
