@@ -123,6 +123,50 @@ class ReceiptReplacementPipelineInstrumentedTest {
         }
     }
 
+    @Test
+    fun realReceiptAmount2400HasFourIndependentPixelDigitCells(): Unit {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val testContext = instrumentation.context
+        val appContext = instrumentation.targetContext
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+        val source = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
+            BitmapFactory.decodeStream(input) ?: error("Could not decode original user receipt")
+        }
+        try {
+            assertEquals(974, source.width)
+            assertEquals(1615, source.height)
+            val diagnostics = mutableListOf<String>()
+            val glyphs = scanWholeImageForGlyphs(source, diagnostics)
+            val amountDigits = glyphs.mapNotNull { glyph ->
+                glyph.cell.sourceInkBounds(source.width, source.height)
+            }.filter { bounds ->
+                val centerX = (bounds.left + bounds.right) * 0.5f
+                centerX in 730f..795f &&
+                    bounds.top >= 1204 && bounds.bottom <= 1240 &&
+                    bounds.height in 18..30 &&
+                    bounds.width in 6..20
+            }.sortedBy { it.left }
+
+            val boxes = amountDigits.joinToString { bounds ->
+                "[${bounds.left},${bounds.top},${bounds.width},${bounds.height}]"
+            }
+            assertEquals(
+                "The 2400 part of the real 2400.00 amount must remain four separate pixel cells; " +
+                    "detected=$boxes; diagnostics=${diagnostics.takeLast(12).joinToString(" | ")}",
+                4,
+                amountDigits.size,
+            )
+            assertTrue(
+                "The four amount digits must be ordered and non-overlapping: $boxes",
+                amountDigits.zipWithNext().all { (left, right) ->
+                    left.right <= right.left
+                },
+            )
+        } finally {
+            source.recycle()
+        }
+    }
+
     private fun toVisualHints(
         source: Bitmap,
         characters: List<OcrCharacterRegion>,
