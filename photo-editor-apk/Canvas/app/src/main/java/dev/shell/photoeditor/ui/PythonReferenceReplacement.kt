@@ -5,11 +5,13 @@ package dev.shell.photoeditor.ui
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Base64
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
+import dev.shell.photoeditor.models.GptSourceGlyphArchive
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
@@ -27,6 +29,8 @@ internal data class PythonReferencePatch(
     val offset: IntOffset,
     val reports: List<String>,
     val changedPixels: Int,
+    val verificationBounds: List<IntRect> = emptyList(),
+    val sourceArchives: List<GptSourceGlyphArchive> = emptyList(),
 )
 
 internal object PythonReferenceReplacement {
@@ -208,6 +212,261 @@ internal object PythonReferenceReplacement {
             }
             output.toByteArray()
         }
+
+    /**
+     * Complete GPT reference engine entry point.
+     *
+     * OCR supplies only semantic labels and approximate centers. GPT Python owns
+     * the real segmentation, component mapping, donor selection, row geometry,
+     * alpha recovery, repair mask, rendering, overlay merge and pixel audit.
+     * No Kotlin PixelTextScanner geometry or legacy batch renderer is consulted.
+     */
+    fun replaceWithGptReference(
+        context: Context,
+        source: Bitmap,
+        selectedCharacters: List<VisualCharacterHint>,
+        referenceCharacters: List<VisualCharacterHint>,
+        replacements: List<String>,
+    ): PythonReferencePatch {
+        require(!source.isRecycled && selectedCharacters.isNotEmpty()) {
+            "GPT_REFERENCE_INVALID_SOURCE"
+        }
+        require(selectedCharacters.size == replacements.size) {
+            "GPT_REFERENCE_SELECTION_COUNT_MISMATCH"
+        }
+        selectedCharacters.forEachIndexed { index, hint ->
+            require(singleGrapheme(hint.text) != null) {
+                "GPT_REFERENCE_SOURCE_NOT_SINGLE_GRAPHEME: ${hint.text}#${hint.id}"
+            }
+            require(singleGrapheme(replacements[index]) == replacements[index]) {
+                "GPT_REFERENCE_REPLACEMENT_NOT_SINGLE_GRAPHEME: ${replacements[index]}"
+            }
+        }
+
+        val selectedIds = selectedCharacters.mapTo(mutableSetOf()) { it.id }
+        val requests = JSONArray().apply {
+            selectedCharacters.forEachIndexed { index, target ->
+                val anchorX = target.normalizedCenterX * source.width
+                val anchorY = target.normalizedCenterY * source.height
+                put(
+                    JSONObject()
+                        .put("name", "target_${index + 1}_${target.text}_${target.id}")
+                        .put("target_anchor_xy", JSONArray().put(anchorX.toDouble()).put(anchorY.toDouble()))
+                        .put("anchor_radius", 8.0)
+                        .put("replacement", replacements[index])
+                        .put("mode", "native")
+                        .put("draw_fallback", true)
+                        .put("allow_cross_row_donor", true),
+                )
+            }
+        }
+        val semanticHints = (referenceCharacters + selectedCharacters)
+            .distinctBy { it.id }
+            .mapNotNull { hint ->
+                val grapheme = singleGrapheme(hint.text) ?: return@mapNotNull null
+                val codePoint = grapheme.codePointAt(0)
+                if (codePoint > 0x7F || !Character.isLetterOrDigit(codePoint)) {
+                    return@mapNotNull null
+                }
+                JSONObject()
+                    .put("id", hint.id)
+                    .put("text", grapheme)
+                    .put(
+                        "anchor_xy",
+                        JSONArray()
+                            .put((hint.normalizedCenterX * source.width).toDouble())
+                            .put((hint.normalizedCenterY * source.height).toDouble()),
+                    )
+                    .put("confidence", hint.confidence.toDouble())
+                    .put("selected", hint.id in selectedIds)
+            }
+        val ocrHintsJson = JSONArray().apply {
+            semanticHints.forEach(::put)
+        }.toString()
+
+        prepareRuntime(context)
+        val module = Python.getInstance().getModule("gpt_reference_receipt_pipeline")
+        val result = module.callAttr(
+            "replace_batch_from_android_bytes",
+            encodePng(source),
+            requests.toString(),
+            ocrHintsJson,
+            25,
+            11,
+            2.0,
+        )
+        val outputBytes = result.callAttr("__getitem__", "output_png")
+            .toJava(ByteArray::class.java)
+        val reportJson = result.callAttr("__getitem__", "report_json").toString()
+        val targetGeometryJson = result.callAttr("__getitem__", "target_geometry_json").toString()
+        val report = JSONObject(reportJson)
+        val segmentation = report.optJSONObject("segmentation")
+            ?: error("GPT_REFERENCE_REPORT_SEGMENTATION_MISSING")
+        val repair = report.optJSONObject("background_repair")
+            ?: error("GPT_REFERENCE_REPORT_BACKGROUND_REPAIR_MISSING")
+        val audit = report.optJSONObject("final_pixel_audit")
+            ?: error("GPT_REFERENCE_REPORT_PIXEL_AUDIT_MISSING")
+        check(audit.optBoolean("pass", false)) {
+            "GPT_REFERENCE_PIXEL_AUDIT_FAILED: $reportJson"
+        }
+        check(segmentation.optInt("scan_count", 0) == 1) {
+            "GPT_REFERENCE_MUST_USE_ONE_FULL_IMAGE_SCAN: $reportJson"
+        }
+        check(repair.optInt("repair_pass_count", 0) == 1) {
+            "GPT_REFERENCE_MUST_USE_ONE_UNION_BACKGROUND_REPAIR: $reportJson"
+        }
+        check(report.optInt("target_count", 0) == selectedCharacters.size) {
+            "GPT_REFERENCE_TARGET_COUNT_MISMATCH: $reportJson"
+        }
+
+        val output = BitmapFactory.decodeByteArray(outputBytes, 0, outputBytes.size)
+            ?: error("GPT_REFERENCE_OUTPUT_DECODE_FAILED")
+        try {
+            require(output.width == source.width && output.height == source.height) {
+                "GPT_REFERENCE_OUTPUT_DIMENSIONS_MISMATCH: actual=${output.width}x${output.height}; " +
+                    "expected=${source.width}x${source.height}"
+            }
+            val sourcePixels = IntArray(source.width * source.height)
+            val outputPixels = IntArray(source.width * source.height)
+            source.getPixels(sourcePixels, 0, source.width, 0, 0, source.width, source.height)
+            output.getPixels(outputPixels, 0, output.width, 0, 0, output.width, output.height)
+            var left = source.width
+            var top = source.height
+            var right = -1
+            var bottom = -1
+            var changedPixels = 0
+            for (index in sourcePixels.indices) {
+                if (sourcePixels[index] == outputPixels[index]) continue
+                val x = index % source.width
+                val y = index / source.width
+                left = minOf(left, x)
+                top = minOf(top, y)
+                right = maxOf(right, x + 1)
+                bottom = maxOf(bottom, y + 1)
+                changedPixels++
+            }
+            require(changedPixels > 0 && right > left && bottom > top) {
+                "GPT_REFERENCE_NO_OUTPUT_PIXELS_CHANGED"
+            }
+
+            val archiveJson = JSONArray(targetGeometryJson)
+            require(archiveJson.length() == selectedCharacters.size) {
+                "GPT_REFERENCE_TARGET_ARCHIVE_COUNT_MISMATCH: " +
+                    "archives=${archiveJson.length()}; targets=${selectedCharacters.size}"
+            }
+            val verificationBounds = ArrayList<IntRect>(archiveJson.length())
+            val sourceArchives = ArrayList<GptSourceGlyphArchive>(archiveJson.length())
+            val archiveReports = ArrayList<String>(archiveJson.length())
+            for (index in 0 until archiveJson.length()) {
+                val item = archiveJson.getJSONObject(index)
+                val sourceBox = item.getJSONArray("target_bbox_xywh")
+                val sx = sourceBox.getInt(0)
+                val sy = sourceBox.getInt(1)
+                val sw = sourceBox.getInt(2)
+                val sh = sourceBox.getInt(3)
+                require(sx >= 0 && sy >= 0 && sw > 0 && sh > 0 &&
+                    sx + sw <= source.width && sy + sh <= source.height
+                ) {
+                    "GPT_REFERENCE_SOURCE_COMPONENT_BOUNDS_INVALID: target=$index; box=$sourceBox"
+                }
+                val renderedBox = item.getJSONArray("rendered_bbox_xywh")
+                val rx = renderedBox.getInt(0)
+                val ry = renderedBox.getInt(1)
+                val rw = renderedBox.getInt(2)
+                val rh = renderedBox.getInt(3)
+                require(rx >= 0 && ry >= 0 && rw > 0 && rh > 0 &&
+                    rx + rw <= source.width && ry + rh <= source.height
+                ) {
+                    "GPT_REFERENCE_RENDERED_BOUNDS_INVALID: target=$index; box=$renderedBox"
+                }
+                verificationBounds += IntRect(rx, ry, rx + rw, ry + rh)
+
+                val componentMask = Base64.decode(
+                    item.getString("source_component_mask_base64"),
+                    Base64.DEFAULT,
+                )
+                require(componentMask.size == sw * sh) {
+                    "GPT_REFERENCE_SOURCE_COMPONENT_MASK_SIZE_MISMATCH: target=$index"
+                }
+                val edgeAlpha = Base64.decode(
+                    item.getString("source_edge_alpha_base64"),
+                    Base64.DEFAULT,
+                )
+                val alphaReport = item.getJSONObject("source_alpha_report")
+                val alphaCrop = alphaReport.getJSONArray("crop_xyxy")
+                val ax = alphaCrop.getInt(0)
+                val ay = alphaCrop.getInt(1)
+                val aw = alphaCrop.getInt(2) - ax
+                val ah = alphaCrop.getInt(3) - ay
+                require(aw > 0 && ah > 0 && edgeAlpha.size == aw * ah) {
+                    "GPT_REFERENCE_SOURCE_EDGE_ALPHA_SIZE_MISMATCH: target=$index; " +
+                        "expected=${aw * ah}; actual=${edgeAlpha.size}"
+                }
+                val originalCrop = Bitmap.createBitmap(source, sx, sy, sw, sh)
+                val donorBox = item.optJSONArray("donor_bbox_xywh")
+                val donorBounds = if (donorBox == null || donorBox.length() < 4) {
+                    null
+                } else {
+                    val dx = donorBox.getInt(0)
+                    val dy = donorBox.getInt(1)
+                    val dw = donorBox.getInt(2)
+                    val dh = donorBox.getInt(3)
+                    IntRect(dx, dy, dx + dw, dy + dh)
+                }
+                sourceArchives += GptSourceGlyphArchive(
+                    originalText = selectedCharacters[index].text,
+                    replacementText = replacements[index],
+                    componentLabel = item.getInt("target_component_label"),
+                    componentArea = item.getInt("target_area"),
+                    sourceBounds = IntRect(sx, sy, sx + sw, sy + sh),
+                    renderedBounds = IntRect(rx, ry, rx + rw, ry + rh),
+                    donorBounds = donorBounds,
+                    originalCrop = originalCrop.asImageBitmap(),
+                    sourceComponentMask = componentMask,
+                    sourceEdgeAlphaBounds = IntRect(ax, ay, ax + aw, ay + ah),
+                    sourceEdgeAlpha = edgeAlpha,
+                    sourceAlphaReport = alphaReport.toString(),
+                )
+                archiveReports +=
+                    "GPT 源字档案：${selectedCharacters[index].text}#${selectedCharacters[index].id}；" +
+                    "pixelComponent=${item.getInt("target_component_label")}；" +
+                    "source=${sx},${sy},${sw},${sh}；rendered=${rx},${ry},${rw},${rh}；" +
+                    "donor=${donorBounds ?: "GPT vector fallback"}"
+            }
+
+            val patchWidth = right - left
+            val patchHeight = bottom - top
+            val patchPixels = IntArray(patchWidth * patchHeight)
+            for (y in 0 until patchHeight) {
+                for (x in 0 until patchWidth) {
+                    val sourceIndex = (top + y) * source.width + left + x
+                    patchPixels[y * patchWidth + x] =
+                        if (sourcePixels[sourceIndex] != outputPixels[sourceIndex]) {
+                            outputPixels[sourceIndex]
+                        } else {
+                            android.graphics.Color.TRANSPARENT
+                        }
+                }
+            }
+            val patch = Bitmap.createBitmap(patchWidth, patchHeight, Bitmap.Config.ARGB_8888)
+            patch.setPixels(patchPixels, 0, patchWidth, 0, 0, patchWidth, patchHeight)
+            return PythonReferencePatch(
+                bitmap = patch.asImageBitmap(),
+                offset = IntOffset(left, top),
+                reports = listOf(
+                    "执行引擎：GPT 原始视觉像素参考算法（Python/NumPy/OpenCV）",
+                    "前景分割：灰度 Adaptive Gaussian；blockSize=25；C=11；THRESH_BINARY_INV；8 邻域。",
+                    "像素流程：一次全图连通域扫描；一次 union Telea 背景修复；供体原生尺寸 alpha；同行真实颜色 medoid；冲突按原目标中心分配。",
+                    "GPT 全局审计：$reportJson",
+                ) + archiveReports,
+                changedPixels = changedPixels,
+                verificationBounds = verificationBounds,
+                sourceArchives = sourceArchives,
+            )
+        } finally {
+            output.recycle()
+        }
+    }
 
     fun replace(
         context: Context,
