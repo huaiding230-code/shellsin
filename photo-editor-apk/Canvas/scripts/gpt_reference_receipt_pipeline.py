@@ -398,12 +398,11 @@ def match_donor_alpha_to_target(alpha: np.ndarray, donor: Glyph, target: Glyph,
                                 donor_origin, labels, target_core_median: float,
                                 target_core_q10: float | None = None,
                                 target_core_quantiles: list[float] | None = None):
-    """Match the complete centerline antialias profile, not an arbitrary gamma band.
+    """Match the lower antialias-coverage quantile exactly as the v4 reference.
 
-    Gamma is a calibration parameter, not a visual acceptance criterion. The
-    former 0.45 lower bound rejected a measured 0.4378 fit even though q10/q50/q90
-    matched the target. Acceptance is now based only on the measured output
-    quantile errors; out-of-band values are not clamped or silently accepted.
+    The 82 MB v4 reference package calibrates q10 only and keeps its strict
+    gamma range [0.45, 2.20] and q10 error limit 0.025. q50/q90 are recorded
+    for diagnostics, but are not rejection gates in the reference algorithm.
     """
     donor_median, donor_q = centerline_alpha_median(alpha, donor_origin, labels, donor)
     donor_qv = np.asarray(donor_q, dtype=np.float32)
@@ -412,40 +411,52 @@ def match_donor_alpha_to_target(alpha: np.ndarray, donor: Glyph, target: Glyph,
         [float(target_core_q10 if target_core_q10 is not None else target_core_median),
          float(target_core_median), 1.0], dtype=np.float32
     )
-    if donor_median <= 0.05 or target_core_median <= 0.05 or donor_qv[0] <= 0.02 or target_qv[0] <= 0.02:
-        raise RuntimeError(f'ALPHA_COVERAGE_REFERENCE_INVALID donor={donor_median:.3f} target={target_core_median:.3f} donor_q={donor_qv.tolist()} target_q={target_qv.tolist()}')
-    if donor_qv[0] >= 0.999:
-        if target_qv[0] < 0.999:
-            raise RuntimeError(f'ALPHA_EDGE_PROFILE_INCOMPATIBLE donor_q10={donor_qv[0]:.4f} target_q10={target_qv[0]:.4f}')
-        gamma = 1.0
-    else:
-        gamma = math.log(float(target_qv[0])) / math.log(float(donor_qv[0]))
-    if not math.isfinite(gamma) or gamma <= 0.0:
-        raise RuntimeError(f'ALPHA_EDGE_PROFILE_CALIBRATION_INVALID gamma={gamma!r} donor_q={donor_qv.tolist()} target_q={target_qv.tolist()}')
+    donor_q10 = float(donor_qv[0])
+    target_q10 = float(target_qv[0])
+    if (donor_median <= 0.05 or target_core_median <= 0.05
+            or donor_q10 <= 0.05 or target_q10 <= 0.05):
+        raise RuntimeError(
+            f'ALPHA_COVERAGE_REFERENCE_INVALID donor={donor_median:.3f} '
+            f'target={target_core_median:.3f} donor_q10={donor_q10:.3f} '
+            f'target_q10={target_q10:.3f}'
+        )
+    gamma = math.log(target_q10) / math.log(donor_q10) if abs(donor_q10 - 1.0) > 1e-5 else 1.0
+    if not math.isfinite(gamma) or not 0.45 <= gamma <= 2.20:
+        raise RuntimeError(
+            f'ALPHA_EDGE_PROFILE_MISMATCH gamma={gamma:.4f} '
+            f'donor_q10={donor_q10:.4f} target_q10={target_q10:.4f} '
+            f'required_gamma=[0.45,2.20]'
+        )
     adjusted = np.power(np.clip(alpha.astype(np.float32), 0.0, 1.0), gamma)
     adjusted = np.clip(np.rint(adjusted * 255.0), 0, 255).astype(np.uint8)
+    predicted_q10 = float(donor_q10 ** gamma)
+    q10_error = abs(predicted_q10 - target_q10)
+    if q10_error > 0.025:
+        raise RuntimeError(
+            f'ALPHA_EDGE_Q10_MATCH_FAILED predicted={predicted_q10:.4f} '
+            f'target={target_q10:.4f} error={q10_error:.4f} tolerance=0.025'
+        )
     predicted_q = np.power(np.clip(donor_qv, 0.0, 1.0), gamma)
-    errors = np.abs(predicted_q - target_qv)
-    tolerances = np.asarray([0.025, 0.035, 0.060], dtype=np.float32)
-    if np.any(errors > tolerances):
-        raise RuntimeError(f'ALPHA_EDGE_PROFILE_MATCH_FAILED gamma={gamma:.4f} donor_q={donor_qv.tolist()} target_q={target_qv.tolist()} predicted_q={predicted_q.tolist()} errors={errors.tolist()} tolerances={tolerances.tolist()}')
+    diagnostic_errors = np.abs(predicted_q - target_qv)
     return adjusted, {
+        'method': 'v4_original_q10_only_gamma_calibration',
         'donor_centerline_alpha_quantiles': [round(float(v), 4) for v in donor_qv],
         'target_centerline_alpha_quantiles': [round(float(v), 4) for v in target_qv],
         'predicted_output_centerline_alpha_quantiles': [round(float(v), 4) for v in predicted_q],
-        'absolute_quantile_errors': [round(float(v), 4) for v in errors],
-        'strict_quantile_tolerances': [0.025, 0.035, 0.060],
+        'diagnostic_quantile_errors_q10_q50_q90': [round(float(v), 4) for v in diagnostic_errors],
+        'strict_q10_tolerance': 0.025,
+        'strict_gamma_range': [0.45, 2.20],
         'target_row_centerline_alpha_median': round(float(target_core_median), 4),
-        'donor_centerline_alpha_median': round(donor_median, 4),
-        'target_row_centerline_alpha_q10': round(float(target_qv[0]), 4),
-        'donor_centerline_alpha_q10': round(float(donor_qv[0]), 4),
+        'donor_centerline_alpha_median': round(float(donor_median), 4),
+        'target_row_centerline_alpha_q10': round(target_q10, 4),
+        'donor_centerline_alpha_q10': round(donor_q10, 4),
         'coverage_gamma': round(float(gamma), 4),
-        'predicted_output_centerline_alpha_q10': round(float(predicted_q[0]), 4),
-        'predicted_output_centerline_alpha_median': round(float(predicted_q[1]), 4),
-        'historic_reference_0_752': 0.752,
-        'historic_reference_interpretation': 'previous thermal donor centerline alpha median, not q10 and not a fixed opacity',
+        'predicted_output_centerline_alpha_q10': round(predicted_q10, 4),
+        'q50_q90_are_diagnostic_only': True,
         'foreground_colour_modified': False,
+        'reference_source': 'GPT_Photo_Editor_Reference_v4_Strict_Stress_Package/gpt_reference_algorithm.py',
     }
+
 
 
 def stroke_profile(mask):
