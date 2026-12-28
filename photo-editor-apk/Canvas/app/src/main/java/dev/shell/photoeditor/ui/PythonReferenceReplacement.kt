@@ -694,7 +694,7 @@ internal object PythonReferenceReplacement {
             val needsFontFallback = plannedFontFallback.any { it }
 
             val fontLibraryBytes = if (needsFontFallback) {
-                context.applicationContext.assets.open("font_library_v2.npz").use { input ->
+                context.applicationContext.assets.open("font_library_v3.npz").use { input ->
                     input.readBytes().also { bytes ->
                         check(bytes.isNotEmpty()) { "PYTHON_REFERENCE_FONT_LIBRARY_EMPTY" }
                     }
