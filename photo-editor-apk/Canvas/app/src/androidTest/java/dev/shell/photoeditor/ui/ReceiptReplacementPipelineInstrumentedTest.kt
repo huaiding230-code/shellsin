@@ -1960,6 +1960,18 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     ?: error("GPT_REFERENCE_35_ONES_TO_EIGHTS_GLOBAL_AUDIT_MISSING")
                 assertTrue("1->8 batch must use one full-image component scan", eightsAudit.contains("\"scan_count\": 1"))
                 assertGlobalPixelAudit("35-target 1->8 batch", eightsAudit, 35)
+                val eightsRoot = JSONObject(eightsAudit.removePrefix("GPT 全局审计："))
+                val eightsRows = eightsRoot.getJSONArray("row_reports")
+                assertTrue("All 35 1->8 targets must remain in one visual row", eightsRows.length() == 1)
+                val eightsStrategy = eightsRows.getJSONObject(0).getJSONObject("batch_render_strategy")
+                assertEquals(
+                    "Enough real 8 samples must select native pixel copying for the whole batch",
+                    "NATIVE_PIXEL_COPY",
+                    eightsStrategy.getString("strategy"),
+                )
+                assertTrue("All 35 targets must have unique native 8 donors",
+                    eightsStrategy.getBoolean("native_sample_allocation_complete"))
+                assertEquals(35, eightsStrategy.getInt("required_target_count"))
                 val eightsStrictChecks = verifyRenderedReplacementCharacters(
                     context = appContext,
                     source = source,
@@ -2019,6 +2031,18 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     ?: error("GPT_REFERENCE_MISSING_GLYPH_SYNTHESIS_GLOBAL_AUDIT_MISSING")
                 assertGlobalPixelAudit("Missing 8 font synthesis", synthesisAudit, synthesisTargets.size)
                 val synthesisRoot = JSONObject(synthesisAudit.removePrefix("GPT 全局审计："))
+                val synthesisRows = synthesisRoot.getJSONArray("row_reports")
+                assertEquals("Missing-8 test uses one visual row", 1, synthesisRows.length())
+                val synthesisStrategy = synthesisRows.getJSONObject(0).getJSONObject("batch_render_strategy")
+                assertEquals(
+                    "Insufficient 8 samples must switch the entire batch to font synthesis",
+                    "FONT_LIBRARY_SYNTHESIS",
+                    synthesisStrategy.getString("strategy"),
+                )
+                assertFalse("No native 8 sample allocation is permitted for absent glyph",
+                    synthesisStrategy.getBoolean("native_sample_allocation_complete"))
+                assertEquals("INSUFFICIENT_UNIQUE_STYLE_COMPATIBLE_NATIVE_SAMPLES",
+                    synthesisStrategy.getString("synthesis_reason"))
                 val synthesisReports = synthesisRoot.getJSONArray("targets")
                 assertEquals(synthesisTargets.size, synthesisReports.length())
                 for (index in 0 until synthesisReports.length()) {
