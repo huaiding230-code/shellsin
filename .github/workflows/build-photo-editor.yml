@@ -422,8 +422,16 @@ jobs:
           script: |
             set -euo pipefail
             mkdir -p "${RUNNER_TEMP}/photo-editor-visual-audit"
-            cd photo-editor-apk/Canvas
-            chmod +x gradlew
+            PROJECT_DIR="${GITHUB_WORKSPACE}/photo-editor-apk/Canvas"
+            echo "GITHUB_WORKSPACE=${GITHUB_WORKSPACE}"
+            echo "Android test project directory=${PROJECT_DIR}"
+            test -f "${PROJECT_DIR}/gradlew" || {
+              echo "Gradle wrapper missing at ${PROJECT_DIR}/gradlew"
+              ls -la "${GITHUB_WORKSPACE}/photo-editor-apk" "${PROJECT_DIR}" || true
+              exit 1
+            }
+            cd "${PROJECT_DIR}"
+            chmod +x ./gradlew
             ./gradlew --no-daemon -PincludeX86TestAbi=true connectedDebugAndroidTest \
               -Pandroid.testInstrumentationRunnerArguments.class=dev.shell.photoeditor.ui.ReceiptReplacementPipelineInstrumentedTest#realReceiptReplacesThirtyFiveOnesWithNinesAsOneStrictBatch \
               --stacktrace
