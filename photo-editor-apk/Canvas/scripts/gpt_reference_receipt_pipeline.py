@@ -1887,7 +1887,12 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     ).astype(np.float32).tolist()
 
     # Plan every overlay before modifying the immutable source.
+    # A batch may contain many identical replacement characters, but that is
+    # not a reason to discard real document glyphs and force every target
+    # through a shared SDF. Allocate each available native source glyph at most
+    # once per visual-row batch; unmatched targets synthesize independently.
     plans=[]
+    used_pixel_donor_labels: set[int] = set()
     for idx,(tg,item) in enumerate(zip(target_glyphs,targets)):
         replacement=item['replacement']
         cell = target_cell_geometry(tg, stats, target_labels)
@@ -1914,14 +1919,27 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                                 and abs(g.h-tg.h) <= 2.0]
         style_refs = replacement_row_refs if len(replacement_row_refs) >= 2 else row_refs
 
+        donor_exclusions = target_labels | used_pixel_donor_labels
         pixel_donor, donor_selection_report = choose_document_pixel_donor(
-            replacement, tg, inventory, labels, style_refs, target_labels, stroke_cache=stroke_cache
+            replacement, tg, inventory, labels, style_refs, donor_exclusions,
+            stroke_cache=stroke_cache,
         )
-        if replacement_counts.get(replacement, 0) > 1:
-            donor_selection_report = dict(donor_selection_report or {})
-            donor_selection_report['repeated_replacement_shared_sdf'] = True
-            donor_selection_report['repeated_replacement_count'] = replacement_counts[replacement]
-            pixel_donor = None
+        donor_selection_report = dict(donor_selection_report or {})
+        if pixel_donor is not None:
+            used_pixel_donor_labels.add(int(pixel_donor.label))
+            donor_selection_report.update({
+                'batch_native_donor_allocation': 'UNIQUE_SOURCE_GLYPH_PER_TARGET',
+                'donor_reused_within_batch': False,
+                'replacement_batch_count': int(replacement_counts.get(replacement, 1)),
+                'used_donor_labels': sorted(used_pixel_donor_labels),
+            })
+        else:
+            donor_selection_report.update({
+                'batch_native_donor_allocation': 'SYNTHESIS_REQUIRED_NO_UNUSED_COMPATIBLE_DONOR',
+                'donor_reused_within_batch': False,
+                'replacement_batch_count': int(replacement_counts.get(replacement, 1)),
+                'excluded_used_donor_labels': sorted(used_pixel_donor_labels),
+            })
         # Foreground color comes from the target's own local ink core, preserving
         # local illumination. If an exact replacement glyph exists on the same
         # row, it is preferred for colour evidence.
