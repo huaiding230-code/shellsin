@@ -183,13 +183,17 @@ def build_font_library_model(
         labels=labels,
     )
     char_types=len(set(c for c,_ in observed))
-    min_types = 3 if target_class == "digit" else 6
-    min_samples = 6 if target_class == "digit" else 12
+    # Sparse documents must still be drawable. Use every available same-class
+    # peer (including a single digit) to fit the licensed font grid, and let the
+    # downstream strict stroke/AA/geometry audits reject a poor match. Requiring
+    # six samples and three digit types here made short logs impossible to edit.
+    min_types = 1
+    min_samples = 1
     if len(observed)<min_samples or char_types<min_types:
         raise RuntimeError(
-            f'FONT_FIT_INSUFFICIENT_PEER_SAMPLES class={target_class} '
-            f'samples={len(observed)} types={char_types} '
-            f'required_samples={min_samples} required_types={min_types}'
+            f'FONT_FIT_NO_SAME_CLASS_STYLE_EVIDENCE class={target_class} '
+            f'samples={len(observed)} types={char_types}; '
+            'font synthesis has no source pixels from which to infer local style'
         )
     results=[]
     for fi in range(font_count):
@@ -390,6 +394,10 @@ def build_font_library_model(
         'font_library_version':f'v3_{font_count}_styles_ascii_alphanumeric','font_library_bytes':len(font_library_bytes),
         'target_character_class':target_class,'target_character':target_character,
         'training_char_types':char_types,'training_glyph_samples':len(observed),
+        'sparse_peer_fit': len(observed) < (6 if target_class == "digit" else 12),
+        'fit_evidence_level': ('ROBUST' if len(observed) >= (6 if target_class == "digit" else 12)
+                               and char_types >= (3 if target_class == "digit" else 6)
+                               else 'SPARSE_STRICT_AUDIT_REQUIRED'),
         'native_target_pixels_used_for_font_selection_or_generation':False,
         'selected_candidates':chosen,'candidate_scores':results,'consensus_fonts':len(chosen),
         'fitted_shear_slope':round(float(chosen[0].get('shear',0.0)),4) if chosen else 0.0,
