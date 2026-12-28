@@ -126,7 +126,7 @@ jobs:
       - name: Generate and verify the available multi-style digit font library
         run: |
           set -euo pipefail
-          python -m pip install Pillow==12.3.0 numpy==1.26.4 opencv-python-headless==4.5.1.48
+          python -m pip install Pillow==12.3.0 numpy==1.26.4
           python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
             --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
           test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
@@ -140,6 +140,11 @@ jobs:
 
       - name: Install Android 17 SDK
         run: sdkmanager --channel=1 "platforms;android-37.0" "build-tools;37.0.0"
+
+      - name: Install GPT regression OpenCV wheel
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: opencv-python-headless==4.10.0.84
 
       - name: Run glyph transform regression tests
         working-directory: photo-editor-apk/Canvas
