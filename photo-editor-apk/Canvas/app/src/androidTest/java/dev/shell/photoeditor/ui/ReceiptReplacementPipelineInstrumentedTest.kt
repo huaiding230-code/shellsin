@@ -30,6 +30,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.json.JSONObject
 import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
@@ -1764,6 +1765,30 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
     @Test
     fun realReceiptReplacesThirtyFiveOnesWithNinesAsOneStrictBatch(): Unit = runBlocking {
+        fun assertGlobalPixelAudit(label: String, serializedAudit: String, expectedTargets: Int) {
+            val prefix = "GPT 全局审计："
+            check(serializedAudit.startsWith(prefix)) {
+                "$label GPT audit prefix missing: $serializedAudit"
+            }
+            val root = JSONObject(serializedAudit.removePrefix(prefix))
+            val audit = root.getJSONObject("final_pixel_audit")
+            assertTrue("$label top-level audit must pass: $serializedAudit", root.getBoolean("pass"))
+            assertTrue("$label pixel audit must pass: $serializedAudit", audit.getBoolean("pass"))
+            assertEquals("$label must have no outside-mask changes", 0, audit.getInt("outside_allowed_pixels"))
+            assertEquals("$label must not modify native donor pixels", 0, audit.getInt("donor_source_changed_pixels"))
+            assertTrue("$label every target must change pixels", audit.getBoolean("all_targets_have_pixels"))
+            assertEquals("$label must have no row-group merge conflicts", 0, audit.getInt("row_group_merge_conflicts"))
+            val collisions = audit.getJSONArray("protected_glyph_collision")
+            assertEquals("$label every target must have a protected-glyph collision audit", expectedTargets, collisions.length())
+            for (index in 0 until collisions.length()) {
+                assertEquals(
+                    "$label protected glyph overlap at target $index",
+                    0,
+                    collisions.getJSONObject(index).getInt("overlap_pixels"),
+                )
+            }
+        }
+
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
@@ -1853,13 +1878,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 val sixAudit = sixPatch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
                     ?: error("GPT_REFERENCE_6_TARGET_GLOBAL_AUDIT_MISSING")
                 assertTrue("Six-target batch must use one full-image scan: $sixAudit", sixAudit.contains("\"scan_count\": 1"))
-                assertTrue(
-                    "Six-target batch must not modify unselected pixels or donors: $sixAudit",
-                    sixAudit.contains("\"outside_allowed_mask_pixels\": 0") &&
-                        sixAudit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0") &&
-                        sixAudit.contains("\"donor_source_modified_pixels\": 0") &&
-                        sixAudit.contains("\"pass\": true"),
-                )
+                assertGlobalPixelAudit("Six-target batch", sixAudit, 6)
                 val sixStrictChecks = verifyRenderedReplacementCharacters(
                     context = appContext,
                     source = source,
@@ -1900,13 +1919,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             val audit = patch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
                 ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
             assertTrue("35-target replacement must use one full-image component scan", audit.contains("\"scan_count\": 1"))
-            assertTrue(
-                "35-target replacement must preserve unselected glyphs and avoid collateral edits: $audit",
-                audit.contains("\"outside_allowed_mask_pixels\": 0") &&
-                    audit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0") &&
-                    audit.contains("\"donor_source_modified_pixels\": 0") &&
-                    audit.contains("\"pass\": true"),
-            )
+            assertGlobalPixelAudit("35-target batch", audit, 35)
             val strictChecks = verifyRenderedReplacementCharacters(
                 context = appContext,
                 source = source,
