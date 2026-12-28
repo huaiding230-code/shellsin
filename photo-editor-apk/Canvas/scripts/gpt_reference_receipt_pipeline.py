@@ -1887,13 +1887,63 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         np.asarray(row_alpha_quantile_samples, dtype=np.float32), axis=0
     ).astype(np.float32).tolist()
 
-    # Plan every overlay before modifying the immutable source.
-    # A batch may contain many identical replacement characters, but that is
-    # not a reason to discard real document glyphs and force every target
-    # through a shared SDF. Allocate each available native source glyph at most
-    # once per visual-row batch; unmatched targets synthesize independently.
+    # Select one rendering strategy for each replacement character before
+    # touching any target. Native copying is allowed only when the complete
+    # batch can be assigned a different, style-compatible source glyph per
+    # target. A scarce or missing target character switches the whole character
+    # batch to fitted-font synthesis; never copy a few then abruptly synthesize
+    # the remainder just because the donor pool ran out.
+    native_donor_allocations = {}
+    native_mode_reports = {}
+    for replacement, required_count in replacement_counts.items():
+        group_targets = [
+            (index, glyph, targets[index])
+            for index, glyph in enumerate(target_glyphs)
+            if str(targets[index]['replacement']) == replacement
+        ]
+        allocated = {}
+        reserved = set(target_labels)
+        allocation_failures = []
+        for index, glyph, request in group_targets:
+            row_replacement_refs = [
+                candidate for candidate in inventory
+                if candidate.char == replacement
+                and candidate.label not in target_labels
+                and abs(candidate.baseline-glyph.baseline) <= 2.2
+                and abs(candidate.h-glyph.h) <= 2.0
+            ]
+            candidate_style_refs = row_replacement_refs if len(row_replacement_refs) >= 2 else row_refs
+            donor, donor_report = choose_document_pixel_donor(
+                replacement, glyph, inventory, labels, candidate_style_refs,
+                reserved, stroke_cache=stroke_cache,
+            )
+            if donor is None:
+                allocation_failures.append({
+                    'target_index': index,
+                    'target_box': list(glyph.box),
+                    'reason': (donor_report or {}).get('reason', 'NO_STYLE_COMPATIBLE_DOCUMENT_PIXEL_DONOR'),
+                })
+                break
+            allocated[glyph.label] = (donor, dict(donor_report or {}))
+            reserved.add(int(donor.label))
+        use_native_copy = len(allocated) == len(group_targets)
+        native_donor_allocations[replacement] = allocated if use_native_copy else {}
+        native_mode_reports[replacement] = {
+            'strategy': 'NATIVE_PIXEL_COPY' if use_native_copy else 'FONT_LIBRARY_SYNTHESIS',
+            'replacement': replacement,
+            'required_target_count': int(required_count),
+            'available_unique_compatible_samples': len(allocated) if use_native_copy else 0,
+            'native_sample_allocation_complete': bool(use_native_copy),
+            'native_samples_reserved': sorted(
+                int(value[0].label) for value in allocated.values()
+            ) if use_native_copy else [],
+            'synthesis_reason': None if use_native_copy else (
+                'INSUFFICIENT_UNIQUE_STYLE_COMPATIBLE_NATIVE_SAMPLES'
+            ),
+            'allocation_failures': allocation_failures,
+        }
+
     plans=[]
-    used_pixel_donor_labels: set[int] = set()
     font_synthesis_cache = {}
     for idx,(tg,item) in enumerate(zip(target_glyphs,targets)):
         replacement=item['replacement']
@@ -1921,27 +1971,27 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                                 and abs(g.h-tg.h) <= 2.0]
         style_refs = replacement_row_refs if len(replacement_row_refs) >= 2 else row_refs
 
-        donor_exclusions = target_labels | used_pixel_donor_labels
-        pixel_donor, donor_selection_report = choose_document_pixel_donor(
-            replacement, tg, inventory, labels, style_refs, donor_exclusions,
-            stroke_cache=stroke_cache,
-        )
-        donor_selection_report = dict(donor_selection_report or {})
-        if pixel_donor is not None:
-            used_pixel_donor_labels.add(int(pixel_donor.label))
+        allocation_report = native_mode_reports[str(replacement)]
+        allocated_target = native_donor_allocations[str(replacement)].get(tg.label)
+        if allocated_target is not None:
+            pixel_donor, donor_selection_report = allocated_target
+            donor_selection_report = dict(donor_selection_report)
             donor_selection_report.update({
-                'batch_native_donor_allocation': 'UNIQUE_SOURCE_GLYPH_PER_TARGET',
+                'batch_render_strategy': 'NATIVE_PIXEL_COPY',
                 'donor_reused_within_batch': False,
                 'replacement_batch_count': int(replacement_counts.get(replacement, 1)),
-                'used_donor_labels': sorted(used_pixel_donor_labels),
+                'batch_native_sample_count': int(allocation_report['required_target_count']),
+                'batch_native_donor_allocation': 'COMPLETE_UNIQUE_ALLOCATION',
             })
         else:
-            donor_selection_report.update({
-                'batch_native_donor_allocation': 'SYNTHESIS_REQUIRED_NO_UNUSED_COMPATIBLE_DONOR',
+            pixel_donor = None
+            donor_selection_report = {
+                'batch_render_strategy': 'FONT_LIBRARY_SYNTHESIS',
                 'donor_reused_within_batch': False,
                 'replacement_batch_count': int(replacement_counts.get(replacement, 1)),
-                'excluded_used_donor_labels': sorted(used_pixel_donor_labels),
-            })
+                'batch_native_donor_allocation': 'INSUFFICIENT_NATIVE_SAMPLES_SWITCHED_WHOLE_BATCH',
+                'native_sample_allocation': allocation_report,
+            }
         # Foreground color comes from the target's own local ink core, preserving
         # local illumination. If an exact replacement glyph exists on the same
         # row, it is preferred for colour evidence.
@@ -2319,6 +2369,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         'source_file':(source_path.name if source_path is not None else '<android-bitmap>'),'source_sha256':(sha256_file(source_path) if source_path is not None else prepared.get('source_sha256')),'source_size':[source.shape[1],source.shape[0]],
         'component_count':component_count,'scan_count':int(prepared.get('scan_count',1)),
         'target_count':len(target_glyphs),'targets':target_reports,
+        'batch_render_strategy': native_mode_reports,
         'color_vote':color_report,'render_modes':[p['mode'] for p in plans],
         'render_reports':render_report_items,
         'alpha_reports':[p['alpha_report'] for p in plans],
