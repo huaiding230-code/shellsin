@@ -6,9 +6,11 @@ from collections import defaultdict
 import cv2
 import numpy as np
 
-X_SCALES = (0.70, 0.85, 1.00, 1.15, 1.30)
+X_SCALES = (0.45, 0.55, 0.65, 0.70, 0.85, 1.00, 1.15, 1.30)
 WEIGHTS = (-1, 0, 1)
-TOP_FONTS = 3
+# Keep one coherent fitted typeface: median-fusing unrelated target glyph contours
+# creates broken flags/feet on small digits such as 1.
+TOP_FONTS = 1
 CANONICAL_W = 128
 CANONICAL_H = 256
 MODEL_HEIGHT = 24
