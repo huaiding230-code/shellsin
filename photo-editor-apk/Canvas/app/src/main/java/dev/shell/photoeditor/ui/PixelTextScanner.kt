@@ -130,6 +130,59 @@ internal class IntArrayBuffer(initialCapacity: Int = 256) {
  * 先估计局部背景，再按墨迹连通组件聚合文字行，最后用行内真实空白分割字符。
  */
 
+/**
+ * GPT reference foreground segmentation for numeric replacement transactions.
+ * Matches the independent reference exactly: grayscale, adaptive Gaussian,
+ * inverse binary, blockSize=25, C=11. The resulting mask is then passed through
+ * the same Android pixel-line and glyph-cell pipeline as the default scanner.
+ */
+internal fun createGptAdaptiveForegroundMask(source: Bitmap): ByteArray {
+    require(!source.isRecycled && source.width >= 3 && source.height >= 3) {
+        "GPT_ADAPTIVE_MASK_INVALID_SOURCE"
+    }
+    try {
+        System.loadLibrary("opencv_java4")
+    } catch (failure: Throwable) {
+        throw IllegalStateException(
+            "GPT_ADAPTIVE_MASK_OPENCV_LOAD_FAILED: " +
+                (failure.message ?: failure.javaClass.simpleName),
+            failure,
+        )
+    }
+
+    val rgba = Mat()
+    val gray = Mat()
+    val binary = Mat()
+    try {
+        Utils.bitmapToMat(source, rgba)
+        val grayConversion = if (rgba.channels() >= 4) {
+            Imgproc.COLOR_RGBA2GRAY
+        } else {
+            Imgproc.COLOR_RGB2GRAY
+        }
+        Imgproc.cvtColor(rgba, gray, grayConversion)
+        Imgproc.adaptiveThreshold(
+            gray,
+            binary,
+            255.0,
+            Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
+            Imgproc.THRESH_BINARY_INV,
+            25,
+            11.0,
+        )
+        val result = ByteArray(source.width * source.height)
+        val bytesRead = binary.get(0, 0, result)
+        check(bytesRead >= result.size) {
+            "GPT_ADAPTIVE_MASK_READ_INCOMPLETE: expected=${result.size}; actual=$bytesRead"
+        }
+        return result
+    } finally {
+        binary.release()
+        gray.release()
+        rgba.release()
+    }
+}
+
 internal fun scanWholeImageForGlyphs(
     source: Bitmap,
     diagnostics: MutableList<String>,
