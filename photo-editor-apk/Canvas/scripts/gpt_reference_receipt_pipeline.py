@@ -9,6 +9,7 @@ separate vector-path fallback when a donor is unavailable or incompatible.
 from __future__ import annotations
 import hashlib
 import json
+import base64
 import math
 import re
 from dataclasses import dataclass
@@ -364,7 +365,7 @@ def gpt_replace_batch(source: np.ndarray, requests: list[dict[str, Any]], block_
             dx, dy, dw, dh, _ = plan['donor_box']
             donor_changed = int(np.count_nonzero(changed[dy:dy + dh, dx:dx + dw]))
             donor_source_modified += donor_changed
-        per_target.append({'target_anchor_xy': list(plan['target_anchor_xy']), 'target_bbox_xywh': list(plan['target_box'][:4]), 'replacement': plan['replacement'], 'render_mode': plan['mode'], 'target_region_changed_pixels': target_pixels_changed, 'donor_source_changed_pixels': donor_changed, 'row_color_bgr': list(plan['row_color']), 'row_color_report': plan['row_color_report'], 'donor_bbox_xywh': list(plan['donor_box'][:4]) if plan['mode'] == 'native' else None, 'donor_destination_bbox_xywh': plan.get('donor_destination_bbox_xywh'), 'rendered_bbox_xywh': (plan.get('donor_destination_bbox_xywh') if plan['mode'] == 'native' else [plan['draw7_patch_xyxy'][0] + 1, plan['draw7_patch_xyxy'][1] + 1, *plan['draw7_geometry']['ink_size_wh']]), 'donor_alpha_report': plan.get('donor_alpha_report'), 'draw7_geometry': plan.get('draw7_geometry'), 'donor_semantic': plan.get('donor_semantic')})
+        per_target.append({'target_anchor_xy': list(plan['target_anchor_xy']), 'target_component_label': int(plan['target_label']), 'target_bbox_xywh': list(plan['target_box'][:4]), 'replacement': plan['replacement'], 'render_mode': plan['mode'], 'target_region_changed_pixels': target_pixels_changed, 'donor_source_changed_pixels': donor_changed, 'row_color_bgr': list(plan['row_color']), 'row_color_report': plan['row_color_report'], 'donor_bbox_xywh': list(plan['donor_box'][:4]) if plan['mode'] == 'native' else None, 'donor_destination_bbox_xywh': plan.get('donor_destination_bbox_xywh'), 'rendered_bbox_xywh': (plan.get('donor_destination_bbox_xywh') if plan['mode'] == 'native' else [plan['draw7_patch_xyxy'][0] + 1, plan['draw7_patch_xyxy'][1] + 1, *plan['draw7_geometry']['ink_size_wh']]), 'donor_alpha_report': plan.get('donor_alpha_report'), 'draw7_geometry': plan.get('draw7_geometry'), 'donor_semantic': plan.get('donor_semantic')})
     audit = {'changed_pixels': int(changed.sum()), 'outside_allowed_mask_pixels': outside_allowed, 'unselected_neighbor_or_halo_modified_pixels': unselected_modified, 'donor_source_modified_pixels': donor_source_modified, 'overlay_conflict_pixels_resolved': overlay_conflicts, 'all_targets_changed': all((p['target_region_changed_pixels'] > 0 for p in per_target)), 'pass': outside_allowed == 0 and unselected_modified == 0 and (donor_source_modified == 0) and all((p['target_region_changed_pixels'] > 0 for p in per_target))}
     report = {'algorithm': 'gpt_visual_reference_batch_v1', 'segmentation': {'method': 'adaptive_gaussian_inverse', 'block_size': block_size, 'C': threshold_c, 'connectivity': 8, 'connected_components': int(len(stats) - 1), 'scan_count': 1}, 'background_repair': {'method': 'Telea', 'radius_px': inpaint_radius, 'union_mask_pixels': int(target_repair_union.sum()), 'repair_pass_count': 1}, 'target_count': len(plans), 'donor_alpha_cache_entries': len(donor_alpha_cache), 'visual_row_count': len(row_groups), 'targets': per_target, 'final_pixel_audit': audit}
     if not audit['pass']:
@@ -502,20 +503,32 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
     if not ok:
         raise RuntimeError("GPT_ANDROID_OUTPUT_ENCODE_FAILED")
     raw_report = json.dumps(report, ensure_ascii=False)
+    target_archives = []
+    for item in report["targets"]:
+        label = int(item["target_component_label"])
+        x, y, w, h = map(int, item["target_bbox_xywh"])
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        core_mask = (labels[y:y + h, x:x + w] == label).astype(np.uint8)
+        edge_alpha, alpha_report = recover_source_alpha(
+            source, labels, label, (x, y, w, h, area), float(inpaint_radius)
+        )
+        target_archives.append({
+            "target_anchor_xy": item["target_anchor_xy"],
+            "target_component_label": label,
+            "target_bbox_xywh": [x, y, w, h],
+            "target_area": area,
+            "replacement": item["replacement"],
+            "rendered_bbox_xywh": item["rendered_bbox_xywh"],
+            "render_mode": item["render_mode"],
+            "donor_bbox_xywh": item["donor_bbox_xywh"],
+            "donor_destination_bbox_xywh": item["donor_destination_bbox_xywh"],
+            "draw7_geometry": item["draw7_geometry"],
+            "source_component_mask_base64": base64.b64encode(core_mask.tobytes()).decode("ascii"),
+            "source_edge_alpha_base64": base64.b64encode(edge_alpha.tobytes()).decode("ascii"),
+            "source_alpha_report": alpha_report,
+        })
     return {
         "output_png": output_png.tobytes(),
         "report_json": raw_report,
-        "target_geometry_json": json.dumps([
-            {
-                "target_anchor_xy": item["target_anchor_xy"],
-                "target_bbox_xywh": item["target_bbox_xywh"],
-                "replacement": item["replacement"],
-                "rendered_bbox_xywh": item["rendered_bbox_xywh"],
-                "render_mode": item["render_mode"],
-                "donor_bbox_xywh": item["donor_bbox_xywh"],
-                "donor_destination_bbox_xywh": item["donor_destination_bbox_xywh"],
-                "draw7_geometry": item["draw7_geometry"],
-            }
-            for item in report["targets"]
-        ], ensure_ascii=False),
+        "target_geometry_json": json.dumps(target_archives, ensure_ascii=False),
     }
