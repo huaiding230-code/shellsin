@@ -423,7 +423,7 @@ def main() -> None:
     assert logged_anchor_report["final_pixel_audit"]["donor_source_changed_pixels"] == 0
     assert len(logged_anchor_archives) == 1
     assert np.any(logged_anchor_image != original), "LOGGED_ANCHOR_RENDER_NO_PIXELS_CHANGED"
-    logged_render = logged_anchor_report["render_reports"][0]
+    logged_render = logged_anchor_report["targets"][0]["render_report"]
     logged_shape_source = logged_render.get("shape_source", {})
     if logged_shape_source.get("method") == "licensed_multi_style_font_library_fit_to_same_image_glyphs":
         font_fit = logged_shape_source.get("font_fit", {})
