@@ -193,9 +193,12 @@ def build_document_glyph_sdf_model(
     ocr_glyphs: list[OcrGlyph],
     labels: np.ndarray,
     excluded_labels: set[int],
+    target_stroke_median: float | None = None,
+    target_stroke_mean: float | None = None,
 ):
-    """Build a glyph shape from multiple untouched examples in this document."""
+    """Build a glyph from document examples that match the target row's ink weight."""
     import receipt7_font_library_runtime as font_runtime
+    import receipt7_render_runtime as render_runtime
 
     samples = []
     for glyph in ocr_glyphs:
@@ -211,23 +214,38 @@ def build_document_glyph_sdf_model(
         tight = (mask[yy.min():yy.max() + 1, xx.min():xx.max() + 1] > 0).astype(np.uint8)
         if tight.shape[0] < 5 or tight.shape[1] < 2:
             continue
+        stroke = render_runtime.stroke_stats(tight)
+        if stroke is None:
+            continue
         samples.append({
             "mask": tight, "x": x, "y": y, "w": w, "h": h, "area": area,
+            "stroke_median": float(stroke["median"]),
+            "stroke_mean": float(stroke["mean"]),
+            "stroke_p90": float(stroke["p90"]),
         })
     if len(samples) < 2:
         return None
 
-    tolerance = max(1, int(round(target_height * 0.08)))
+    height_tolerance = max(1, int(round(target_height * 0.08)))
     size_matched = [
-        item for item in samples if abs(item["h"] - target_height) <= tolerance
+        item for item in samples if abs(item["h"] - target_height) <= height_tolerance
     ]
     if len(size_matched) < 2:
-        size_matched = sorted(
-            samples,
-            key=lambda item: (abs(item["h"] - target_height), -item["area"]),
-        )[:min(4, len(samples))]
-    if len(size_matched) < 2:
         return None
+
+    style_matched = size_matched
+    if target_stroke_median is not None and target_stroke_mean is not None:
+        median_tolerance = max(0.45, float(target_stroke_median) * 0.20)
+        mean_tolerance = max(0.55, float(target_stroke_mean) * 0.25)
+        style_matched = [
+            item for item in size_matched
+            if abs(item["stroke_median"] - float(target_stroke_median)) <= median_tolerance
+            and abs(item["stroke_mean"] - float(target_stroke_mean)) <= mean_tolerance
+        ]
+        # Do not average same-height glyphs from visibly different type weights.
+        if len(style_matched) < 2:
+            return None
+    size_matched = style_matched
 
     normalized = [font_runtime._normalize_sdf(item["mask"]) for item in size_matched]
     similarities = np.eye(len(normalized), dtype=np.float32)
@@ -243,6 +261,9 @@ def build_document_glyph_sdf_model(
     quality = (similarities.sum(axis=1) - 1.0) / max(1, len(normalized) - 1)
     selected_indices = np.argsort(-quality, kind="stable")[:min(4, len(normalized))]
     selected = [int(index) for index in selected_indices]
+    shape_similarity_median = float(np.median([quality[index] for index in selected]))
+    if shape_similarity_median < 0.70:
+        return None
     model = np.median(
         np.stack([normalized[index] for index in selected], axis=0), axis=0
     ).astype(np.float32)
@@ -254,6 +275,20 @@ def build_document_glyph_sdf_model(
         "target_character": replacement,
         "available_document_samples": len(samples),
         "size_matched_samples": len(size_matched),
+        "target_stroke_median_px": (
+            round(float(target_stroke_median), 4)
+            if target_stroke_median is not None else None
+        ),
+        "target_stroke_mean_px": (
+            round(float(target_stroke_mean), 4)
+            if target_stroke_mean is not None else None
+        ),
+        "selected_source_stroke_median_px": round(float(np.median([
+            size_matched[index]["stroke_median"] for index in selected
+        ])), 4),
+        "selected_source_stroke_mean_px": round(float(np.median([
+            size_matched[index]["stroke_mean"] for index in selected
+        ])), 4),
         "selected_samples": [
             {
                 "bbox_xywh": [
@@ -261,17 +296,16 @@ def build_document_glyph_sdf_model(
                     size_matched[index]["w"], size_matched[index]["h"],
                 ],
                 "shape_consistency": round(float(quality[index]), 4),
+                "stroke_median_px": round(float(size_matched[index]["stroke_median"]), 4),
+                "stroke_mean_px": round(float(size_matched[index]["stroke_mean"]), 4),
             }
             for index in selected
         ],
-        "shape_similarity_median": round(float(np.median([
-            quality[index] for index in selected
-        ])), 4),
+        "shape_similarity_median": round(shape_similarity_median, 4),
         "model_reference_height_px": model_height,
         "source_glyph_pixels_copied": 0,
     }
     return model, model_height, report
-
 
 def build_font_library_glyph_sdf_model(
     replacement: str,
@@ -434,11 +468,14 @@ def gpt_replace_batch(
 
     def make_sdf_fallback(plan):
         replacement = plan["replacement"]
-        if replacement == "7" and plan["request"].get("draw_fallback", True):
-            plan["mode"] = "draw7"
-            plan["sdf_fallback_reason"] = "missing_same_row_native_donor_use_gpt_vector_7"
-            return
-        document_key = (replacement, int(plan["target_box"][3]))
+        import receipt7_render_runtime as style_runtime
+        row_median, row_mean, row_strokes = style_runtime.measure_target_row_width(
+            labels, stats, plan["target_label"], plan["target_box"]
+        )
+        style_key = (round(float(row_median), 2), round(float(row_mean), 2))
+        document_key = (
+            replacement, int(plan["target_box"][3]), style_key[0], style_key[1]
+        )
         if document_key not in document_sdf_model_cache:
             document_sdf_model_cache[document_key] = build_document_glyph_sdf_model(
                 replacement,
@@ -446,6 +483,8 @@ def gpt_replace_batch(
                 glyphs,
                 labels,
                 all_target_labels,
+                target_stroke_median=float(row_median),
+                target_stroke_mean=float(row_mean),
             )
         document_model = document_sdf_model_cache[document_key]
         if document_model is not None:
@@ -457,13 +496,31 @@ def gpt_replace_batch(
                 "model_report": model_report,
                 "model_source": "same_document_glyph_sdf_consensus",
                 "sdf_fallback_reason": "no_safe_same_row_native_donor",
+                "fallback_row_stroke_reference": {
+                    "median_px": float(row_median),
+                    "mean_px": float(row_mean),
+                    "samples": row_strokes,
+                },
             })
             return
-        if replacement not in font_sdf_model_cache:
-            font_sdf_model_cache[replacement] = build_font_library_glyph_sdf_model(
-                replacement, font_library_bytes, binary, labels, glyphs, all_target_labels
-            )
-        font_model = font_sdf_model_cache[replacement]
+
+        font_key = (replacement, style_key[0], style_key[1])
+        font_fit_error = None
+        if font_key not in font_sdf_model_cache:
+            try:
+                font_sdf_model_cache[font_key] = build_font_library_glyph_sdf_model(
+                    replacement, font_library_bytes, binary, labels, glyphs, all_target_labels
+                )
+            except RuntimeError as failure:
+                message = str(failure)
+                if not (
+                    message.startswith("FONT_FIT_INSUFFICIENT_PEER_SAMPLES") or
+                    message.startswith("GPT_FONT_LIBRARY_MATCH_CONFIDENCE_LOW")
+                ):
+                    raise
+                font_sdf_model_cache[font_key] = None
+                font_fit_error = message
+        font_model = font_sdf_model_cache[font_key]
         if font_model is not None:
             model, model_height, model_report, model_source = font_model
             plan.update({
@@ -472,23 +529,41 @@ def gpt_replace_batch(
                 "model_height": model_height,
                 "model_report": model_report,
                 "model_source": model_source,
-                "sdf_fallback_reason": "no_safe_native_or_document_glyph_model",
+                "sdf_fallback_reason": "no_safe_native_or_style_matched_document_glyph_model",
+                "fallback_row_stroke_reference": {
+                    "median_px": float(row_median),
+                    "mean_px": float(row_mean),
+                    "samples": row_strokes,
+                },
             })
             return
+
         document_count = sum(
             1 for glyph in glyphs
             if glyph.text == replacement and glyph.component_label not in all_target_labels
         )
+        if replacement == "7" and plan["request"].get("draw_fallback", True):
+            plan.update({
+                "mode": "draw7",
+                "sdf_fallback_reason": "no_safe_native_document_or_font_source_use_gpt_vector_7",
+                "font_fit_rejection": font_fit_error,
+                "fallback_row_stroke_reference": {
+                    "median_px": float(row_median),
+                    "mean_px": float(row_mean),
+                    "samples": row_strokes,
+                },
+            })
+            return
         if replacement.isascii() and replacement.isalpha():
             raise RuntimeError(
                 f"GPT_NO_SAFE_LETTER_SOURCE: character={replacement}; "
                 f"same_row_native_donor=0; document_samples={document_count}; "
-                "font_library_fit=unavailable_or_insufficient"
+                f"font_library_fit={font_fit_error or 'unavailable_or_insufficient'}"
             )
         raise RuntimeError(
             f"GPT_NO_SAFE_GLYPH_SOURCE: character={replacement}; "
             f"same_row_native_donor=0; document_samples={document_count}; "
-            "font_library_fit=unavailable_or_insufficient"
+            f"font_library_fit={font_fit_error or 'unavailable_or_insufficient'}"
         )
 
     for plan in plans:
