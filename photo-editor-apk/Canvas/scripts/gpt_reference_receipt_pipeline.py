@@ -1483,7 +1483,7 @@ def _font_library_target_aspect_ratio(font_library_bytes: bytes, replacement: st
     return float(np.median(np.asarray(ratios, dtype=np.float32))), [round(v, 4) for v in ratios]
 
 
-def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, font_library_bytes):
+def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, font_library_bytes, max_cell_width: int | None = None):
     """Fit bundled licensed typefaces to untouched glyphs, then model the missing glyph."""
     if not font_library_bytes:
         raise RuntimeError(f'FONT_LIBRARY_UNAVAILABLE_FOR_SYNTHESIS character={replacement!r}')
@@ -1529,8 +1529,92 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
     if best_score < 0.55:
         raise RuntimeError(f'FONT_LIBRARY_STYLE_FIT_TOO_LOW character={replacement!r} score={best_score:.4f} required=0.55')
     aspect, candidate_aspects = _font_library_target_aspect_ratio(font_library_bytes, replacement, font_report)
+    unconstrained_width = max(5, int(round(int(target.h) * aspect)))
+    width_selection_report = None
+    if max_cell_width is not None and unconstrained_width > int(max_cell_width):
+        # Do not squeeze a wide consensus glyph into the target cell. Re-rank
+        # the already style-scored font candidates by their native target-glyph
+        # geometry, then retain the highest-IoU candidate that fits naturally.
+        import io
+        library = np.load(io.BytesIO(bytes(font_library_bytes)), allow_pickle=False)
+        charset = [str(value) for value in library['charset']]
+        char_index = {char: index for index, char in enumerate(charset)}
+        if replacement not in char_index:
+            raise RuntimeError(f'FONT_LIBRARY_TARGET_GLYPH_MISSING character={replacement!r}')
+        packed, offsets, shapes = library['data'], library['offsets'], library['shapes']
+        compatible = []
+        width_candidates = []
+        for candidate in font_report.get('candidate_scores', []):
+            candidate_score = float(candidate.get('train_iou', 0.0))
+            if candidate_score < 0.55:
+                continue
+            font_index = int(candidate['font_index'])
+            glyph_index = font_index * len(charset) + char_index[replacement]
+            glyph_h, glyph_w = map(int, shapes[glyph_index])
+            byte_length = (glyph_h * glyph_w + 7) // 8
+            byte_start = int(offsets[glyph_index])
+            template = np.unpackbits(
+                packed[byte_start:byte_start + byte_length]
+            )[:glyph_h * glyph_w].reshape(glyph_h, glyph_w).astype(np.uint8)
+            rendered_target = font_runtime._template_transform(
+                template,
+                int(font_runtime.MODEL_HEIGHT),
+                float(candidate['xscale']),
+                int(candidate['weight']),
+            )
+            if rendered_target.size == 0 or rendered_target.shape[0] <= 0:
+                continue
+            candidate_aspect = float(rendered_target.shape[1]) / float(rendered_target.shape[0])
+            candidate_width = max(5, int(round(int(target.h) * candidate_aspect)))
+            width_candidates.append({
+                'name': str(candidate.get('name', '')),
+                'train_iou': round(candidate_score, 4),
+                'natural_width_px': candidate_width,
+                'xscale': float(candidate['xscale']),
+                'weight': int(candidate['weight']),
+            })
+            if candidate_width <= int(max_cell_width):
+                compatible.append((
+                    candidate_score, candidate, rendered_target,
+                    candidate_aspect, candidate_width,
+                ))
+        if not compatible:
+            closest = sorted(
+                width_candidates,
+                key=lambda item: (item['natural_width_px'], -item['train_iou'])
+            )[:5]
+            raise RuntimeError(
+                f'FONT_LIBRARY_NO_NATURAL_WIDTH_CANDIDATE character={replacement!r} '
+                f'cell_width={int(max_cell_width)} unconstrained_width={unconstrained_width} '
+                f'best_style_iou={best_score:.4f} candidates={json.dumps(closest, ensure_ascii=False)}'
+            )
+        compatible.sort(
+            key=lambda item: (-item[0], abs(int(max_cell_width) - item[4]), str(item[1].get('name', '')))
+        )
+        selected_score, selected_font, selected_target, aspect, selected_width = compatible[0]
+        model = font_runtime._normalize_sdf(selected_target)
+        font_report['selected_candidates'] = [dict(selected_font)]
+        font_report['consensus_fonts'] = 1
+        candidate_aspects = [round(aspect, 4)]
+        width_selection_report = {
+            'method': 'highest_peer_glyph_iou_among_naturally_fitting_target_glyphs',
+            'cell_width_px': int(max_cell_width),
+            'unconstrained_consensus_width_px': int(unconstrained_width),
+            'tested_candidates': len(width_candidates),
+            'naturally_fitting_candidates': len(compatible),
+            'selected_font': str(selected_font.get('name', '')),
+            'selected_font_train_iou': round(float(selected_score), 4),
+            'selected_xscale': float(selected_font['xscale']),
+            'selected_weight': int(selected_font['weight']),
+            'natural_target_width_px': int(selected_width),
+            'horizontal_rescaling_applied': False,
+        }
+        font_report['width_compatible_candidate'] = width_selection_report
     font_report['best_font_fit_iou'] = round(best_score, 4)
     font_report['target_glyph_aspect_ratio'] = round(aspect, 4)
+    font_report['target_glyph_natural_width_px'] = max(5, int(round(int(target.h) * aspect)))
+    if width_selection_report is not None:
+        font_report['width_selection'] = width_selection_report
     font_report['candidate_target_aspect_ratios'] = candidate_aspects
     font_report['target_row_style_source_glyphs'] = len([g for g in fit_glyphs if g.label != target.label and g.char != replacement])
     font_report['font_fit_scope'] = fit_scope
@@ -2053,20 +2137,17 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                     }
                 else:
                     model, aspect, font_report = _font_fitted_glyph_model(
-                    replacement, render_tg, inventory, binary, labels, font_library_bytes
+                    replacement, render_tg, inventory, binary, labels, font_library_bytes,
+                    max_cell_width=int(cell['cell_width']),
                 )
                     th = int(render_height)
                     natural_width = max(5, int(round(th * aspect)))
                     max_cell_width = int(cell['cell_width'])
                     if natural_width > max_cell_width:
-                        compression = max_cell_width / float(natural_width)
-                        if compression < 0.90:
-                            raise RuntimeError(
-                                f'FONT_GLYPH_WIDTH_EXCEEDS_TARGET_CELL character={replacement!r} '
-                                f'natural_width={natural_width} cell_width={max_cell_width} '
-                                f'compression={compression:.4f}; document_fallback={document_failure}'
-                            )
-                        natural_width = max_cell_width
+                        raise RuntimeError(
+                            f'FONT_LIBRARY_WIDTH_SELECTION_INVARIANT_FAILED character={replacement!r} '
+                            f'natural_width={natural_width} cell_width={max_cell_width}'
+                        )
                     tw = natural_width
                     alpha, stroke_report = render_sdf(
                         model, tw, th, style_refs, labels, stroke_cache=stroke_cache
