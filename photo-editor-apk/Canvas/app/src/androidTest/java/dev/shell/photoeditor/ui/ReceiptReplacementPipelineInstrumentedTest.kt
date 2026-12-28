@@ -1466,7 +1466,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun realReceiptBatchUsesGPTVectorPathForBothMissingSevenTargets(): Unit = runBlocking {
+    fun realReceiptBatchUsesFittedSdfForBothMissingSevenTargets(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
         val testContext = instrumentation.context
@@ -1526,8 +1526,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
             recognizer = null
 
             val selectedHints = toVisualHints(source, targets)
-            // No source 7 OCR hints are passed to the GPT reference algorithm.
-            // These two selected source components are not valid donors for one another.
+            // No source 7 OCR hints are passed to the reference algorithm.
+            // The fitted alphanumeric atlas must supply the missing output glyphs.
             val referencesWithoutSevens = toVisualHints(
                 source,
                 allCharacters.filter { it.text != "7" && it.id !in targets.map { t -> t.id }.toSet() },
@@ -2002,14 +2002,14 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun sameRowMissingGlyphFallbackSharesOneOriginalEdgeProfileAndIsOrderIndependent(): Unit = runBlocking {
+    fun sameRowMissingSevenUsesFittedSdfAndIsOrderIndependent(): Unit = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         PythonReferenceReplacement.prepareRuntime(context)
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
         val (source, allCharacters) = createSyntheticHundredDigitReceipt()
         val firstRow = allCharacters.first().regionId
         val targets = allCharacters.filter { it.regionId == firstRow }.take(3)
-        assertEquals("Same-row vector fallback fixture must contain three targets", 3, targets.size)
+        assertEquals("Same-row missing-seven fallback fixture must contain three targets", 3, targets.size)
         val replacements = listOf("7", "7", "7")
         val references = toVisualHints(
             source,
@@ -2036,7 +2036,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             assertTrue("Same-row GPT fallback should use one image scan", audit.contains("\"scan_count\": 1"))
             assertTrue("Same-row GPT fallback should use one shared repair", audit.contains("\"repair_pass_count\": 1"))
             assertTrue(
-                "Same-row GPT vector fallback must protect neighbors and donor pixels",
+                "Same-row fitted-SDF fallback must protect neighbors and donor pixels",
                 audit.contains("\"outside_allowed_mask_pixels\": 0") &&
                     audit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0") &&
                     audit.contains("\"donor_source_modified_pixels\": 0") &&
