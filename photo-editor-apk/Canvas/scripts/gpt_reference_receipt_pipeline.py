@@ -1184,7 +1184,7 @@ def audit_overlay_composite(
     if actual.shape != expected.shape:
         raise RuntimeError("OVERLAY_COMPOSITE_AUDIT_DIMENSION_MISMATCH")
     alpha_array = np.asarray(alpha, dtype=np.uint8)
-    active = alpha_array > 8
+    active = alpha_array >= 8
     if not np.any(active):
         raise RuntimeError("OVERLAY_COMPOSITE_AUDIT_EMPTY")
     delta = np.abs(actual.astype(np.int16) - expected.astype(np.int16))
@@ -1222,7 +1222,6 @@ def draw_overlay(output, alpha, origin, fg_bgr, claimed_mask):
     # The exact compositing support and audit mask share the same threshold.
     # Faint alpha tails are clipped, not silently counted as allowed changes.
     a[a <= 0.03] = 0.0
-    fg=np.asarray(fg_bgr,dtype=np.float32).reshape(1,1,3)
     base=output[y1:y2,x1:x2].copy()
     composite=composite_overlay_pixels(base, alpha[y1-y0:y2-y0,x1-x0:x2-x0], fg_bgr)
     output[y1:y2,x1:x2]=composite
@@ -2006,7 +2005,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         x0,y0=plan['origin']; alpha=plan['alpha']
         h,w=alpha.shape
         x1,y1=max(0,x0),max(0,y0); x2,y2=min(source.shape[1],x0+w),min(source.shape[0],y0+h)
-        mask=(alpha[y1-y0:y2-y0,x1-x0:x2-x0] > 8).astype(np.uint8)
+        mask=(alpha[y1-y0:y2-y0,x1-x0:x2-x0] >= 8).astype(np.uint8)
         patch_labels=labels[y1:y2,x1:x2]
         protected_raw=(patch_labels>0) & ~np.isin(
             patch_labels, np.fromiter(target_set,dtype=np.int32)
