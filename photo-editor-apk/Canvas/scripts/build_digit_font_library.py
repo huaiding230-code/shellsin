@@ -113,6 +113,7 @@ def copy_package_notices(output: Path) -> None:
         "lato": ("/usr/share/doc/fonts-lato/copyright",),
         "roboto": ("/usr/share/doc/fonts-roboto-unhinted/copyright",),
         "noto-mono": ("/usr/share/doc/fonts-noto-mono/copyright",),
+        "noto-core": ("/usr/share/doc/fonts-noto-core/copyright",),
         "croscore": ("/usr/share/doc/fonts-croscore/copyright",),
     }
     for label, choices in package_notices.items():
