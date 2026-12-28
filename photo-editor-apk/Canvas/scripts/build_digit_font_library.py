@@ -6,12 +6,76 @@ import argparse
 import hashlib
 import json
 import shutil
+import tempfile
 from pathlib import Path
+from urllib.request import Request, urlopen
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, __version__ as pillow_version
 
 CHARSET = tuple("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+
+
+# Pinned content hashes are Git blob SHAs from the official google/fonts repository.
+# Only variable font binaries are fetched during CI; the APK receives raster templates only.
+GOOGLE_FONT_SPECS = [
+    {
+        "family": "Google Sans",
+        "font_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/googlesans/GoogleSans%5BGRAD%2Copsz%2Cwght%5D.ttf",
+        "font_blob_sha": "a5e76cc713206f1cfe9a7fc31cc1b6f035034d81",
+        "license_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/googlesans/OFL.txt",
+        "license_blob_sha": "035131accc0d7bc0ec5880f906800ebe1b1f854f",
+        "filename": "GoogleSans.ttf",
+        "axes": ("GRAD", "opsz", "wght"),
+        "styles": (("Regular", (0, 18, 400)), ("Bold", (0, 18, 700))),
+    },
+    {
+        "family": "Inter",
+        "font_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf",
+        "font_blob_sha": "047c92f6e2212473dc436020afed689527076d44",
+        "license_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/OFL.txt",
+        "license_blob_sha": "21f6aff961064c2e429f570995e446bcdd555422",
+        "filename": "Inter.ttf",
+        "axes": ("opsz", "wght"),
+        "styles": (("Regular", (14, 400)), ("Bold", (14, 700))),
+    },
+    {
+        "family": "Open Sans",
+        "font_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/opensans/OpenSans%5Bwdth%2Cwght%5D.ttf",
+        "font_blob_sha": "9db85693b027f3b05f6d77471d215f20707127c1",
+        "license_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/opensans/OFL.txt",
+        "license_blob_sha": "d762c3c4629d0950bfcb101ea82dd52b4ebf3707",
+        "filename": "OpenSans.ttf",
+        "axes": ("wdth", "wght"),
+        "styles": (("Regular", (100, 400)), ("Bold", (100, 700))),
+    },
+]
+
+
+def git_blob_sha(content: bytes) -> str:
+    header = b"blob " + str(len(content)).encode("ascii") + b"\0"
+    return hashlib.sha1(header + content).hexdigest()
+
+
+def download_verified_google_asset(url: str, expected_blob_sha: str, label: str) -> bytes:
+    request = Request(
+        url,
+        headers={"User-Agent": "PhotoEditor-GoogleFonts-Builder/1.0"},
+    )
+    try:
+        with urlopen(request, timeout=45) as response:
+            content = response.read(16 * 1024 * 1024 + 1)
+    except Exception as exc:
+        raise RuntimeError(f"GOOGLE_FONT_DOWNLOAD_FAILED: {label}: {exc}") from exc
+    if len(content) > 16 * 1024 * 1024:
+        raise RuntimeError(f"GOOGLE_FONT_ASSET_TOO_LARGE: {label}")
+    actual_blob_sha = git_blob_sha(content)
+    if actual_blob_sha != expected_blob_sha:
+        raise RuntimeError(
+            f"GOOGLE_FONT_CONTENT_HASH_MISMATCH: {label}: "
+            f"expected={expected_blob_sha} actual={actual_blob_sha}"
+        )
+    return content
 
 SPECS = [
     ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "DejaVu Sans Mono", "Book", "Bitstream Vera License"),
@@ -83,8 +147,22 @@ SPECS.extend([
 ])
 
 
-def render_mask(path: Path, character: str) -> np.ndarray:
+def render_mask(
+    path: Path,
+    character: str,
+    variation_axes: tuple[int, ...] | None = None,
+) -> np.ndarray:
     font = ImageFont.truetype(str(path), 72)
+    if variation_axes is not None:
+        if not hasattr(font, "set_variation_by_axes") or not hasattr(font, "get_variation_axes"):
+            raise RuntimeError(f"VARIABLE_FONT_AXES_UNSUPPORTED: {path}")
+        available_axes = font.get_variation_axes()
+        if len(available_axes) != len(variation_axes):
+            raise RuntimeError(
+                f"VARIABLE_FONT_AXIS_COUNT_MISMATCH: {path}: "
+                f"expected={len(variation_axes)} actual={len(available_axes)}"
+            )
+        font.set_variation_by_axes(list(variation_axes))
     bbox = font.getbbox(character)
     if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
         raise RuntimeError(f"EMPTY_GLYPH: {path} {character}")
@@ -98,7 +176,10 @@ def render_mask(path: Path, character: str) -> np.ndarray:
     return (pixels[yy.min():yy.max() + 1, xx.min():xx.max() + 1] >= 128).astype(np.uint8)
 
 
-def copy_package_notices(output: Path) -> None:
+def copy_package_notices(
+    output: Path,
+    google_font_licenses: dict[str, bytes],
+) -> None:
     destination = output.parent / "licenses" / "font-library"
     destination.mkdir(parents=True, exist_ok=True)
     package_notices = {
@@ -113,7 +194,6 @@ def copy_package_notices(output: Path) -> None:
         "lato": ("/usr/share/doc/fonts-lato/copyright",),
         "roboto": ("/usr/share/doc/fonts-roboto-unhinted/copyright",),
         "noto-mono": ("/usr/share/doc/fonts-noto-mono/copyright",),
-        "noto-core": ("/usr/share/doc/fonts-noto-core/copyright",),
         "croscore": ("/usr/share/doc/fonts-croscore/copyright",),
     }
     for label, choices in package_notices.items():
@@ -122,79 +202,156 @@ def copy_package_notices(output: Path) -> None:
             raise RuntimeError(f"FONT_LICENSE_NOTICE_MISSING: {label}")
         shutil.copyfile(source, destination / f"{label}-copyright.txt")
 
+    noto_core_source = Path("/usr/share/doc/fonts-noto-core/copyright")
+    if not noto_core_source.is_file():
+        raise RuntimeError("FONT_LICENSE_NOTICE_MISSING: noto-core")
+    combined_notice = [
+        "Noto Core package copyright and license notice",
+        noto_core_source.read_text(encoding="utf-8", errors="replace"),
+    ]
+    for family, license_content in google_font_licenses.items():
+        combined_notice.extend([
+            "",
+            "=" * 72,
+            f"{family} — Google Fonts official distribution",
+            "Source: https://github.com/google/fonts",
+            "=" * 72,
+            license_content.decode("utf-8"),
+        ])
+    (destination / "noto-core-and-google-fonts-licenses.txt").write_text(
+        "\n".join(combined_notice),
+        encoding="utf-8",
+    )
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
-    fonts = []
-    seen = set()
-    for raw_path, family, style, license_name in SPECS:
-        path = Path(raw_path)
-        if not path.is_file() or path in seen:
-            continue
-        seen.add(path)
-        font_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-        fonts.append({
-            "path": path, "family": family, "style": style,
-            "license": license_name, "sha256": font_hash,
-        })
-    missing_fonts = [raw_path for raw_path, _, _, _ in SPECS if not Path(raw_path).is_file()]
-    if len(fonts) < 40:
-        raise SystemExit(
-            f"FONT_LIBRARY_INSUFFICIENT_STYLES: actual={len(fonts)} minimum=40; "
-            f"missing={missing_fonts}"
-        )
-
-    packed = bytearray()
-    offsets = []
-    shapes = []
-    metadata = []
-    for font in fonts:
-        for character in CHARSET:
-            glyph = render_mask(font["path"], character)
-            offsets.append(len(packed))
-            shapes.append(glyph.shape)
-            packed.extend(np.packbits(glyph.reshape(-1)).tobytes())
-        metadata.append({
-            "name": f"{font['family']} {font['style']}",
-            "family": font["family"],
-            "style": font["style"],
-            "license": font["license"],
-            "sha256": font["sha256"],
-        })
-
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        output,
-        charset=np.asarray(CHARSET),
-        metadata=np.asarray(json.dumps(metadata, ensure_ascii=False)),
-        data=np.frombuffer(bytes(packed), dtype=np.uint8),
-        offsets=np.asarray(offsets, dtype=np.int64),
-        shapes=np.asarray(shapes, dtype=np.int32),
-    )
 
-    with np.load(output, allow_pickle=False) as check:
-        decoded_metadata = json.loads(str(check["metadata"][()]))
-        expected_glyph_count = len(fonts) * len(CHARSET)
-        if len(decoded_metadata) != len(fonts) or check["shapes"].shape != (expected_glyph_count, 2):
-            raise RuntimeError("FONT_LIBRARY_SELF_CHECK_FAILED")
-        if check["offsets"].shape != (expected_glyph_count,) or check["data"].size == 0:
-            raise RuntimeError("FONT_LIBRARY_DATA_SELF_CHECK_FAILED")
-    copy_package_notices(output)
-    print(json.dumps({
-        "version": f"v3_{len(fonts)}_styles_ascii_alphanumeric",
-        "font_count": len(fonts),
-        "glyph_count": len(fonts) * len(CHARSET),
-        "missing_source_paths": missing_fonts,
-        "charset": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
-        "pillow": pillow_version,
-        "size_bytes": output.stat().st_size,
-        "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
-        "fonts": [f"{font['family']} {font['style']}" for font in fonts],
-    }, indent=2))
+    # Temporary font binaries are build-time inputs only and are never packaged.
+    with tempfile.TemporaryDirectory(prefix="photo-editor-google-fonts-") as temp_dir:
+        fonts = []
+        seen = set()
+        for raw_path, family, style, license_name in SPECS:
+            path = Path(raw_path)
+            if not path.is_file() or path in seen:
+                continue
+            seen.add(path)
+            font_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+            fonts.append({
+                "path": path,
+                "family": family,
+                "style": style,
+                "license": license_name,
+                "sha256": font_hash,
+                "variation_axes": None,
+                "source": "Ubuntu font package",
+            })
+
+        missing_fonts = [
+            raw_path for raw_path, _, _, _ in SPECS if not Path(raw_path).is_file()
+        ]
+
+        google_font_licenses = {}
+        for spec in GOOGLE_FONT_SPECS:
+            font_data = download_verified_google_asset(
+                spec["font_url"], spec["font_blob_sha"], f"{spec['family']} font"
+            )
+            license_data = download_verified_google_asset(
+                spec["license_url"],
+                spec["license_blob_sha"],
+                f"{spec['family']} OFL license",
+            )
+            font_path = Path(temp_dir) / spec["filename"]
+            font_path.write_bytes(font_data)
+            google_font_licenses[spec["family"]] = license_data
+            font_hash = hashlib.sha256(font_data).hexdigest()
+
+            for style, axis_values in spec["styles"]:
+                fonts.append({
+                    "path": font_path,
+                    "family": spec["family"],
+                    "style": style,
+                    "license": "SIL Open Font License 1.1",
+                    "sha256": font_hash,
+                    "variation_axes": axis_values,
+                    "source": "Google Fonts official repository",
+                    "source_url": spec["font_url"],
+                    "weight": axis_values[-1],
+                })
+
+        if len(fonts) < 40:
+            raise SystemExit(
+                f"FONT_LIBRARY_INSUFFICIENT_STYLES: actual={len(fonts)} minimum=40; "
+                f"missing={missing_fonts}"
+            )
+
+        packed = bytearray()
+        offsets = []
+        shapes = []
+        metadata = []
+        for font in fonts:
+            for character in CHARSET:
+                glyph = render_mask(font["path"], character, font["variation_axes"])
+                offsets.append(len(packed))
+                shapes.append(glyph.shape)
+                packed.extend(np.packbits(glyph.reshape(-1)).tobytes())
+            metadata.append({
+                "name": f"{font['family']} {font['style']}",
+                "family": font["family"],
+                "style": font["style"],
+                "license": font["license"],
+                "sha256": font["sha256"],
+                "source": font["source"],
+                "source_url": font.get("source_url"),
+                "weight": font.get("weight"),
+                "variation_axes": font.get("variation_axes"),
+            })
+
+        np.savez_compressed(
+            output,
+            charset=np.asarray(CHARSET),
+            metadata=np.asarray(json.dumps(metadata, ensure_ascii=False)),
+            data=np.frombuffer(bytes(packed), dtype=np.uint8),
+            offsets=np.asarray(offsets, dtype=np.int64),
+            shapes=np.asarray(shapes, dtype=np.int32),
+        )
+
+        with np.load(output, allow_pickle=False) as check:
+            decoded_metadata = json.loads(str(check["metadata"][()]))
+            expected_glyph_count = len(fonts) * len(CHARSET)
+            if len(decoded_metadata) != len(fonts) or check["shapes"].shape != (expected_glyph_count, 2):
+                raise RuntimeError("FONT_LIBRARY_SELF_CHECK_FAILED")
+            if check["offsets"].shape != (expected_glyph_count,) or check["data"].size == 0:
+                raise RuntimeError("FONT_LIBRARY_DATA_SELF_CHECK_FAILED")
+            google_styles = [
+                item for item in decoded_metadata
+                if item["source"] == "Google Fonts official repository"
+            ]
+            if len(google_styles) != 6:
+                raise RuntimeError(
+                    f"GOOGLE_FONT_STYLE_COUNT_MISMATCH: expected=6 actual={len(google_styles)}"
+                )
+
+        copy_package_notices(output, google_font_licenses)
+        print(json.dumps({
+            "version": f"v4_{len(fonts)}_styles_ascii_alphanumeric_google_fonts",
+            "font_count": len(fonts),
+            "glyph_count": len(fonts) * len(CHARSET),
+            "google_font_styles": [
+                f"{item['family']} {item['style']}" for item in google_styles
+            ],
+            "missing_source_paths": missing_fonts,
+            "charset": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+            "pillow": pillow_version,
+            "size_bytes": output.stat().st_size,
+            "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+            "fonts": [f"{font['family']} {font['style']}" for font in fonts],
+        }, indent=2))
 
 
 if __name__ == "__main__":
