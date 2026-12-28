@@ -2201,7 +2201,4 @@ class ReceiptReplacementPipelineInstrumentedTest {
         }
     }
 
-    @Ignore("Legacy Kotlin scanner/semantic mapper is not used by the production GPT replacement path.")
-    @Test
-
 }
