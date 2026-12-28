@@ -1071,6 +1071,119 @@ def release_batch_font_models(model_ids_json):
     return len(model_ids)
 
 
+def _validate_batch_digit_target_geometry(resolved, stats):
+    """Validate selected digit cells before any destructive background repair.
+
+    A target cell must agree with the dominant same-baseline glyph height and
+    width. A merged cell or a small fragment is not a safe replacement target.
+    References are taken from unselected pixel cells only; OCR never supplies
+    replacement geometry.
+    """
+    selected_labels = {int(item["label"]) for item in resolved}
+    results = {}
+    failures = []
+
+    for item in resolved:
+        request = item["request"]
+        if bool(request.get("is_vertical", False)) or not bool(
+            request.get("is_digit_target", False)
+        ):
+            continue
+
+        target_label = int(item["label"])
+        tx, ty, tw, th, target_area = map(int, item["box"])
+        angle = float(item.get("row_angle", 0.0))
+        radians = np.deg2rad(angle)
+        axis_x, axis_y = float(np.cos(radians)), float(np.sin(radians))
+        normal_x, normal_y = -axis_y, axis_x
+        row_projection = float(item.get("row_projection", 0.0))
+        target_along = (
+            (tx + tw * 0.5) * axis_x + (ty + th) * axis_y
+        )
+        search_extent = max(120.0, 12.0 * max(float(th), 8.0))
+
+        references = []
+        for label in range(1, len(stats)):
+            if label in selected_labels:
+                continue
+            x, y, width, height, area = map(int, stats[label])
+            if area < 12 or min(width, height) < 3 or max(width, height) < 8:
+                continue
+            center_x = x + width * 0.5
+            candidate_projection = center_x * normal_x + (y + height) * normal_y
+            if abs(candidate_projection - row_projection) > 4.0:
+                continue
+            candidate_along = center_x * axis_x + (y + height) * axis_y
+            if abs(candidate_along - target_along) > search_extent:
+                continue
+            references.append((width, height, area, label, x, y))
+
+        if len(references) < 3:
+            failures.append({
+                "target_index": int(item["index"]),
+                "target_label": target_label,
+                "target_bbox_xywh": [tx, ty, tw, th],
+                "reason": "insufficient_same_baseline_pixel_references",
+                "reference_count": len(references),
+            })
+            continue
+
+        median_height = float(np.median([entry[1] for entry in references]))
+        height_tolerance = max(3.0, median_height * 0.22)
+        stable_references = [
+            entry for entry in references
+            if abs(entry[1] - median_height) <= height_tolerance
+        ]
+        if len(stable_references) < 3:
+            failures.append({
+                "target_index": int(item["index"]),
+                "target_label": target_label,
+                "target_bbox_xywh": [tx, ty, tw, th],
+                "reason": "same_baseline_references_have_no_stable_height",
+                "reference_count": len(references),
+                "stable_reference_count": len(stable_references),
+                "reference_height_median_px": round(median_height, 3),
+            })
+            continue
+
+        median_height = float(np.median([entry[1] for entry in stable_references]))
+        median_width = float(np.median([entry[0] for entry in stable_references]))
+        height_ratio = float(th / max(median_height, 1.0))
+        width_ratio = float(tw / max(median_width, 1.0))
+        validation = {
+            "target_label": target_label,
+            "target_bbox_xywh": [tx, ty, tw, th],
+            "same_baseline_reference_count": len(references),
+            "stable_reference_count": len(stable_references),
+            "reference_height_median_px": round(median_height, 3),
+            "reference_width_median_px": round(median_width, 3),
+            "target_height_ratio": round(height_ratio, 4),
+            "target_width_ratio": round(width_ratio, 4),
+            "allowed_height_ratio": [0.65, 1.45],
+            "maximum_width_ratio": 1.8,
+            "status": "pass",
+        }
+
+        reasons = []
+        if height_ratio < 0.65 or height_ratio > 1.45:
+            reasons.append("target_height_inconsistent_with_same_baseline_glyphs")
+        if width_ratio > 1.8:
+            reasons.append("target_width_suggests_merged_pixel_glyphs")
+        if reasons:
+            validation["status"] = "rejected"
+            validation["reason"] = reasons
+            failures.append(validation)
+        else:
+            results[int(item["index"])] = validation
+
+    if failures:
+        raise RuntimeError(
+            "BATCH_TARGET_GLYPH_GEOMETRY_VALIDATION_FAILED: " +
+            json.dumps(failures, ensure_ascii=False)
+        )
+    return results
+
+
 def _anchor_row_projection(request):
     quad = request.get("quadrilateral")
     if not isinstance(quad, list) or len(quad) != 4:
@@ -1326,6 +1439,12 @@ def replace_batch_from_bytes(
             json.dumps(target_labels)
         )
 
+    # Validate every digit target before constructing or applying the union
+    # background-repair mask. A failed geometry check must never erase source ink.
+    geometry_validations = _validate_batch_digit_target_geometry(resolved, stats)
+    for item in resolved:
+        item["target_geometry_validation"] = geometry_validations.get(item["index"])
+
     # Plan and union every target cleanup mask before changing a single pixel.
     repair_mask = np.zeros((height, width), dtype=np.uint8)
     for item in resolved:
@@ -1550,6 +1669,7 @@ def replace_batch_from_bytes(
             raise RuntimeError(
                 f"BATCH_RENDERER_DID_NOT_RETURN_LOCAL_PATCH: target_index={item['index']}"
             )
+        report["target_geometry_validation"] = item.get("target_geometry_validation")
         patch_image = target_output["patch"]
         patch_left, patch_top, patch_right, patch_bottom = map(
             int, target_output["patch_xyxy"]
@@ -1726,6 +1846,9 @@ def replace_batch_from_bytes(
         "unselected_neighbor_modified_pixels": unselected_neighbor_modified_pixels,
         "donor_source_changed_pixels": donor_changed_pixels,
         "target_component_ids": target_labels,
+        "target_geometry_validation": [
+            item.get("target_geometry_validation") for item in resolved
+        ],
         "processing_order_independent_design": True,
         "pass": (
             len(reports) == len(requests) and changed_pixels > 0 and
