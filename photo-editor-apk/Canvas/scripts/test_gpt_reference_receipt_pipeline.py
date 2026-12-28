@@ -179,7 +179,10 @@ def main() -> None:
     synthetic_labels[35:55, 20:30] = 2
     synthetic_labels[45:49, 34:42] = 3  # short hyphen
     synthetic_stats = np.zeros((4, 5), dtype=np.int32)
-    synthetic_stats[1] = [0, 0, 120, 100, 12000]
+    # Sparse foreground area deliberately stays below the 12% image-area
+    # threshold, matching the user's full-page component that still had a
+    # page-sized bounding box.
+    synthetic_stats[1] = [0, 1, 120, 99, 600]
     synthetic_stats[2] = [20, 35, 10, 20, 100]
     synthetic_stats[3] = [34, 45, 8, 4, 32]
     protected_labels, ignored_background = protected_glyph_component_labels(
@@ -188,6 +191,21 @@ def main() -> None:
     assert 1 not in protected_labels
     assert 2 in protected_labels and 3 in protected_labels
     assert ignored_background and ignored_background[0]["label"] == 1
+    assert ignored_background[0]["area"] < int(120 * 100 * 0.12)
+
+    # Reproduce the reported 974x1615 sparse page-background bbox and area
+    # below the 12% component-area gate. It must not become a right neighbor.
+    receipt_stats = np.zeros((4, 5), dtype=np.int32)
+    receipt_stats[1] = [0, 1, 974, 1611, 80000]
+    receipt_stats[2] = [643, 490, 12, 18, 110]
+    receipt_stats[3] = [713, 492, 10, 19, 90]
+    receipt_target = Glyph("1", 713, 492, 10, 19, 3, 717.16, 501.14)
+    receipt_geometry = target_cell_geometry(
+        receipt_target, receipt_stats, own_target_labels={3}
+    )
+    assert receipt_geometry["right_neighbor"] is None, receipt_geometry
+    assert receipt_geometry["left_neighbor"]["label"] == 2
+    assert receipt_geometry["cell_width"] > 0
 
     # A short hyphen is a real neighboring ink obstacle even though it is much
     # shorter than the digit row; geometry must keep a one-pixel gap from it.
