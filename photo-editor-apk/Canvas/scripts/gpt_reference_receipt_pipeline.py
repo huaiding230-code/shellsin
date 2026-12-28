@@ -1,0 +1,521 @@
+"""GPT-designed receipt glyph replacement reference pipeline.
+
+Independent from the Photo Editor APK implementation. The procedure is derived
+from visual inspection of the exact 5618.png fixture and recorded glyph-edit
+experiments: immutable-source capture, pixel-grounded target/donor mapping,
+row-style calibration, native-size donor alpha transfer, local repair, and a
+separate vector-path fallback when a donor is unavailable or incompatible.
+"""
+from __future__ import annotations
+import hashlib
+import json
+import math
+import re
+from dataclasses import dataclass
+from typing import Any
+import cv2
+import numpy as np
+
+@dataclass(frozen=True)
+class OcrGlyph:
+    text: str
+    anchor: tuple[float, float]
+    component_label: int
+    box: tuple[int, int, int, int, int]
+    confidence: float = 1.0
+
+def adaptive_scan(source: np.ndarray, block_size: int=25, threshold_c: int=11):
+    if block_size < 3 or block_size % 2 == 0:
+        raise ValueError('ADAPTIVE_THRESHOLD_BLOCK_SIZE_MUST_BE_ODD_AND_GE_3')
+    gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+    binary = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, int(block_size), int(threshold_c))
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(binary, 8)
+    return (binary, labels, stats, centers)
+
+def resolve_component(stats: np.ndarray, centers: np.ndarray, anchor: tuple[float, float], radius: float=8.0):
+    ax, ay = map(float, anchor)
+    candidates = []
+    for label in range(1, len(stats)):
+        x, y, w, h, area = map(int, stats[label])
+        if area < 3 or w < 2 or h < 3:
+            continue
+        cx, cy = map(float, centers[label])
+        distance = float(math.hypot(cx - ax, cy - ay))
+        if distance <= radius:
+            candidates.append((distance, label, (x, y, w, h, area), (cx, cy)))
+    candidates.sort(key=lambda a: (a[0], a[1]))
+    if not candidates:
+        raise RuntimeError(f'ANCHOR_COMPONENT_NOT_FOUND anchor={anchor} radius={radius}')
+    if len(candidates) > 1 and candidates[1][0] - candidates[0][0] < 0.25:
+        raise RuntimeError(f'ANCHOR_COMPONENT_AMBIGUOUS anchor={anchor}: {candidates[:2]}')
+    return candidates[0]
+
+def component_mask(labels: np.ndarray, label: int, box: tuple[int, int, int, int, int]):
+    x, y, w, h, _ = box
+    return (labels[y:y + h, x:x + w] == int(label)).astype(np.uint8)
+
+def measure_stroke_width(mask: np.ndarray) -> float:
+    solid = (mask > 0).astype(np.uint8)
+    area = int(solid.sum())
+    if area == 0:
+        return 0.0
+    perimeter = int(cv2.morphologyEx(solid, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)).sum())
+    return 2.0 * area / max(perimeter, 1)
+
+def measure_local_stroke_width(mask: np.ndarray) -> float:
+    """Estimate physical stroke thickness from distance-transform medial ridges."""
+    solid = (mask > 0).astype(np.uint8)
+    if not np.any(solid):
+        return 0.0
+    distance = cv2.distanceTransform(solid, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    local_max = cv2.dilate(distance, np.ones((3, 3), np.uint8))
+    ridges = distance[(distance > 0) & (distance >= local_max - 0.0001)]
+    if not len(ridges):
+        return 0.0
+    return float(2.0 * np.median(ridges))
+
+def choose_donor(replacement: str, target_box: tuple[int, int, int, int, int], target_label: int, target_labels: set[int], ocr_glyphs: list[OcrGlyph], labels: np.ndarray, allow_cross_row: bool=True) -> tuple[int, tuple[int, int, int, int, int], dict[str, Any]] | None:
+    tx, ty, tw, th, _ = target_box
+    target_stroke = measure_stroke_width(component_mask(labels, target_label, target_box))
+    tolerance_h = max(1, round(th * 0.08))
+    candidates = []
+    for glyph in ocr_glyphs:
+        if glyph.text != replacement or glyph.component_label == target_label:
+            continue
+        if glyph.component_label in target_labels:
+            continue
+        dx, dy, dw, dh, area = glyph.box
+        if abs(dh - th) > tolerance_h:
+            continue
+        if not allow_cross_row and abs(dy - ty) > 1:
+            continue
+        donor_stroke = measure_stroke_width(component_mask(labels, glyph.component_label, glyph.box))
+        stroke_delta = abs(donor_stroke - target_stroke)
+        if stroke_delta > 1.15:
+            continue
+        same_row = abs(dy - ty) <= 2 and abs(dh - th) <= 2
+        score = (0.0 if same_row else 3.0) + abs(dh - th) * 4.0 + stroke_delta * 7.0 + abs(dw - tw) * 0.25 + abs(dy - ty) * 0.002 + abs(dx - tx) * 0.0005
+        candidates.append((score, glyph.component_label, glyph.box, {'ocr_text': glyph.text, 'ocr_anchor_xy': [round(glyph.anchor[0], 3), round(glyph.anchor[1], 3)], 'same_visual_row': same_row, 'height_delta_px': dh - th, 'width_delta_px': dw - tw, 'stroke_width_target_px': round(target_stroke, 3), 'stroke_width_donor_px': round(donor_stroke, 3), 'stroke_delta_px': round(stroke_delta, 3), 'score': round(score, 4)}))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    _, label, box, report = candidates[0]
+    return (label, box, report)
+
+def group_targets_by_visual_row(targets: list[dict[str, Any]]):
+    ordered = sorted(targets, key=lambda t: (t['baseline'], t['height'], t['center_x'], t['target_label']))
+    groups: list[list[dict[str, Any]]] = []
+    for target in ordered:
+        found = None
+        for group in groups:
+            baseline = float(np.median([g['baseline'] for g in group]))
+            height = float(np.median([g['height'] for g in group]))
+            if abs(target['baseline'] - baseline) <= 3.0 and abs(target['height'] - height) <= 2.0:
+                found = group
+                break
+        if found is None:
+            groups.append([target])
+        else:
+            found.append(target)
+    return groups
+
+def render_handdrawn_seven(width: int, height: int, stroke_width: float=2.4, supersample: int=12, blur_sigma: float=0.55):
+    """Draw a new seven path; never copy or scale a donor bitmap."""
+    sw = max(1, int(round(stroke_width * supersample)))
+    canvas = np.zeros((height * supersample, width * supersample), dtype=np.uint8)
+    points = np.asarray([(int(round(0.08 * (width - 1) * supersample)), int(round(0.1 * (height - 1) * supersample))), (int(round(0.92 * (width - 1) * supersample)), int(round(0.1 * (height - 1) * supersample))), (int(round(0.4 * (width - 1) * supersample)), int(round(0.96 * (height - 1) * supersample)))], dtype=np.int32)
+    cv2.polylines(canvas, [points], False, 255, sw, lineType=cv2.LINE_AA)
+    alpha = cv2.resize(canvas, (width, height), interpolation=cv2.INTER_AREA)
+    if blur_sigma > 0:
+        alpha = cv2.GaussianBlur(alpha, (0, 0), float(blur_sigma))
+    return np.clip(alpha, 0, 255).astype(np.uint8)
+
+def measure_same_row_stroke_style(labels: np.ndarray, stats: np.ndarray, target_label: int, target_box: tuple[int, int, int, int, int]):
+    """Measure the stroke width of real same-row source glyphs, not a fixed guess."""
+    tx, ty, tw, th, _ = target_box
+    samples = []
+    for label in range(1, len(stats)):
+        x, y, w, h, area = map(int, stats[label])
+        if area < 12 or min(w, h) < 3 or max(w, h) < 8:
+            continue
+        if abs(y + h - (ty + th)) > 2 or abs(h - th) > 2:
+            continue
+        if not tx - 12 * th <= x < tx + 12 * th:
+            continue
+        mask = (labels[y:y + h, x:x + w] == label).astype(np.uint8)
+        value = measure_local_stroke_width(mask)
+        if 1.0 <= value <= 8.0:
+            samples.append({'label': int(label), 'bbox_xywh': [x, y, w, h], 'stroke_width_px': value})
+    if len(samples) < 3:
+        x, y, w, h, _ = target_box
+        mask = (labels[y:y + h, x:x + w] == target_label).astype(np.uint8)
+        fallback = measure_local_stroke_width(mask)
+        if fallback <= 0:
+            raise RuntimeError('GPT_ROW_STROKE_STYLE_UNAVAILABLE')
+        return (float(fallback), float(tw), {'method': 'target_component_fallback', 'sample_count': 1, 'samples': samples, 'median_stroke_width_px': round(fallback, 4), 'median_glyph_width_px': int(tw), 'measurement': 'twice_median_medial_ridge_distance_transform'})
+    median_width = float(np.median([v['stroke_width_px'] for v in samples]))
+    median_glyph_width = float(np.median([v['bbox_xywh'][2] for v in samples]))
+    return (median_width, median_glyph_width, {'method': 'same_row_pixel_component_median', 'sample_count': len(samples), 'samples': samples, 'median_stroke_width_px': round(median_width, 4), 'median_glyph_width_px': median_glyph_width, 'measurement': 'twice_median_medial_ridge_distance_transform'})
+
+def calibrate_seven_stroke(width: int, height: int, target_width: float):
+    trials = []
+    for stroke in np.arange(1.0, 4.01, 0.025):
+        alpha = render_handdrawn_seven(width, height, float(stroke))
+        measured = measure_local_stroke_width(alpha >= 128)
+        trials.append((abs(measured - target_width), float(stroke), float(measured), alpha))
+    trials.sort(key=lambda x: (x[0], x[1]))
+    error, input_stroke, measured, alpha = trials[0]
+    return (alpha, {'target_median_stroke_px': round(float(target_width), 4), 'input_path_stroke_px': round(input_stroke, 3), 'measured_output_stroke_px': round(measured, 4), 'stroke_measure_error_px': round(error, 4), 'supersample': 12, 'blur_sigma_px': 0.55})
+
+def gpt_replace_batch(source: np.ndarray, requests: list[dict[str, Any]], block_size: int=25, threshold_c: int=11, inpaint_radius: float=2.0, tesseract_glyphs: list[OcrGlyph] | None=None, scan_result=None) -> tuple[np.ndarray, dict[str, Any]]:
+    """Run all targets against one immutable source: one scan, one repair, all overlays."""
+    if not requests:
+        raise ValueError('GPT_BATCH_REQUESTS_EMPTY')
+    height, width = source.shape[:2]
+    binary, labels, stats, centers = scan_result if scan_result is not None else adaptive_scan(source, block_size, threshold_c)
+    plans = []
+    for index, request in enumerate(requests):
+        target_anchor = tuple(map(float, request['target_anchor_xy']))
+        distance, target_label, target_box, target_center = resolve_component(stats, centers, target_anchor, float(request.get('anchor_radius', 8.0)))
+        tx, ty, tw, th, target_area = target_box
+        if any((p['target_label'] == target_label for p in plans)):
+            raise RuntimeError(f'GPT_BATCH_DUPLICATE_TARGET_COMPONENT label={target_label}')
+        replacement = str(request['replacement'])
+        mode = request.get('mode', 'native')
+        if mode not in ('native', 'draw7'):
+            raise ValueError(f'GPT_UNSUPPORTED_RENDER_MODE {mode}')
+        plans.append({'request_index': index, 'name': request.get('name', f'target_{index + 1}'), 'target_anchor_xy': target_anchor, 'target_anchor_distance_px': distance, 'target_label': target_label, 'target_box': target_box, 'target_center': target_center, 'target_area': target_area, 'replacement': replacement, 'mode': mode, 'baseline': float(ty + th), 'height': th, 'center_x': float(tx + tw * 0.5), 'request': request})
+    all_target_labels = {p['target_label'] for p in plans}
+    for plan in plans:
+        if plan['mode'] != 'native':
+            continue
+        request = plan['request']
+        target_label = plan['target_label']
+        target_box = plan['target_box']
+        target_anchor = plan['target_anchor_xy']
+        replacement = plan['replacement']
+        if request.get('donor_anchor_xy') is not None:
+            donor_anchor = tuple(map(float, request['donor_anchor_xy']))
+            donor_distance, donor_label, donor_box, donor_center = resolve_component(stats, centers, donor_anchor, float(request.get('anchor_radius', 8.0)))
+            donor_semantic = {'source': 'explicit_gpt_visual_donor_anchor', 'ocr_semantic': replacement}
+            if donor_label in all_target_labels:
+                raise RuntimeError(f'GPT_EXPLICIT_DONOR_IS_SELECTED_TARGET donor_label={donor_label}')
+        else:
+            found = choose_donor(replacement, target_box, target_label, all_target_labels, tesseract_glyphs or [], labels, allow_cross_row=bool(request.get('allow_cross_row_donor', True)))
+            if found is None:
+                if replacement == '7' and request.get('draw_fallback', True):
+                    plan['mode'] = 'draw7'
+                    continue
+                raise RuntimeError(f'GPT_NO_COMPATIBLE_DONOR target={target_anchor} replacement={replacement}')
+            donor_label, donor_box, donor_semantic = found
+            donor_anchor = tuple(map(float, centers[donor_label]))
+            donor_distance = float(math.hypot(donor_anchor[0] - target_anchor[0], donor_anchor[1] - target_anchor[1]))
+            donor_center = tuple(map(float, centers[donor_label]))
+        dx, dy, dw, dh, donor_area = donor_box
+        tx, ty, tw, th, _ = target_box
+        if abs(th - dh) > max(1, round(th * 0.08)):
+            raise RuntimeError(f'GPT_DONOR_HEIGHT_MISMATCH target={th} donor={dh}')
+        plan.update({'donor_label': donor_label, 'donor_box': donor_box, 'donor_anchor_xy': donor_anchor, 'donor_anchor_distance_px': donor_distance, 'donor_semantic': donor_semantic, 'donor_center': donor_center, 'donor_area': donor_area, 'native_size_preserved': True})
+    for plan in plans:
+        plan.pop('request', None)
+    target_labels = {p['target_label'] for p in plans}
+    donor_labels = {p.get('donor_label') for p in plans if p['mode'] == 'native'}
+    if target_labels & donor_labels:
+        raise RuntimeError('GPT_BATCH_DONOR_IS_ALSO_SELECTED_TARGET')
+    donor_alpha_cache: dict[int, tuple[np.ndarray, dict[str, Any]]] = {}
+    for plan in plans:
+        if plan['mode'] != 'native':
+            continue
+        label = plan['donor_label']
+        if label not in donor_alpha_cache:
+            donor_alpha_cache[label] = recover_source_alpha(source, labels, label, plan['donor_box'], inpaint_radius)
+        alpha, alpha_report = donor_alpha_cache[label]
+        plan['donor_alpha'] = alpha
+        plan['donor_alpha_report'] = alpha_report
+        tx, ty, tw, th, _ = plan['target_box']
+        dx, dy, dw, dh, _ = plan['donor_box']
+        destination_ink_left = int(round(tx + (tw - dw) * 0.5))
+        destination_ink_top = int(ty + th - dh)
+        plan['destination_left'] = max(0, destination_ink_left - 1)
+        plan['destination_top'] = max(0, destination_ink_top - 1)
+        plan['donor_destination_bbox_xywh'] = [destination_ink_left, destination_ink_top, dw, dh]
+    row_groups = group_targets_by_visual_row(plans)
+    for group_index, group in enumerate(row_groups):
+        representative_x = float(np.median([p['center_x'] for p in group]))
+        representative = min(group, key=lambda p: (abs(p['center_x'] - representative_x), p['target_label']))
+        row_color, row_color_report = choose_same_row_color(source, labels, stats, representative['target_label'], representative['target_box'])
+        for plan in group:
+            plan['row_color'] = tuple(map(int, row_color))
+            plan['row_color_report'] = row_color_report
+            plan['row_group'] = group_index
+    target_supports = {}
+    for plan in plans:
+        label = plan['target_label']
+        x, y, w, h, _ = plan['target_box']
+        core = np.zeros((height, width), np.uint8)
+        core[y:y + h, x:x + w] = (labels[y:y + h, x:x + w] == label).astype(np.uint8) * 255
+        target_supports[label] = cv2.dilate(core, np.ones((3, 3), np.uint8), iterations=1) > 0
+    unselected_core = ((labels > 0) & ~np.isin(labels, np.fromiter(target_labels, dtype=np.int32))).astype(np.uint8) * 255
+    unselected_halo = cv2.dilate(unselected_core, np.ones((3, 3), np.uint8), iterations=1) > 0
+    target_repair_union = np.zeros((height, width), bool)
+    for label, support in target_supports.items():
+        support &= ~unselected_halo
+        target_repair_union |= support
+    repair_u8 = target_repair_union.astype(np.uint8) * 255
+    repaired_full = cv2.inpaint(source, repair_u8, float(inpaint_radius), cv2.INPAINT_TELEA)
+    output = source.copy()
+    output[target_repair_union] = repaired_full[target_repair_union]
+    overlay_masks: dict[int, np.ndarray] = {}
+    overlay_colors: dict[int, tuple[int, int, int]] = {}
+    style_reports: dict[int, dict[str, Any]] = {}
+    for plan in plans:
+        target_label = plan['target_label']
+        tx, ty, tw, th, _ = plan['target_box']
+        if plan['mode'] == 'native':
+            alpha = plan['donor_alpha']
+            ah, aw = alpha.shape
+            left, top = (plan['destination_left'], plan['destination_top'])
+            right, bottom = (left + aw, top + ah)
+            if right > width or bottom > height:
+                raise RuntimeError('GPT_NATIVE_DONOR_PATCH_OUT_OF_IMAGE')
+            dest_labels = labels[top:bottom, left:right]
+            allowed_own_target = dest_labels == target_label
+            neighbor_overlap = (alpha > 0) & (dest_labels > 0) & ~allowed_own_target
+            halo = unselected_halo[top:bottom, left:right]
+            blocked = (alpha > 0) & halo
+            overlap_count = int(np.count_nonzero(neighbor_overlap | blocked))
+            if overlap_count:
+                raise RuntimeError(f'GPT_DONOR_OVERLAPS_UNSELECTED_NEIGHBOR count={overlap_count} target={plan["target_anchor_xy"]}')
+            plan['donor_destination_xyxy'] = [left, top, right, bottom]
+            plan['donor_neighbor_overlap_pixels'] = overlap_count
+            overlay_mask = np.zeros((height, width), np.uint8)
+            overlay_mask[top:bottom, left:right] = alpha
+            overlay_masks[target_label] = overlay_mask
+            overlay_colors[target_label] = plan['row_color']
+        else:
+            ink_width = 13
+            ink_height = th
+            row_stroke_width, measured_row_glyph_width, row_stroke_report = measure_same_row_stroke_style(labels, stats, target_label, plan['target_box'])
+            ink_width = max(5, int(round(measured_row_glyph_width)))
+            alpha, style = calibrate_seven_stroke(ink_width, ink_height, row_stroke_width)
+            style['row_style_measurement'] = row_stroke_report
+            style['ink_width_from_same_row_median'] = ink_width
+            ink_left = int(round(tx + (tw - ink_width) * 0.5))
+            ink_top = ty
+            left, top = (max(0, ink_left - 1), max(0, ink_top - 1))
+            right, bottom = (min(width, ink_left + ink_width + 1), min(height, ink_top + ink_height + 1))
+            canvas = np.zeros((height, width), np.uint8)
+            cropped = alpha[:bottom - top - 2, :right - left - 2]
+            canvas[top + 1:top + 1 + cropped.shape[0], left + 1:left + 1 + cropped.shape[1]] = cropped
+            if np.any((canvas > 0) & unselected_halo):
+                raise RuntimeError('GPT_HANDDRAWN_7_OVERLAPS_UNSELECTED_NEIGHBOR')
+            overlay_masks[target_label] = canvas
+            overlay_colors[target_label] = plan['row_color']
+            plan['draw7_patch_xyxy'] = [left, top, right, bottom]
+            plan['draw7_geometry'] = {'ink_size_wh': [ink_width, ink_height], 'normalized_path': [[0.08, 0.1], [0.92, 0.1], [0.4, 0.96]], **style}
+            style_reports[target_label] = style
+    overlay_stack = np.stack([overlay_masks[p['target_label']] > 0 for p in sorted(plans, key=lambda p: p['target_label'])], axis=0)
+    overlay_conflict_mask = overlay_stack.sum(axis=0) > 1
+    overlay_conflicts = int(np.count_nonzero(overlay_conflict_mask))
+    overlay_owner = np.full((height, width), -1, dtype=np.int32)
+    ordered_plans = sorted(plans, key=lambda p: p['target_label'])
+    for plan in ordered_plans:
+        label = plan['target_label']
+        mask = overlay_masks[label] > 0
+        if not np.any(mask):
+            continue
+        ys, xs = np.nonzero(mask)
+        distance = (xs - plan['target_center'][0]) ** 2 + (ys - plan['target_center'][1]) ** 2
+        existing = overlay_owner[ys, xs]
+        current_dist = np.full(len(xs), np.inf, dtype=np.float64)
+        has_owner = existing >= 0
+        if np.any(has_owner):
+            for old_label in np.unique(existing[has_owner]):
+                old_plan = next((p for p in plans if p['target_label'] == int(old_label)))
+                idx = np.flatnonzero(existing == old_label)
+                ox, oy = old_plan['target_center']
+                current_dist[idx] = (xs[idx] - ox) ** 2 + (ys[idx] - oy) ** 2
+        better = ~has_owner | (distance < current_dist) | (distance == current_dist) & (label < existing)
+        overlay_owner[ys[better], xs[better]] = label
+    for plan in ordered_plans:
+        label = plan['target_label']
+        owned = overlay_owner == label
+        if not np.any(owned):
+            continue
+        color = np.asarray(plan['row_color'], dtype=np.float32).reshape(1, 1, 3)
+        alpha_full = overlay_masks[label].astype(np.float32) / 255.0
+        a = alpha_full[owned][:, None]
+        base_pixels = output[owned].astype(np.float32)
+        comp = np.rint(a * color.reshape(3) + (1.0 - a) * base_pixels).clip(0, 255).astype(np.uint8)
+        output[owned] = comp
+    changed = np.any(output != source, axis=2)
+    allowed = target_repair_union.copy()
+    for mask in overlay_masks.values():
+        allowed |= mask > 0
+    outside_allowed = int(np.count_nonzero(changed & ~allowed))
+    unselected_modified = int(np.count_nonzero(changed & unselected_halo))
+    donor_source_modified = 0
+    per_target = []
+    for plan in plans:
+        tx, ty, tw, th, _ = plan['target_box']
+        target_pixels_changed = int(np.count_nonzero(changed[ty:ty + th, tx:tx + tw]))
+        donor_changed = 0
+        if plan['mode'] == 'native':
+            dx, dy, dw, dh, _ = plan['donor_box']
+            donor_changed = int(np.count_nonzero(changed[dy:dy + dh, dx:dx + dw]))
+            donor_source_modified += donor_changed
+        per_target.append({'target_anchor_xy': list(plan['target_anchor_xy']), 'target_bbox_xywh': list(plan['target_box'][:4]), 'replacement': plan['replacement'], 'render_mode': plan['mode'], 'target_region_changed_pixels': target_pixels_changed, 'donor_source_changed_pixels': donor_changed, 'row_color_bgr': list(plan['row_color']), 'row_color_report': plan['row_color_report'], 'donor_bbox_xywh': list(plan['donor_box'][:4]) if plan['mode'] == 'native' else None, 'donor_destination_bbox_xywh': plan.get('donor_destination_bbox_xywh'), 'rendered_bbox_xywh': (plan.get('donor_destination_bbox_xywh') if plan['mode'] == 'native' else [plan['draw7_patch_xyxy'][0] + 1, plan['draw7_patch_xyxy'][1] + 1, *plan['draw7_geometry']['ink_size_wh']]), 'donor_alpha_report': plan.get('donor_alpha_report'), 'draw7_geometry': plan.get('draw7_geometry'), 'donor_semantic': plan.get('donor_semantic')})
+    audit = {'changed_pixels': int(changed.sum()), 'outside_allowed_mask_pixels': outside_allowed, 'unselected_neighbor_or_halo_modified_pixels': unselected_modified, 'donor_source_modified_pixels': donor_source_modified, 'overlay_conflict_pixels_resolved': overlay_conflicts, 'all_targets_changed': all((p['target_region_changed_pixels'] > 0 for p in per_target)), 'pass': outside_allowed == 0 and unselected_modified == 0 and (donor_source_modified == 0) and all((p['target_region_changed_pixels'] > 0 for p in per_target))}
+    report = {'algorithm': 'gpt_visual_reference_batch_v1', 'segmentation': {'method': 'adaptive_gaussian_inverse', 'block_size': block_size, 'C': threshold_c, 'connectivity': 8, 'connected_components': int(len(stats) - 1), 'scan_count': 1}, 'background_repair': {'method': 'Telea', 'radius_px': inpaint_radius, 'union_mask_pixels': int(target_repair_union.sum()), 'repair_pass_count': 1}, 'target_count': len(plans), 'donor_alpha_cache_entries': len(donor_alpha_cache), 'visual_row_count': len(row_groups), 'targets': per_target, 'final_pixel_audit': audit}
+    if not audit['pass']:
+        raise RuntimeError('GPT_BATCH_PIXEL_AUDIT_FAILED: ' + json.dumps(audit, ensure_ascii=False))
+    return (output, report)
+
+def exact_color_medoid(pixels: np.ndarray) -> tuple[tuple[int, int, int], int]:
+    """Return a real BGR color from the crop, never an averaged RGB color."""
+    if pixels.size == 0:
+        raise RuntimeError('EMPTY_GLYPH_COLOR_PIXELS')
+    luminance = cv2.cvtColor(pixels.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).ravel()
+    darkest = pixels[luminance <= np.percentile(luminance, 30)]
+    colors, counts = np.unique(darkest.reshape(-1, 3), axis=0, return_counts=True)
+    delta = colors[:, None, :].astype(np.int32) - colors[None, :, :].astype(np.int32)
+    squared_distance = np.sum(delta * delta, axis=2)
+    medoid = int(np.argmin(squared_distance @ counts.astype(np.int64)))
+    return (tuple(map(int, colors[medoid])), int(len(darkest)))
+
+def choose_same_row_color(source: np.ndarray, labels: np.ndarray, stats: np.ndarray, target_label: int, target_box: tuple[int, int, int, int, int]):
+    tx, ty, tw, th, _ = target_box
+    glyph_colors: list[tuple[tuple[int, int, int], int]] = []
+    for label in range(1, len(stats)):
+        if label == target_label:
+            continue
+        x, y, width, height, _ = map(int, stats[label])
+        if min(width, height) < 3 or max(width, height) < 8:
+            continue
+        if abs(y - ty) > 2 or abs(height - th) > 2:
+            continue
+        if not tx - 12 * th <= x < tx + 12 * th:
+            continue
+        local_mask = labels[y:y + height, x:x + width] == label
+        if not np.any(local_mask):
+            continue
+        color, dark_pixels = exact_color_medoid(source[y:y + height, x:x + width][local_mask])
+        glyph_colors.append((color, dark_pixels))
+    if not glyph_colors:
+        x, y, width, height, _ = target_box
+        local_mask = labels[y:y + height, x:x + width] == target_label
+        color, votes = exact_color_medoid(source[y:y + height, x:x + width][local_mask])
+        return (color, {'glyphs': 0, 'method': 'target_exact_source_color', 'votes': votes})
+    colors = np.asarray([entry[0] for entry in glyph_colors], dtype=np.int32)
+    evidence = np.asarray([entry[1] for entry in glyph_colors], dtype=np.int64)
+    delta = colors[:, None, :] - colors[None, :, :]
+    squared_distance = np.sum(delta * delta, axis=2)
+    clusters = [np.flatnonzero(squared_distance[index] <= 14 * 14).tolist() for index in range(len(glyph_colors))]
+    winning = max(clusters, key=lambda members: (len(members), int(evidence[members].sum())))
+    required = len(glyph_colors) // 2 + 1
+    if len(winning) >= required:
+        selected = min(winning, key=lambda index: int(squared_distance[index, winning].sum()))
+        method = 'same_row_majority_cluster_actual_color_medoid'
+        votes = len(winning)
+        color = tuple(map(int, colors[selected]))
+    else:
+        x, y, width, height, _ = target_box
+        local_mask = labels[y:y + height, x:x + width] == target_label
+        color, votes = exact_color_medoid(source[y:y + height, x:x + width][local_mask])
+        method = 'target_exact_source_color_fallback'
+    return (color, {'glyphs': len(glyph_colors), 'cluster_votes': len(winning), 'required_majority': required, 'method': method, 'chosen_bgr': list(color), 'all_candidates_are_source_colors': True})
+
+def recover_source_alpha(source: np.ndarray, labels: np.ndarray, label: int, box: tuple[int, int, int, int, int], inpaint_radius: float):
+    image_height, image_width = source.shape[:2]
+    x, y, width, height, _ = box
+    left, top = (max(0, x - 1), max(0, y - 1))
+    right, bottom = (min(image_width, x + width + 1), min(image_height, y + height + 1))
+    crop = source[top:bottom, left:right].copy()
+    core = (labels[top:bottom, left:right] == label).astype(np.uint8) * 255
+    support = cv2.dilate(core, np.ones((3, 3), np.uint8), iterations=1)
+    background = cv2.inpaint(crop, support, inpaint_radius, cv2.INPAINT_TELEA)
+    ink = crop[core > 0]
+    luminance = cv2.cvtColor(ink.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).ravel()
+    darkest = ink[luminance <= np.percentile(luminance, 25)]
+    if not len(darkest):
+        raise RuntimeError('SOURCE_GLYPH_FOREGROUND_EMPTY')
+    foreground = np.median(darkest.astype(np.float32), axis=0)
+    bg = background.astype(np.float32)
+    observed = crop.astype(np.float32)
+    vector = bg - foreground.reshape(1, 1, 3)
+    denominator = np.sum(vector * vector, axis=2)
+    numerator = np.sum((bg - observed) * vector, axis=2)
+    alpha = np.zeros(core.shape, dtype=np.float32)
+    valid = (support > 0) & (denominator > 25)
+    alpha[valid] = np.clip(numerator[valid] / denominator[valid], 0, 1)
+    alpha[support == 0] = 0
+    alpha_u8 = np.rint(alpha * 255).astype(np.uint8)
+    return (alpha_u8, {'source_bbox_xywh': [x, y, width, height], 'core_pixels': int(np.count_nonzero(core)), 'support_pixels': int(np.count_nonzero(support)), 'nonzero_alpha_pixels': int(np.count_nonzero(alpha_u8)), 'foreground_estimate_bgr_for_alpha_only': np.rint(foreground).astype(int).tolist(), 'crop_xyxy': [left, top, right, bottom]})
+
+def build_ocr_glyphs_from_anchors(ocr_hints, labels, stats, centers, radius=10.0):
+    by_label = {}
+    for index, hint in enumerate(ocr_hints):
+        text = str(hint.get("text", ""))
+        if len(text) != 1 or not text.isascii() or not text.isalnum():
+            continue
+        anchor = tuple(map(float, hint["anchor_xy"]))
+        confidence = float(hint.get("confidence", 0.0))
+        try:
+            distance, label, box, _ = resolve_component(stats, centers, anchor, radius)
+        except RuntimeError as failure:
+            if hint.get("selected", False):
+                raise RuntimeError("GPT_SELECTED_OCR_ANCHOR_COMPONENT_FAILED: " + str(failure)) from failure
+            continue
+        glyph = OcrGlyph(text, anchor, label, box, confidence if confidence > 0 else 1.0 / (1.0 + distance))
+        previous = by_label.get(label)
+        # Match the independent GPT reference OCR adapter exactly: a connected
+        # pixel component has one semantic donor label, chosen by the strongest
+        # OCR confidence. Target component ownership is resolved independently
+        # from the explicit selected anchors in gpt_replace_batch().
+        if previous is None or glyph.confidence > previous.confidence:
+            by_label[label] = glyph
+    return list(by_label.values())
+
+
+def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_json,
+                                     block_size=25, threshold_c=11, inpaint_radius=2.0):
+    encoded = np.frombuffer(bytes(encoded_image), dtype=np.uint8)
+    source = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    if source is None:
+        raise RuntimeError("GPT_ANDROID_INPUT_DECODE_FAILED")
+    requests = json.loads(str(requests_json))
+    ocr_hints = json.loads(str(ocr_hints_json))
+    if not isinstance(requests, list) or not requests:
+        raise RuntimeError("GPT_ANDROID_BATCH_REQUESTS_EMPTY")
+    if not isinstance(ocr_hints, list):
+        raise RuntimeError("GPT_ANDROID_OCR_HINTS_INVALID")
+
+    # One exact GPT scan is the source of target cells, donors, masks and all geometry.
+    scan_result = adaptive_scan(source, int(block_size), int(threshold_c))
+    binary, labels, stats, centers = scan_result
+    glyphs = build_ocr_glyphs_from_anchors(ocr_hints, labels, stats, centers, radius=10.0)
+    output, report = gpt_replace_batch(
+        source, requests, int(block_size), int(threshold_c), float(inpaint_radius),
+        tesseract_glyphs=glyphs, scan_result=scan_result,
+    )
+    ok, output_png = cv2.imencode(".png", output)
+    if not ok:
+        raise RuntimeError("GPT_ANDROID_OUTPUT_ENCODE_FAILED")
+    raw_report = json.dumps(report, ensure_ascii=False)
+    return {
+        "output_png": output_png.tobytes(),
+        "report_json": raw_report,
+        "target_geometry_json": json.dumps([
+            {
+                "target_anchor_xy": item["target_anchor_xy"],
+                "target_bbox_xywh": item["target_bbox_xywh"],
+                "replacement": item["replacement"],
+                "rendered_bbox_xywh": item["rendered_bbox_xywh"],
+                "render_mode": item["render_mode"],
+                "donor_bbox_xywh": item["donor_bbox_xywh"],
+                "donor_destination_bbox_xywh": item["donor_destination_bbox_xywh"],
+                "draw7_geometry": item["draw7_geometry"],
+            }
+            for item in report["targets"]
+        ], ensure_ascii=False),
+    }
