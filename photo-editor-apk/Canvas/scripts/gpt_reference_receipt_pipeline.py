@@ -965,6 +965,54 @@ def choose_document_pixel_donor(replacement: str, target: Glyph, inventory: list
         'no_glyph_style_resynthesis':True,
     }
 
+def character_class_sample_evidence(replacement: str, target_glyphs: list[Glyph],
+                                      inventory: list[Glyph]) -> dict:
+    """Count whole-image same-class peers, not repeated instances of the target digit.
+
+    Only glyphs near the target row's native cap height count as style evidence.
+    Their vertical position and exact character are irrelevant: a page full of
+    different digits can support pixel-copy mode, while a sparse log should
+    switch to font-library synthesis. The actual copy donor must still be the
+    exact requested character and must pass its own strict donor checks.
+    """
+    if replacement.isdigit():
+        character_class = 'digit'
+        min_samples, min_types = 6, 3
+    elif replacement.isascii() and replacement.isalpha():
+        character_class = 'letter'
+        min_samples, min_types = 12, 6
+    else:
+        character_class = 'unsupported'
+        min_samples, min_types = 10**9, 10**9
+    reference_height = float(np.median([g.h for g in target_glyphs]))
+    height_tolerance = max(2, int(round(reference_height * 0.12)))
+    if character_class == 'digit':
+        peers = [g for g in inventory if g.char.isdigit()
+                 and abs(float(g.h) - reference_height) <= height_tolerance]
+    elif character_class == 'letter':
+        peers = [g for g in inventory if g.char.isascii() and g.char.isalpha()
+                 and abs(float(g.h) - reference_height) <= height_tolerance]
+    else:
+        peers = []
+    peers_by_label = {int(g.label): g for g in peers}
+    peer_chars = {g.char for g in peers_by_label.values()}
+    count = len(peers_by_label)
+    types = len(peer_chars)
+    sufficient = count >= min_samples and types >= min_types
+    return {
+        'character_class': character_class,
+        'whole_image_same_class_sample_count': count,
+        'whole_image_same_class_distinct_characters': sorted(peer_chars),
+        'whole_image_same_class_type_count': types,
+        'target_reference_height_px': round(reference_height, 3),
+        'height_tolerance_px': height_tolerance,
+        'minimum_samples': min_samples,
+        'minimum_distinct_types': min_types,
+        'class_evidence_sufficient_for_native_copy': bool(sufficient),
+        'evidence_scope': 'WHOLE_IMAGE_CLASS_AND_HEIGHT; NO_ROW_OR_X_POSITION_FILTER',
+    }
+
+
 def signed_distance(mask):
     solid = (mask > 0).astype(np.uint8)
     inside = cv2.distanceTransform(solid, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
@@ -1887,12 +1935,11 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         np.asarray(row_alpha_quantile_samples, dtype=np.float32), axis=0
     ).astype(np.float32).tolist()
 
-    # Select one rendering strategy for each replacement character before
-    # touching any target. Native copying is allowed only when the complete
-    # batch can be assigned a different, style-compatible source glyph per
-    # target. A scarce or missing target character switches the whole character
-    # batch to fitted-font synthesis; never copy a few then abruptly synthesize
-    # the remainder just because the donor pool ran out.
+    # Choose a single mode for each character class from whole-image
+    # same-class evidence. The count is NOT the number of copies of the target
+    # character: e.g. a score containing many differently-valued digits has
+    # rich digit evidence. A sparse log with only a few digits uses font drawing.
+    # Even in copy mode, every target requires its own exact-character donor.
     native_donor_allocations = {}
     native_mode_reports = {}
     for replacement, required_count in replacement_counts.items():
@@ -1901,10 +1948,21 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             for index, glyph in enumerate(target_glyphs)
             if str(targets[index]['replacement']) == replacement
         ]
+        class_evidence = character_class_sample_evidence(
+            replacement, [glyph for _, glyph, _ in group_targets], inventory,
+        )
         allocated = {}
         reserved = set(target_labels)
         allocation_failures = []
-        for index, glyph, request in group_targets:
+        if not class_evidence['class_evidence_sufficient_for_native_copy']:
+            allocation_failures.append({
+                'reason': 'WHOLE_IMAGE_SAME_CLASS_SAMPLE_COUNT_BELOW_COPY_THRESHOLD',
+                'whole_image_same_class_sample_count': class_evidence['whole_image_same_class_sample_count'],
+                'whole_image_same_class_type_count': class_evidence['whole_image_same_class_type_count'],
+                'minimum_samples': class_evidence['minimum_samples'],
+                'minimum_distinct_types': class_evidence['minimum_distinct_types'],
+            })
+        for index, glyph, request in group_targets if class_evidence['class_evidence_sufficient_for_native_copy'] else []:
             row_replacement_refs = [
                 candidate for candidate in inventory
                 if candidate.char == replacement
@@ -1926,8 +1984,17 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                 break
             allocated[glyph.label] = (donor, dict(donor_report or {}))
             reserved.add(int(donor.label))
-        use_native_copy = len(allocated) == len(group_targets)
+        use_native_copy = (
+            class_evidence['class_evidence_sufficient_for_native_copy']
+            and len(allocated) == len(group_targets)
+        )
         native_donor_allocations[replacement] = allocated if use_native_copy else {}
+        if not class_evidence['class_evidence_sufficient_for_native_copy']:
+            synthesis_reason = 'WHOLE_IMAGE_SAME_CLASS_SAMPLES_SPARSE'
+        elif len(allocated) != len(group_targets):
+            synthesis_reason = 'NOT_ENOUGH_UNIQUE_EXACT_CHARACTER_DONORS'
+        else:
+            synthesis_reason = None
         native_mode_reports[replacement] = {
             'strategy': 'NATIVE_PIXEL_COPY' if use_native_copy else 'FONT_LIBRARY_SYNTHESIS',
             'replacement': replacement,
@@ -1937,9 +2004,8 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             'native_samples_reserved': sorted(
                 int(value[0].label) for value in allocated.values()
             ) if use_native_copy else [],
-            'synthesis_reason': None if use_native_copy else (
-                'INSUFFICIENT_UNIQUE_STYLE_COMPATIBLE_NATIVE_SAMPLES'
-            ),
+            'synthesis_reason': synthesis_reason,
+            'whole_image_class_evidence': class_evidence,
             'allocation_failures': allocation_failures,
         }
 
