@@ -220,10 +220,10 @@ def build_font_library_model(
             glyph.shape[1] * target_reference_height / max(glyph.shape[0], 1)
             for glyph in digit_masks
         ]))
-        row_masks = [
-            glyph for _, glyph in observed
-            if abs(int(glyph.shape[0]) - target_reference_height) <= 2
-        ]
+        # The font fitter already receives only same-visual-row peers.
+        # Use every peer's shaft geometry; lowercase glyphs still measure this
+        # row's true ink even though their cap height is shorter.
+        row_masks = [glyph for _, glyph in observed]
         row_strokes = [
             profile for profile in (render_runtime.stroke_stats(glyph) for glyph in row_masks)
             if profile is not None
