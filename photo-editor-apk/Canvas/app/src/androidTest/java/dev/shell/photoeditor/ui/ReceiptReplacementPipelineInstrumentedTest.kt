@@ -124,56 +124,6 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun realReceiptAmount2400HasFourIndependentPixelDigitCells(): Unit {
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val testContext = instrumentation.context
-        val appContext = instrumentation.targetContext
-        PythonReferenceReplacement.prepareRuntime(appContext)
-        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
-        val source = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
-            BitmapFactory.decodeStream(input) ?: error("Could not decode original user receipt")
-        }
-        try {
-            assertEquals(974, source.width)
-            assertEquals(1615, source.height)
-            val foregroundMask = createGptAdaptiveForegroundMask(source)
-            val diagnostics = mutableListOf<String>()
-            val glyphs = scanWholeImageForGlyphs(
-                source = source,
-                diagnostics = diagnostics,
-                foregroundMaskOverride = foregroundMask,
-            )
-            val amountDigits = glyphs.mapNotNull { glyph ->
-                glyph.cell.sourceInkBounds(source.width, source.height)
-            }.filter { bounds ->
-                val centerX = (bounds.left + bounds.right) * 0.5f
-                centerX in 730f..795f &&
-                    bounds.top >= 1204 && bounds.bottom <= 1240 &&
-                    bounds.height in 18..30 &&
-                    bounds.width in 6..20
-            }.sortedBy { it.left }
-
-            val boxes = amountDigits.joinToString { bounds ->
-                "[${bounds.left},${bounds.top},${bounds.width},${bounds.height}]"
-            }
-            assertEquals(
-                "The GPT adaptive-mask path must preserve four separate source digit cells; " +
-                    "detected=$boxes; diagnostics=${diagnostics.takeLast(16).joinToString(" | ")}",
-                4,
-                amountDigits.size,
-            )
-            assertTrue(
-                "The four amount digits must be ordered and non-overlapping: $boxes",
-                amountDigits.zipWithNext().all { (left, right) ->
-                    left.right <= right.left
-                },
-            )
-        } finally {
-            source.recycle()
-        }
-    }
-
-    @Test
     fun realReceiptTeaServiceFee2400To3579RequiresStrictOutputOcrMatch(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
@@ -191,7 +141,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             BitmapFactory.decodeStream(input) ?: error("Could not decode original user receipt")
         }
         var recognizer: PaddleOCR? = null
-        var patch: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var patch: PythonReferencePatch? = null
         try {
             assertEquals(974, source.width)
             assertEquals(1615, source.height)
@@ -233,43 +183,38 @@ class ReceiptReplacementPipelineInstrumentedTest {
             )
             val targets = matches.single()
             assertEquals(4, targets.map { it.id }.toSet().size)
+            val selectedHints = toVisualHints(source, targets)
+            val referenceHints = toVisualHints(source, ocrRegions.flatMap { it.characters })
             recognizer.release()
             recognizer = null
 
-            // The production capture path must choose GPT's exact 25/11 adaptive
-            // foreground mask for this digit-to-digit transaction.
             val replacements = listOf("3", "5", "7", "9")
-            val capture = captureTextCharacterSnapshotsFromOcr(
-                image = source.asImageBitmap(),
-                characters = targets,
-                referenceCharacters = ocrRegions.flatMap { it.characters },
-                replacements = replacements,
-            )
-            assertEquals(4, capture.snapshots.size)
-            assertTrue(
-                "Numeric capture did not use the GPT adaptive mask",
-                capture.diagnostics.any { it.contains("使用 GPT 参考算法原样生成掩码") },
-            )
-
-            val replacement = PythonReferenceReplacement.replace(
+            // This enters the production GPT module directly. No Kotlin scanner,
+            // old Python renderer, or OCR-derived rectangle is allowed to define
+            // target/donor geometry.
+            val replacement = PythonReferenceReplacement.replaceWithGptReference(
                 context = appContext,
                 source = source,
-                selectedCharacters = capture.selectedPixelCharacters,
-                referenceCharacters = capture.referencePixelCharacters,
+                selectedCharacters = selectedHints,
+                referenceCharacters = referenceHints,
                 replacements = replacements,
-                approvedImageGlyphSampleIdsByTargetId =
-                    capture.approvedImageGlyphSampleIdsByTargetId,
-                crossRowImageGlyphSampleIdsByTargetId =
-                    capture.crossRowImageGlyphSampleIdsByTargetId,
-                batchScan = capture.batchScan,
             )
             patch = replacement
+            assertEquals(4, replacement.verificationBounds.size)
+            assertEquals(4, replacement.sourceArchives.size)
+            assertTrue(
+                "GPT reference pipeline did not record a single 25/11 8-neighbour scan",
+                replacement.reports.any {
+                    it.contains("adaptive_gaussian_inverse") &&
+                        it.contains("\"scan_count\": 1") &&
+                        it.contains("\"repair_pass_count\": 1")
+                },
+            )
 
             val strictChecks = verifyRenderedReplacementCharacters(
                 context = appContext,
                 source = source,
                 patch = replacement,
-                targets = capture.selectedPixelCharacters,
                 replacements = replacements,
             )
             assertEquals(4, strictChecks.size)
@@ -279,7 +224,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
             )
             Log.i(
                 "PhotoEditorE2E",
-                "TEA_SERVICE_FEE_2400_TO_3579_STRICT_PASS " + strictChecks.joinToString(" | "),
+                "TEA_SERVICE_FEE_2400_TO_3579_GPT_STRICT_PASS " +
+                    strictChecks.joinToString(" | "),
             )
         } finally {
             runCatching { recognizer?.release() }
