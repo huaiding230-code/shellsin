@@ -1763,6 +1763,127 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
+    fun realReceiptReplacesThirtyFiveOnesWithNinesAsOneStrictBatch(): Unit = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        val testContext = instrumentation.context
+        val modelDirectory = ModelStorage.directory(appContext)
+        listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
+            testContext.assets.open("models/" + name).use { input ->
+                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
+            }
+        }
+        PythonReferenceReplacement.prepareRuntime(appContext)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+        val source = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
+            BitmapFactory.decodeStream(input) ?: error("Could not decode original receipt")
+        }
+        var recognizer: PaddleOCR? = null
+        var patch: PythonReferencePatch? = null
+        try {
+            assertEquals(974, source.width)
+            assertEquals(1615, source.height)
+            recognizer = PaddleOCR.create(
+                appContext,
+                PaddleOCRConfig(
+                    detLimitSideLen = 64,
+                    detLimitType = "min",
+                    detMaxSideLimit = 4000,
+                    recBatchSize = 1,
+                ),
+                EngineConfig(numThreads = 2),
+                File(modelDirectory, "ocr_det.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.yml").absolutePath,
+            )
+            val allCharacters = buildOcrTextRegions(recognizer.recognize(source).results)
+                .flatMap { it.characters }
+                .filter { it.text == "1" && !it.isVertical && it.quadrilateral.size == 4 }
+                .distinctBy { it.id }
+            val reportedFailureAnchor = androidx.compose.ui.geometry.Offset(546.0f, 725.5f)
+            val failingTarget = allCharacters.minByOrNull { candidate ->
+                val cx = candidate.quadrilateral.map { it.x }.average().toFloat()
+                val cy = candidate.quadrilateral.map { it.y }.average().toFloat()
+                kotlin.math.hypot(cx - reportedFailureAnchor.x, cy - reportedFailureAnchor.y)
+            }
+            check(failingTarget != null) {
+                "REPORTED_ONE_ANCHOR_NOT_FOUND: found=${allCharacters.size}; expected near=$reportedFailureAnchor"
+            }
+            val failureDistance = kotlin.math.hypot(
+                failingTarget.quadrilateral.map { it.x }.average().toFloat() - reportedFailureAnchor.x,
+                failingTarget.quadrilateral.map { it.y }.average().toFloat() - reportedFailureAnchor.y,
+            )
+            check(failureDistance <= 3.0f) {
+                "REPORTED_ONE_ANCHOR_MISMATCH: nearest=$failureDistance; target=$failingTarget"
+            }
+            check(allCharacters.size >= 35) {
+                "REAL_RECEIPT_DOES_NOT_CONTAIN_35_OCR_ONES: found=${allCharacters.size}"
+            }
+            val targets = (listOf(failingTarget) + allCharacters
+                .filter { it.id != failingTarget.id }
+                .sortedBy { it.bounds.top * source.width + it.bounds.left }
+                .take(34))
+            assertEquals(35, targets.size)
+            assertEquals("All 35 selected ones must map to unique OCR anchors", 35, targets.map { it.id }.toSet().size)
+            val selectedIds = targets.mapTo(mutableSetOf()) { it.id }
+            val selectedHints = toVisualHints(source, targets)
+            val referenceHints = toVisualHints(
+                source,
+                allCharacters.filter { it.id !in selectedIds } +
+                    buildOcrTextRegions(recognizer.recognize(source).results).flatMap { it.characters }
+                        .filter { it.id !in selectedIds && it.text != "1" },
+            )
+            recognizer.release()
+            recognizer = null
+
+            val replacements = List(35) { "9" }
+            patch = PythonReferenceReplacement.replaceWithGptReference(
+                context = appContext,
+                source = source,
+                selectedCharacters = selectedHints,
+                referenceCharacters = referenceHints,
+                replacements = replacements,
+            )
+            assertEquals("Every selected one needs a source-pixel archive", 35, patch.sourceArchives.size)
+            assertEquals("Every selected one needs a rendered output region", 35, patch.verificationBounds.size)
+            val audit = patch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
+            assertTrue("35-target replacement must use one full-image component scan", audit.contains("\"scan_count\": 1"))
+            assertTrue(
+                "35-target replacement must preserve unselected glyphs and avoid collateral edits: $audit",
+                audit.contains("\"outside_allowed_mask_pixels\": 0") &&
+                    audit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0") &&
+                    audit.contains("\"donor_source_modified_pixels\": 0") &&
+                    audit.contains("\"pass\": true"),
+            )
+            val strictChecks = verifyRenderedReplacementCharacters(
+                context = appContext,
+                source = source,
+                patch = patch,
+                replacements = replacements,
+            )
+            assertEquals(35, strictChecks.size)
+            assertTrue(
+                "All 35 generated nines must pass exact PaddleOCR readback",
+                strictChecks.all { it.contains("严格字符核验 PASS") },
+            )
+            Log.i(
+                "PhotoEditorE2E",
+                "REAL_RECEIPT_35_ONES_TO_35_NINES_STRICT_PASS count=35; " + strictChecks.joinToString(" | "),
+            )
+        } finally {
+            runCatching { recognizer?.release() }
+            patch?.let { result ->
+                runCatching { result.bitmap.asAndroidBitmap().recycle() }
+                result.sourceArchives.forEach { archive ->
+                    runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+                }
+            }
+            source.recycle()
+        }
+    }
+
+    @Test
     fun multipleReceiptPhotosRunTheSameMultiTargetPipelineOnAndroid(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
