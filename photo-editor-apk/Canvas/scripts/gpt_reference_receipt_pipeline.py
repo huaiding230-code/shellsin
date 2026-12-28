@@ -146,24 +146,57 @@ def infer_selected_text_polarity(source: np.ndarray, ocr_hints: list[dict]):
 
 
 def resolve_component(labels, stats, centers, anchor_xy, radius=9.0):
+    """Resolve an OCR center against actual foreground pixels, never only a CC centroid.
+
+    OCR centers commonly fall in the hollow interior of glyphs or between the
+    top flag and stem of a narrow receipt '1'. The component centroid can be
+    farther than the search radius even while real ink is immediately adjacent.
+    Measure the nearest labeled foreground pixel inside the radius instead.
+    """
     ax, ay = map(float, anchor_xy)
+    radius = float(radius)
+    if not math.isfinite(ax) or not math.isfinite(ay) or not math.isfinite(radius) or radius < 0:
+        raise RuntimeError(f'PIXEL_COMPONENT_INVALID_ANCHOR anchor={anchor_xy} radius={radius}')
+    image_height, image_width = labels.shape[:2]
+    left = max(0, int(math.floor(ax - radius)))
+    top = max(0, int(math.floor(ay - radius)))
+    right = min(image_width, int(math.ceil(ax + radius)) + 1)
+    bottom = min(image_height, int(math.ceil(ay + radius)) + 1)
+    if right <= left or bottom <= top:
+        raise RuntimeError(f'PIXEL_COMPONENT_NOT_FOUND anchor={anchor_xy} radius={radius} reason=OUTSIDE_IMAGE')
+
+    roi_labels = labels[top:bottom, left:right]
+    yy, xx = np.ogrid[top:bottom, left:right]
+    distance2 = (xx.astype(np.float32) - ax) ** 2 + (yy.astype(np.float32) - ay) ** 2
+    inside_radius = distance2 <= radius * radius
     cand = []
     for label in range(1, len(stats)):
         x, y, w, h, area = map(int, stats[label])
         # A one-pixel vertical stroke is valid source ink (notably receipt digit '1').
-        # Keep the area/height gates for noise, but never reject it by width alone.
+        # Keep area/height gates for noise, but never reject it by width alone.
         if area < 3 or w < 1 or h < 4:
             continue
+        if is_background_like_component(x, y, w, h, area, image_width, image_height):
+            continue
+        local = (roi_labels == label) & inside_radius
+        ys, xs = np.nonzero(local)
+        if xs.size == 0:
+            continue
+        pixel_distance2 = (xs.astype(np.float32) + left - ax) ** 2 + (ys.astype(np.float32) + top - ay) ** 2
+        nearest_distance = float(math.sqrt(float(pixel_distance2.min())))
         cx, cy = map(float, centers[label])
-        d = math.hypot(cx - ax, cy - ay)
-        if d <= radius:
-            cand.append((d, label, (x, y, w, h, area), (cx, cy)))
-    cand.sort(key=lambda r: (r[0], r[1]))
+        centroid_distance = math.hypot(cx - ax, cy - ay)
+        cand.append((nearest_distance, centroid_distance, label,
+                     (x, y, w, h, area), (cx, cy)))
+    cand.sort(key=lambda r: (r[0], r[1], r[2]))
     if not cand:
-        raise RuntimeError(f'PIXEL_COMPONENT_NOT_FOUND anchor={anchor_xy} radius={radius}')
-    if len(cand) > 1 and cand[1][0] - cand[0][0] < 0.35:
+        raise RuntimeError(f'PIXEL_COMPONENT_NOT_FOUND anchor={anchor_xy} radius={radius} method=nearest_foreground_pixel')
+    if (len(cand) > 1 and
+        abs(cand[1][0] - cand[0][0]) < 0.35 and
+        abs(cand[1][1] - cand[0][1]) < 0.35):
         raise RuntimeError(f'PIXEL_COMPONENT_AMBIGUOUS anchor={anchor_xy} candidates={cand[:2]}')
-    return cand[0]
+    distance, _, label, box, center = cand[0]
+    return distance, label, box, center
 
 
 def ocr_glyph_inventory(image, labels, stats, centers):
