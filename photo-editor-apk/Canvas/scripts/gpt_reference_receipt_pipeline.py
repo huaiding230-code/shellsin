@@ -277,73 +277,61 @@ def choose_same_row_color(source, labels, stats, target_glyphs: list[Glyph], inv
     midx = float(np.median([g.cx for g in target_glyphs]))
     targets = {g.label for g in target_glyphs}
     refs = []
-    # When the entire edit is one replacement digit, original instances of that
-    # exact digit on the same visual row are the best color references. This
-    # prevents a thin '1' (or a heading digit) from biasing the foreground color
-    # of a replacement '0'.
     use_preferred = False
     if preferred_char and len(target_glyphs) == 1:
         preferred = [g for g in inventory if g.char == preferred_char and g.label not in targets
                      and abs(g.baseline-baseline) <= 2.2 and abs(g.h-height) <= 2.0]
-        if len(preferred) >= 2:
+        if preferred:
             refs = preferred
             use_preferred = True
-    for g in inventory:
-        if use_preferred:
-            break
-        if g.label in targets:
+    if not refs:
+        refs = [g for g in inventory if g.label not in targets
+                and abs(g.baseline-baseline) <= 2.2 and abs(g.h-height) <= 2.0
+                and abs(g.cx-midx) <= 12.0*height and g.char.isdigit()
+                and g.w >= 2 and g.h >= 7]
+    # When several characters are edited together, their untouched original
+    # centerlines are the best evidence of the exact row ink colour.
+    color_refs = list(target_glyphs) if len(target_glyphs) > 1 else list(refs or target_glyphs)
+    pooled = []
+    evidence = []
+    for glyph in color_refs:
+        mask = component_mask(labels, glyph).astype(bool)
+        core = skeletonize(mask)
+        if int(core.sum()) < max(5, int(glyph.h*0.45)):
+            dt = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 5)
+            if np.any(mask):
+                core = mask & (dt >= max(1.01, float(dt.max())*0.62))
+        crop = source[glyph.y:glyph.y+glyph.h, glyph.x:glyph.x+glyph.w]
+        pixels = crop[core]
+        if pixels.shape[0] < 4:
             continue
-        if abs(g.baseline - baseline) > 2.2 or abs(g.h - height) > 2.0:
-            continue
-        if abs(g.cx - midx) > 12.0 * height:
-            continue
-        # Keep digit glyphs and source characters with a compatible compact box.
-        if not g.char.isdigit() or g.w < 2 or g.h < 7:
-            continue
-        refs.append(g)
-    # Deduplicate multiple OCR aliases to one component already handled in inventory.
-    if len(refs) < 2:
-        # Original target glyphs are valid evidence of row ink color; they are
-        # measured before any edit and remain protected in the immutable image.
-        refs = [g for g in inventory if abs(g.baseline - baseline) <= 2.2 and abs(g.h-height) <= 2.0 and g.char.isdigit()]
-    preferred_single = bool(use_preferred and len(refs) == 1 and refs[0].char == preferred_char)
-    if len(refs) < 2 and not preferred_single:
-        raise RuntimeError(f'SAME_ROW_COLOR_EVIDENCE_INSUFFICIENT count={len(refs)}')
-    per_glyph = []
-    for g in refs:
-        if use_preferred and g.char == preferred_char:
-            color, report = glyph_core_color_vote(source, labels, g)
-        else:
-            color, report = glyph_color_vote(source, labels, g)
-        per_glyph.append((g, color, report))
-    colors = np.asarray([x[1] for x in per_glyph], dtype=np.int32)
-    weights = np.asarray([max(1, int(x[2].get('ink_pixels', x[2].get('centerline_pixels', 1)))) for x in per_glyph], dtype=np.int64)
-    d = colors[:, None, :] - colors[None, :, :]
-    d2 = np.sum(d * d, axis=2)
-    clusters = [np.flatnonzero(d2[i] <= 18 * 18).tolist() for i in range(len(colors))]
-    win = max(clusters, key=lambda ix: (len(ix), int(weights[ix].sum())))
-    required = len(refs) // 2 + 1
-    if len(win) < required:
-        raise RuntimeError(f'SAME_ROW_COLOR_NO_STRICT_MAJORITY votes={len(win)} required={required}')
-    medoid_idx = min(win, key=lambda i: int(d2[i, win].sum()))
-    chosen_idx = medoid_idx
-    color_method = 'same_row_central_ink_exact_source_pixel_medoid'
-    if use_preferred and len(target_glyphs) == 1 and all(g.char == preferred_char for g in refs):
-        # On a photographed page, a nearby same-character print sample is a
-        # better local illumination reference than a global median of the row.
-        chosen_idx = min(range(len(refs)), key=lambda i:(abs(refs[i].cx-midx),abs(refs[i].cy-baseline)))
-        color_method = 'nearest_same_row_same_character_source_pixel'
-    chosen = tuple(map(int, colors[chosen_idx]))
+        pooled.append(pixels)
+        color, report = glyph_core_color_vote(source, labels, glyph)
+        evidence.append({
+            'bbox_xywh': list(glyph.box), 'char': glyph.char,
+            'centerline_pixels': int(len(pixels)),
+            'centerline_medoid_bgr': list(color), 'report': report,
+        })
+    if not pooled:
+        raise RuntimeError('SAME_ROW_COLOR_CENTERLINE_EVIDENCE_INSUFFICIENT')
+    all_core = np.concatenate(pooled, axis=0).astype(np.uint8)
+    median_bgr = np.median(all_core.astype(np.float32), axis=0)
+    colors, counts = np.unique(all_core, axis=0, return_counts=True)
+    delta = colors.astype(np.float32) - median_bgr.reshape(1, 3)
+    d2 = np.sum(delta*delta, axis=1)
+    tied = np.flatnonzero(np.isclose(d2, float(d2.min())))
+    selected = int(tied[np.argmax(counts[tied])])
+    chosen = tuple(map(int, colors[selected]))
     return chosen, {
-        'method': color_method,
+        'method': 'same_visual_row_pooled_medial_core_exact_source_pixel_medoid',
         'preferred_replacement_char': preferred_char,
-        'used_same_character_peers': use_preferred,
-        'candidate_count': len(refs),
-        'cluster_votes': len(win),
-        'required_majority': required,
+        'candidate_count': len(evidence),
+        'centerline_source_pixel_count': int(len(all_core)),
+        'pooled_centerline_median_bgr': median_bgr.round(2).tolist(),
         'chosen_bgr': list(chosen),
+        'chosen_pixel_frequency': int(counts[selected]),
         'all_candidates_are_original_source_colors': True,
-        'candidates': [x[2] for x in per_glyph],
+        'per_glyph_evidence': evidence,
     }
 
 
@@ -874,7 +862,7 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     target_med = float(np.median([r['median'] for r in ref]))
     target_mean = float(np.median([r['mean'] for r in ref]))
     best = None
-    for offset in np.arange(-0.55, 1.101, 0.0125):
+    for offset in np.arange(-1.50, 1.101, 0.0125):
         alpha_hi = np.clip(0.5 + sdf_hi - float(offset), 0.0, 1.0)
         alpha = cv2.resize(alpha_hi, (target_w, target_h), interpolation=cv2.INTER_AREA)
         solid = (alpha >= 0.5).astype(np.uint8)
@@ -1343,11 +1331,74 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     if len(row_refs)<3:
         row_refs=list(target_glyphs)
 
+    # All outputs in one visual row share an exact height and baseline.
+    render_height = max(1, int(round(np.median([g.h for g in target_glyphs]))))
+    render_baseline = float(np.median([g.baseline for g in target_glyphs]))
+    render_y = int(round(render_baseline-render_height))
+    render_width = max(2, int(round(np.median([g.w for g in target_glyphs]))))
+    render_glyphs = {
+        g.label: Glyph(g.char, int(round(g.cx-render_width/2.0)), render_y,
+                       render_width, render_height, g.label, float(g.cx),
+                       float(render_y+render_height/2.0), g.conf)
+        for g in target_glyphs
+    }
+    replacement_counts = {}
+    for item in targets:
+        key = str(item['replacement'])
+        replacement_counts[key] = replacement_counts.get(key, 0) + 1
+
+    # Capture each selected original's alpha/colour evidence once, before painting.
+    target_alpha_info = {}
+    row_alpha_quantile_samples = []
+    for tg, item in zip(target_glyphs, targets):
+        replacement = str(item['replacement'])
+        same_refs = [g for g in inventory if g.char == replacement
+                     and g.label not in target_labels
+                     and abs(g.baseline-tg.baseline) <= 1.0
+                     and abs(g.h-tg.h) <= 1.0]
+        alpha_ref = min(same_refs, key=lambda g: abs(g.cx-tg.cx)) if same_refs else tg
+        alpha_ref_color, alpha_ref_report = glyph_core_color_vote(source, labels, alpha_ref)
+        target_alpha, target_alpha_origin, target_alpha_report = local_background_and_alpha(
+            source, labels, alpha_ref, alpha_ref_color
+        )
+        target_core_alpha, target_core_alpha_q = centerline_alpha_median(
+            target_alpha, target_alpha_origin, labels, alpha_ref
+        )
+        target_alpha_report['alpha_reference_glyph_box'] = list(alpha_ref.box)
+        target_alpha_report['alpha_reference_is_same_row_replacement'] = bool(same_refs)
+        target_alpha_info[tg.label] = {
+            'alpha_reference_glyph': alpha_ref,
+            'alpha_reference_color': alpha_ref_color,
+            'alpha_reference_report': alpha_ref_report,
+            'target_alpha': target_alpha,
+            'target_alpha_origin': target_alpha_origin,
+            'target_alpha_report': target_alpha_report,
+            'target_core_alpha': target_core_alpha,
+            'target_core_alpha_q': target_core_alpha_q,
+        }
+        row_alpha_quantile_samples.append(target_core_alpha_q)
+    row_alpha_quantiles = np.median(
+        np.asarray(row_alpha_quantile_samples, dtype=np.float32), axis=0
+    ).astype(np.float32).tolist()
+
     # Plan every overlay before modifying the immutable source.
     plans=[]
     for idx,(tg,item) in enumerate(zip(target_glyphs,targets)):
         replacement=item['replacement']
         cell = target_cell_geometry(tg, stats, target_labels)
+        render_tg = render_glyphs[tg.label]
+        other_centers = [abs(float(other.cx)-float(tg.cx))
+                         for other in target_glyphs if other.label != tg.label]
+        if other_centers:
+            advance_cap = int(math.floor(min(other_centers)-2.0))
+            max_original_width = max(int(other.w) for other in target_glyphs)
+            cell['original_cell_width'] = int(cell['cell_width'])
+            cell['nearest_selected_target_center_gap_px'] = round(min(other_centers), 3)
+            cell['selected_batch_advance_cap_px'] = advance_cap
+            cell['selected_batch_original_ink_width_cap_px'] = max_original_width+1
+            cell['cell_width'] = min(int(cell['cell_width']), advance_cap, max_original_width+1)
+        cell['shared_render_height_px'] = int(render_height)
+        cell['shared_render_baseline_y'] = round(render_baseline, 3)
         if cell['cell_width'] < 6:
             raise RuntimeError(f'TARGET_CHARACTER_CELL_GEOMETRY_UNSAFE index={idx} cell={cell}')
         # For a one-character batch, same-row instances of the requested
@@ -1361,28 +1412,35 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         pixel_donor, donor_selection_report = choose_document_pixel_donor(
             replacement, tg, inventory, labels, style_refs, target_labels, stroke_cache=stroke_cache
         )
+        if replacement_counts.get(replacement, 0) > 1:
+            donor_selection_report = dict(donor_selection_report or {})
+            donor_selection_report['repeated_replacement_shared_sdf'] = True
+            donor_selection_report['repeated_replacement_count'] = replacement_counts[replacement]
+            pixel_donor = None
         # Foreground color comes from the target's own local ink core, preserving
         # local illumination. If an exact replacement glyph exists on the same
         # row, it is preferred for colour evidence.
+        alpha_info = target_alpha_info[tg.label]
+        alpha_reference_glyph = alpha_info['alpha_reference_glyph']
+        target_color = alpha_info['alpha_reference_color']
+        target_color_report = alpha_info['alpha_reference_report']
+        target_alpha = alpha_info['target_alpha']
+        target_alpha_origin = alpha_info['target_alpha_origin']
+        target_alpha_report = alpha_info['target_alpha_report']
+        target_core_alpha = alpha_info['target_core_alpha']
+        target_core_alpha_q = alpha_info['target_core_alpha_q']
         same_row_replacement_refs = [g for g in inventory if g.char == replacement
                                      and g.label not in target_labels
                                      and abs(g.baseline-tg.baseline) <= 1.0
                                      and abs(g.h-tg.h) <= 1.0]
-        if same_row_replacement_refs:
-            alpha_reference_glyph = min(same_row_replacement_refs, key=lambda g: abs(g.cx-tg.cx))
-            target_color, target_color_report = glyph_core_color_vote(source, labels, alpha_reference_glyph)
-        else:
-            alpha_reference_glyph = tg
-            target_color, target_color_report = glyph_core_color_vote(source, labels, tg)
-        alpha_reference_color, _ = glyph_core_color_vote(source, labels, alpha_reference_glyph)
-        target_alpha, target_alpha_origin, target_alpha_report = local_background_and_alpha(
-            source, labels, alpha_reference_glyph, alpha_reference_color
+        overlay_color = (
+            row_color if replacement_counts.get(replacement, 0) > 1 and row_color is not None
+            else target_color
         )
-        target_core_alpha, target_core_alpha_q = centerline_alpha_median(
-            target_alpha, target_alpha_origin, labels, alpha_reference_glyph
+        target_render_alpha_q = (
+            row_alpha_quantiles if replacement_counts.get(replacement, 0) > 1
+            else target_core_alpha_q
         )
-        target_alpha_report['alpha_reference_glyph_box'] = list(alpha_reference_glyph.box)
-        target_alpha_report['alpha_reference_is_same_row_replacement'] = bool(same_row_replacement_refs)
         if pixel_donor is not None:
             donor_profile = cached_stroke_profile(labels, pixel_donor, stroke_cache)
             row_profiles = [cached_stroke_profile(labels, g, stroke_cache) for g in row_refs]
@@ -1405,8 +1463,8 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                   abs(float(donor_profile['mean']) - row_mean) > 0.50))
             )
             if needs_shape_sdf:
-                model, sdf_model_report = single_native_glyph_sdf(pixel_donor, tg, inventory, labels)
-                alpha, stroke_report = render_sdf(model, tg.w, tg.h, row_refs, labels, stroke_cache=stroke_cache)
+                model, sdf_model_report = single_native_glyph_sdf(pixel_donor, render_tg, inventory, labels)
+                alpha, stroke_report = render_sdf(model, render_tg.w, render_height, row_refs, labels, stroke_cache=stroke_cache)
                 donor_binary = (component_mask(labels, pixel_donor) > 0).astype(np.uint8)
                 output_binary = (alpha >= 128).astype(np.uint8)
                 donor_n, donor_lab = cv2.connectedComponents(donor_binary, 8)
@@ -1415,14 +1473,14 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                 output_components = max(0, output_n - 1)
                 if donor_components != output_components or output_components != 1:
                     raise RuntimeError(f'SDF_GLYPH_TOPOLOGY_BROKEN source_components={donor_components} output_components={output_components}')
-                render_x = int(round(tg.cx - tg.w / 2.0))
-                render_y = int(round(tg.baseline - tg.h))
+                render_x = int(round(render_tg.cx - render_tg.w / 2.0))
+                render_y = int(render_y)
                 plans.append({'mode':'single_native_document_glyph_sdf_weight_matched_v4',
                               'glyph':tg,'replacement':replacement,'alpha':alpha,
                               'origin':(render_x,render_y),'donor':pixel_donor,
                               'alpha_report':None,'cell_geometry':cell,
                               'max_ocr_bbox_width':float(cell['cell_width'] + 1),
-                              'overlay_color':list(map(int,target_color)),
+                              'overlay_color':list(map(int,overlay_color)),
                               'render_report':{'donor_selection':donor_selection_report,
                                                'single_native_sdf':sdf_model_report,
                                                'stroke':stroke_report,
@@ -1430,7 +1488,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                                                'target_original_alpha':target_alpha_report,
                                                'target_original_core_alpha_median':round(target_core_alpha,4),
                                                'target_original_core_alpha_quantiles':target_core_alpha_q,
-                                               'target_overlay_foreground_bgr':list(map(int,target_color))}})
+                                               'target_overlay_foreground_bgr':list(map(int,overlay_color))}})
                 continue
             # Exact-size source glyphs stay native 1:1 even when aggregate row
             # stroke statistics differ. This is the 01 receipt 5/6 repair: the
@@ -1449,7 +1507,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                     target_core_quantiles=target_core_alpha_q,
                 )
                 alpha, render_origin, fit_report = fit_native_alpha_to_cell(
-                    alpha, pixel_donor, tg, cell['cell_width']
+                    alpha, pixel_donor, render_tg, cell['cell_width']
                 )
             except RuntimeError as failure:
                 message = str(failure)
@@ -1472,7 +1530,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                               'alpha':alpha,'origin':render_origin,'donor':pixel_donor,
                               'alpha_report':alpha_report,'cell_geometry':cell,
                               'max_ocr_bbox_width':float(cell['cell_width'] + 1),
-                              'overlay_color':list(map(int,target_color)),
+                              'overlay_color':list(map(int,overlay_color)),
                               'render_report':{'donor_selection':donor_selection_report,
                                                'native_fit':fit_report,
                                                'donor_color':donor_color_report,
@@ -1481,7 +1539,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                                                'target_original_core_alpha_median':round(target_core_alpha,4),
                                                'target_original_core_alpha_quantiles':target_core_alpha_q,
                                                'donor_coverage_calibration':coverage_report,
-                                               'target_overlay_foreground_bgr':list(map(int,target_color))}})
+                                               'target_overlay_foreground_bgr':list(map(int,overlay_color))}})
         if pixel_donor is None:
             # Missing same-row/document glyphs do not stop replacement. First try
             # a same-document SDF consensus; when samples are sparse or divergent,
@@ -1493,7 +1551,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             tw = 0
             try:
                 candidate_model, candidate_size, candidate_report = make_sdf_model(
-                    replacement, tg, inventory, labels, style_refs
+                    replacement, render_tg, inventory, labels, style_refs
                 )
                 sample_count = int(candidate_report.get('available_samples', 0))
                 consensus = float(candidate_report.get('shape_consensus_median_iou', 0.0))
@@ -1507,16 +1565,22 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                 document_failure = str(failure)
             render_mode = 'document_sdf_consensus_v4'
             if model is not None:
-                th = int(tg.h)
+                th = int(render_height)
                 alpha, stroke_report = render_sdf(model, tw, th, style_refs, labels, stroke_cache=stroke_cache)
                 shape_source_report = {'method': 'same_document_sdf_consensus', 'model': model_report}
             else:
                 # A single real glyph is stronger shape evidence than an unrelated
                 # typeface. Use its topology, then reconstruct row weight/colour/AA.
                 shape_donor, shape_donor_report = choose_single_document_shape_donor(
-                    replacement, tg, inventory, labels, style_refs, target_labels,
+                    replacement, render_tg, inventory, labels, style_refs, target_labels,
                     int(cell['cell_width']), stroke_cache=stroke_cache
                 )
+                if replacement == '7' and font_library_bytes:
+                    shape_donor = None
+                    shape_donor_report = {
+                        'method': 'prefer_same_document_fitted_font_for_missing_seven',
+                        'reason': 'single_document_seven_has_unmatched_aspect_ratio',
+                    }
                 if shape_donor is not None:
                     natural_width = int(shape_donor_report['render_width_from_source_aspect_ratio'])
                     if natural_width > int(cell['cell_width']) + 1:
@@ -1525,14 +1589,14 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                             f'width={natural_width} cell={cell["cell_width"]}'
                         )
                     model, single_shape_report = single_native_glyph_sdf(
-                        shape_donor, tg, inventory, labels, target_width=natural_width
+                        shape_donor, render_tg, inventory, labels, target_width=natural_width
                     )
-                    th = int(tg.h)
+                    th = int(render_height)
                     alpha, stroke_report = render_sdf(
                         model, natural_width, th, style_refs, labels, stroke_cache=stroke_cache
                     )
                     alpha, edge_profile_report = _match_synthesized_alpha_profile(
-                        alpha, target_core_alpha_q, replacement
+                        alpha, target_render_alpha_q, replacement
                     )
                     tw = natural_width
                     render_mode = 'single_document_shape_sdf_row_style_v4'
@@ -1545,12 +1609,12 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                     }
                 else:
                     model, aspect, font_report = _font_fitted_glyph_model(
-                    replacement, tg, inventory, binary, labels, font_library_bytes
+                    replacement, render_tg, inventory, binary, labels, font_library_bytes
                 )
-                    th = int(tg.h)
+                    th = int(render_height)
                     natural_width = max(5, int(round(th * aspect)))
                     max_cell_width = int(cell['cell_width'])
-                    if natural_width > max_cell_width + 1:
+                    if natural_width > max_cell_width:
                         compression = max_cell_width / float(natural_width)
                         if compression < 0.90:
                             raise RuntimeError(
@@ -1564,7 +1628,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                         model, tw, th, style_refs, labels, stroke_cache=stroke_cache
                     )
                     alpha, edge_profile_report = _match_synthesized_alpha_profile(
-                        alpha, target_core_alpha_q, replacement
+                        alpha, target_render_alpha_q, replacement
                     )
                     render_mode = 'fitted_font_library_sdf_row_style_v4'
                     shape_source_report = {
@@ -1575,12 +1639,12 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                     }
             # The synthetic glyph is anchored to the original baseline and is
             # constrained to the measured character cell. No OCR box sets ink size.
-            x = int(round(tg.cx - tw / 2.0))
-            y = int(round(tg.baseline - th))
+            x = int(round(render_tg.cx - tw / 2.0))
+            y = int(render_y)
             plans.append({'mode':render_mode,'glyph':tg,'replacement':replacement,
                           'alpha':alpha,'origin':(x,y),'donor':None,'alpha_report':None,
                           'cell_geometry':cell,'max_ocr_bbox_width':float(cell['cell_width'] + 1),
-                          'overlay_color':list(map(int,target_color)),
+                          'overlay_color':list(map(int,overlay_color)),
                           'render_report':{'shape_source':shape_source_report,'stroke':stroke_report,
                                            'single_native_sdf': shape_source_report.get('single_document_shape') if isinstance(shape_source_report, dict) else None,
                                            'target_color':target_color_report,
