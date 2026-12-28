@@ -132,7 +132,9 @@ def render_handdrawn_seven(width: int, height: int, stroke_width: float=2.4, sup
     return np.clip(alpha, 0, 255).astype(np.uint8)
 
 def measure_same_row_stroke_style(labels: np.ndarray, stats: np.ndarray, target_label: int, target_box: tuple[int, int, int, int, int]):
-    """Measure the stroke width of real same-row source glyphs, not a fixed guess."""
+    """Measure same-row ink with the same padded skeleton metric used by SDF."""
+    import receipt7_render_runtime as render_runtime
+
     tx, ty, tw, th, _ = target_box
     samples = []
     for label in range(1, len(stats)):
@@ -144,19 +146,45 @@ def measure_same_row_stroke_style(labels: np.ndarray, stats: np.ndarray, target_
         if not tx - 12 * th <= x < tx + 12 * th:
             continue
         mask = (labels[y:y + h, x:x + w] == label).astype(np.uint8)
-        value = measure_local_stroke_width(mask)
-        if 1.0 <= value <= 8.0:
-            samples.append({'label': int(label), 'bbox_xywh': [x, y, w, h], 'stroke_width_px': value})
+        measured = render_runtime.stroke_stats(mask)
+        if measured and 0.75 <= float(measured['median']) <= 8.0:
+            samples.append({
+                'label': int(label),
+                'bbox_xywh': [x, y, w, h],
+                'stroke_width_px': float(measured['median']),
+                'stroke_mean_px': float(measured['mean']),
+                'stroke_p90_px': float(measured['p90']),
+                'measurement': measured['sample_method'],
+            })
     if len(samples) < 3:
         x, y, w, h, _ = target_box
         mask = (labels[y:y + h, x:x + w] == target_label).astype(np.uint8)
-        fallback = measure_local_stroke_width(mask)
-        if fallback <= 0:
+        fallback = render_runtime.stroke_stats(mask)
+        if fallback is None:
             raise RuntimeError('GPT_ROW_STROKE_STYLE_UNAVAILABLE')
-        return (float(fallback), float(tw), {'method': 'target_component_fallback', 'sample_count': 1, 'samples': samples, 'median_stroke_width_px': round(fallback, 4), 'median_glyph_width_px': int(tw), 'measurement': 'twice_median_medial_ridge_distance_transform'})
+        samples.append({
+            'label': int(target_label),
+            'bbox_xywh': [x, y, w, h],
+            'stroke_width_px': float(fallback['median']),
+            'stroke_mean_px': float(fallback['mean']),
+            'stroke_p90_px': float(fallback['p90']),
+            'measurement': fallback['sample_method'],
+            'is_original_target_fallback': True,
+        })
     median_width = float(np.median([v['stroke_width_px'] for v in samples]))
+    median_mean = float(np.median([v['stroke_mean_px'] for v in samples]))
     median_glyph_width = float(np.median([v['bbox_xywh'][2] for v in samples]))
-    return (median_width, median_glyph_width, {'method': 'same_row_pixel_component_median', 'sample_count': len(samples), 'samples': samples, 'median_stroke_width_px': round(median_width, 4), 'median_glyph_width_px': median_glyph_width, 'measurement': 'twice_median_medial_ridge_distance_transform'})
+    median_p90 = float(np.median([v['stroke_p90_px'] for v in samples]))
+    return (median_width, median_glyph_width, {
+        'method': 'same_row_padded_morphological_skeleton_median',
+        'sample_count': len(samples),
+        'samples': samples,
+        'median_stroke_width_px': round(median_width, 4),
+        'median_stroke_mean_px': round(median_mean, 4),
+        'median_stroke_p90_px': round(median_p90, 4),
+        'median_glyph_width_px': median_glyph_width,
+        'measurement': 'padded_distance_transform_on_morphological_skeleton',
+    })
 
 
 def build_document_glyph_sdf_model(
@@ -299,15 +327,52 @@ def build_font_library_glyph_sdf_model(
     report["fallback_reason"] = "insufficient_same_document_glyph_samples"
     return model, float(font_runtime.MODEL_HEIGHT), report, "fitted_alphanumeric_font_library_sdf"
 
-def calibrate_seven_stroke(width: int, height: int, target_width: float):
+def calibrate_seven_stroke(width: int, height: int, target_width: float,
+                           target_mean: float | None = None):
+    """Calibrate vector 7 against the same stroke statistics used by SDF output."""
+    import receipt7_render_runtime as render_runtime
+
     trials = []
-    for stroke in np.arange(1.0, 4.01, 0.025):
+    for stroke in np.arange(0.55, 4.01, 0.025):
         alpha = render_handdrawn_seven(width, height, float(stroke))
-        measured = measure_local_stroke_width(alpha >= 128)
-        trials.append((abs(measured - target_width), float(stroke), float(measured), alpha))
-    trials.sort(key=lambda x: (x[0], x[1]))
-    error, input_stroke, measured, alpha = trials[0]
-    return (alpha, {'target_median_stroke_px': round(float(target_width), 4), 'input_path_stroke_px': round(input_stroke, 3), 'measured_output_stroke_px': round(measured, 4), 'stroke_measure_error_px': round(error, 4), 'supersample': 12, 'blur_sigma_px': 0.55})
+        measured = render_runtime.stroke_stats(alpha >= 128)
+        if measured is None:
+            continue
+        median_error = abs(float(measured['median']) - float(target_width))
+        mean_target = float(target_mean) if target_mean is not None else float(target_width)
+        mean_error = abs(float(measured['mean']) - mean_target)
+        loss = median_error + 0.25 * mean_error
+        trials.append((loss, median_error, mean_error, float(stroke), measured, alpha))
+    if not trials:
+        raise RuntimeError('GPT_VECTOR_7_STROKE_CALIBRATION_HAS_NO_VALID_TRIAL')
+    trials.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    loss, median_error, mean_error, input_stroke, measured, alpha = trials[0]
+    median_tolerance = max(0.35, float(target_width) * 0.18)
+    mean_tolerance = max(0.40, (float(target_mean) if target_mean is not None else float(target_width)) * 0.18)
+    if median_error > median_tolerance or mean_error > mean_tolerance:
+        raise RuntimeError(
+            'GPT_VECTOR_7_STROKE_MATCH_FAILED: '
+            f'target_median={target_width:.4f}; output_median={float(measured["median"]):.4f}; '
+            f'median_error={median_error:.4f}; median_tolerance={median_tolerance:.4f}; '
+            f'target_mean={mean_target:.4f}; output_mean={float(measured["mean"]):.4f}; '
+            f'mean_error={mean_error:.4f}; mean_tolerance={mean_tolerance:.4f}'
+        )
+    return (alpha, {
+        'target_median_stroke_px': round(float(target_width), 4),
+        'target_mean_stroke_px': round(mean_target, 4),
+        'input_path_stroke_px': round(input_stroke, 3),
+        'measured_output_stroke_px': round(float(measured['median']), 4),
+        'measured_output_mean_px': round(float(measured['mean']), 4),
+        'measured_output_p90_px': round(float(measured['p90']), 4),
+        'stroke_calibration_loss': round(float(loss), 5),
+        'stroke_measure_error_px': round(float(median_error), 4),
+        'stroke_mean_error_px': round(float(mean_error), 4),
+        'stroke_median_tolerance_px': round(float(median_tolerance), 4),
+        'stroke_mean_tolerance_px': round(float(mean_tolerance), 4),
+        'stroke_measurement': measured['sample_method'],
+        'supersample': 12,
+        'blur_sigma_px': 0.55,
+    })
 
 def gpt_replace_batch(
     source: np.ndarray,
@@ -662,7 +727,10 @@ def gpt_replace_batch(
             )
             ink_width = max(5, int(round(measured_row_glyph_width)))
             alpha, style = calibrate_seven_stroke(
-                ink_width, ink_height, row_stroke_width
+                ink_width,
+                ink_height,
+                row_stroke_width,
+                float(row_stroke_report.get('median_stroke_mean_px', row_stroke_width)),
             )
             style["row_style_measurement"] = row_stroke_report
             style["ink_width_from_same_row_median"] = ink_width
