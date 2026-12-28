@@ -1433,10 +1433,10 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                                      and g.label not in target_labels
                                      and abs(g.baseline-tg.baseline) <= 1.0
                                      and abs(g.h-tg.h) <= 1.0]
-        overlay_color = (
-            row_color if replacement_counts.get(replacement, 0) > 1 and row_color is not None
-            else target_color
-        )
+        # Every replacement drawn into this same visual row shares the
+        # single exact source-pixel row medoid. Do not take a different donor
+        # colour for each character: that creates visible light/dark drift.
+        overlay_color = row_color if len(target_glyphs) > 1 and row_color is not None else target_color
         target_render_alpha_q = (
             row_alpha_quantiles if replacement_counts.get(replacement, 0) > 1
             else target_core_alpha_q
@@ -1453,8 +1453,9 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                                                donor_selection_report.get('near_same_style_row_donor'))
             exact_native_geometry = (pixel_donor.w == tg.w and pixel_donor.h == tg.h)
             native_fit_unsafe = (
-                abs(int(pixel_donor.h) - int(tg.h)) > 1 or
-                int(pixel_donor.w) - int(cell['cell_width']) > 1
+                abs(int(pixel_donor.h) - int(render_height)) > 0 or
+                abs(int(tg.h) - int(render_height)) > 0 or
+                int(pixel_donor.w) > int(cell['cell_width'])
             )
             needs_shape_sdf = (
                 native_fit_unsafe or
@@ -1463,8 +1464,17 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                   abs(float(donor_profile['mean']) - row_mean) > 0.50))
             )
             if needs_shape_sdf:
-                model, sdf_model_report = single_native_glyph_sdf(pixel_donor, render_tg, inventory, labels)
-                alpha, stroke_report = render_sdf(model, render_tg.w, render_height, row_refs, labels, stroke_cache=stroke_cache)
+                model, sdf_model_report = single_native_glyph_sdf(
+                    pixel_donor, render_tg, inventory, labels,
+                    target_width=min(
+                        int(cell['cell_width']),
+                        int(round(render_height * pixel_donor.w / max(pixel_donor.h, 1))),
+                    ),
+                )
+                render_width = int(model.shape[1] // 4)
+                alpha, stroke_report = render_sdf(
+                    model, render_width, render_height, row_refs, labels, stroke_cache=stroke_cache
+                )
                 donor_binary = (component_mask(labels, pixel_donor) > 0).astype(np.uint8)
                 output_binary = (alpha >= 128).astype(np.uint8)
                 donor_n, donor_lab = cv2.connectedComponents(donor_binary, 8)
@@ -1473,7 +1483,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                 output_components = max(0, output_n - 1)
                 if donor_components != output_components or output_components != 1:
                     raise RuntimeError(f'SDF_GLYPH_TOPOLOGY_BROKEN source_components={donor_components} output_components={output_components}')
-                render_x = int(round(render_tg.cx - render_tg.w / 2.0))
+                render_x = int(round(render_tg.cx - alpha.shape[1] / 2.0))
                 render_y = int(render_y)
                 plans.append({'mode':'single_native_document_glyph_sdf_weight_matched_v4',
                               'glyph':tg,'replacement':replacement,'alpha':alpha,
@@ -1651,7 +1661,8 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                                            'target_original_alpha':target_alpha_report,
                                            'target_original_core_alpha_median':round(target_core_alpha,4),
                                            'target_original_core_alpha_quantiles':target_core_alpha_q,
-                                           'target_overlay_foreground_bgr':list(map(int,target_color))}})
+                                           'row_render_alpha_quantiles':target_render_alpha_q,
+                                           'target_overlay_foreground_bgr':list(map(int,overlay_color))}})
 
     # Shared target repair mask is built from the immutable scan. One Telea pass.
     union=np.zeros(source.shape[:2],np.uint8)
