@@ -256,7 +256,7 @@ internal object PythonReferenceReplacement {
                         .put("replacement", replacements[index])
                         .put("mode", "native")
                         .put("draw_fallback", true)
-                        .put("allow_cross_row_donor", true),
+                        .put("allow_cross_row_donor", false),
                 )
             }
         }
@@ -286,6 +286,19 @@ internal object PythonReferenceReplacement {
 
         prepareRuntime(context)
         val module = Python.getInstance().getModule("gpt_reference_receipt_pipeline")
+        // Missing native digits may use the compact offline multi-style font atlas.
+        // Read it only during an explicit replacement transaction; no background/cache worker.
+        val fontLibraryBytes = if (replacements.any { value ->
+            singleGrapheme(value)?.let { it.length == 1 && it[0] in '0'..'9' } == true
+        }) {
+            context.applicationContext.assets.open("font_library_v2.npz").use { input ->
+                input.readBytes().also { bytes ->
+                    check(bytes.isNotEmpty()) { "GPT_REFERENCE_FONT_LIBRARY_EMPTY" }
+                }
+            }
+        } else {
+            ByteArray(0)
+        }
         val result = module.callAttr(
             "replace_batch_from_android_bytes",
             encodePng(source),
@@ -294,6 +307,7 @@ internal object PythonReferenceReplacement {
             25,
             11,
             2.0,
+            fontLibraryBytes,
         )
         val outputBytes = result.callAttr("__getitem__", "output_png")
             .toJava(ByteArray::class.java)
