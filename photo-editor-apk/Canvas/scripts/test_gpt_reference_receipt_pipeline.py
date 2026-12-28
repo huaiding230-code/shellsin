@@ -21,6 +21,7 @@ from gpt_reference_receipt_pipeline import (
     composite_overlay_pixels,
     native_pixel_donor_fit_is_unsafe,
     protected_glyph_component_labels,
+    prepare_reference_image_from_android,
     resolve_component,
     render_sdf,
     replace_batch_from_android_bytes,
@@ -329,6 +330,33 @@ def main() -> None:
     forward, report, archives = run(REQUESTS)
     reverse, reverse_report, reverse_archives = run(list(reversed(REQUESTS)))
     original = cv2.imdecode(np.frombuffer(source_bytes, np.uint8), cv2.IMREAD_COLOR)
+
+    # Reproduce the exact Android failure anchor from the user's 35x 1->9 log.
+    # This runs the same full-resolution scan + semantic-anchor mapping adapter
+    # on the immutable real receipt fixture, with the production 10px radius.
+    failed_anchor_scan = prepare_reference_image_from_android(
+        original,
+        [{
+            "id": 635,
+            "text": "1",
+            "anchor_xy": [546.0, 725.5],
+            "confidence": 0.99,
+            "selected": True,
+        }],
+        actual_sha,
+        25,
+        11,
+    )
+    mapped_failed_anchor = [
+        glyph for glyph in failed_anchor_scan["inventory"]
+        if getattr(glyph, "_selected", False)
+    ]
+    assert len(mapped_failed_anchor) == 1, (
+        "REAL_RECEIPT_REPORTED_ONE_ANCHOR_MUST_MAP_EXACTLY_ONCE: "
+        + json.dumps([g.__dict__ for g in mapped_failed_anchor], ensure_ascii=False)
+    )
+    assert mapped_failed_anchor[0].char == "1"
+
 
     # Actual same-photo failure reproduction using the Android-reported anchors.
     reproduction_image, reproduction_report, reproduction_archives = run(
