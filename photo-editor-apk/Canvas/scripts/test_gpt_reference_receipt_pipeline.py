@@ -18,6 +18,7 @@ from gpt_reference_receipt_pipeline import replace_batch_from_android_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = ROOT / "testdata" / "regression" / "images" / "user_receipt_5618.png"
+FONT_LIBRARY = ROOT / "app" / "src" / "main" / "assets" / "font_library_v3.npz"
 EXPECTED_SHA256 = "2ae727cb9c65a085ade94e1896d34df50a84decef52c5b4f02c00c10f7ffb3fa"
 
 REQUESTS = [
@@ -66,6 +67,7 @@ def run(requests: list[dict]) -> tuple[np.ndarray, dict, list[dict]]:
         25,
         11,
         2.0,
+        FONT_LIBRARY.read_bytes(),
     )
     image = cv2.imdecode(np.frombuffer(result["output_png"], np.uint8), cv2.IMREAD_COLOR)
     assert image is not None, "GPT_OUTPUT_DECODE_FAILED"
@@ -78,6 +80,9 @@ def main() -> None:
     import hashlib
 
     assert IMAGE.is_file(), f"REAL_RECEIPT_FIXTURE_MISSING: {IMAGE}"
+    assert FONT_LIBRARY.is_file() and FONT_LIBRARY.stat().st_size > 0, (
+        f"GPT_REFERENCE_FONT_LIBRARY_MISSING: {FONT_LIBRARY}"
+    )
     source_bytes = IMAGE.read_bytes()
     actual_sha = hashlib.sha256(source_bytes).hexdigest()
     assert actual_sha == EXPECTED_SHA256, (
