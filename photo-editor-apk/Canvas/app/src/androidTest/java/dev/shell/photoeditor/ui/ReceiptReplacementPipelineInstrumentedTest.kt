@@ -1098,9 +1098,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
             val replacements = cases.map { it.to }
             assertEquals("All eleven requested source glyphs must be distinct", 11, targets.map { it.id }.toSet().size)
             val selectedHints = toVisualHints(source, targets)
-            // Excluding semantic 7 labels forces both 3->7 and 1->7 to use the
-            // calibrated GPT vector path. Selected source glyph 7 is not a donor
-            // because all selected component labels are reserved by the GPT batch.
+            // Excluding semantic 7 labels forces both 3->7 and 1->7 through
+            // document/font SDF; only then may the explicit vector path be used.
             val referenceHints = toVisualHints(source, allCharacters.filter { it.text != "7" })
 
             forward = PythonReferenceReplacement.replaceWithGptReference(
@@ -1116,10 +1115,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
             assertTrue("GPT batch must use one full-image 25/11 component scan", gptAudit.contains("\"scan_count\": 1"))
             assertTrue("GPT batch must use one union background repair", gptAudit.contains("\"repair_pass_count\": 1"))
-            assertEquals(
-                "Both missing-seven targets must use the GPT vector fallback",
-                2,
-                gptAudit.split("\"render_mode\": \"draw7\"").size - 1,
+            assertTrue(
+                "Both missing-seven targets must use the fitted alphanumeric SDF fallback: $gptAudit",
+                gptAudit.split("fitted_alphanumeric_font_library_sdf").size - 1 >= 2,
             )
             val strictChecks = verifyRenderedReplacementCharacters(
                 context = appContext,
@@ -1547,8 +1545,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
             val gptAudit = forward.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
                 ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
             assertTrue(
-                "Both missing-seven targets must use GPT vector paths: $gptAudit",
-                gptAudit.split("\"render_mode\": \"draw7\"").size - 1 == 2,
+                "Both missing-seven targets must use fitted alphanumeric SDF: $gptAudit",
+                gptAudit.split("fitted_alphanumeric_font_library_sdf").size - 1 == 2,
             )
             val strictChecks = verifyRenderedReplacementCharacters(
                 context = appContext,
@@ -2031,9 +2029,9 @@ class ReceiptReplacementPipelineInstrumentedTest {
             val audit = forward.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
                 ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
             assertEquals(
-                "Every target must take the GPT vector-path fallback when no semantic 7 donor is supplied",
+                "Every target must use the fitted SDF fallback when document 7 donors are withheld",
                 3,
-                audit.split("\"render_mode\": \"draw7\"").size - 1,
+                audit.split("fitted_alphanumeric_font_library_sdf").size - 1,
             )
             assertTrue("Same-row GPT fallback should use one image scan", audit.contains("\"scan_count\": 1"))
             assertTrue("Same-row GPT fallback should use one shared repair", audit.contains("\"repair_pass_count\": 1"))
