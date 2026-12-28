@@ -278,7 +278,7 @@ private fun pointInsidePixelCell(point: Offset, quadrilateral: List<Offset>): Bo
  * audits alone cannot prove that a requested character was actually rendered.
  * Every output OCR character must map uniquely inside its original pixel cell.
  */
-private fun verifyRenderedReplacementCharacters(
+internal fun verifyRenderedReplacementCharacters(
     context: android.content.Context,
     source: android.graphics.Bitmap,
     patch: PythonReferencePatch,
@@ -627,7 +627,13 @@ fun CanvasApp(
                 val pythonReportText = buildString {
                     appendLine("执行引擎：APK 内置 Python 3.10 + OpenCV/NumPy")
                     appendLine("算法源码：receipt_local_glyph_replacement.py（与本地 Python 参考脚本共用）")
-                    appendLine("前景提取：cv2.adaptiveThreshold；blockSize=25；C=11；THRESH_BINARY_INV")
+                    appendLine(
+                        if (captureDiagnosticsForLog.contains("数字替换前景提取：使用 GPT")) {
+                            "前景提取：数字对数字替换使用 GPT 灰度 Adaptive Gaussian；blockSize=25；C=11；THRESH_BINARY_INV"
+                        } else {
+                            "前景提取：原有三尺度 RGB 局部背景阈值；方向、行列与字符格由 PixelTextScanner 生成"
+                        },
+                    )
                     appendLine("字符定位：8 邻域 connectedComponentsWithStats；OCR 中心锚点只作像素锚点")
                     appendLine("背景修复与重绘：Python Telea + 原始样本 alpha 覆盖率")
                     appendLine("Python 像素补丁：变化像素=${pythonReplacement.changedPixels}；" +
