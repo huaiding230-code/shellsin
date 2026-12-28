@@ -30,16 +30,19 @@ try:
     from PIL import Image, ImageDraw, ImageFont
 except Exception:
     Image = ImageDraw = ImageFont = None
-try:
-    from skimage.morphology import skeletonize
-except Exception:
-    def skeletonize(mask):
-        # Chaquopy build intentionally avoids the large scikit-image/scipy stack.
-        # The app ships this OpenCV skeleton implementation with its renderer.
-        import receipt7_render_runtime as _render_runtime
-        return _render_runtime._morphological_skeleton(
-            (np.asarray(mask) > 0).astype(np.uint8)
-        ).astype(bool)
+# Host-side regression and Chaquopy must measure the same binary glyph skeleton.
+# Never select scikit-image opportunistically: it produces different discrete
+# medial-axis pixels and therefore different stroke-width medians at receipt scale.
+import receipt7_render_runtime as _render_runtime
+
+
+def skeletonize(mask):
+    return _render_runtime._morphological_skeleton(
+        (np.asarray(mask) > 0).astype(np.uint8)
+    ).astype(bool)
+
+
+SKELETON_IMPLEMENTATION = "receipt7_render_runtime_opencv_morphological_skeleton_v1"
 
 @dataclass
 class Glyph:
@@ -588,6 +591,7 @@ def stroke_profile(mask):
         'p90': float(np.percentile(values, 90)),
         'samples': int(len(values)),
         'measurement': method,
+        'skeleton_implementation': SKELETON_IMPLEMENTATION,
     }
 
 
