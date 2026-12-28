@@ -158,6 +158,7 @@ sealed interface Action {
             val patchBitmap: ImageBitmap,
             val patchOffset: IntOffset,
             val originalCharacters: List<TextCharacterSnapshot>,
+            val gptSourceGlyphArchives: List<GptSourceGlyphArchive> = emptyList(),
         ) : Drawing
 
         /** Pixelate the image through a rounded brush stroke. */
