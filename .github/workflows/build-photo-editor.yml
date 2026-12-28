@@ -126,7 +126,7 @@ jobs:
       - name: Generate and verify the available multi-style digit font library
         run: |
           set -euo pipefail
-          python -m pip install Pillow==12.3.0 numpy==1.26.4
+          python -m pip install Pillow==12.3.0 numpy==1.26.4 opencv-python-headless==4.5.1.48
           python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
             --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
           test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
@@ -145,7 +145,7 @@ jobs:
         working-directory: photo-editor-apk/Canvas
         run: |
           set -euo pipefail
-          python scripts/test_digit_target_geometry.py
+          python scripts/test_gpt_reference_receipt_pipeline.py
           chmod +x gradlew
           ./gradlew --no-daemon testDebugUnitTest
 
