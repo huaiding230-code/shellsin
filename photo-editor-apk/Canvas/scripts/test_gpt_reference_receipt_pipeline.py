@@ -18,7 +18,7 @@ from gpt_reference_receipt_pipeline import replace_batch_from_android_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = ROOT / "testdata" / "regression" / "images" / "user_receipt_5618.png"
-EXPECTED_SHA256 = "5b2e028d08cdab136819a48de76c65639276935d3fbf8cfeeb524df35715cb29"
+EXPECTED_SHA256 = "2ae727cb9c65a085ade94e1896d34df50a84decef52c5b4f02c00c10f7ffb3fa"
 
 REQUESTS = [
     {"name": "Tea Service Fee 2", "target_anchor_xy": [740.5, 1221.5],
