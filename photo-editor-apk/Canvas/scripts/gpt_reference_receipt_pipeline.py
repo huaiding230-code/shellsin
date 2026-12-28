@@ -2090,12 +2090,10 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                     replacement, render_tg, inventory, labels, style_refs, target_labels,
                     int(cell['cell_width']), stroke_cache=stroke_cache
                 )
-                if replacement == '7' and font_library_bytes:
-                    shape_donor = None
-                    shape_donor_report = {
-                        'method': 'prefer_same_document_fitted_font_for_missing_seven',
-                        'reason': 'single_document_seven_has_unmatched_aspect_ratio',
-                    }
+                # One genuine in-document target glyph is valid shape evidence even
+                # when it is the only instance. Keep it only when its measured
+                # geometry fits this cell and its row/style checks pass below;
+                # otherwise the fitted font library remains the synthesis fallback.
                 if shape_donor is not None:
                     shape_reliable, shape_quality_report = single_document_shape_donor_is_reliable(
                         shape_donor_report
