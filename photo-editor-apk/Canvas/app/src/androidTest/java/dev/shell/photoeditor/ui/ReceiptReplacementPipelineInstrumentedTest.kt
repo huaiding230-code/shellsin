@@ -1182,6 +1182,130 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
+    fun realReceiptMissingLetterUsesFittedAsciiFontLibraryAndStrictOcr(): Unit = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        val testContext = instrumentation.context
+        val modelDirectory = ModelStorage.directory(appContext)
+        listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
+            testContext.assets.open("models/" + name).use { input ->
+                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
+            }
+        }
+        PythonReferenceReplacement.prepareRuntime(appContext)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+        val source = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
+            BitmapFactory.decodeStream(input) ?: error("Could not decode original receipt")
+        }
+        var recognizer: PaddleOCR? = null
+        var patch: PythonReferencePatch? = null
+        try {
+            recognizer = PaddleOCR.create(
+                appContext,
+                PaddleOCRConfig(
+                    detLimitSideLen = 64,
+                    detLimitType = "min",
+                    detMaxSideLimit = 4000,
+                    recBatchSize = 1,
+                ),
+                EngineConfig(numThreads = 2),
+                File(modelDirectory, "ocr_det.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.yml").absolutePath,
+            )
+            val ocrRegions = buildOcrTextRegions(recognizer.recognize(source).results)
+            val allCharacters = ocrRegions
+                .flatMap { it.characters }
+                .filter { character ->
+                    character.quadrilateral.size == 4 && !character.isVertical &&
+                        character.text.length == 1 && character.text[0].code in 32..126 &&
+                        character.bounds.left >= 0 && character.bounds.top >= 0 &&
+                        character.bounds.right <= source.width &&
+                        character.bounds.bottom <= source.height
+                }
+            val targetAndReplacement = groupOcrTextRegions(ocrRegions).asSequence()
+                .mapNotNull { line ->
+                    val rowCharacters = line.regions
+                        .flatMap { it.characters }
+                        .filter { character ->
+                            character.quadrilateral.size == 4 && !character.isVertical &&
+                                character.text.length == 1 && character.text[0].isLetter() &&
+                                character.bounds.left >= 0 && character.bounds.top >= 0 &&
+                                character.bounds.right <= source.width &&
+                                character.bounds.bottom <= source.height
+                        }
+                    val target = rowCharacters.firstOrNull { it.text == "T" } ?: return@mapNotNull null
+                    val replacement = ('A'..'Z').firstOrNull { candidate ->
+                        candidate != 'T' &&
+                            rowCharacters.none { it.text == candidate.toString() } &&
+                            allCharacters.count { it.text == candidate.toString() } < 2
+                    } ?: return@mapNotNull null
+                    target to replacement.toString()
+                }
+                .firstOrNull()
+                ?: error(
+                    "STRICT_LETTER_TARGET_SELECTION_FAILED: no in-bounds T target with a replacement " +
+                        "letter having fewer than two document samples",
+                )
+            val target = targetAndReplacement.first
+            val replacement = targetAndReplacement.second
+            val references = allCharacters.filter { it.id != target.id }
+            val selectedHints = toVisualHints(source, listOf(target))
+            val referenceHints = toVisualHints(source, references)
+            recognizer.release()
+            recognizer = null
+
+            patch = PythonReferenceReplacement.replaceWithGptReference(
+                context = appContext,
+                source = source,
+                selectedCharacters = selectedHints,
+                referenceCharacters = referenceHints,
+                replacements = listOf(replacement),
+            )
+            assertEquals(1, patch.sourceArchives.size)
+            assertEquals(1, patch.verificationBounds.size)
+            val gptAudit = patch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
+            assertTrue(
+                "Missing source letter must use the fitted alphanumeric font-library SDF: $gptAudit",
+                gptAudit.contains("fitted_alphanumeric_font_library_sdf"),
+            )
+            assertTrue(
+                "Missing source letter must not borrow a glyph from another visual row: $gptAudit",
+                !gptAudit.contains("\"same_visual_row\": false"),
+            )
+            val strictChecks = verifyRenderedReplacementCharacters(
+                context = appContext,
+                source = source,
+                patch = patch,
+                replacements = listOf(replacement),
+            )
+            assertEquals(1, strictChecks.size)
+            assertTrue(
+                "Letter output must exactly match '$replacement' or fail with a reason: " +
+                    strictChecks.joinToString(" | "),
+                strictChecks.single().contains("expected=$replacement") &&
+                    strictChecks.single().contains("actual=$replacement") &&
+                    strictChecks.single().contains("严格字符核验 PASS"),
+            )
+            Log.i(
+                "PhotoEditorE2E",
+                "REAL_RECEIPT_LETTER_FONT_LIBRARY_STRICT_PASS source=${target.text}; " +
+                    "replacement=$replacement; ${strictChecks.single()}",
+            )
+        } finally {
+            runCatching { recognizer?.release() }
+            patch?.let { value ->
+                runCatching { value.bitmap.asAndroidBitmap().recycle() }
+                value.sourceArchives.forEach { archive ->
+                    runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+                }
+            }
+            source.recycle()
+        }
+    }
+
+    @Test
     fun realReceiptSixDigitBatchIsOrderIndependentAndSharesRowColor(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val appContext = instrumentation.targetContext
