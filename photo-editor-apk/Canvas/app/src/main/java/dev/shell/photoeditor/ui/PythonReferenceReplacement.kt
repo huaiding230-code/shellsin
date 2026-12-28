@@ -544,6 +544,9 @@ internal object PythonReferenceReplacement {
                 value.codePointCount(0, value.length) == 1 &&
                     Character.isDigit(value.codePointAt(0))
 
+            fun isSingleAsciiAlphanumeric(value: String): Boolean =
+                value.length == 1 && value[0].code < 128 && value[0].isLetterOrDigit()
+
             val plannedDigitToDigit = effectiveSelectedCharacters.indices.map { index ->
                 val target = effectiveSelectedCharacters[index]
                 !target.isVertical && isSingleDigit(target.text) && isSingleDigit(replacements[index])
@@ -707,7 +710,7 @@ internal object PythonReferenceReplacement {
             val fontObservationJson = if (needsFontFallback) {
                 JSONArray().apply {
                     (effectiveReferenceCharacters + effectiveSelectedCharacters).distinctBy { it.id }.forEach { region ->
-                        if (region.isVertical || !isSingleDigit(region.text) ||
+                        if (region.isVertical || !isSingleAsciiAlphanumeric(region.text) ||
                             region.quadrilateral.size != 4
                         ) return@forEach
                         val capturedLabel = batchScan.componentLabelByHintId[region.id]
