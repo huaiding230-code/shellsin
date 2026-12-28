@@ -289,6 +289,29 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         ref_mean=float(prepared_row_style["reference_row_mean_px"])
         row_strokes=prepared_row_style["row_strokes"]
     (dw,dh,left,top),geometry_report=row_geometry(stats,centers,target_label,target_box)
+    if str(target_character) == "1":
+        one_shape = (model_report or {}).get("target_shape_selection", {})
+        aspect = one_shape.get("target_glyph_aspect_ratio")
+        if aspect is None:
+            raise RuntimeError("SDF_TARGET_ONE_NATURAL_ASPECT_RATIO_MISSING")
+        natural_width = max(3, int(round(float(dh) * float(aspect))))
+        if natural_width > int(dw):
+            raise RuntimeError(
+                "SDF_TARGET_ONE_NATURAL_WIDTH_EXCEEDS_SAFE_ROW_CELL: "
+                + json.dumps({
+                    "natural_width_px":natural_width,
+                    "safe_row_width_px":int(dw),
+                    "aspect_ratio":float(aspect),
+                },ensure_ascii=False)
+            )
+        natural_center_x = float(tx) + (float(tw) - 1.0) * 0.5
+        old_width = int(dw)
+        dw = natural_width
+        left = int(round(natural_center_x - (float(dw) - 1.0) * 0.5))
+        geometry_report["one_natural_font_width_px"] = int(natural_width)
+        geometry_report["one_safe_row_width_px"] = int(old_width)
+        geometry_report["one_font_aspect_ratio"] = float(aspect)
+        geometry_report["one_width_rescaled"] = False
     image_h,image_w=source.shape[:2]
     if left<0 or top<0 or left+dw>image_w or top+dh>image_h:
         raise RuntimeError('DESTINATION_OUT_OF_BOUNDS')
