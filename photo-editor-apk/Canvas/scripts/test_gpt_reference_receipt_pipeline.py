@@ -238,20 +238,34 @@ def main() -> None:
     assert geometry["right_neighbor"]["label"] == 3
     assert geometry["cell_width"] <= 16
 
-    # SDF rasterization must retain an 8x coverage grid at final downsampling.
-    sdf_labels = np.zeros((22, 12), dtype=np.int32)
-    sdf_labels[2:20, 4:8] = 1
-    sdf_glyph = Glyph("1", 4, 2, 4, 18, 1, 6.0, 11.0)
-    sdf_model = signed_distance(sdf_labels[2:20, 4:8] > 0)
-    rendered_alpha, smooth_report = render_sdf(
-        sdf_model, 4, 18, [sdf_glyph], sdf_labels
+    # An exactly grid-aligned rectangular stroke can correctly downsample to
+    # only 0/255 coverage: supersampling does not require fractional pixels when
+    # every edge lands on a final pixel boundary. Keep that geometry test, but
+    # validate actual subpixel coverage on a slanted stroke where edge coverage
+    # must cross final-pixel boundaries.
+    axis_labels = np.zeros((22, 12), dtype=np.int32)
+    axis_labels[2:20, 4:8] = 1
+    axis_glyph = Glyph("1", 4, 2, 4, 18, 1, 6.0, 11.0)
+    axis_model = signed_distance(axis_labels[2:20, 4:8] > 0)
+    axis_alpha, axis_report = render_sdf(
+        axis_model, 4, 18, [axis_glyph], axis_labels
     )
-    assert smooth_report["supersampling_scale"] == 8
-    edge_pixels = rendered_alpha[(rendered_alpha > 0) & (rendered_alpha < 255)]
-    # Axis-aligned strokes may legitimately produce only one or two distinct
-    # fractional levels. Validate subpixel coverage exists; do not invent a
-    # minimum number of gray levels unrelated to the glyph's edge orientation.
-    assert edge_pixels.size > 0, "SDF_SUBPIXEL_EDGE_COVERAGE_MISSING"
+    assert axis_report["supersampling_scale"] == 8
+    assert np.any(axis_alpha == 0) and np.any(axis_alpha == 255)
+
+    diagonal_labels = np.zeros((22, 12), dtype=np.int32)
+    for row in range(2, 20):
+        left = 1 + int(round((row - 2) * 0.35))
+        diagonal_labels[row, left:left + 3] = 1
+    diagonal_glyph = Glyph("7", 1, 2, 9, 18, 1, 5.5, 11.0)
+    diagonal_mask = diagonal_labels[2:20, 1:10] > 0
+    diagonal_model = signed_distance(diagonal_mask)
+    diagonal_alpha, diagonal_report = render_sdf(
+        diagonal_model, 9, 18, [diagonal_glyph], diagonal_labels
+    )
+    assert diagonal_report["supersampling_scale"] == 8
+    edge_pixels = diagonal_alpha[(diagonal_alpha > 0) & (diagonal_alpha < 255)]
+    assert edge_pixels.size > 0, "SDF_SLANTED_EDGE_SUBPIXEL_COVERAGE_MISSING"
 
     unreliable_shape = {
         "donor_stroke": {
