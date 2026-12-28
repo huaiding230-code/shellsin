@@ -1986,6 +1986,76 @@ class ReceiptReplacementPipelineInstrumentedTest {
                     runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
                 }
             }
+            // Missing-glyph synthesis regression: this real receipt row has
+            // multiple 1/0/2/3 peers but contains no recognized 8. The target
+            // 8 must therefore be drawn from the fitted font library; another
+            // digit's document contour is not permitted as a substitute.
+            val synthesisRowDigits = allRecognizedCharacters.filter { character ->
+                character.text.length == 1 &&
+                    character.text[0].isDigit() &&
+                    character.quadrilateral.map { it.y }.average() in 818.0..858.0
+            }
+            assertTrue("REAL_RECEIPT_MISSING_GLYPH_TEST_ROW_NOT_FOUND", synthesisRowDigits.size >= 6)
+            assertTrue("REAL_RECEIPT_MISSING_GLYPH_TEST_ROW_NEEDS_THREE_PEER_DIGITS",
+                synthesisRowDigits.map { it.text }.distinct().size >= 3)
+            assertFalse("MISSING_GLYPH_TEST_ROW_MUST_NOT_CONTAIN_8",
+                synthesisRowDigits.any { it.text == "8" })
+            val synthesisTarget = synthesisRowDigits.firstOrNull { it.text == "1" }
+                ?: error("REAL_RECEIPT_MISSING_GLYPH_TEST_ROW_HAS_NO_SOURCE_ONE")
+            val synthesisReferences = synthesisRowDigits.filter { it.id != synthesisTarget.id }
+            val synthesisPatch = PythonReferenceReplacement.replaceWithGptReference(
+                context = appContext,
+                source = source,
+                selectedCharacters = toVisualHints(source, listOf(synthesisTarget)),
+                referenceCharacters = toVisualHints(source, synthesisReferences),
+                replacements = listOf("8"),
+            )
+            try {
+                assertEquals("Missing-glyph synthesis must archive exactly one source target", 1, synthesisPatch.sourceArchives.size)
+                assertEquals("Missing-glyph synthesis must render exactly one target", 1, synthesisPatch.verificationBounds.size)
+                val synthesisAudit = synthesisPatch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                    ?: error("GPT_REFERENCE_MISSING_GLYPH_SYNTHESIS_GLOBAL_AUDIT_MISSING")
+                assertGlobalPixelAudit("Missing 8 font synthesis", synthesisAudit, 1)
+                val synthesisRoot = JSONObject(synthesisAudit.removePrefix("GPT 全局审计："))
+                val synthesisTargetReport = synthesisRoot.getJSONArray("targets").getJSONObject(0)
+                assertEquals(
+                    "Absent target glyph must use fitted font drawing, not a borrowed digit contour",
+                    "fitted_font_library_sdf_row_style_v5",
+                    synthesisTargetReport.getString("render_mode"),
+                )
+                val fontFit = synthesisTargetReport.getJSONObject("render_report")
+                    .getJSONObject("shape_source").getJSONObject("font_fit")
+                assertTrue("Font fit must use at least six same-image peer glyphs",
+                    fontFit.getInt("training_glyph_samples") >= 6)
+                assertTrue("Font fit must use at least three same-image digit types",
+                    fontFit.getInt("training_char_types") >= 3)
+                assertFalse("Target glyph pixels must not train or construct the requested font glyph",
+                    fontFit.getBoolean("native_target_pixels_used_for_font_selection_or_generation"))
+                val synthesisStrict = verifyRenderedReplacementCharacters(
+                    context = appContext,
+                    source = source,
+                    patch = synthesisPatch,
+                    replacements = listOf("8"),
+                )
+                assertEquals(1, synthesisStrict.size)
+                assertTrue("Font-synthesized 8 must pass exact positional PaddleOCR readback",
+                    synthesisStrict.single().contains("严格字符核验 PASS"))
+                val synthesisPreview = File(appContext.cacheDir, "receipt-font-synth-1-to-8.png")
+                synthesisPreview.outputStream().buffered().use { output ->
+                    check(synthesisPatch.bitmap.asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, output))
+                }
+                Log.i(
+                    "PhotoEditorE2E",
+                    "REAL_RECEIPT_MISSING_8_FONT_SYNTHESIS_STRICT_PASS row_digits=" +
+                        synthesisRowDigits.joinToString("") { it.text } + "; " +
+                        synthesisStrict.single() + "; image=${synthesisPreview.absolutePath}",
+                )
+            } finally {
+                runCatching { synthesisPatch.bitmap.asAndroidBitmap().recycle() }
+                synthesisPatch.sourceArchives.forEach { archive ->
+                    runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+                }
+            }
         } finally {
             runCatching { recognizer?.release() }
             patch?.let { result ->
