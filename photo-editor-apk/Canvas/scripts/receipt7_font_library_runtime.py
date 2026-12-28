@@ -202,19 +202,137 @@ def build_font_library_model(
     if len(results)<min(3,top_count):
         raise RuntimeError(f'FONT_FIT_CANDIDATES_INSUFFICIENT count={len(results)}')
     results.sort(key=lambda item:item['train_iou'],reverse=True)
-    chosen=results[:min(top_count,len(results))]
+
+    target_shape_selection = None
+    if target_character == "1":
+        # The number 1 must be generated as a complete printed glyph, not as a
+        # bare stem. Rank font candidates using only peer glyphs from the same
+        # line: their measured shaft width, typical digit advance, and the
+        # candidate font's own 1 template structure.
+        import receipt7_render_runtime as render_runtime
+
+        digit_masks = [glyph for character, glyph in observed
+                       if character.isdigit() and character != target_character]
+        if len(digit_masks) < 2:
+            raise RuntimeError("FONT_LIBRARY_ONE_STYLE_NEEDS_TWO_PEER_DIGITS")
+        target_reference_height = int(round(np.median([glyph.shape[0] for glyph in digit_masks])))
+        peer_digit_width = float(np.median([
+            glyph.shape[1] * target_reference_height / max(glyph.shape[0], 1)
+            for glyph in digit_masks
+        ]))
+        row_masks = [
+            glyph for _, glyph in observed
+            if abs(int(glyph.shape[0]) - target_reference_height) <= 2
+        ]
+        row_strokes = [
+            profile for profile in (render_runtime.stroke_stats(glyph) for glyph in row_masks)
+            if profile is not None
+        ]
+        if len(row_strokes) < 3:
+            raise RuntimeError("FONT_LIBRARY_ONE_STYLE_NEEDS_THREE_ROW_STROKE_REFERENCES")
+        row_median = float(np.median([float(profile["median"]) for profile in row_strokes]))
+        row_mean = float(np.median([float(profile["mean"]) for profile in row_strokes]))
+
+        compatible = []
+        candidate_geometry = []
+        for candidate in results:
+            target_mask = _template_transform(
+                template_get(int(candidate["font_index"]), char_index[target_character]),
+                target_reference_height,
+                float(candidate["xscale"]),
+                int(candidate["weight"]),
+            )
+            yy, xx = np.where(target_mask > 0)
+            if len(xx) < 8:
+                continue
+            top_band = target_mask[:max(2, int(round(target_reference_height * 0.28))]
+            bottom_band = target_mask[int(round(target_reference_height * 0.78)):]
+            top_span = max(
+                (int(row.max() - row.min() + 1) for row in
+                 [np.flatnonzero(line) for line in top_band] if len(row)),
+                default=0,
+            )
+            bottom_span = max(
+                (int(row.max() - row.min() + 1) for row in
+                 [np.flatnonzero(line) for line in bottom_band] if len(row)),
+                default=0,
+            )
+            profile = render_runtime.stroke_stats(target_mask)
+            if profile is None:
+                continue
+            width_ratio = float(target_mask.shape[1]) / max(peer_digit_width, 1.0)
+            median_error = abs(float(profile["median"]) - row_median)
+            mean_error = abs(float(profile["mean"]) - row_mean)
+            item_report = {
+                "name": str(candidate["name"]),
+                "train_iou": round(float(candidate["train_iou"]), 4),
+                "natural_width_px": int(target_mask.shape[1]),
+                "peer_digit_median_width_px": round(peer_digit_width, 3),
+                "width_ratio_to_peer_digits": round(width_ratio, 4),
+                "top_flag_span_px": top_span,
+                "bottom_foot_span_px": bottom_span,
+                "target_stroke": {
+                    "median": round(float(profile["median"]), 4),
+                    "mean": round(float(profile["mean"]), 4),
+                },
+                "row_stroke_reference": {
+                    "median": round(row_median, 4),
+                    "mean": round(row_mean, 4),
+                },
+                "stroke_errors": {
+                    "median": round(median_error, 4),
+                    "mean": round(mean_error, 4),
+                },
+            }
+            candidate_geometry.append(item_report)
+            # Require a real flag and foot, a naturally narrower '1' advance,
+            # and a shaft that already resembles this line. The renderer may
+            # fine-tune edge coverage; it must not have to erode away a heavy stem.
+            if (
+                width_ratio <= 0.93
+                and top_span >= 3
+                and bottom_span >= 3
+                and median_error <= 0.35
+                and mean_error <= 0.45
+            ):
+                compatible.append((candidate, target_mask, item_report))
+
+        if not compatible:
+            raise RuntimeError(
+                "FONT_LIBRARY_NO_STYLE_MATCHED_ONE_GLYPH: "
+                + json.dumps(candidate_geometry, ensure_ascii=False)
+            )
+        compatible.sort(
+            key=lambda row: (-float(row[0]["train_iou"]),
+                             abs(float(row[2]["width_ratio_to_peer_digits"]) - 0.86),
+                             str(row[0]["name"]))
+        )
+        selected_candidate, selected_mask, target_shape_selection = compatible[0]
+        # Preserve one coherent glyph contour. Never median-fuse unrelated 1
+        # designs: a top flag or bottom foot can disappear in the consensus.
+        model = _normalize_sdf(selected_mask)
+        chosen = [dict(selected_candidate)]
+        target_shape_selection["method"] = "peer_fitted_font_with_flag_foot_and_row_stroke_constraints"
+        target_shape_selection["candidate_count"] = len(candidate_geometry)
+        target_shape_selection["compatible_candidate_count"] = len(compatible)
+    else:
+        chosen = results[:min(top_count, len(results))]
+
     models=[]
     for candidate in chosen:
         glyph7=template_get(candidate['font_index'],char_index[target_character])
         rendered=_template_transform(glyph7,MODEL_HEIGHT,candidate['xscale'],candidate['weight'])
         models.append(_normalize_sdf(rendered))
-    model=np.median(np.stack(models,axis=0),axis=0).astype(np.float32)
-    report={'method':'same_class_ocr_glyphs_fit_top_font_library_sdf_consensus',
+    if target_character != "1":
+        model=np.median(np.stack(models,axis=0),axis=0).astype(np.float32)
+    report={'method':('single_peer_fitted_font_with_native_one_topology' if target_character == "1"
+                      else 'same_class_ocr_glyphs_fit_top_font_library_sdf_consensus'),
         'font_library_version':f'v3_{font_count}_styles_ascii_alphanumeric','font_library_bytes':len(font_library_bytes),
         'target_character_class':target_class,'target_character':target_character,
         'training_char_types':char_types,'training_glyph_samples':len(observed),
         'native_target_pixels_used_for_font_selection_or_generation':False,
         'selected_candidates':chosen,'candidate_scores':results,'consensus_fonts':len(chosen),
+        'target_shape_selection':target_shape_selection,
         'model_reference_height_px':MODEL_HEIGHT,'canonical_sdf_size':[CANONICAL_W,CANONICAL_H]}
     return model,report
 
