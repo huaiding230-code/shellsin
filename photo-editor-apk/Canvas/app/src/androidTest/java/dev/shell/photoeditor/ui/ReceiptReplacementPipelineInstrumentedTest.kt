@@ -270,7 +270,8 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 File(modelDirectory, "ocr_rec.onnx").absolutePath,
                 File(modelDirectory, "ocr_rec.yml").absolutePath,
             )
-            val allCharacters = buildOcrTextRegions(recognizer.recognize(source).results)
+            val ocrRegions = buildOcrTextRegions(recognizer.recognize(source).results)
+            val allCharacters = ocrRegions
                 .flatMap { it.characters }
                 .filter { character ->
                     character.quadrilateral.size == 4 && !character.isVertical &&
@@ -279,9 +280,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         character.bounds.right <= source.width &&
                         character.bounds.bottom <= source.height
                 }
-            val targetSequence = groupOcrTextRegions(
-                buildOcrTextRegions(recognizer.recognize(source).results)
-            ).asSequence()
+            val targetSequence = groupOcrTextRegions(ocrRegions).asSequence()
                 .flatMap { line ->
                     line.regions.flatMap { it.characters }
                         .filter { character ->
