@@ -1796,10 +1796,11 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 File(modelDirectory, "ocr_rec.onnx").absolutePath,
                 File(modelDirectory, "ocr_rec.yml").absolutePath,
             )
-            val allCharacters = buildOcrTextRegions(recognizer.recognize(source).results)
+            val allRecognizedCharacters = buildOcrTextRegions(recognizer.recognize(source).results)
                 .flatMap { it.characters }
-                .filter { it.text == "1" && !it.isVertical && it.quadrilateral.size == 4 }
+                .filter { it.quadrilateral.size == 4 && !it.isVertical }
                 .distinctBy { it.id }
+            val allCharacters = allRecognizedCharacters.filter { it.text == "1" }
             val reportedFailureAnchor = androidx.compose.ui.geometry.Offset(546.0f, 725.5f)
             val failingTarget = allCharacters.minByOrNull { candidate ->
                 val cx = candidate.quadrilateral.map { it.x }.average().toFloat()
@@ -1829,9 +1830,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
             val selectedHints = toVisualHints(source, targets)
             val referenceHints = toVisualHints(
                 source,
-                allCharacters.filter { it.id !in selectedIds } +
-                    buildOcrTextRegions(recognizer.recognize(source).results).flatMap { it.characters }
-                        .filter { it.id !in selectedIds && it.text != "1" },
+                allRecognizedCharacters.filter { it.id !in selectedIds },
             )
             recognizer.release()
             recognizer = null
