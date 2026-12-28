@@ -286,12 +286,12 @@ internal object PythonReferenceReplacement {
 
         prepareRuntime(context)
         val module = Python.getInstance().getModule("gpt_reference_receipt_pipeline")
-        // Missing native digits may use the compact offline multi-style font atlas.
+        // Missing native ASCII digits/letters may use the offline multi-style font atlas.
         // Read it only during an explicit replacement transaction; no background/cache worker.
         val fontLibraryBytes = if (replacements.any { value ->
-            singleGrapheme(value)?.let { it.length == 1 && it[0] in '0'..'9' } == true
+            singleGrapheme(value)?.let { it.length == 1 && it[0].code < 128 && it[0].isLetterOrDigit() } == true
         }) {
-            context.applicationContext.assets.open("font_library_v2.npz").use { input ->
+            context.applicationContext.assets.open("font_library_v3.npz").use { input ->
                 input.readBytes().also { bytes ->
                     check(bytes.isNotEmpty()) { "GPT_REFERENCE_FONT_LIBRARY_EMPTY" }
                 }

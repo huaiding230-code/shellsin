@@ -256,11 +256,12 @@ def build_font_library_glyph_sdf_model(
     """Fit an offline alphanumeric typeface to untouched glyphs in this image."""
     if not font_library_bytes or not replacement.isascii():
         return None
-    # The bundled atlas is digits-only. Letters require two or more real
-    # document samples; never pretend a numeric font can supply an alphabetic glyph.
-    if not replacement.isdigit():
+    if replacement.isdigit():
+        target_class = "digit"
+    elif replacement.isascii() and replacement.isalpha():
+        target_class = "letter"
+    else:
         return None
-    target_class = "digit"
 
     import receipt7_font_library_runtime as font_runtime
 

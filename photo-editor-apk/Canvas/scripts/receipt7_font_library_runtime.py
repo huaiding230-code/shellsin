@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runtime font-library fallback for receipt digit 7. NumPy/OpenCV only."""
+"""Runtime font-library fallback for receipt ASCII alphanumeric glyphs. NumPy/OpenCV only."""
 from __future__ import annotations
 import io, json
 from collections import defaultdict
@@ -208,7 +208,7 @@ def build_font_library_model(
         models.append(_normalize_sdf(rendered))
     model=np.median(np.stack(models,axis=0),axis=0).astype(np.float32)
     report={'method':'same_class_ocr_glyphs_fit_top_font_library_sdf_consensus',
-        'font_library_version':f'v2_{font_count}_styles_digits_0_9','font_library_bytes':len(font_library_bytes),
+        'font_library_version':f'v3_{font_count}_styles_ascii_alphanumeric','font_library_bytes':len(font_library_bytes),
         'target_character_class':target_class,'target_character':target_character,
         'training_char_types':char_types,'training_glyph_samples':len(observed),
         'native_target_pixels_used_for_font_selection_or_generation':False,

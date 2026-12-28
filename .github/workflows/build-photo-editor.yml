@@ -128,9 +128,9 @@ jobs:
           set -euo pipefail
           python -m pip install Pillow==12.3.0 numpy==1.26.4
           python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
-            --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
-          test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
-          test "$(stat -c '%s' photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz)" -lt 250000
+            --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
+          test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
+          test "$(stat -c '%s' photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz)" -lt 1500000
           test "$(find photo-editor-apk/Canvas/app/src/main/assets/licenses/font-library -type f | wc -l)" -eq 6
 
       - name: Set up Android SDK
@@ -345,9 +345,9 @@ jobs:
           set -euo pipefail
           python -m pip install Pillow==12.3.0 numpy==1.26.4
           python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
-            --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
-          test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz
-          test "$(stat -c '%s' photo-editor-apk/Canvas/app/src/main/assets/font_library_v2.npz)" -lt 250000
+            --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
+          test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
+          test "$(stat -c '%s' photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz)" -lt 1500000
           test "$(find photo-editor-apk/Canvas/app/src/main/assets/licenses/font-library -type f | wc -l)" -eq 6
 
       - name: Set up Android SDK

@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, __version__ as pillow_version
 
-CHARSET = tuple("0123456789")
+CHARSET = tuple("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 
 SPECS = [
     ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "DejaVu Sans Mono", "Book", "Bitstream Vera License"),
@@ -177,11 +177,11 @@ def main() -> None:
             raise RuntimeError("FONT_LIBRARY_DATA_SELF_CHECK_FAILED")
     copy_package_notices(output)
     print(json.dumps({
-        "version": f"v2_{len(fonts)}_styles_digits_0_9",
+        "version": f"v3_{len(fonts)}_styles_ascii_alphanumeric",
         "font_count": len(fonts),
         "glyph_count": len(fonts) * len(CHARSET),
         "missing_source_paths": missing_fonts,
-        "charset": "0123456789",
+        "charset": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
         "pillow": pillow_version,
         "size_bytes": output.stat().st_size,
         "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
