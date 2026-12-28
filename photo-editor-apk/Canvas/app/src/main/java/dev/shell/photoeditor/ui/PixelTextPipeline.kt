@@ -368,6 +368,7 @@ internal fun scanPixelTextAndAssociateVisualHints(
     visualHints: List<VisualCharacterHint>,
     diagnostics: MutableList<String>,
     diagnosticHintIds: Set<Int> = emptySet(),
+    foregroundMaskOverride: ByteArray? = null,
 ): PythonReferencePixelScan {
     val pixelCount = source.width.toLong() * source.height
     require(pixelCount in 1..Int.MAX_VALUE.toLong()) {
@@ -379,6 +380,7 @@ internal fun scanPixelTextAndAssociateVisualHints(
     val pixelGlyphs = scanWholeImageForGlyphs(
         source = source,
         diagnostics = diagnostics,
+        foregroundMaskOverride = foregroundMaskOverride,
         pixelLabelImageOut = labels,
         protectedComponentStatsOut = protectedStats,
         protectedComponentCenterOut = protectedCenter,
