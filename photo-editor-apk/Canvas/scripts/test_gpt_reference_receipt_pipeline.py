@@ -241,6 +241,24 @@ def main() -> None:
     assert receipt_geometry["left_neighbor"]["label"] == 2
     assert receipt_geometry["cell_width"] > 0
 
+    # OCR center can be far from a connected glyph's centroid while the
+    # actual foreground is directly under the anchor (e.g. a '1' with a top flag).
+    # The mapper must use nearest ink pixels, not centroid distance.
+    offset_labels = np.zeros((40, 50), dtype=np.int32)
+    offset_labels[10:30, 10] = 1
+    offset_labels[29, 11:36] = 1
+    offset_y, offset_x = np.nonzero(offset_labels == 1)
+    offset_stats = np.zeros((2, 5), dtype=np.int32)
+    offset_stats[1] = [10, 10, 26, 20, int(offset_x.size)]
+    offset_centers = np.asarray([
+        [0.0, 0.0], [float(offset_x.mean()), float(offset_y.mean())]
+    ], dtype=np.float64)
+    assert np.hypot(offset_centers[1, 0] - 10.0, offset_centers[1, 1] - 10.0) > 10.0
+    _, offset_label, _, _ = resolve_component(
+        offset_labels, offset_stats, offset_centers, (10.0, 10.0), radius=1.5
+    )
+    assert offset_label == 1, "OCR_ANCHOR_NEAR_INK_MUST_MAP_WHEN_COMPONENT_CENTROID_IS_FAR"
+
     # A true one-pixel-wide vertical component is valid text ink, not noise.
     # It must be discoverable from OCR's center, remain protected, and constrain
     # an adjacent replacement cell. This covers narrow receipt digit '1'.
