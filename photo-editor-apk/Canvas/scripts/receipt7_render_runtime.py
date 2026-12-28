@@ -266,7 +266,7 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
                            target_character="7",row_color_override=None,
                            prepared_background=None,prepared_repair_mask=None,
                            prepared_row_style=None,row_color_override_verified=False,
-                           prepared_repair_pixel_count=None):
+                           prepared_repair_pixel_count=None,selected_target_labels=None):
     tx,ty,tw,th,target_area=target_box
     if row_color_override is None:
         row_color,color_report=choose_row_color(source,labels,stats,target_label,target_box)
@@ -296,7 +296,10 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
     # map before cropping. Dilating only the destination patch misses neighbour
     # pixels immediately outside its boundary, allowing a few edge pixels to
     # escape the batch-wide unselected-glyph protection audit.
-    neighbour_core_full=((labels>0)&(labels!=target_label)).astype(np.uint8)
+    protected_labels = set(int(value) for value in (selected_target_labels or [target_label]))
+    protected_labels.add(int(target_label))
+    protected_array = np.asarray(sorted(protected_labels), dtype=np.int32)
+    neighbour_core_full=((labels>0)&~np.isin(labels, protected_array)).astype(np.uint8)
     neighbour_protection_full=cv2.dilate(
         neighbour_core_full,
         np.ones((3,3),np.uint8),
