@@ -2073,111 +2073,45 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                                                'donor_coverage_calibration':coverage_report,
                                                'target_overlay_foreground_bgr':list(map(int,overlay_color))}})
         if pixel_donor is None:
-            # Missing same-row/document glyphs do not stop replacement. First try
-            # a same-document SDF consensus; when samples are sparse or divergent,
-            # fit a licensed local typeface to the other visible glyphs and render
-            # it with this row's measured height, baseline, width, stroke and AA.
-            document_failure = None
-            model = None
-            model_report = None
-            tw = 0
-            try:
-                candidate_model, candidate_size, candidate_report = make_sdf_model(
-                    replacement, render_tg, inventory, labels, style_refs,
-                    max_width=int(cell['cell_width']),
+            # The replacement glyph is absent or no unused native sample passed
+            # the strict photographic-alpha/geometry checks. Synthesize the
+            # requested character from the fitted licensed font library first.
+            # Do not borrow another digit's topology (e.g. turn a source '7'
+            # into an '1' or '8') and do not construct a consensus from unrelated
+            # document glyphs. Peer pixels are style observations only.
+            model, aspect, font_report = _font_fitted_glyph_model(
+                replacement, render_tg, inventory, binary, labels, font_library_bytes,
+                max_cell_width=int(cell['cell_width']),
+            )
+            th = int(render_height)
+            natural_width = max(5, int(round(th * aspect)))
+            max_cell_width = int(cell['cell_width'])
+            if natural_width > max_cell_width:
+                raise RuntimeError(
+                    f'FONT_LIBRARY_WIDTH_SELECTION_INVARIANT_FAILED character={replacement!r} '
+                    f'natural_width={natural_width} cell_width={max_cell_width}'
                 )
-                sample_count = int(candidate_report.get('available_samples', 0))
-                consensus = float(candidate_report.get('shape_consensus_median_iou', 0.0))
-                if sample_count >= 2 and consensus >= 0.68:
-                    model, (tw, _), model_report = candidate_model, candidate_size, candidate_report
-                else:
-                    document_failure = (
-                        f'DOCUMENT_SDF_QUALITY_LOW samples={sample_count} consensus={consensus:.4f}'
-                    )
-            except RuntimeError as failure:
-                document_failure = str(failure)
-            render_mode = 'document_sdf_consensus_v4'
-            if model is not None:
-                th = int(render_height)
-                alpha, stroke_report = render_sdf(model, tw, th, style_refs, labels, stroke_cache=stroke_cache)
-                shape_source_report = {'method': 'same_document_sdf_consensus', 'model': model_report}
-            else:
-                # A single real glyph is stronger shape evidence than an unrelated
-                # typeface. Use its topology, then reconstruct row weight/colour/AA.
-                shape_donor, shape_donor_report = choose_single_document_shape_donor(
-                    replacement, render_tg, inventory, labels, style_refs, target_labels,
-                    int(cell['cell_width']), stroke_cache=stroke_cache
-                )
-                # One genuine in-document target glyph is valid shape evidence even
-                # when it is the only instance. Keep it only when its measured
-                # geometry fits this cell and its row/style checks pass below;
-                # otherwise the fitted font library remains the synthesis fallback.
-                if shape_donor is not None:
-                    shape_reliable, shape_quality_report = single_document_shape_donor_is_reliable(
-                        shape_donor_report
-                    )
-                    shape_donor_report = dict(shape_donor_report or {})
-                    shape_donor_report['shape_donor_quality'] = shape_quality_report
-                    if not shape_reliable:
-                        document_failure = (
-                            'SINGLE_DOCUMENT_SHAPE_DONOR_REJECTED '
-                            + json.dumps(shape_quality_report, ensure_ascii=False)
-                        )
-                        shape_donor_report['rejected_reason'] = document_failure
-                        shape_donor = None
-                if shape_donor is not None:
-                    natural_width = int(shape_donor_report['render_width_from_source_aspect_ratio'])
-                    if natural_width > int(cell['cell_width']) + 1:
-                        raise RuntimeError(
-                            f'SINGLE_DOCUMENT_SHAPE_WIDTH_EXCEEDS_CELL character={replacement!r} '
-                            f'width={natural_width} cell={cell["cell_width"]}'
-                        )
-                    model, single_shape_report = single_native_glyph_sdf(
-                        shape_donor, render_tg, inventory, labels, target_width=natural_width
-                    )
-                    th = int(render_height)
-                    alpha, stroke_report = render_sdf(
-                        model, natural_width, th, style_refs, labels, stroke_cache=stroke_cache
-                    )
-                    alpha, edge_profile_report = _match_synthesized_alpha_profile(
-                        alpha, target_render_alpha_q, replacement
-                    )
-                    tw = natural_width
-                    render_mode = 'single_document_shape_sdf_row_style_v4'
-                    shape_source_report = {
-                        'method': 'single_actual_document_glyph_shape_with_row_style_reconstruction',
-                        'single_document_shape': single_shape_report,
-                        'shape_donor_selection': shape_donor_report,
-                        'edge_profile_match': edge_profile_report,
-                        'font_library_not_needed': True,
-                    }
-                else:
-                    model, aspect, font_report = _font_fitted_glyph_model(
-                    replacement, render_tg, inventory, binary, labels, font_library_bytes,
-                    max_cell_width=int(cell['cell_width']),
-                )
-                    th = int(render_height)
-                    natural_width = max(5, int(round(th * aspect)))
-                    max_cell_width = int(cell['cell_width'])
-                    if natural_width > max_cell_width:
-                        raise RuntimeError(
-                            f'FONT_LIBRARY_WIDTH_SELECTION_INVARIANT_FAILED character={replacement!r} '
-                            f'natural_width={natural_width} cell_width={max_cell_width}'
-                        )
-                    tw = natural_width
-                    alpha, stroke_report = render_sdf(
-                        model, tw, th, style_refs, labels, stroke_cache=stroke_cache
-                    )
-                    alpha, edge_profile_report = _match_synthesized_alpha_profile(
-                        alpha, target_render_alpha_q, replacement
-                    )
-                    render_mode = 'fitted_font_library_sdf_row_style_v4'
-                    shape_source_report = {
-                        'method': 'licensed_multi_style_font_library_fit_to_same_image_glyphs',
-                        'document_sdf_rejected_reason': document_failure,
-                        'font_fit': font_report,
-                        'edge_profile_match': edge_profile_report,
-                    }
+            tw = natural_width
+            alpha, stroke_report = render_sdf(
+                model, tw, th, style_refs, labels, stroke_cache=stroke_cache
+            )
+            alpha, edge_profile_report = _match_synthesized_alpha_profile(
+                alpha, target_render_alpha_q, replacement
+            )
+            render_mode = 'fitted_font_library_sdf_row_style_v5'
+            shape_source_report = {
+                'method': 'licensed_font_library_fitted_to_untouched_same_image_peers',
+                'font_fit': font_report,
+                'edge_profile_match': edge_profile_report,
+                'native_other_digit_shape_used': False,
+                'document_shape_donor_used': False,
+                'row_style_reconstruction': {
+                    'stroke_width': stroke_report,
+                    'foreground_color': list(map(int, overlay_color)),
+                    'anti_aliasing': target_render_alpha_q,
+                    'visual_row_reference_glyphs': len(style_refs),
+                },
+            }
             # The synthetic glyph is anchored to the original baseline and is
             # constrained to the measured character cell. No OCR box sets ink size.
             x = int(round(render_tg.cx - tw / 2.0))
