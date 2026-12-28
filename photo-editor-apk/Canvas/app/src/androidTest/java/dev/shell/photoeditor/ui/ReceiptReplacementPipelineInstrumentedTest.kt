@@ -235,6 +235,176 @@ class ReceiptReplacementPipelineInstrumentedTest {
         }
     }
 
+    @Test
+    fun realReceipt1200To3456UsesSameRowDonorsOrDocumentSdfAndStrictOcr(): Unit = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val appContext = instrumentation.targetContext
+        val testContext = instrumentation.context
+        val modelDirectory = ModelStorage.directory(appContext)
+        listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
+            testContext.assets.open("models/" + name).use { input ->
+                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
+            }
+        }
+        PythonReferenceReplacement.prepareRuntime(appContext)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
+        val source = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
+            BitmapFactory.decodeStream(input) ?: error("Could not decode original receipt")
+        }
+        var recognizer: PaddleOCR? = null
+        var forward: PythonReferencePatch? = null
+        var reverse: PythonReferencePatch? = null
+        var forwardOutput: Bitmap? = null
+        var reverseOutput: Bitmap? = null
+        try {
+            recognizer = PaddleOCR.create(
+                appContext,
+                PaddleOCRConfig(
+                    detLimitSideLen = 64,
+                    detLimitType = "min",
+                    detMaxSideLimit = 4000,
+                    recBatchSize = 1,
+                ),
+                EngineConfig(numThreads = 2),
+                File(modelDirectory, "ocr_det.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.onnx").absolutePath,
+                File(modelDirectory, "ocr_rec.yml").absolutePath,
+            )
+            val allCharacters = buildOcrTextRegions(recognizer.recognize(source).results)
+                .flatMap { it.characters }
+                .filter { character ->
+                    character.quadrilateral.size == 4 && !character.isVertical &&
+                        character.text.length == 1 &&
+                        character.bounds.left >= 0 && character.bounds.top >= 0 &&
+                        character.bounds.right <= source.width &&
+                        character.bounds.bottom <= source.height
+                }
+            val targetSequence = groupOcrTextRegions(
+                buildOcrTextRegions(recognizer.recognize(source).results)
+            ).asSequence()
+                .flatMap { line ->
+                    line.regions.flatMap { it.characters }
+                        .filter { character ->
+                            character.quadrilateral.size == 4 && !character.isVertical &&
+                                character.bounds.left >= 0 && character.bounds.top >= 0 &&
+                                character.bounds.right <= source.width &&
+                                character.bounds.bottom <= source.height
+                        }
+                        .sortedBy { it.bounds.left }
+                        .windowed(4)
+                        .asSequence()
+                }
+                .firstOrNull { window -> window.map { it.text } == listOf("1", "2", "0", "0") }
+                ?: error(
+                    "STRICT_TARGET_SELECTION_FAILED: no exact consecutive 1200 OCR sequence " +
+                        "inside the source bitmap; recognized=" +
+                        allCharacters.joinToString(" ") { it.text },
+                )
+            assertEquals("1200 stress case must use four unique source glyphs", 4, targetSequence.map { it.id }.toSet().size)
+            val selectedIds = targetSequence.mapTo(mutableSetOf()) { it.id }
+            val selectedHints = toVisualHints(source, targetSequence)
+            val referenceHints = toVisualHints(
+                source,
+                allCharacters.filter { it.id !in selectedIds },
+            )
+            recognizer.release()
+            recognizer = null
+
+            val replacements = listOf("3", "4", "5", "6")
+            forward = PythonReferenceReplacement.replaceWithGptReference(
+                context = appContext,
+                source = source,
+                selectedCharacters = selectedHints,
+                referenceCharacters = referenceHints,
+                replacements = replacements,
+            )
+            assertEquals(4, forward.sourceArchives.size)
+            assertEquals(4, forward.verificationBounds.size)
+            val gptAudit = forward.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
+            assertTrue("1200→3456 must use one exact GPT component scan: $gptAudit",
+                gptAudit.contains("\"scan_count\": 1"))
+            assertTrue("1200→3456 must use one union Telea repair: $gptAudit",
+                gptAudit.contains("\"repair_pass_count\": 1"))
+            assertTrue("1200→3456 must not borrow a glyph from another visual row: $gptAudit",
+                !gptAudit.contains("\"same_visual_row\": false"))
+            assertTrue("1200→3456 pixel audit must pass without collateral changes: $gptAudit",
+                gptAudit.contains("\"outside_allowed_mask_pixels\": 0") &&
+                    gptAudit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0") &&
+                    gptAudit.contains("\"donor_source_modified_pixels\": 0") &&
+                    gptAudit.contains("\"pass\": true"))
+
+            val strictChecks = verifyRenderedReplacementCharacters(
+                context = appContext,
+                source = source,
+                patch = forward,
+                replacements = replacements,
+            )
+            assertEquals(4, strictChecks.size)
+            assertTrue(
+                "1200→3456 must OCR exactly as 3456; otherwise fail with per-character reasons: " +
+                    strictChecks.joinToString(" | "),
+                strictChecks.all { it.contains("严格字符核验 PASS") },
+            )
+
+            reverse = PythonReferenceReplacement.replaceWithGptReference(
+                context = appContext,
+                source = source,
+                selectedCharacters = selectedHints.reversed(),
+                referenceCharacters = referenceHints,
+                replacements = replacements.reversed(),
+            )
+            fun compose(patch: PythonReferencePatch): Bitmap {
+                val output = source.copy(Bitmap.Config.ARGB_8888, true)
+                    ?: error("Could not allocate 1200→3456 comparison image")
+                val overlay = patch.bitmap.asAndroidBitmap()
+                try {
+                    android.graphics.Canvas(output).drawBitmap(
+                        overlay,
+                        patch.offset.x.toFloat(),
+                        patch.offset.y.toFloat(),
+                        android.graphics.Paint().apply {
+                            isFilterBitmap = false
+                            isAntiAlias = false
+                            isDither = false
+                        },
+                    )
+                } finally {
+                    overlay.recycle()
+                }
+                return output
+            }
+            forwardOutput = compose(forward)
+            reverseOutput = compose(reverse)
+            val first = IntArray(source.width * source.height)
+            val second = IntArray(source.width * source.height)
+            forwardOutput.getPixels(first, 0, source.width, 0, 0, source.width, source.height)
+            reverseOutput.getPixels(second, 0, source.width, 0, 0, source.width, source.height)
+            assertTrue(
+                "1200→3456 output must be pixel-identical when target request order is reversed",
+                first.contentEquals(second),
+            )
+            Log.i(
+                "PhotoEditorE2E",
+                "REAL_RECEIPT_1200_TO_3456_GPT_STRICT_PASS " +
+                    strictChecks.joinToString(" | ") + "; " + gptAudit,
+            )
+        } finally {
+            runCatching { recognizer?.release() }
+            forward?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            reverse?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            forward?.sourceArchives?.forEach { archive ->
+                runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+            }
+            reverse?.sourceArchives?.forEach { archive ->
+                runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+            }
+            forwardOutput?.takeIf { !it.isRecycled }?.recycle()
+            reverseOutput?.takeIf { !it.isRecycled }?.recycle()
+            source.recycle()
+        }
+    }
+
     private fun toVisualHints(
         source: Bitmap,
         characters: List<OcrCharacterRegion>,
