@@ -251,6 +251,7 @@ internal object PythonReferenceReplacement {
                 put(
                     JSONObject()
                         .put("name", "target_${index + 1}_${target.text}_${target.id}")
+                        .put("source", checkNotNull(singleGrapheme(target.text)))
                         .put("target_anchor_xy", JSONArray().put(anchorX.toDouble()).put(anchorY.toDouble()))
                         .put("anchor_radius", 8.0)
                         .put("replacement", replacements[index])
@@ -326,8 +327,9 @@ internal object PythonReferenceReplacement {
         check(segmentation.optInt("scan_count", 0) == 1) {
             "GPT_REFERENCE_MUST_USE_ONE_FULL_IMAGE_SCAN: $reportJson"
         }
-        check(repair.optInt("repair_pass_count", 0) == 1) {
-            "GPT_REFERENCE_MUST_USE_ONE_UNION_BACKGROUND_REPAIR: $reportJson"
+        val visualRowCount = report.optInt("visual_row_count", 0)
+        check(visualRowCount > 0 && repair.optInt("repair_pass_count", 0) == visualRowCount) {
+            "GPT_REFERENCE_REPAIR_PASS_COUNT_MUST_MATCH_VISUAL_ROWS: $reportJson"
         }
         check(report.optInt("target_count", 0) == selectedCharacters.size) {
             "GPT_REFERENCE_TARGET_COUNT_MISMATCH: $reportJson"
@@ -470,7 +472,7 @@ internal object PythonReferenceReplacement {
                 reports = listOf(
                     "执行引擎：GPT 原始视觉像素参考算法（Python/NumPy/OpenCV）",
                     "前景分割：灰度 Adaptive Gaussian；blockSize=25；C=11；THRESH_BINARY_INV；8 邻域。",
-                    "像素流程：一次全图连通域扫描；一次 union Telea 背景修复；供体原生尺寸 alpha；同行真实颜色 medoid；冲突按原目标中心分配。",
+                    "像素流程：一次全图连通域扫描；每个视觉行一次 union Telea 背景修复；原生供体优先，缺字按同图字形/字体风格拟合重绘；冲突按原目标中心分配。",
                     "GPT 全局审计：$reportJson",
                 ) + archiveReports,
                 changedPixels = changedPixels,

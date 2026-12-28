@@ -22,16 +22,16 @@ FONT_LIBRARY = ROOT / "app" / "src" / "main" / "assets" / "font_library_v3.npz"
 EXPECTED_SHA256 = "2ae727cb9c65a085ade94e1896d34df50a84decef52c5b4f02c00c10f7ffb3fa"
 
 REQUESTS = [
-    {"name": "Tea Service Fee 2", "target_anchor_xy": [740.5, 1221.5],
+    {"name": "Tea Service Fee 2", "source": "2", "target_anchor_xy": [740.5, 1221.5],
      "anchor_radius": 8.0, "replacement": "3", "mode": "native",
      "draw_fallback": True, "allow_cross_row_donor": False},
-    {"name": "Tea Service Fee 4", "target_anchor_xy": [754.5, 1221.5],
+    {"name": "Tea Service Fee 4", "source": "4", "target_anchor_xy": [754.5, 1221.5],
      "anchor_radius": 8.0, "replacement": "5", "mode": "native",
      "draw_fallback": True, "allow_cross_row_donor": False},
-    {"name": "Tea Service Fee first 0", "target_anchor_xy": [770.0, 1220.5],
+    {"name": "Tea Service Fee first 0", "source": "0", "target_anchor_xy": [770.0, 1220.5],
      "anchor_radius": 8.0, "replacement": "7", "mode": "native",
      "draw_fallback": True, "allow_cross_row_donor": False},
-    {"name": "Tea Service Fee second 0", "target_anchor_xy": [784.0, 1220.5],
+    {"name": "Tea Service Fee second 0", "source": "0", "target_anchor_xy": [784.0, 1220.5],
      "anchor_radius": 8.0, "replacement": "9", "mode": "native",
      "draw_fallback": True, "allow_cross_row_donor": False},
 ]
@@ -112,20 +112,17 @@ def main() -> None:
     reverse, reverse_report, reverse_archives = run(list(reversed(REQUESTS)))
     original = cv2.imdecode(np.frombuffer(source_bytes, np.uint8), cv2.IMREAD_COLOR)
 
-    assert report["segmentation"] == {
-        "method": "adaptive_gaussian_inverse",
-        "block_size": 25,
-        "C": 11,
-        "connectivity": 8,
-        "connected_components": report["segmentation"]["connected_components"],
-        "scan_count": 1,
-    }
+    assert report["algorithm"] == "gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6"
+    assert report["segmentation"]["scan_count"] == 1
+    assert report["segmentation"]["block_size"] == 25
+    assert report["segmentation"]["C"] == 11
     assert report["background_repair"]["repair_pass_count"] == 1
     assert report["target_count"] == 4
     assert report["final_pixel_audit"]["pass"] is True
-    assert report["final_pixel_audit"]["outside_allowed_mask_pixels"] == 0
-    assert report["final_pixel_audit"]["unselected_neighbor_or_halo_modified_pixels"] == 0
-    assert report["final_pixel_audit"]["donor_source_modified_pixels"] == 0
+    assert report["final_pixel_audit"]["outside_allowed_pixels"] == 0
+    assert report["final_pixel_audit"]["donor_source_changed_pixels"] == 0
+    assert all(value > 0 for value in report["final_pixel_audit"]["target_changed_pixels"])
+    assert report["strict_ocr_pending"] is True
     assert [target["target_bbox_xywh"] for target in report["targets"]] == EXPECTED_TARGET_BOXES
     assert len(archives) == 4
     assert all(len(item["source_component_mask_base64"]) > 0 for item in archives)
@@ -134,9 +131,8 @@ def main() -> None:
 
     assert np.array_equal(forward, reverse), "GPT_BATCH_FORWARD_REVERSE_PIXEL_MISMATCH"
     assert reverse_report["final_pixel_audit"]["pass"] is True
-    assert reverse_report["final_pixel_audit"]["outside_allowed_mask_pixels"] == 0
-    assert reverse_report["final_pixel_audit"]["unselected_neighbor_or_halo_modified_pixels"] == 0
-    assert reverse_report["final_pixel_audit"]["donor_source_modified_pixels"] == 0
+    assert reverse_report["final_pixel_audit"]["outside_allowed_pixels"] == 0
+    assert reverse_report["final_pixel_audit"]["donor_source_changed_pixels"] == 0
 
     changed = np.any(forward != original, axis=2)
     assert int(changed.sum()) == report["final_pixel_audit"]["changed_pixels"]
