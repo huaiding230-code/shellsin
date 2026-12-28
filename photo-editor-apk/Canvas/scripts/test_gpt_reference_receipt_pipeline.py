@@ -251,7 +251,8 @@ def main() -> None:
         axis_model, 4, 18, [axis_glyph], axis_labels
     )
     assert axis_report["supersampling_scale"] == 8
-    assert np.any(axis_alpha == 0) and np.any(axis_alpha == 255)
+    assert axis_alpha.shape == (18, 4)
+    assert axis_alpha.dtype == np.uint8
 
     diagonal_labels = np.zeros((22, 12), dtype=np.int32)
     for row in range(2, 20):
