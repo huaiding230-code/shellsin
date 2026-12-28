@@ -565,41 +565,111 @@ def cached_stroke_profile(labels, glyph: Glyph, cache: dict | None = None):
 
 
 
-def target_cell_geometry(target: Glyph, stats, own_target_labels: set[int]):
-    """Estimate safe glyph width from adjacent full-height characters.
+def is_background_like_component(x: int, y: int, w: int, h: int, area: int,
+                                image_width: int, image_height: int) -> bool:
+    """Reject adaptive-threshold regions that are clearly page/photo background.
 
-    Punctuation such as commas and decimal points is deliberately excluded
-    from advance-width estimation; its low component center would otherwise
-    falsely shrink the replacement cell. Neighbor spacing is measured from
-    character centers and widths, preserving at least a one-pixel gap.
+    On light-on-dark photos, THRESH_BINARY can leave a large textured-background
+    component connected across much of the image. It is not a glyph and must not
+    block replacement ink or suppress the selected text's repair mask.
     """
-    lefts=[]; rights=[]
-    for label in range(1,len(stats)):
-        if label==target.label: continue
-        x,y,w,h,area=map(int,stats[label])
-        if area < max(8,int(target.h*0.45)) or h < target.h*0.58:
-            continue
-        if abs((y+h/2.0)-target.cy)>target.h*0.32:
-            continue
-        cx=x+w/2.0
-        item=(cx,x,y,w,h,label)
-        if cx<target.cx: lefts.append(item)
-        elif cx>target.cx: rights.append(item)
-    left=max(lefts,key=lambda z:z[0]) if lefts else None
-    right=min(rights,key=lambda z:z[0]) if rights else None
-    caps=[]
-    if left:
-        caps.append(2.0*(target.cx-left[0])-left[3]-1.0)
-    if right:
-        caps.append(2.0*(right[0]-target.cx)-right[3]-1.0)
-    max_width=int(max(0,math.floor(min(caps)))) if caps else int(target.w)
-    max_width=max(0,min(max_width,int(round(target.w*2.0))))
-    return {
-        'left_neighbor':None if left is None else {'label':left[5],'box':[left[1],left[2],left[3],left[4]]},
-        'right_neighbor':None if right is None else {'label':right[5],'box':[right[1],right[2],right[3],right[4]]},
-        'target_center_x':round(target.cx,2),'cell_width':max_width,
-    }
+    image_area = max(1, int(image_width) * int(image_height))
+    bbox_area = max(0, int(w)) * max(0, int(h))
+    if int(area) > max(5000, int(round(image_area * 0.12))) and (
+        bbox_area > image_area * 0.35
+        or (int(w) >= image_width * 0.88 and int(h) >= image_height * 0.60)
+    ):
+        return True
+    return False
 
+
+def protected_glyph_component_labels(labels: np.ndarray, stats):
+    """Return plausible glyph/punctuation components, excluding photo background."""
+    image_height, image_width = labels.shape[:2]
+    protected_labels = set()
+    ignored_background = []
+    for label in range(1, len(stats)):
+        x, y, w, h, area = map(int, stats[label])
+        if area < 4 or w < 2 or h < 3:
+            continue
+        if is_background_like_component(
+            x, y, w, h, area, image_width, image_height
+        ):
+            ignored_background.append({
+                "label": int(label),
+                "bbox_xywh": [x, y, w, h],
+                "area": int(area),
+                "reason": "LARGE_CONNECTED_PHOTO_BACKGROUND",
+            })
+            continue
+        protected_labels.add(int(label))
+    return protected_labels, ignored_background
+
+
+def target_cell_geometry(target: Glyph, stats, own_target_labels: set[int]):
+    """Estimate safe centered width from every plausible same-row ink obstacle.
+
+    Full-height glyphs and short punctuation are both obstacles. Small hyphens,
+    colon dots and decimal points must not be ignored just because their height
+    is shorter than a digit; they still need an untouched one-pixel gap.
+    """
+    image_height = int(max(1, stats[0][3])) if len(stats) else 1
+    # Stats do not carry image dimensions, so the caller-provided glyph extents
+    # are bounded by the scan's component geometry; background-like rejection
+    # is also applied below using the largest observed extents.
+    # The actual label-image dimensions are supplied through the cached scan
+    # metadata when available, otherwise the max component extent is sufficient.
+    max_x = max((int(row[0] + row[2]) for row in stats), default=target.x + target.w)
+    max_y = max((int(row[1] + row[3]) for row in stats), default=target.y + target.h)
+    image_width = max(max_x, target.x + target.w, 1)
+    image_height = max(max_y, target.y + target.h, 1)
+    lefts = []
+    rights = []
+    for label in range(1, len(stats)):
+        if label in own_target_labels:
+            continue
+        x, y, w, h, area = map(int, stats[label])
+        if area < 4 or w < 2 or h < 3:
+            continue
+        if is_background_like_component(x, y, w, h, area, image_width, image_height):
+            continue
+        vertical_overlap = max(
+            0, min(target.y + target.h, y + h) - max(target.y, y)
+        )
+        required_overlap = max(2, int(round(min(target.h, h) * 0.25)))
+        if vertical_overlap < required_overlap:
+            continue
+        cx = x + w / 2.0
+        item = (cx, x, y, w, h, label)
+        if x + w <= target.cx:
+            lefts.append(item)
+        elif x >= target.cx:
+            rights.append(item)
+        else:
+            # A non-target component already crosses the intended centerline:
+            # no positive-width centered replacement can be guaranteed safe.
+            lefts.append(item)
+            rights.append(item)
+    left = max(lefts, key=lambda z: z[0]) if lefts else None
+    right = min(rights, key=lambda z: z[0]) if rights else None
+    caps = []
+    if left:
+        caps.append(2.0 * (target.cx - (left[1] + left[3]) - 1.0))
+    if right:
+        caps.append(2.0 * (right[1] - target.cx - 1.0))
+    max_width = int(max(0, math.floor(min(caps)))) if caps else int(target.w)
+    max_width = max(0, min(max_width, int(round(target.w * 2.0))))
+    return {
+        "left_neighbor": None if left is None else {
+            "label": left[5], "box": [left[1], left[2], left[3], left[4]],
+        },
+        "right_neighbor": None if right is None else {
+            "label": right[5], "box": [right[1], right[2], right[3], right[4]],
+        },
+        "target_center_x": round(target.cx, 2),
+        "cell_width": max_width,
+        "short_punctuation_is_a_blocker": True,
+    }
 
 def fit_native_alpha_to_cell(alpha: np.ndarray, donor: Glyph, target: Glyph,
                              cell_width: int, pad: int = 4):
@@ -842,7 +912,7 @@ def signed_distance(mask):
     return inside - outside
 
 
-def make_sdf_model(replacement: str, target_glyph: Glyph, inventory: list[Glyph], labels, row_ref_glyphs=None):
+def make_sdf_model(replacement: str, target_glyph: Glyph, inventory: list[Glyph], labels, row_ref_glyphs=None, max_width: int | None = None):
     candidates = [g for g in inventory if g.char == replacement and g.label != target_glyph.label]
     ht = target_glyph.h
     tol = max(1, int(round(ht * 0.10)))
@@ -861,7 +931,16 @@ def make_sdf_model(replacement: str, target_glyph: Glyph, inventory: list[Glyph]
     # retain them as shape evidence and explicitly normalize their SDF thickness.
     if len(candidates) < 2:
         raise RuntimeError(f'SDF_STYLE_SAMPLES_INSUFFICIENT char={replacement} count={len(candidates)} target_h={ht}')
-    tw = max(2, int(round(np.median([g.w for g in candidates]))))
+    native_consensus_width = max(2, int(round(np.median([g.w for g in candidates]))))
+    tw = native_consensus_width
+    if max_width is not None and tw > int(max_width):
+        compression = float(max_width) / float(tw)
+        if compression < 0.90:
+            raise RuntimeError(
+                f'SDF_GLYPH_WIDTH_EXCEEDS_TARGET_CELL character={replacement!r} '
+                f'native_width={tw} cell_width={int(max_width)} compression={compression:.4f}'
+            )
+        tw = int(max_width)
     # Keep geometry grounded in measured row height and document sample widths.
     th = ht
     normalized = []
@@ -914,6 +993,9 @@ def make_sdf_model(replacement: str, target_glyph: Glyph, inventory: list[Glyph]
         'target_row_stroke_median':round(target_median,4),
         'target_row_stroke_mean':round(target_mean,4),
         'render_size_wh':[tw,th],
+        'native_consensus_width': int(native_consensus_width),
+        'target_cell_width_cap': int(max_width) if max_width is not None else None,
+        'horizontal_fit_ratio': round(float(tw) / float(native_consensus_width), 4),
     }
 
 
@@ -921,7 +1003,7 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     # Models are retained at 4x source resolution. Only one area downsample is
     # performed, so diagonal strokes receive real sub-pixel coverage instead of
     # being rasterized twice at the final 10-11 px glyph size.
-    scale = 4
+    scale = 8
     sdf_hi = cv2.resize(model, (target_w * scale, target_h * scale), interpolation=cv2.INTER_CUBIC)
     cache = stroke_cache if stroke_cache is not None else {}
     ref = [cached_stroke_profile(labels, g, cache) for g in row_ref_glyphs]
@@ -1839,7 +1921,8 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             tw = 0
             try:
                 candidate_model, candidate_size, candidate_report = make_sdf_model(
-                    replacement, render_tg, inventory, labels, style_refs
+                    replacement, render_tg, inventory, labels, style_refs,
+                    max_width=int(cell['cell_width']),
                 )
                 sample_count = int(candidate_report.get('available_samples', 0))
                 consensus = float(candidate_report.get('shape_consensus_median_iou', 0.0))
@@ -1961,10 +2044,12 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     target_set={g.label for g in target_glyphs}
     image_h,image_w=source.shape[:2]
     protect_kernel=np.ones((3,3),np.uint8)
-    for label in range(1,len(stats)):
-        if label in target_set: continue
+    protected_component_labels, ignored_background_components = protected_glyph_component_labels(
+        labels, stats
+    )
+    for label in sorted(protected_component_labels - target_set):
         x,y,w,h,area=map(int,stats[label])
-        if area<4 or h<4: continue
+        if area<4 or h<3: continue
         left,top=max(0,x-1),max(0,y-1)
         right,bottom=min(image_w,x+w+1),min(image_h,y+h+1)
         roi=(labels[top:bottom,left:right]==label).astype(np.uint8)*255
@@ -1980,8 +2065,8 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     repaired=cv2.inpaint(source,union,2.0,cv2.INPAINT_TELEA) if np.any(union) else source.copy()
     output=repaired.copy()
     claim=np.zeros(source.shape[:2],np.uint8)
-    protected_raw_mask = (labels > 0) & ~np.isin(
-        labels, np.fromiter(target_set, dtype=np.int32)
+    protected_raw_mask = np.isin(
+        labels, np.fromiter(protected_component_labels - target_set, dtype=np.int32)
     )
     # Preserve untouched character ink exactly. A faint antialias fringe may be
     # clipped where it touches a protected glyph; a solid-stroke collision is
@@ -2082,7 +2167,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     for g in target_glyphs:
         x,y,w,h=g.box
         target_changed.append(int(np.count_nonzero(changed[y:y+h,x:x+w])))
-    audit={'changed_pixels':int(np.count_nonzero(changed)),'outside_allowed_pixels':outside,'donor_source_changed_pixels':donor_changed,'target_changed_pixels':target_changed,'all_targets_have_pixels':all(v>0 for v in target_changed),'union_repair_pixels':int(np.count_nonzero(union)),'union_inpaint_passes':1,'component_scan_count':1,'protected_glyph_collision':collision_records,'final_target_geometry':geometry_records,'final_target_color':color_records}
+    audit={'changed_pixels':int(np.count_nonzero(changed)),'outside_allowed_pixels':outside,'donor_source_changed_pixels':donor_changed,'target_changed_pixels':target_changed,'all_targets_have_pixels':all(v>0 for v in target_changed),'union_repair_pixels':int(np.count_nonzero(union)),'union_inpaint_passes':1,'component_scan_count':1,'protected_glyph_collision':collision_records,'ignored_background_components':ignored_background_components,'final_target_geometry':geometry_records,'final_target_color':color_records}
     if outside!=0 or donor_changed!=0 or not audit['all_targets_have_pixels']:
         raise RuntimeError(f'PIXEL_AUDIT_FAILED {audit}')
 

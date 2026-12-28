@@ -15,12 +15,17 @@ import cv2
 import numpy as np
 
 from gpt_reference_receipt_pipeline import (
+    Glyph,
     audit_overlay_composite,
     clip_overlay_alpha_to_protected_glyphs,
     composite_overlay_pixels,
     native_pixel_donor_fit_is_unsafe,
+    protected_glyph_component_labels,
+    render_sdf,
     replace_batch_from_android_bytes,
+    signed_distance,
     single_document_shape_donor_is_reliable,
+    target_cell_geometry,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -166,6 +171,44 @@ def main() -> None:
         assert "FINAL_TARGET_COMPOSITE_MISMATCH" in str(failure)
     else:
         raise AssertionError("COMPOSITE_AUDIT_MUST_REJECT_REAL_PIXEL_MISMATCH")
+
+    # Light-on-dark adaptive thresholding can produce a page-sized connected
+    # background component. It must never be considered a protected glyph.
+    synthetic_labels = np.zeros((100, 120), dtype=np.int32)
+    synthetic_labels[:, :] = 1
+    synthetic_labels[35:55, 20:30] = 2
+    synthetic_labels[45:49, 34:42] = 3  # short hyphen
+    synthetic_stats = np.zeros((4, 5), dtype=np.int32)
+    synthetic_stats[1] = [0, 0, 120, 100, 12000]
+    synthetic_stats[2] = [20, 35, 10, 20, 100]
+    synthetic_stats[3] = [34, 45, 8, 4, 32]
+    protected_labels, ignored_background = protected_glyph_component_labels(
+        synthetic_labels, synthetic_stats
+    )
+    assert 1 not in protected_labels
+    assert 2 in protected_labels and 3 in protected_labels
+    assert ignored_background and ignored_background[0]["label"] == 1
+
+    # A short hyphen is a real neighboring ink obstacle even though it is much
+    # shorter than the digit row; geometry must keep a one-pixel gap from it.
+    target_hint = Glyph("6", 20, 35, 10, 20, 2, 25.0, 45.0)
+    geometry = target_cell_geometry(
+        target_hint, synthetic_stats, own_target_labels={2}
+    )
+    assert geometry["right_neighbor"]["label"] == 3
+    assert geometry["cell_width"] <= 16
+
+    # SDF rasterization must retain an 8x coverage grid at final downsampling.
+    sdf_labels = np.zeros((22, 12), dtype=np.int32)
+    sdf_labels[2:20, 4:8] = 1
+    sdf_glyph = Glyph("1", 4, 2, 4, 18, 1, 6.0, 11.0)
+    sdf_model = signed_distance(sdf_labels[2:20, 4:8] > 0)
+    rendered_alpha, smooth_report = render_sdf(
+        sdf_model, 8, 18, [sdf_glyph], sdf_labels
+    )
+    assert smooth_report["supersampling_scale"] == 8
+    edge_levels = np.unique(rendered_alpha[(rendered_alpha > 0) & (rendered_alpha < 255)])
+    assert edge_levels.size >= 3, "SDF_EDGE_COVERAGE_LEVELS_INSUFFICIENT"
 
     unreliable_shape = {
         "donor_stroke": {
