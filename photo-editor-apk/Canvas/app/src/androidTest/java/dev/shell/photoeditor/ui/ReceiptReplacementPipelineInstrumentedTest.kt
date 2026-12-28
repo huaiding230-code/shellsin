@@ -23,9 +23,6 @@ import com.paddle.ocr.EngineConfig
 import com.paddle.ocr.PaddleOCR
 import com.paddle.ocr.PaddleOCRConfig
 import com.paddle.ocr.util.OpenCVUtils
-import org.opencv.android.Utils
-import org.opencv.core.Mat
-import org.opencv.imgproc.Imgproc
 import dev.shell.photoeditor.ext.GaRNetInpaintingEngine
 import dev.shell.photoeditor.ext.LocalMaskedTeleaInpainting
 import dev.shell.photoeditor.models.ModelStorage
@@ -136,29 +133,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
         val source = testContext.assets.open("regression/user_receipt_5618.png").use { input ->
             BitmapFactory.decodeStream(input) ?: error("Could not decode original user receipt")
         }
-        val rgba = Mat()
-        val gray = Mat()
-        val adaptiveMask = Mat()
         try {
             assertEquals(974, source.width)
             assertEquals(1615, source.height)
-            Utils.bitmapToMat(source, rgba)
-            Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
-            // Exact GPT reference segmentation: grayscale Adaptive Gaussian,
-            // block=25, C=11, inverse binary mask, 8-connected pixel cells.
-            Imgproc.adaptiveThreshold(
-                gray,
-                adaptiveMask,
-                255.0,
-                Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
-                Imgproc.THRESH_BINARY_INV,
-                25,
-                11.0,
-            )
-            val foregroundMask = ByteArray(source.width * source.height)
-            check(adaptiveMask.get(0, 0, foregroundMask) >= foregroundMask.size) {
-                "Could not read the complete GPT adaptive foreground mask"
-            }
+            val foregroundMask = createGptAdaptiveForegroundMask(source)
             val diagnostics = mutableListOf<String>()
             val glyphs = scanWholeImageForGlyphs(
                 source = source,
@@ -191,9 +169,6 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 },
             )
         } finally {
-            adaptiveMask.release()
-            gray.release()
-            rgba.release()
             source.recycle()
         }
     }
