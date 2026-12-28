@@ -212,7 +212,7 @@ def build_document_glyph_sdf_model(
                 max(1, np.count_nonzero(first | second))
             )
             similarities[i, j] = similarities[j, i] = score
-    quality = similarities.sum(axis=1) / max(1, len(normalized) - 1)
+    quality = (similarities.sum(axis=1) - 1.0) / max(1, len(normalized) - 1)
     selected_indices = np.argsort(-quality, kind="stable")[:min(4, len(normalized))]
     selected = [int(index) for index in selected_indices]
     model = np.median(
@@ -967,6 +967,16 @@ def build_ocr_glyphs_from_anchors(ocr_hints, labels, stats, centers, radius=10.0
             continue
         anchor = tuple(map(float, hint["anchor_xy"]))
         confidence = float(hint.get("confidence", 0.0))
+        ax, ay = anchor
+        image_height, image_width = labels.shape[:2]
+        if not (math.isfinite(ax) and math.isfinite(ay) and
+                0.0 <= ax < image_width and 0.0 <= ay < image_height):
+            if hint.get("selected", False):
+                raise RuntimeError(
+                    f"GPT_SELECTED_OCR_ANCHOR_OUT_OF_BOUNDS: anchor={anchor}; "
+                    f"image={image_width}x{image_height}"
+                )
+            continue
         try:
             distance, label, box, _ = resolve_component(stats, centers, anchor, radius)
         except RuntimeError as failure:
