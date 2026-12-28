@@ -1437,33 +1437,52 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             # target's own core color and q10 edge-coverage profile are retained.
             # Any alpha/geometry mismatch below remains a hard failure.
             # Always use medial-core foreground, not the full component median.
-            donor_color, donor_color_report = glyph_core_color_vote(source, labels, pixel_donor)
-            alpha, donor_origin, alpha_report = local_background_and_alpha(
-                source, labels, pixel_donor, donor_color
-            )
-            alpha, coverage_report = match_donor_alpha_to_target(
-                alpha, pixel_donor, tg, donor_origin, labels, target_core_alpha,
-                target_core_q10=target_core_alpha_q[0],
-                target_core_quantiles=target_core_alpha_q,
-            )
-            alpha, render_origin, fit_report = fit_native_alpha_to_cell(
-                alpha, pixel_donor, tg, cell['cell_width']
-            )
-            plans.append({'mode':'document_native_pixel_donor_v4','glyph':tg,'replacement':replacement,
-                          'alpha':alpha,'origin':render_origin,'donor':pixel_donor,
-                          'alpha_report':alpha_report,'cell_geometry':cell,
-                          'max_ocr_bbox_width':float(cell['cell_width'] + 1),
-                          'overlay_color':list(map(int,target_color)),
-                          'render_report':{'donor_selection':donor_selection_report,
-                                           'native_fit':fit_report,
-                                           'donor_color':donor_color_report,
-                                           'target_color':target_color_report,
-                                           'target_original_alpha':target_alpha_report,
-                                           'target_original_core_alpha_median':round(target_core_alpha,4),
-                                           'target_original_core_alpha_quantiles':target_core_alpha_q,
-                                           'donor_coverage_calibration':coverage_report,
-                                           'target_overlay_foreground_bgr':list(map(int,target_color))}})
-        else:
+            native_alpha_fallback_reason = None
+            try:
+                donor_color, donor_color_report = glyph_core_color_vote(source, labels, pixel_donor)
+                alpha, donor_origin, alpha_report = local_background_and_alpha(
+                    source, labels, pixel_donor, donor_color
+                )
+                alpha, coverage_report = match_donor_alpha_to_target(
+                    alpha, pixel_donor, tg, donor_origin, labels, target_core_alpha,
+                    target_core_q10=target_core_alpha_q[0],
+                    target_core_quantiles=target_core_alpha_q,
+                )
+                alpha, render_origin, fit_report = fit_native_alpha_to_cell(
+                    alpha, pixel_donor, tg, cell['cell_width']
+                )
+            except RuntimeError as failure:
+                message = str(failure)
+                if not message.startswith((
+                    'ALPHA_COVERAGE_REFERENCE_INVALID',
+                    'ALPHA_EDGE_PROFILE_MISMATCH',
+                    'ALPHA_EDGE_Q10_MATCH_FAILED',
+                )):
+                    raise
+                # A donor with a different AA response is not a valid bitmap
+                # source. Keep all q10/gamma limits strict and switch to the
+                # same-document shape/font renderer below, which reconstructs
+                # row weight and colour instead of copying incompatible pixels.
+                native_alpha_fallback_reason = message
+                donor_selection_report['native_pixel_donor_rejected_reason'] = message
+                donor_selection_report['fallback'] = 'same_document_shape_or_font_render'
+                pixel_donor = None
+            if pixel_donor is not None:
+                plans.append({'mode':'document_native_pixel_donor_v4','glyph':tg,'replacement':replacement,
+                              'alpha':alpha,'origin':render_origin,'donor':pixel_donor,
+                              'alpha_report':alpha_report,'cell_geometry':cell,
+                              'max_ocr_bbox_width':float(cell['cell_width'] + 1),
+                              'overlay_color':list(map(int,target_color)),
+                              'render_report':{'donor_selection':donor_selection_report,
+                                               'native_fit':fit_report,
+                                               'donor_color':donor_color_report,
+                                               'target_color':target_color_report,
+                                               'target_original_alpha':target_alpha_report,
+                                               'target_original_core_alpha_median':round(target_core_alpha,4),
+                                               'target_original_core_alpha_quantiles':target_core_alpha_q,
+                                               'donor_coverage_calibration':coverage_report,
+                                               'target_overlay_foreground_bgr':list(map(int,target_color))}})
+        if pixel_donor is None:
             # Missing same-row/document glyphs do not stop replacement. First try
             # a same-document SDF consensus; when samples are sparse or divergent,
             # fit a licensed local typeface to the other visible glyphs and render
