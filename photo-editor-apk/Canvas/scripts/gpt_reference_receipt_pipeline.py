@@ -1475,6 +1475,7 @@ def _font_library_target_aspect_ratio(font_library_bytes: bytes, replacement: st
             int(font_runtime.MODEL_HEIGHT),
             float(candidate['xscale']),
             int(candidate['weight']),
+            float(candidate.get('shear', 0.0)),
         )
         if rendered.size and rendered.shape[0] > 0:
             ratios.append(float(rendered.shape[1]) / float(rendered.shape[0]))
@@ -1495,7 +1496,6 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         g for g in inventory
         if abs(float(g.baseline) - float(target.baseline)) <= 2.2
         and abs(int(g.h) - int(target.h)) <= 2
-        and abs(float(g.cx) - float(target.cx)) <= 12.0 * max(1, int(target.h))
     ]
     distinct_row_chars = {g.char for g in same_row if g.char != replacement}
     if len(same_row) >= 6 and len(distinct_row_chars) >= 3:
@@ -1561,6 +1561,7 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
                 int(font_runtime.MODEL_HEIGHT),
                 float(candidate['xscale']),
                 int(candidate['weight']),
+                float(candidate.get('shear', 0.0)),
             )
             if rendered_target.size == 0 or rendered_target.shape[0] <= 0:
                 continue
@@ -1893,6 +1894,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     # once per visual-row batch; unmatched targets synthesize independently.
     plans=[]
     used_pixel_donor_labels: set[int] = set()
+    font_synthesis_cache = {}
     for idx,(tg,item) in enumerate(zip(target_glyphs,targets)):
         replacement=item['replacement']
         cell = target_cell_geometry(tg, stats, target_labels)
@@ -2079,10 +2081,18 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             # Do not borrow another digit's topology (e.g. turn a source '7'
             # into an '1' or '8') and do not construct a consensus from unrelated
             # document glyphs. Peer pixels are style observations only.
-            model, aspect, font_report = _font_fitted_glyph_model(
-                replacement, render_tg, inventory, binary, labels, font_library_bytes,
-                max_cell_width=int(cell['cell_width']),
+            font_cache_key = (
+                str(replacement), int(render_height), int(cell['cell_width']),
+                tuple((int(g.label), str(g.char), int(g.h), int(g.w)) for g in style_refs),
             )
+            cached_font_model = font_synthesis_cache.get(font_cache_key)
+            if cached_font_model is None:
+                cached_font_model = _font_fitted_glyph_model(
+                    replacement, render_tg, inventory, binary, labels, font_library_bytes,
+                    max_cell_width=int(cell['cell_width']),
+                )
+                font_synthesis_cache[font_cache_key] = cached_font_model
+            model, aspect, font_report = cached_font_model
             th = int(render_height)
             natural_width = max(5, int(round(th * aspect)))
             max_cell_width = int(cell['cell_width'])
