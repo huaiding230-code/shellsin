@@ -2620,6 +2620,7 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
             'baseline': row['baseline'],
             'target_count': len(row_targets),
             'status': 'PASS',
+            'batch_render_strategy': row_report.get('batch_render_strategy', {}),
             'pixel_audit': audit,
             'targets': target_records[-len(row_targets):],
         })
