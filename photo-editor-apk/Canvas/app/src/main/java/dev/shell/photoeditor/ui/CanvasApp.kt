@@ -257,37 +257,22 @@ private fun separatorBetweenRegions(
     }
 }
 
-private fun pointInsidePixelCell(point: Offset, quadrilateral: List<Offset>): Boolean {
-    if (quadrilateral.size != 4) return false
-    var inside = false
-    var previous = quadrilateral.last()
-    for (current in quadrilateral) {
-        val crosses = (current.y > point.y) != (previous.y > point.y)
-        if (crosses) {
-            val intersectionX = (previous.x - current.x) *
-                (point.y - current.y) / (previous.y - current.y) + current.x
-            if (point.x < intersectionX) inside = !inside
-        }
-        previous = current
-    }
-    return inside
-}
-
 /**
- * Run a second, semantic OCR pass over the fully composited result. Pixel-mask
- * audits alone cannot prove that a requested character was actually rendered.
- * Every output OCR character must map uniquely inside its original pixel cell.
+ * Run PaddleOCR on the fully composited GPT output. The expected regions come
+ * from GPT's final native donor/vector render geometry, not the old Kotlin scanner.
+ * A target passes only when exactly one OCR character is found inside that
+ * rendered region and its recognized grapheme exactly equals the requested value.
  */
 internal suspend fun verifyRenderedReplacementCharacters(
     context: android.content.Context,
     source: android.graphics.Bitmap,
     patch: PythonReferencePatch,
-    targets: List<ReplacementPixelCharacter>,
     replacements: List<String>,
 ): List<String> {
     require(!source.isRecycled) { "STRICT_CHARACTER_VERIFY_SOURCE_RECYCLED" }
-    require(targets.isNotEmpty() && targets.size == replacements.size) {
-        "STRICT_CHARACTER_VERIFY_TARGET_COUNT_MISMATCH"
+    require(replacements.isNotEmpty() && patch.verificationBounds.size == replacements.size) {
+        "STRICT_CHARACTER_VERIFY_RENDERED_BOUNDS_COUNT_MISMATCH: " +
+            "bounds=${patch.verificationBounds.size}; replacements=${replacements.size}"
     }
 
     val output = source.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
@@ -343,88 +328,87 @@ internal suspend fun verifyRenderedReplacementCharacters(
         }
 
         val usedOutputIds = mutableSetOf<Int>()
-        val checks = targets.indices.map { index ->
-            val target = targets[index]
+        return replacements.indices.map { index ->
             val expected = replacements[index]
             require(singleGrapheme(expected) == expected) {
                 "STRICT_CHARACTER_VERIFY_EXPECTED_VALUE_NOT_SINGLE_GRAPHEME: " +
-                    "target=${target.text}#${target.id}; expected=$expected"
+                    "index=$index; expected=$expected"
             }
-            require(target.quadrilateral.size == 4) {
-                "STRICT_CHARACTER_VERIFY_TARGET_PIXEL_CELL_INVALID: " +
-                    "${target.text}#${target.id}; corners=${target.quadrilateral.size}"
+            val bounds = patch.verificationBounds[index]
+            require(
+                bounds.left >= 0 && bounds.top >= 0 &&
+                    bounds.right > bounds.left && bounds.bottom > bounds.top &&
+                    bounds.right <= output.width && bounds.bottom <= output.height
+            ) {
+                "STRICT_CHARACTER_VERIFY_RENDERED_BOUNDS_INVALID: index=$index; bounds=$bounds"
             }
 
-            val center = Offset(
-                target.quadrilateral.map { it.x }.average().toFloat(),
-                target.quadrilateral.map { it.y }.average().toFloat(),
-            )
-            val cellCharacters = recognizedCharacters.filter { candidate ->
-                candidate.isVertical == target.isVertical &&
-                    pointInsidePixelCell(
-                        Offset(
-                            candidate.quadrilateral.map { it.x }.average().toFloat(),
-                            candidate.quadrilateral.map { it.y }.average().toFloat(),
-                        ),
-                        target.quadrilateral,
-                    )
+            val contained = recognizedCharacters.filter { candidate ->
+                if (candidate.quadrilateral.size != 4) {
+                    false
+                } else {
+                    val centerX = candidate.quadrilateral.map { it.x }.average().toFloat()
+                    val centerY = candidate.quadrilateral.map { it.y }.average().toFloat()
+                    centerX >= bounds.left && centerX < bounds.right &&
+                        centerY >= bounds.top && centerY < bounds.bottom
+                }
             }
-            if (cellCharacters.size != 1) {
-                val nearby = recognizedCharacters
+            if (contained.size != 1) {
+                val nearest = recognizedCharacters
+                    .filter { it.quadrilateral.size == 4 }
                     .sortedBy { candidate ->
-                        val candidateCenterX = candidate.quadrilateral.map { it.x }.average().toFloat()
-                        val candidateCenterY = candidate.quadrilateral.map { it.y }.average().toFloat()
-                        kotlin.math.hypot(candidateCenterX - center.x, candidateCenterY - center.y)
+                        val centerX = candidate.quadrilateral.map { it.x }.average().toFloat()
+                        val centerY = candidate.quadrilateral.map { it.y }.average().toFloat()
+                        val dx = when {
+                            centerX < bounds.left -> bounds.left - centerX
+                            centerX >= bounds.right -> centerX - bounds.right
+                            else -> 0f
+                        }
+                        val dy = when {
+                            centerY < bounds.top -> bounds.top - centerY
+                            centerY >= bounds.bottom -> centerY - bounds.bottom
+                            else -> 0f
+                        }
+                        kotlin.math.hypot(dx, dy)
                     }
                     .take(5)
                     .joinToString(" | ") { candidate ->
-                        val candidateCenterX = candidate.quadrilateral.map { it.x }.average().toFloat()
-                        val candidateCenterY = candidate.quadrilateral.map { it.y }.average().toFloat()
-                        val distance = kotlin.math.hypot(
-                            candidateCenterX - center.x,
-                            candidateCenterY - center.y,
-                        )
-                        "${candidate.text}#${candidate.id}@(${candidateCenterX},${candidateCenterY})" +
-                            " distance=${java.lang.String.format(java.util.Locale.ROOT, "%.2f", distance)}"
+                        "${candidate.text}#${candidate.id}@${candidate.bounds}; " +
+                            "confidence=${candidate.confidence}"
                     }
-                val reason = if (cellCharacters.isEmpty()) {
-                    "目标像素字格内没有识别到输出字符"
-                } else {
-                    "目标像素字格内识别到多个候选字符，无法唯一核验"
+                val reason = when {
+                    contained.isEmpty() -> "GPT 绘制字框内没有识别到字符"
+                    else -> "GPT 绘制字框内识别到多个字符，不能唯一确认"
                 }
                 throw IllegalStateException(
-                    "STRICT_CHARACTER_VERIFY_FAILED: target=${target.text}#${target.id}; " +
-                        "expected=$expected; reason=$reason; " +
-                        "cell=${target.quadrilateral}; candidates=" +
-                        cellCharacters.joinToString { "${it.text}#${it.id}" } +
-                        "; nearestOutputCharacters=$nearby"
+                    "STRICT_CHARACTER_VERIFY_FAILED: index=$index; expected=$expected; " +
+                        "renderedBounds=$bounds; reason=$reason; " +
+                        "candidates=${contained.joinToString { "${it.text}#${it.id}@${it.bounds}" }}; " +
+                        "nearestOutputCharacters=$nearest"
                 )
             }
 
-            val actual = cellCharacters.single()
+            val actual = contained.single()
             check(usedOutputIds.add(actual.id)) {
-                "STRICT_CHARACTER_VERIFY_FAILED: output OCR character reused by multiple targets; " +
-                    "target=${target.text}#${target.id}; expected=$expected; " +
-                    "output=${actual.text}#${actual.id}"
+                "STRICT_CHARACTER_VERIFY_FAILED: output OCR id reused; index=$index; " +
+                    "expected=$expected; actual=${actual.text}#${actual.id}; bounds=$bounds"
             }
             if (actual.text != expected) {
                 throw IllegalStateException(
-                    "STRICT_CHARACTER_VERIFY_FAILED: target=${target.text}#${target.id}; " +
-                        "expected=$expected; actual=${actual.text}; " +
-                        "outputOcrId=${actual.id}; confidence=${actual.confidence}; " +
-                        "reason=目标像素字格内识别到的字符与请求字符不一致。"
+                    "STRICT_CHARACTER_VERIFY_FAILED: index=$index; expected=$expected; " +
+                        "actual=${actual.text}; outputOcrId=${actual.id}; " +
+                        "confidence=${actual.confidence}; renderedBounds=$bounds; " +
+                        "reason=最终图像字符与请求字符不一致。"
                 )
             }
             check(actual.confidence.isFinite() && actual.confidence > 0f) {
-                "STRICT_CHARACTER_VERIFY_FAILED: target=${target.text}#${target.id}; " +
-                    "expected=$expected; actual=${actual.text}; " +
-                    "confidence=${actual.confidence}; reason=输出 OCR 置信度无效。"
+                "STRICT_CHARACTER_VERIFY_FAILED: index=$index; expected=$expected; " +
+                    "actual=${actual.text}; confidence=${actual.confidence}; " +
+                    "reason=输出 OCR 置信度无效。"
             }
-            "严格字符核验 PASS：${target.text}#${target.id} -> $expected；" +
-                "输出 OCR=${actual.text}#${actual.id}；bbox=${actual.bounds}；" +
-                "confidence=${actual.confidence}；目标像素字格内唯一匹配。"
+            "严格字符核验 PASS：index=$index；expected=$expected；actual=${actual.text}；" +
+                "outputOCR=${actual.id}；bounds=$bounds；confidence=${actual.confidence}。"
         }
-        return checks
     } finally {
         output.recycle()
     }
