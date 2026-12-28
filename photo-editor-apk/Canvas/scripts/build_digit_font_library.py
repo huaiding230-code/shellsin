@@ -76,81 +76,11 @@ for style, file in [
     ))
 
 
-# Additional mobile/UI typefaces. Only redistributable open-license families are
-# included; OEM/vendor fonts with proprietary terms are deliberately excluded.
-EXTRA_FONT_SPECS = [
-    # Android's non-monospace Latin system family and display cut.
+# Android fallback/system text family (Roboto itself is already included above).
+SPECS.extend([
     ("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "Noto Sans", "Regular", "SIL Open Font License 1.1"),
     ("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf", "Noto Sans", "Bold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf", "Noto Sans", "Italic", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/noto/NotoSans-BoldItalic.ttf", "Noto Sans", "Bold Italic", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/noto/NotoSansDisplay-Regular.ttf", "Noto Sans Display", "Regular", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/noto/NotoSansDisplay-Bold.ttf", "Noto Sans Display", "Bold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/noto/NotoSansDisplay-Italic.ttf", "Noto Sans Display", "Italic", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/noto/NotoSansDisplay-BoldItalic.ttf", "Noto Sans Display", "Bold Italic", "SIL Open Font License 1.1"),
-
-    # Inter: a widely used modern mobile/app UI sans family.
-    ("/usr/share/fonts/truetype/inter/Inter-Thin.ttf", "Inter", "Thin", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/inter/Inter-Light.ttf", "Inter", "Light", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/inter/Inter-Regular.ttf", "Inter", "Regular", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/inter/Inter-Medium.ttf", "Inter", "Medium", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf", "Inter", "SemiBold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/inter/Inter-Bold.ttf", "Inter", "Bold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/inter/Inter-ExtraBold.ttf", "Inter", "ExtraBold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/inter/Inter-Black.ttf", "Inter", "Black", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/inter/Inter-Italic.ttf", "Inter", "Italic", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/inter/Inter-BoldItalic.ttf", "Inter", "Bold Italic", "SIL Open Font License 1.1"),
-
-    # Open Sans: common humanist UI/body text family.
-    ("/usr/share/fonts/truetype/open-sans/OpenSans-Light.ttf", "Open Sans", "Light", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/open-sans/OpenSans-Regular.ttf", "Open Sans", "Regular", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/open-sans/OpenSans-Semibold.ttf", "Open Sans", "SemiBold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/open-sans/OpenSans-Bold.ttf", "Open Sans", "Bold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/open-sans/OpenSans-ExtraBold.ttf", "Open Sans", "ExtraBold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/open-sans/OpenSans-Italic.ttf", "Open Sans", "Italic", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/open-sans/OpenSans-BoldItalic.ttf", "Open Sans", "Bold Italic", "SIL Open Font License 1.1"),
-
-    # IBM Plex family: proportional and condensed UI cuts plus monospaced digits.
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexSans-Thin.ttf", "IBM Plex Sans", "Thin", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexSans-ExtraLight.ttf", "IBM Plex Sans", "ExtraLight", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexSans-Light.ttf", "IBM Plex Sans", "Light", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexSans-Regular.ttf", "IBM Plex Sans", "Regular", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexSans-Medium.ttf", "IBM Plex Sans", "Medium", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexSans-SemiBold.ttf", "IBM Plex Sans", "SemiBold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexSans-Bold.ttf", "IBM Plex Sans", "Bold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexSans-Italic.ttf", "IBM Plex Sans", "Italic", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexSans-BoldItalic.ttf", "IBM Plex Sans", "Bold Italic", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexSansCondensed-Regular.ttf", "IBM Plex Sans Condensed", "Regular", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexSansCondensed-Bold.ttf", "IBM Plex Sans Condensed", "Bold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexMono-Text.ttf", "IBM Plex Mono", "Text", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexMono-SemiBold.ttf", "IBM Plex Mono", "SemiBold", "SIL Open Font License 1.1"),
-    ("/usr/share/fonts/truetype/ibm-plex/IBMPlexMono-Thin.ttf", "IBM Plex Mono", "Thin", "SIL Open Font License 1.1"),
-
-    # Ubuntu's humanist sans and matching monospaced family.
-    ("/usr/share/fonts/truetype/ubuntu/Ubuntu-Th.ttf", "Ubuntu", "Thin", "Ubuntu Font Licence 1.0"),
-    ("/usr/share/fonts/truetype/ubuntu/Ubuntu-L.ttf", "Ubuntu", "Light", "Ubuntu Font Licence 1.0"),
-    ("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf", "Ubuntu", "Regular", "Ubuntu Font Licence 1.0"),
-    ("/usr/share/fonts/truetype/ubuntu/Ubuntu-M.ttf", "Ubuntu", "Medium", "Ubuntu Font Licence 1.0"),
-    ("/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf", "Ubuntu", "Bold", "Ubuntu Font Licence 1.0"),
-    ("/usr/share/fonts/truetype/ubuntu/Ubuntu-RI.ttf", "Ubuntu", "Italic", "Ubuntu Font Licence 1.0"),
-    ("/usr/share/fonts/truetype/ubuntu/Ubuntu-BI.ttf", "Ubuntu", "Bold Italic", "Ubuntu Font Licence 1.0"),
-    ("/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf", "Ubuntu Mono", "Regular", "Ubuntu Font Licence 1.0"),
-    ("/usr/share/fonts/truetype/ubuntu/UbuntuMono-B.ttf", "Ubuntu Mono", "Bold", "Ubuntu Font Licence 1.0"),
-    ("/usr/share/fonts/truetype/ubuntu/UbuntuMono-RI.ttf", "Ubuntu Mono", "Italic", "Ubuntu Font Licence 1.0"),
-]
-SPECS.extend(EXTRA_FONT_SPECS)
-
-REQUIRED_FAMILY_MIN_STYLES = {
-    "Noto Sans": 4,
-    "Noto Sans Display": 4,
-    "Inter": 8,
-    "Open Sans": 5,
-    "IBM Plex Sans": 7,
-    "IBM Plex Sans Condensed": 2,
-    "IBM Plex Mono": 2,
-    "Ubuntu": 5,
-    "Ubuntu Mono": 2,
-}
+])
 
 
 def render_mask(path: Path, character: str) -> np.ndarray:
@@ -184,11 +114,6 @@ def copy_package_notices(output: Path) -> None:
         "roboto": ("/usr/share/doc/fonts-roboto-unhinted/copyright",),
         "noto-mono": ("/usr/share/doc/fonts-noto-mono/copyright",),
         "croscore": ("/usr/share/doc/fonts-croscore/copyright",),
-        "noto-core": ("/usr/share/doc/fonts-noto-core/copyright",),
-        "inter": ("/usr/share/doc/fonts-inter/copyright",),
-        "open-sans": ("/usr/share/doc/fonts-open-sans/copyright",),
-        "ibm-plex": ("/usr/share/doc/fonts-ibm-plex/copyright",),
-        "ubuntu": ("/usr/share/doc/fonts-ubuntu/copyright",),
     }
     for label, choices in package_notices.items():
         source = next((Path(path) for path in choices if Path(path).is_file()), None)
@@ -215,21 +140,6 @@ def main() -> None:
             "license": license_name, "sha256": font_hash,
         })
     missing_fonts = [raw_path for raw_path, _, _, _ in SPECS if not Path(raw_path).is_file()]
-    family_counts = {}
-    for font in fonts:
-        family_counts[font["family"]] = family_counts.get(font["family"], 0) + 1
-    insufficient_families = {
-        family: {"actual": family_counts.get(family, 0), "required": minimum}
-        for family, minimum in REQUIRED_FAMILY_MIN_STYLES.items()
-        if family_counts.get(family, 0) < minimum
-    }
-    if insufficient_families:
-        raise SystemExit(
-            "FONT_LIBRARY_MOBILE_FAMILY_MISSING: "
-            + json.dumps(insufficient_families, ensure_ascii=False)
-            + f"; missing_paths={missing_fonts}"
-        )
-
     if len(fonts) < 40:
         raise SystemExit(
             f"FONT_LIBRARY_INSUFFICIENT_STYLES: actual={len(fonts)} minimum=40; "
