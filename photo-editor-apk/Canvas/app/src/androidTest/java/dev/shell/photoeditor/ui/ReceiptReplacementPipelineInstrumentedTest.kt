@@ -1920,22 +1920,17 @@ class ReceiptReplacementPipelineInstrumentedTest {
         val modelDirectory = ModelStorage.directory(appContext)
         listOf("ocr_det.onnx", "ocr_rec.onnx", "ocr_rec.yml").forEach { name ->
             testContext.assets.open("models/$name").use { input ->
-                File(modelDirectory, name).outputStream().buffered().use { output ->
-                    input.copyTo(output)
-                }
+                File(modelDirectory, name).outputStream().buffered().use { output -> input.copyTo(output) }
             }
         }
-
-        // This test is independent of instrumentation test ordering.
         PythonReferenceReplacement.prepareRuntime(appContext)
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
-        val sourceBitmap = testContext.assets.open("regression/receipt_monospace.png").use { input ->
-            BitmapFactory.decodeStream(input)
-                ?: error("Could not decode receipt regression fixture")
+        val source = testContext.assets.open("regression/receipt_monospace.png").use { input ->
+            BitmapFactory.decodeStream(input) ?: error("Could not decode receipt regression fixture")
         }
         var recognizer: PaddleOCR? = null
-        var outputBitmap: Bitmap? = null
-        var patchBitmap: Bitmap? = null
+        var patch: PythonReferencePatch? = null
+        var output: Bitmap? = null
         try {
             recognizer = PaddleOCR.create(
                 appContext,
@@ -1950,133 +1945,84 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 File(modelDirectory, "ocr_rec.onnx").absolutePath,
                 File(modelDirectory, "ocr_rec.yml").absolutePath,
             )
-            val ocrResult = recognizer.recognize(sourceBitmap)
-            val ocrRegions = buildOcrTextRegions(ocrResult.results)
-            val candidateLine = groupOcrTextRegions(ocrRegions).firstOrNull { line ->
+            val ocrRegions = buildOcrTextRegions(recognizer.recognize(source).results)
+            val lines = groupOcrTextRegions(ocrRegions)
+            val selectedLine = lines.firstOrNull { line ->
                 line.regions.flatMap { it.characters }.any { it.text == "5" } &&
                     line.regions.flatMap { it.characters }.any { it.text == "6" }
-            }
-            val selectedLine = candidateLine ?: error(
-                "PaddleOCR did not find a text line containing both 5 and 6. OCR=" +
+            } ?: error(
+                "STRICT_TARGET_SELECTION_FAILED: PaddleOCR did not locate a line containing both 5 and 6; " +
                     ocrRegions.joinToString(" | ") { it.text },
             )
-            val lineCharacters = selectedLine.regions
-                .flatMap { it.characters }
-                .sortedBy { it.bounds.left }
-            val selectedTarget = lineCharacters.firstOrNull { it.text == "5" }
-                ?: error("The selected OCR line has no 5 character box")
+            val lineCharacters = selectedLine.regions.flatMap { it.characters }.sortedBy { it.bounds.left }
+            val target = lineCharacters.firstOrNull { it.text == "5" }
+                ?: error("STRICT_TARGET_SELECTION_FAILED: no 5 glyph in the OCR line")
             assertTrue(
-                "The same OCR line has no independent 6 glyph sample",
-                lineCharacters.any { it.text == "6" && it.id != selectedTarget.id },
+                "The same OCR line must contain a distinct original 6 donor",
+                lineCharacters.any { it.text == "6" && it.id != target.id },
             )
-
             val allCharacters = ocrRegions.flatMap { it.characters }
-            val capture = captureTextCharacterSnapshotsFromOcr(
-                image = sourceBitmap.asImageBitmap(),
-                characters = listOf(selectedTarget),
-                referenceCharacters = allCharacters,
-                replacements = listOf("6"),
-            )
-            assertEquals(1, capture.snapshots.size)
-            assertEquals(
-                "Original 79-field character archive must remain complete",
-                79,
-                capture.snapshots.single().rendererReadbackFieldHashes.size,
-            )
+            val selectedHints = toVisualHints(source, listOf(target))
+            val referenceHints = toVisualHints(source, allCharacters.filter { it.id != target.id })
+            recognizer.release()
+            recognizer = null
 
-            // OpenCV is already loaded; Chaquopy must now import cv2 against the
-            // app-packaged Chaquopy libc++ runtime without relying on startup order.
-            val pythonPatch = PythonReferenceReplacement.replaceFromOcr(
+            patch = PythonReferenceReplacement.replaceWithGptReference(
                 context = appContext,
-                source = sourceBitmap,
-                selectedCharacters = listOf(selectedTarget),
-                referenceCharacters = allCharacters,
+                source = source,
+                selectedCharacters = selectedHints,
+                referenceCharacters = referenceHints,
                 replacements = listOf("6"),
-approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
-                    crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
-                    batchScan = capture.batchScan,
             )
-            patchBitmap = pythonPatch.bitmap.asAndroidBitmap()
-            outputBitmap = Bitmap.createBitmap(
-                sourceBitmap.width,
-                sourceBitmap.height,
-                Bitmap.Config.ARGB_8888,
+            assertEquals(1, patch.sourceArchives.size)
+            assertNotNull("GPT must record a real source donor for 5->6", patch.sourceArchives.single().donorBounds)
+            val audit = patch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
+            assertTrue("Original donor glyph must remain bit-identical", audit.contains("\"donor_source_modified_pixels\": 0"))
+            assertTrue("Unselected neighbors must be protected", audit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0"))
+            val strictChecks = verifyRenderedReplacementCharacters(
+                context = appContext,
+                source = source,
+                patch = patch,
+                replacements = listOf("6"),
             )
-            val canvas = android.graphics.Canvas(outputBitmap)
-            canvas.drawBitmap(sourceBitmap, 0f, 0f, null)
-            canvas.drawBitmap(
-                patchBitmap,
-                pythonPatch.offset.x.toFloat(),
-                pythonPatch.offset.y.toFloat(),
-                android.graphics.Paint().apply {
-                    isFilterBitmap = false
-                    isAntiAlias = false
-                },
-            )
-
-            val originalPixels = IntArray(sourceBitmap.width * sourceBitmap.height)
-            val outputPixels = IntArray(sourceBitmap.width * sourceBitmap.height)
-            sourceBitmap.getPixels(
-                originalPixels, 0, sourceBitmap.width, 0, 0, sourceBitmap.width, sourceBitmap.height,
-            )
-            outputBitmap.getPixels(
-                outputPixels, 0, outputBitmap.width, 0, 0, outputBitmap.width, outputBitmap.height,
-            )
-            val changed = originalPixels.indices.filter {
-                originalPixels[it] != outputPixels[it]
-            }
-            assertEquals(
-                "The action patch must reproduce the exact Python output pixel count",
-                pythonPatch.changedPixels,
-                changed.size,
-            )
-
-            val sample = lineCharacters.first { it.text == "6" && it.id != selectedTarget.id }
-            for (y in sample.bounds.top until sample.bounds.bottom) {
-                for (x in sample.bounds.left until sample.bounds.right) {
-                    assertEquals(
-                        "Python replacement changed the original sample glyph",
-                        sourceBitmap.getPixel(x, y),
-                        outputBitmap.getPixel(x, y),
-                    )
-                }
-            }
+            assertEquals(1, strictChecks.size)
             assertTrue(
-                "Python reference script did not record a passing strict pixel audit",
-                pythonPatch.reports.single().contains("\"pass\": true") ||
-                    pythonPatch.reports.single().contains("\"pass\":true"),
+                "The final rendered glyph must be exactly recognized as 6",
+                strictChecks.single().contains("expected=6") && strictChecks.single().contains("actual=6"),
             )
 
-            val reportText = buildString {
-                appendLine("Engine: bundled Python reference via Chaquopy")
-                appendLine("OCR row: " + selectedLine.regions.joinToString(" ") { it.text })
-                appendLine("Target: 5 -> 6")
-                appendLine("OCR total: ${ocrResult.totalTimeMs} ms")
-                appendLine("Python changed pixels: ${pythonPatch.changedPixels}")
-                appendLine("Patch: ${patchBitmap.width}x${patchBitmap.height} at ${pythonPatch.offset}")
-                appendLine("Android patch reconstruction changed pixels: ${changed.size}")
-                appendLine("Archive fields: ${capture.snapshots.single().rendererReadbackFieldHashes.size}/79")
-                capture.diagnostics.forEach(::appendLine)
-                pythonPatch.reports.forEach(::appendLine)
+            output = source.copy(Bitmap.Config.ARGB_8888, true)
+                ?: error("Could not allocate strict 5-to-6 output")
+            val overlay = patch.bitmap.asAndroidBitmap()
+            try {
+                android.graphics.Canvas(output).drawBitmap(
+                    overlay,
+                    patch.offset.x.toFloat(),
+                    patch.offset.y.toFloat(),
+                    android.graphics.Paint().apply {
+                        isFilterBitmap = false
+                        isAntiAlias = false
+                        isDither = false
+                    },
+                )
+            } finally {
+                overlay.recycle()
             }
-            val outputDirectory = checkNotNull(appContext.getExternalFilesDir(null))
-            File(outputDirectory, "receipt-pipeline-report.txt").writeText(reportText)
-            File(outputDirectory, "receipt-pipeline-output.png").outputStream().buffered().use {
-                check(outputBitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
-            }
-        } catch (failure: Throwable) {
-            appContext.getExternalFilesDir(null)?.let { directory ->
-                File(directory, "receipt-pipeline-failure.txt").writeText(failure.stackTraceToString())
-            }
-            throw failure
+            persistBitmapToSharedPictures(appContext, "receipt-monospace-gpt-5-to-6.png", output)
+            Log.i("PhotoEditorE2E", "RECEIPT_MONOSPACE_GPT_5_TO_6_STRICT_PASS " + strictChecks.single())
         } finally {
             runCatching { recognizer?.release() }
-            patchBitmap?.takeIf { !it.isRecycled }?.recycle()
-            outputBitmap?.takeIf { !it.isRecycled }?.recycle()
-            sourceBitmap.recycle()
+            patch?.let { value ->
+                runCatching { value.bitmap.asAndroidBitmap().recycle() }
+                value.sourceArchives.forEach { archive ->
+                    runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+                }
+            }
+            output?.takeIf { !it.isRecycled }?.recycle()
+            source.recycle()
         }
     }
-
 
     @Test
     fun semanticAssociationUsesPixelCellCenterForAsymmetricGlyphInk() {
