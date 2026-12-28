@@ -792,91 +792,93 @@ class ReceiptReplacementPipelineInstrumentedTest {
     }
 
     @Test
-    fun pythonReferenceAlgorithmReplacesSevenDigitPairsWithoutOcrInput() {
+    fun gptReferenceAlgorithmReplacesSevenSyntheticDigitPairsUsingPixelAnchors(): Unit = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         PythonReferenceReplacement.prepareRuntime(context)
         assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
-
         val (source, labels) = createSyntheticDigitReceipt()
         try {
-            val encoded = ByteArrayOutputStream().use { stream ->
-                check(source.compress(Bitmap.CompressFormat.PNG, 100, stream))
-                stream.toByteArray()
-            }
-            val module = Python.getInstance().getModule("receipt_local_glyph_replacement")
+            val allHints = toVisualHints(source, labels)
             val cases = listOf(
-                Triple(3001, 3002, "3->7"),
-                Triple(3003, 3004, "4->9"),
-                Triple(3005, 3006, "5->0"),
-                Triple(3007, 3008, "6->8"),
-                Triple(3002, 3008, "7->8"),
-                Triple(3009, 3004, "2->9"),
-                Triple(3005, 3008, "5->6"),
+                Triple(3001, 3002, "7"),
+                Triple(3003, 3004, "9"),
+                Triple(3005, 3006, "0"),
+                Triple(3007, 3008, "8"),
+                Triple(3002, 3008, "8"),
+                Triple(3009, 3004, "9"),
+                Triple(3005, 3008, "6"),
             )
-
-            cases.forEach { (targetId, donorId, name) ->
-                val target = labels.first { it.id == targetId }
-                val donor = labels.first { it.id == donorId }
-                fun anchor(region: OcrCharacterRegion): Pair<Double, Double> {
-                    return region.quadrilateral.map { it.x }.average() to
-                        region.quadrilateral.map { it.y }.average()
-                }
-                val (targetX, targetY) = anchor(target)
-                val (donorX, donorY) = anchor(donor)
-                val result = module.callAttr(
-                    "replace_from_bytes",
-                    encoded,
-                    targetX,
-                    targetY,
-                    donorX,
-                    donorY,
-                    25,
-                    11,
-                    2.0,
+            cases.forEach { (targetId, donorId, replacement) ->
+                val targetLabel = labels.single { it.id == targetId }
+                val donorLabel = labels.single { it.id == donorId }
+                val targetHint = allHints.single { it.id == targetId }
+                val references = allHints.filter { it.id != targetId }
+                val patch = PythonReferenceReplacement.replaceWithGptReference(
+                    context = context,
+                    source = source,
+                    selectedCharacters = listOf(targetHint),
+                    referenceCharacters = references,
+                    replacements = listOf(replacement),
                 )
-                val outputBytes = result.callAttr("__getitem__", "output_png")
-                    .toJava(ByteArray::class.java)
-                val report = result.callAttr("__getitem__", "report_json").toString()
-                val output = BitmapFactory.decodeByteArray(outputBytes, 0, outputBytes.size)
-                    ?: error("Python full reference algorithm returned an invalid PNG for $name")
                 try {
-                    assertEquals("$name image width must remain native", source.width, output.width)
-                    assertEquals("$name image height must remain native", source.height, output.height)
-                    assertTrue(
-                        "$name failed the complete Python pixel audit: $report",
-                        report.contains("\"pass\": true") || report.contains("\"pass\":true"),
-                    )
-                    val targetChangedPixels = report
-                        .substringAfter("\"target_region_changed_pixels\":", "")
-                        .trim()
-                        .takeWhile { it.isDigit() }
-                        .toIntOrNull() ?: 0
-                    assertTrue(
-                        "$name did not change target pixels: $report",
-                        targetChangedPixels > 0,
-                    )
-                    val left = donor.quadrilateral.minOf { it.x }.toInt()
-                    val top = donor.quadrilateral.minOf { it.y }.toInt()
-                    val right = donor.quadrilateral.maxOf { it.x }.toInt()
-                    val bottom = donor.quadrilateral.maxOf { it.y }.toInt()
-                    for (y in top until bottom) {
-                        for (x in left until right) {
-                            assertEquals(
-                                "$name must leave every original donor pixel untouched",
-                                source.getPixel(x, y),
-                                output.getPixel(x, y),
-                            )
+                    assertEquals("GPT source archive missing for target=$targetId", 1, patch.sourceArchives.size)
+                    assertNotNull("GPT did not record donor bounds for target=$targetId", patch.sourceArchives.single().donorBounds)
+                    val audit = patch.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                        ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING: target=$targetId")
+                    assertTrue("GPT one-scan audit missing for target=$targetId", audit.contains("\"scan_count\": 1"))
+                    assertTrue("GPT one-repair audit missing for target=$targetId", audit.contains("\"repair_pass_count\": 1"))
+                    assertTrue("GPT pixel audit failed for target=$targetId: $audit",
+                        audit.contains("\"outside_allowed_mask_pixels\": 0") &&
+                            audit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0") &&
+                            audit.contains("\"donor_source_modified_pixels\": 0") &&
+                            audit.contains("\"pass\": true"))
+                    val output = source.copy(Bitmap.Config.ARGB_8888, true)
+                        ?: error("Could not allocate GPT synthetic output for target=$targetId")
+                    val overlay = patch.bitmap.asAndroidBitmap()
+                    try {
+                        android.graphics.Canvas(output).drawBitmap(
+                            overlay,
+                            patch.offset.x.toFloat(),
+                            patch.offset.y.toFloat(),
+                            android.graphics.Paint().apply {
+                                isFilterBitmap = false
+                                isAntiAlias = false
+                                isDither = false
+                            },
+                        )
+                    } finally {
+                        overlay.recycle()
+                    }
+                    try {
+                        val changed = (targetLabel.bounds.top until targetLabel.bounds.bottom).any { y ->
+                            (targetLabel.bounds.left until targetLabel.bounds.right).any { x ->
+                                output.getPixel(x, y) != source.getPixel(x, y)
+                            }
                         }
+                        assertTrue("GPT did not render target=$targetId replacement=$replacement", changed)
+                        for (y in donorLabel.bounds.top until donorLabel.bounds.bottom) {
+                            for (x in donorLabel.bounds.left until donorLabel.bounds.right) {
+                                assertEquals(
+                                    "GPT changed original donor pixels for target=$targetId replacement=$replacement",
+                                    source.getPixel(x, y),
+                                    output.getPixel(x, y),
+                                )
+                            }
+                        }
+                    } finally {
+                        output.recycle()
                     }
                 } finally {
-                    output.recycle()
+                    patch.bitmap.asAndroidBitmap().recycle()
+                    patch.sourceArchives.forEach { archive ->
+                        runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+                    }
                 }
             }
         } finally {
             source.recycle()
         }
     }
-
 
     @Test
     fun syntheticReceiptReplacesSevenDifferentDigitPairsOnAndroid(): Unit = runBlocking {
