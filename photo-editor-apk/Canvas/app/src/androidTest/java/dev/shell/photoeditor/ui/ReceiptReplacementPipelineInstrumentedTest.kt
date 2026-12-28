@@ -1828,104 +1828,51 @@ class ReceiptReplacementPipelineInstrumentedTest {
 
     @Test
     fun sameRowMissingGlyphFallbackSharesOneOriginalEdgeProfileAndIsOrderIndependent(): Unit = runBlocking {
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val appContext = instrumentation.targetContext
-        PythonReferenceReplacement.prepareRuntime(appContext)
-        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(appContext))
-
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        PythonReferenceReplacement.prepareRuntime(context)
+        assertTrue("OpenCV native runtime did not load", OpenCVUtils.init(context))
         val (source, allCharacters) = createSyntheticHundredDigitReceipt()
-        val targetRowId = allCharacters.first().regionId
-        val targets = allCharacters.filter { it.regionId == targetRowId }.take(3)
-        assertEquals("The same-row fallback test must have three targets", 3, targets.size)
+        val firstRow = allCharacters.first().regionId
+        val targets = allCharacters.filter { it.regionId == firstRow }.take(3)
+        assertEquals("Same-row vector fallback fixture must contain three targets", 3, targets.size)
         val replacements = listOf("7", "7", "7")
-        var forward: dev.shell.photoeditor.ui.PythonReferencePatch? = null
-        var reverse: dev.shell.photoeditor.ui.PythonReferencePatch? = null
-        var forwardOutput: Bitmap? = null
-        var reverseOutput: Bitmap? = null
+        val references = toVisualHints(
+            source,
+            allCharacters.filter { it.regionId == firstRow && it.text != "7" && it.id !in targets.map { t -> t.id }.toSet() }
+                .plus(allCharacters.filter { it.regionId != firstRow && it.text != "7" }),
+        )
+        val selectedHints = toVisualHints(source, targets)
+        var forward: PythonReferencePatch? = null
+        var reverse: PythonReferencePatch? = null
+        var firstOutput: Bitmap? = null
+        var secondOutput: Bitmap? = null
         try {
-            val capture = captureTextCharacterSnapshotsFromOcr(
-                image = source.asImageBitmap(),
-                characters = targets,
-                referenceCharacters = allCharacters,
-                replacements = replacements,
+            forward = PythonReferenceReplacement.replaceWithGptReference(
+                context, source, selectedHints, references, replacements,
             )
-            assertEquals("All three missing-donor targets must have original archives", 3, capture.snapshots.size)
-            val expectedFontModelCount = targets.map { target ->
-                val label = checkNotNull(capture.batchScan.componentLabelByHintId[target.id])
-                val offset = label * 5
-                listOf(
-                    "7",
-                    capture.batchScan.componentStats[offset + 2],
-                    capture.batchScan.componentStats[offset + 3],
-                )
-            }.toSet().size
-            val forcedNoDonor = capture.approvedImageGlyphSampleIdsByTargetId.toMutableMap().apply {
-                targets.forEach { put(it.id, emptyList()) }
-            }
+            assertEquals(3, forward.sourceArchives.size)
+            val audit = forward.reports.firstOrNull { it.startsWith("GPT 全局审计：") }
+                ?: error("GPT_REFERENCE_GLOBAL_AUDIT_MISSING")
+            assertEquals(
+                "Every target must take the GPT vector-path fallback when no semantic 7 donor is supplied",
+                3,
+                audit.split("\"render_mode\": \"draw7\"").size - 1,
+            )
+            assertTrue("Same-row GPT fallback should use one image scan", audit.contains("\"scan_count\": 1"))
+            assertTrue("Same-row GPT fallback should use one shared repair", audit.contains("\"repair_pass_count\": 1"))
             assertTrue(
-                "The test must force GPT-vector fallback for every selected target",
-                targets.all { forcedNoDonor[it.id].orEmpty().isEmpty() },
+                "Same-row GPT vector fallback must protect neighbors and donor pixels",
+                audit.contains("\"outside_allowed_mask_pixels\": 0") &&
+                    audit.contains("\"unselected_neighbor_or_halo_modified_pixels\": 0") &&
+                    audit.contains("\"donor_source_modified_pixels\": 0") &&
+                    audit.contains("\"pass\": true"),
             )
-
-            val fontReferences = allCharacters.filter { it.text != "7" }
-            forward = PythonReferenceReplacement.replaceFromOcr(
-                context = appContext,
-                source = source,
-                selectedCharacters = targets,
-                referenceCharacters = fontReferences,
-                replacements = replacements,
-                approvedImageGlyphSampleIdsByTargetId = forcedNoDonor,
-                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
-                    batchScan = capture.batchScan,
+            reverse = PythonReferenceReplacement.replaceWithGptReference(
+                context, source, selectedHints.reversed(), references, replacements.reversed(),
             )
-            assertEquals("Every target must have a SDF fallback report", 3, forward.reports.size)
-            forward.reports.forEach { report ->
-                assertTrue(
-                    "The selected missing glyph did not use multi-style font fallback: " + report,
-                    report.contains("font_library_fitted_sdf") &&
-                        report.contains("best_font_fit_iou"),
-                )
-                assertTrue(
-                    "Font fallback repeated full-image segmentation instead of reusing captured glyph labels: " + report,
-                    report.contains("\"segmentation_source\": \"reused_final_capture_glyph_labels\""),
-                )
-                assertTrue(
-                    "Every missing glyph must use the shared same-row edge/stroke style: " + report,
-                    report.contains("\"row_style_shared\": true") &&
-                        report.contains("\"row_style_group_target_count\": 3"),
-                )
-                assertTrue(
-                    "Every SDF fallback must pass its own pixel audit: " + report,
-                    report.contains("\"pass\": true") || report.contains("\"pass\":true"),
-                )
-            }
-
-            reverse = PythonReferenceReplacement.replaceFromOcr(
-                context = appContext,
-                source = source,
-                selectedCharacters = targets.reversed(),
-                referenceCharacters = fontReferences,
-                replacements = replacements.reversed(),
-                approvedImageGlyphSampleIdsByTargetId = forcedNoDonor,
-                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
-                    batchScan = capture.batchScan,
-            )
-            assertEquals("Reverse fallback batch must also return three reports", 3, reverse.reports.size)
-            val fallbackBatchAudit = forward.reports.first()
-                .substringAfter("批量总审计=")
-                .substringBefore("；替换 ")
-            assertTrue(
-                "Only distinct replacement/target-pixel-size models may be fitted for this same visual row",
-                fallbackBatchAudit.contains("\"font_fallback_model_count\": " + expectedFontModelCount),
-            )
-            assertTrue(
-                "Font fallback must perform zero additional full-image segmentation passes",
-                fallbackBatchAudit.contains("\"font_fallback_internal_full_image_scans\": 0"),
-            )
-
-            fun renderPatch(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
+            fun compose(patch: PythonReferencePatch): Bitmap {
                 val output = source.copy(Bitmap.Config.ARGB_8888, true)
-                    ?: error("Could not allocate same-row fallback image")
+                    ?: error("Could not allocate same-row vector fallback image")
                 val overlay = patch.bitmap.asAndroidBitmap()
                 try {
                     android.graphics.Canvas(output).drawBitmap(
@@ -1935,6 +1882,7 @@ class ReceiptReplacementPipelineInstrumentedTest {
                         android.graphics.Paint().apply {
                             isFilterBitmap = false
                             isAntiAlias = false
+                            isDither = false
                         },
                     )
                 } finally {
@@ -1942,27 +1890,24 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 }
                 return output
             }
-
-            forwardOutput = renderPatch(forward)
-            reverseOutput = renderPatch(reverse)
-            val a = IntArray(source.width * source.height)
-            val b = IntArray(source.width * source.height)
-            forwardOutput.getPixels(a, 0, source.width, 0, 0, source.width, source.height)
-            reverseOutput.getPixels(b, 0, source.width, 0, 0, source.width, source.height)
-            assertTrue(
-                "Same-row missing-glyph fallback must not depend on processing order",
-                a.contentEquals(b),
-            )
-            persistBitmapToSharedPictures(
-                appContext,
-                "receipt-synthetic-same-row-font-fallback.png",
-                forwardOutput,
-            )
+            firstOutput = compose(forward)
+            secondOutput = compose(reverse)
+            val first = IntArray(source.width * source.height)
+            val second = IntArray(source.width * source.height)
+            firstOutput.getPixels(first, 0, source.width, 0, 0, source.width, source.height)
+            secondOutput.getPixels(second, 0, source.width, 0, 0, source.width, source.height)
+            assertTrue("Same-row GPT vector fallback must be order-independent", first.contentEquals(second))
+            persistBitmapToSharedPictures(context, "receipt-synthetic-same-row-gpt-vector-fallback.png", firstOutput)
+            Log.i("PhotoEditorE2E", "GPT_SAME_ROW_MISSING_SEVEN_PASS audit=$audit")
         } finally {
-            forward?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
-            reverse?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
-            forwardOutput?.takeIf { !it.isRecycled }?.recycle()
-            reverseOutput?.takeIf { !it.isRecycled }?.recycle()
+            listOf(forward, reverse).filterNotNull().forEach { patch ->
+                runCatching { patch.bitmap.asAndroidBitmap().recycle() }
+                patch.sourceArchives.forEach { archive ->
+                    runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+                }
+            }
+            firstOutput?.takeIf { !it.isRecycled }?.recycle()
+            secondOutput?.takeIf { !it.isRecycled }?.recycle()
             source.recycle()
         }
     }
