@@ -1516,8 +1516,10 @@ class ReceiptReplacementPipelineInstrumentedTest {
             BitmapFactory.decodeStream(input) ?: error("Could not decode original receipt")
         }
         var recognizer: PaddleOCR? = null
-        var forward: dev.shell.photoeditor.ui.PythonReferencePatch? = null
-        var reverse: dev.shell.photoeditor.ui.PythonReferencePatch? = null
+        var forward: PythonReferencePatch? = null
+        var reverse: PythonReferencePatch? = null
+        var forwardOutput: Bitmap? = null
+        var reverseOutput: Bitmap? = null
         try {
             recognizer = PaddleOCR.create(
                 appContext,
@@ -1532,100 +1534,113 @@ class ReceiptReplacementPipelineInstrumentedTest {
                 File(modelDirectory, "ocr_rec.onnx").absolutePath,
                 File(modelDirectory, "ocr_rec.yml").absolutePath,
             )
-            val ocrResult = recognizer.recognize(source)
-            val allCharacters = buildOcrTextRegions(ocrResult.results).flatMap { it.characters }
-            val requested = listOf(
-                Triple("3", androidx.compose.ui.geometry.Offset(766f, 1494f), "7"),
-                Triple("1", androidx.compose.ui.geometry.Offset(794f, 1450.5f), "7"),
+            val allCharacters = buildOcrTextRegions(recognizer.recognize(source).results)
+                .flatMap { it.characters }
+            val anchors = listOf(
+                "3" to androidx.compose.ui.geometry.Offset(766f, 1494f),
+                "1" to androidx.compose.ui.geometry.Offset(794f, 1450.5f),
             )
-            fun resolve(spec: Triple<String, androidx.compose.ui.geometry.Offset, String>): OcrCharacterRegion {
+            val targets = anchors.map { (text, anchor) ->
                 val match = allCharacters.asSequence()
-                    .filter { it.text == spec.first && !it.isVertical && it.quadrilateral.size == 4 }
-                    .map { region ->
-                        val x = region.quadrilateral.map { it.x }.average().toFloat()
-                        val y = region.quadrilateral.map { it.y }.average().toFloat()
-                        region to kotlin.math.hypot(x - spec.second.x, y - spec.second.y)
+                    .filter { it.text == text && !it.isVertical && it.quadrilateral.size == 4 }
+                    .map { character ->
+                        val x = character.quadrilateral.map { it.x }.average().toFloat()
+                        val y = character.quadrilateral.map { it.y }.average().toFloat()
+                        character to kotlin.math.hypot(x - anchor.x, y - anchor.y)
                     }
                     .minByOrNull { it.second }
                 check(match != null && match.second <= 18f) {
-                    "Missing-seven target OCR label is missing or too far from pixel anchor"
+                    "STRICT_TARGET_SELECTION_FAILED: missing-seven source=$text; anchor=$anchor; " +
+                        "distance=${match?.second}"
                 }
-                return match.first
+                match.first
             }
-            val targets = requested.map(::resolve)
-            assertEquals("The two missing-seven targets must be distinct", 2, targets.map { it.id }.toSet().size)
+            assertEquals("Both missing-seven targets must be distinct", 2, targets.map { it.id }.toSet().size)
+            recognizer.release()
+            recognizer = null
+
+            val selectedHints = toVisualHints(source, targets)
+            // No source 7 OCR hints are passed to the GPT reference algorithm.
+            // These two selected source components are not valid donors for one another.
+            val referencesWithoutSevens = toVisualHints(
+                source,
+                allCharacters.filter { it.text != "7" && it.id !in targets.map { t -> t.id }.toSet() },
+            )
             val replacements = listOf("7", "7")
-            val fontReferences = allCharacters.filter { it.text != "7" }
-            val capture = captureTextCharacterSnapshotsFromOcr(
-                image = source.asImageBitmap(),
-                characters = targets,
-                referenceCharacters = fontReferences,
+
+            forward = PythonReferenceReplacement.replaceWithGptReference(
+                context = appContext,
+                source = source,
+                selectedCharacters = selectedHints,
+                referenceCharacters = referencesWithoutSevens,
                 replacements = replacements,
             )
-            assertEquals(2, capture.snapshots.size)
+            assertEquals(2, forward.sourceArchives.size)
             assertTrue(
-                "Both selected targets must reject native donors and exercise font fallback",
-                targets.all { capture.approvedImageGlyphSampleIdsByTargetId[it.id].orEmpty().isEmpty() },
+                "Both missing-seven targets must use GPT vector paths",
+                forward.reports.first().contains("\"render_mode\": \"draw7\"") &&
+                    forward.reports.first().split("\"render_mode\": \"draw7\"").size - 1 == 2,
             )
-            forward = PythonReferenceReplacement.replaceFromOcr(
+            val strictChecks = verifyRenderedReplacementCharacters(
                 context = appContext,
                 source = source,
-                selectedCharacters = targets,
-                referenceCharacters = fontReferences,
+                patch = forward,
                 replacements = replacements,
-                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
-                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
-                    batchScan = capture.batchScan,
             )
-            assertEquals(2, forward.reports.size)
-            forward.reports.forEach { entry ->
-                assertTrue("Missing seven must use the GPT-calibrated vector path: " + entry,
-                    entry.contains("gpt_vector_path_same_row_calibrated") &&
-                        entry.contains("normalized_path") &&
-                        entry.contains("stroke_calibration"))
-                assertTrue("GPT vector fallback did not pass the target pixel audit: " + entry,
-                    entry.contains("\"pass\": true") || entry.contains("\"pass\":true"))
-            }
-            reverse = PythonReferenceReplacement.replaceFromOcr(
+            assertEquals(2, strictChecks.size)
+            assertTrue(strictChecks.all { it.contains("严格字符核验 PASS") })
+
+            reverse = PythonReferenceReplacement.replaceWithGptReference(
                 context = appContext,
                 source = source,
-                selectedCharacters = targets.reversed(),
-                referenceCharacters = fontReferences,
+                selectedCharacters = selectedHints.reversed(),
+                referenceCharacters = referencesWithoutSevens,
                 replacements = replacements.reversed(),
-                approvedImageGlyphSampleIdsByTargetId = capture.approvedImageGlyphSampleIdsByTargetId,
-                crossRowImageGlyphSampleIdsByTargetId = capture.crossRowImageGlyphSampleIdsByTargetId,
-                    batchScan = capture.batchScan,
             )
-            assertEquals(2, reverse.reports.size)
-            fun compose(patch: dev.shell.photoeditor.ui.PythonReferencePatch): Bitmap {
+            fun compose(patch: PythonReferencePatch): Bitmap {
                 val output = source.copy(Bitmap.Config.ARGB_8888, true)
-                    ?: error("Could not allocate fallback comparison image")
+                    ?: error("Could not allocate missing-seven comparison image")
                 val overlay = patch.bitmap.asAndroidBitmap()
-                android.graphics.Canvas(output).drawBitmap(
-                    overlay,
-                    patch.offset.x.toFloat(),
-                    patch.offset.y.toFloat(),
-                    android.graphics.Paint().apply { isFilterBitmap = false; isAntiAlias = false },
-                )
+                try {
+                    android.graphics.Canvas(output).drawBitmap(
+                        overlay,
+                        patch.offset.x.toFloat(),
+                        patch.offset.y.toFloat(),
+                        android.graphics.Paint().apply {
+                            isFilterBitmap = false
+                            isAntiAlias = false
+                            isDither = false
+                        },
+                    )
+                } finally {
+                    overlay.recycle()
+                }
                 return output
             }
-            val forwardBitmap = compose(forward)
-            val reverseBitmap = compose(reverse)
-            try {
-                val a = IntArray(source.width * source.height)
-                val b = IntArray(source.width * source.height)
-                forwardBitmap.getPixels(a, 0, source.width, 0, 0, source.width, source.height)
-                reverseBitmap.getPixels(b, 0, source.width, 0, 0, source.width, source.height)
-                assertTrue("Missing-seven fallback depends on selected-target order", a.contentEquals(b))
-                persistBitmapToSharedPictures(appContext, "receipt-real-two-seven-gpt-vector-batch.png", forwardBitmap)
-            } finally {
-                forwardBitmap.recycle()
-                reverseBitmap.recycle()
-            }
+            forwardOutput = compose(forward)
+            reverseOutput = compose(reverse)
+            val first = IntArray(source.width * source.height)
+            val second = IntArray(source.width * source.height)
+            forwardOutput.getPixels(first, 0, source.width, 0, 0, source.width, source.height)
+            reverseOutput.getPixels(second, 0, source.width, 0, 0, source.width, source.height)
+            assertTrue("GPT missing-seven output must not depend on target order", first.contentEquals(second))
+            Log.i(
+                "PhotoEditorE2E",
+                "REAL_RECEIPT_TWO_MISSING_SEVENS_GPT_STRICT_PASS " +
+                    strictChecks.joinToString(" | "),
+            )
         } finally {
             runCatching { recognizer?.release() }
             forward?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
             reverse?.let { runCatching { it.bitmap.asAndroidBitmap().recycle() } }
+            forward?.sourceArchives?.forEach { archive ->
+                runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+            }
+            reverse?.sourceArchives?.forEach { archive ->
+                runCatching { archive.originalCrop.asAndroidBitmap().recycle() }
+            }
+            forwardOutput?.takeIf { !it.isRecycled }?.recycle()
+            reverseOutput?.takeIf { !it.isRecycled }?.recycle()
             source.recycle()
         }
     }
