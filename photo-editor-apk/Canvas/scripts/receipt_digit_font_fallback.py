@@ -419,7 +419,7 @@ def build_digit_model_from_bytes(
     # Lowercase letters share its baseline even though their glyph boxes are shorter.
     target_baseline = float(target_y0 + target_height)
     target_center_x = float(target_x0 + target_width * 0.5)
-    same_row_tolerance = max(3.0, target_height * 0.18)
+    same_row_tolerance = max(4.0, target_height * 0.22)
     horizontal_limit = max(120.0, target_height * 12.0)
     same_row = [
         entry for entry in resolved
@@ -444,6 +444,11 @@ def build_digit_model_from_bytes(
         else:
             font_observations = resolved
             font_fit_scope = "whole_image_last_resort"
+
+    # Source 7 pixels/contours are not used to synthesize a missing 1.
+    # The target character is also excluded inside extract_observed_glyphs().
+    if target_character == "1":
+        font_observations = [entry for entry in font_observations if entry["text"] != "7"]
 
     document_samples = [entry for entry in resolved if entry["text"] == target_character]
     document_model = _build_document_digit_model(document_samples, target_height)
