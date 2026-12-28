@@ -1832,7 +1832,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             'fallback_reason': message,
             'synthetic_or_averaged_color_used': False,
         }
-    row_refs=[g for g in inventory if g.char.isdigit() and abs(g.baseline-baseline)<=2.2 and abs(g.h-height)<=2.0]
+    row_refs=[g for g in inventory if g.char.isascii() and g.char.isalnum() and abs(g.baseline-baseline)<=2.2 and abs(g.h-height)<=2.0]
     if len(row_refs)<3:
         row_refs=list(target_glyphs)
 
