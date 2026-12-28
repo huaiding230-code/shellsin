@@ -204,7 +204,7 @@ def main() -> None:
     sdf_glyph = Glyph("1", 4, 2, 4, 18, 1, 6.0, 11.0)
     sdf_model = signed_distance(sdf_labels[2:20, 4:8] > 0)
     rendered_alpha, smooth_report = render_sdf(
-        sdf_model, 8, 18, [sdf_glyph], sdf_labels
+        sdf_model, 4, 18, [sdf_glyph], sdf_labels
     )
     assert smooth_report["supersampling_scale"] == 8
     edge_levels = np.unique(rendered_alpha[(rendered_alpha > 0) & (rendered_alpha < 255)])
