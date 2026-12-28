@@ -245,7 +245,7 @@ def build_font_library_model(
             yy, xx = np.where(target_mask > 0)
             if len(xx) < 8:
                 continue
-            top_band = target_mask[:max(2, int(round(target_reference_height * 0.28))]
+            top_band = target_mask[:max(2, int(round(target_reference_height * 0.28)))]
             bottom_band = target_mask[int(round(target_reference_height * 0.78)):]
             top_span = max(
                 (int(row.max() - row.min() + 1) for row in
@@ -310,7 +310,14 @@ def build_font_library_model(
         selected_candidate, selected_mask, target_shape_selection = compatible[0]
         # Preserve one coherent glyph contour. Never median-fuse unrelated 1
         # designs: a top flag or bottom foot can disappear in the consensus.
-        model = _normalize_sdf(selected_mask)
+        selected_template = template_get(
+            int(selected_candidate["font_index"]), char_index[target_character]
+        )
+        selected_render = _template_transform(
+            selected_template, MODEL_HEIGHT,
+            float(selected_candidate["xscale"]), int(selected_candidate["weight"])
+        )
+        model = _normalize_sdf(selected_render)
         chosen = [dict(selected_candidate)]
         target_shape_selection["method"] = "peer_fitted_font_with_flag_foot_and_row_stroke_constraints"
         target_shape_selection["candidate_count"] = len(candidate_geometry)
