@@ -573,12 +573,24 @@ def is_background_like_component(x: int, y: int, w: int, h: int, area: int,
     component connected across much of the image. It is not a glyph and must not
     block replacement ink or suppress the selected text's repair mask.
     """
-    image_area = max(1, int(image_width) * int(image_height))
+    image_width = max(1, int(image_width))
+    image_height = max(1, int(image_height))
+    image_area = image_width * image_height
     bbox_area = max(0, int(w)) * max(0, int(h))
-    if int(area) > max(5000, int(round(image_area * 0.12))) and (
-        bbox_area > image_area * 0.35
-        or (int(w) >= image_width * 0.88 and int(h) >= image_height * 0.60)
-    ):
+    spans_nearly_entire_page = (
+        int(x) <= image_width * 0.04
+        and int(y) <= image_height * 0.04
+        and int(x + w) >= image_width * 0.96
+        and int(y + h) >= image_height * 0.94
+        and int(w) >= image_width * 0.88
+        and int(h) >= image_height * 0.60
+    )
+    if spans_nearly_entire_page:
+        # The connected component can cover nearly the whole photo while
+        # containing relatively few thresholded pixels. Its bounding box, not
+        # its raw pixel area, is the decisive evidence that it is background.
+        return True
+    if int(area) > max(5000, int(round(image_area * 0.12))) and bbox_area > image_area * 0.35:
         return True
     return False
 
