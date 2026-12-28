@@ -21,6 +21,7 @@ from gpt_reference_receipt_pipeline import (
     composite_overlay_pixels,
     native_pixel_donor_fit_is_unsafe,
     protected_glyph_component_labels,
+    resolve_component,
     render_sdf,
     replace_batch_from_android_bytes,
     signed_distance,
@@ -238,6 +239,32 @@ def main() -> None:
     assert receipt_geometry["right_neighbor"] is None, receipt_geometry
     assert receipt_geometry["left_neighbor"]["label"] == 2
     assert receipt_geometry["cell_width"] > 0
+
+    # A true one-pixel-wide vertical component is valid text ink, not noise.
+    # It must be discoverable from OCR's center, remain protected, and constrain
+    # an adjacent replacement cell. This covers narrow receipt digit '1'.
+    thin_labels = np.zeros((32, 32), dtype=np.int32)
+    thin_labels[6:26, 15] = 1
+    thin_stats = np.zeros((2, 5), dtype=np.int32)
+    thin_stats[1] = [15, 6, 1, 20, 20]
+    thin_centers = np.asarray([[0.0, 0.0], [15.0, 15.5]], dtype=np.float64)
+    _, thin_label, thin_box, _ = resolve_component(
+        thin_labels, thin_stats, thin_centers, (15.0, 15.5), radius=1.0
+    )
+    assert thin_label == 1 and thin_box[:4] == (15, 6, 1, 20)
+    thin_protected, _ = protected_glyph_component_labels(thin_labels, thin_stats)
+    assert 1 in thin_protected, "ONE_PIXEL_DIGIT_MUST_REMAIN_PROTECTED"
+
+    thin_neighbor_stats = np.zeros((3, 5), dtype=np.int32)
+    thin_neighbor_stats[1] = [5, 6, 10, 20, 100]
+    thin_neighbor_stats[2] = [20, 8, 1, 16, 16]
+    thin_target = Glyph("0", 5, 6, 10, 20, 1, 10.0, 16.0)
+    thin_geometry = target_cell_geometry(
+        thin_target, thin_neighbor_stats, own_target_labels={1}
+    )
+    assert thin_geometry["right_neighbor"]["label"] == 2, (
+        "ONE_PIXEL_DIGIT_MUST_BLOCK_NEIGHBOR_CELL: " + str(thin_geometry)
+    )
 
     # A short hyphen is a real neighboring ink obstacle even though it is much
     # shorter than the digit row; geometry must keep a one-pixel gap from it.
