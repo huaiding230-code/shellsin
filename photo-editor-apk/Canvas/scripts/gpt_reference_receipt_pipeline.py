@@ -1998,3 +1998,15 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
         'row_reports': row_reports,
         'pixel_audit': final_audit,
         'final_pixel_audit': final_audit,
+        'strict_ocr': [{'expected': t['replacement'], 'actual': None, 'pass': None,
+                        'reason': 'PENDING_ANDROID_PADDLEOCR_READBACK'} for t in normalized],
+        'strict_ocr_report': {'method': 'APK_PaddleOCR_external_strict_readback',
+                              'status': 'PENDING_ANDROID_PADDLEOCR', 'targets': len(normalized)},
+        'strict_ocr_pending': True,
+        'pass': final_audit['pass'],
+    }
+    return {
+        'output_png': output_png.tobytes(),
+        'report_json': json.dumps(report, ensure_ascii=False),
+        'target_geometry_json': json.dumps(archives, ensure_ascii=False),
+    }
