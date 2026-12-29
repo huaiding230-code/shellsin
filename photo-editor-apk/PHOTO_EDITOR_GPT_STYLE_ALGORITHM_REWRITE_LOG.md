@@ -212,6 +212,8 @@
 - 结果：2826-04-09 19:42:47；严格读回正确；区域外变化 0；保护邻字变化 0；邻字覆盖 0。
 - 单目标耗时：0.281 秒。
 - 输出 SHA-256：a595518f1ace275a7a99ba1ed246f5f011853e7219ed800e1579e2a22d8d3a27。
-- 本地基准包：photo_editor_gpt_style_redraw_stage1.zip（包含算法源、单图测试脚本、原图、输出图和 JSON 报告）。
+- 单图基准包（本轮交付附件）：photo_editor_gpt_style_redraw_stage1.zip；包含 gpt_style_redraw_engine.py、test_single_sparse_date.py、1982.png、输出图、完整 JSON 报告和 STAGE1_BASELINE.md。包 SHA-256：e8d44be9181bb71120629e0cb5052fc9ec6acaa27063281dd4e1820a56475b06。
+- 另行交付独立源码文件 photo_editor_gpt_style_redraw_engine.py（SHA-256：c10ebb645377514b120177b6a45f67232da5a4fbb9089962b1c5500e67310836）和单图测试脚本 test_single_sparse_date.py（SHA-256：299387b4099942be876281d50354ecb448cbb024af0e0e9f6582b9da7c2c3117）。
+- 仓库状态：三阶段实施顺序和单图结果已写入本日志；源码包作为本轮交付附件保存，尚未作为独立 .py 源文件入库。不得声称 APK 已接入。
 - 还未做：批量测试、真实小票测试、缴费页测试、Android 移植和 APK 构建。
-- 下一步：先固定本阶段代码/结果到仓库；随后进入阶段 B，按日期多目标 → 小票单目标 → 小票金额批次 → 不同图像类型的顺序逐项测试；每次只集中修复本轮出现的真实失败。
+- 下一步：阶段 A 的当前单图基线已冻结并交付；进入阶段 B 时先跑日期图多目标，再跑小票单目标和金额批次，最后扩展不同图像类型。每一组测试单独记录耗时与失败类型，避免一开始把所有批次混跑；每次只集中修复本轮出现的真实失败。
