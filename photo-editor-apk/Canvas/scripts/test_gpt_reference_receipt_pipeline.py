@@ -445,6 +445,30 @@ def main() -> None:
     assert reproduction_report["final_pixel_audit"]["donor_source_changed_pixels"] == 0
     assert len(reproduction_archives) == 4
     assert np.any(reproduction_image != original), "USER_FAILURE_REPRODUCTION_NO_PIXELS_CHANGED"
+    synthesized_targets = [
+        item for item in reproduction_report["targets"]
+        if item.get("render_mode") == "fitted_font_library_sdf_row_style_v5"
+    ]
+    synthesized_fits = [
+        item.get("render_report", {}).get("shape_source", {}).get("font_fit", {})
+        for item in synthesized_targets
+    ]
+    if len(synthesized_fits) > 1:
+        family_indexes = {
+            fit.get("shared_row_font_family", {}).get("font_index")
+            for fit in synthesized_fits
+        }
+        assert len(family_indexes) == 1 and None not in family_indexes, (
+            "SPARSE_ROW_SYNTHESIS_MUST_USE_ONE_FONT_FAMILY: " +
+            json.dumps(family_indexes, ensure_ascii=False)
+        )
+        rendered_boxes = [item["rendered_bbox_xywh"] for item in synthesized_targets]
+        assert len({box[3] for box in rendered_boxes}) == 1, (
+            "SPARSE_ROW_SYNTHESIS_CAP_HEIGHT_MUST_BE_SHARED: " + json.dumps(rendered_boxes)
+        )
+        assert len({box[1] + box[3] for box in rendered_boxes}) == 1, (
+            "SPARSE_ROW_SYNTHESIS_BASELINE_MUST_BE_SHARED: " + json.dumps(rendered_boxes)
+        )
 
     assert report["algorithm"] == "gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6"
     assert report["segmentation"]["scan_count"] == 1

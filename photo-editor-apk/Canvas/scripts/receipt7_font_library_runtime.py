@@ -35,13 +35,21 @@ def extract_observed_glyphs(
     target_class="digit",
     excluded_character="7",
     labels=None,
+    excluded_characters=None,
 ):
-    """Extract peer glyphs, preferring exact final pixel-glyph IDs from capture."""
+    """Extract peer glyphs, preferring exact final pixel-glyph IDs from capture.
+
+    A sparse replacement batch supplies the complete set of output characters
+    so every synthesized glyph is fitted from the same untouched peer set.
+    This keeps family selection independent of which target is processed first.
+    """
     height, width = binary.shape[:2]
+    excluded = {str(excluded_character)}
+    excluded.update(str(value) for value in (excluded_characters or []))
     grouped = defaultdict(list)
     for item in observations:
         text = str(item.get('text', ''))
-        if len(text) != 1 or not text.isascii() or not text.isalnum() or text == str(excluded_character):
+        if len(text) != 1 or not text.isascii() or not text.isalnum() or text in excluded:
             continue
         if target_class == "digit" and not text.isdigit():
             continue
@@ -152,8 +160,10 @@ def build_font_library_model(
     target_class="digit",
     target_character="7",
     labels=None,
+    excluded_characters=None,
+    preferred_font_index=None,
 ):
-    """Fit candidate typefaces to visible non-7 receipt glyphs, then fuse 7 SDFs."""
+    """Fit candidate typefaces to untouched peers and optionally lock a row family."""
     library = np.load(io.BytesIO(bytes(font_library_bytes)), allow_pickle=False)
     charset = [str(c) for c in library['charset']]
     metadata = json.loads(str(library['metadata']))
@@ -181,6 +191,7 @@ def build_font_library_model(
         target_class=target_class,
         excluded_character=target_character,
         labels=labels,
+        excluded_characters=excluded_characters,
     )
     char_types=len(set(c for c,_ in observed))
     # Sparse documents must still be drawable. Use every available same-class
@@ -268,6 +279,8 @@ def build_font_library_model(
         compatible = []
         candidate_geometry = []
         for candidate in results:
+            if preferred_font_index is not None and int(candidate["font_index"]) != int(preferred_font_index):
+                continue
             target_mask = _template_transform(
                 template_get(int(candidate["font_index"]), char_index[target_character]),
                 target_reference_height,
@@ -380,7 +393,19 @@ def build_font_library_model(
             float(selected_mask.shape[1]) / max(float(selected_mask.shape[0]), 1.0), 6
         )
     else:
-        chosen = results[:min(top_count, len(results))]
+        if preferred_font_index is None:
+            chosen = results[:min(top_count, len(results))]
+        else:
+            preferred = [
+                dict(candidate) for candidate in results
+                if int(candidate["font_index"]) == int(preferred_font_index)
+            ]
+            if not preferred:
+                raise RuntimeError(
+                    f"FONT_LIBRARY_SHARED_ROW_FAMILY_NOT_FOUND font_index={preferred_font_index}; "
+                    f"candidates={json.dumps(results[:8], ensure_ascii=False)}"
+                )
+            chosen = [preferred[0]]
 
     models=[]
     for candidate in chosen:
@@ -393,6 +418,10 @@ def build_font_library_model(
                       else 'same_class_ocr_glyphs_fit_top_font_library_sdf_consensus'),
         'font_library_version':f'v3_{font_count}_styles_ascii_alphanumeric','font_library_bytes':len(font_library_bytes),
         'target_character_class':target_class,'target_character':target_character,
+        'excluded_training_characters': sorted({str(excluded_character) for excluded_character in
+                                                [target_character, *(excluded_characters or [])]}),
+        'preferred_font_index': (int(preferred_font_index) if preferred_font_index is not None else None),
+        'target_family_lock_applied': preferred_font_index is not None,
         'training_char_types':char_types,'training_glyph_samples':len(observed),
         'sparse_peer_fit': len(observed) < (6 if target_class == "digit" else 12),
         'fit_evidence_level': ('ROBUST' if len(observed) >= (6 if target_class == "digit" else 12)

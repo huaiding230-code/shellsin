@@ -1532,7 +1532,10 @@ def _font_library_target_aspect_ratio(font_library_bytes: bytes, replacement: st
     return float(np.median(np.asarray(ratios, dtype=np.float32))), [round(v, 4) for v in ratios]
 
 
-def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, font_library_bytes, max_cell_width: int | None = None):
+def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, font_library_bytes,
+                             max_cell_width: int | None = None,
+                             shared_font_index: int | None = None,
+                             shared_sparse_characters: list[str] | None = None):
     """Fit bundled licensed typefaces to untouched glyphs, then model the missing glyph."""
     if not font_library_bytes:
         raise RuntimeError(f'FONT_LIBRARY_UNAVAILABLE_FOR_SYNTHESIS character={replacement!r}')
@@ -1572,6 +1575,8 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         target_class=target_class,
         target_character=replacement,
         labels=labels,
+        excluded_characters=shared_sparse_characters,
+        preferred_font_index=shared_font_index,
     )
     best_score = max((float(item.get('train_iou', 0.0)) for item in font_report.get('candidate_scores', [])), default=0.0)
     if best_score < 0.55:
@@ -1593,6 +1598,8 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         compatible = []
         width_candidates = []
         for candidate in font_report.get('candidate_scores', []):
+            if shared_font_index is not None and int(candidate.get('font_index', -1)) != int(shared_font_index):
+                continue
             candidate_score = float(candidate.get('train_iou', 0.0))
             if candidate_score < 0.55:
                 continue
@@ -1660,6 +1667,17 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         }
         font_report['width_compatible_candidate'] = width_selection_report
     font_report['best_font_fit_iou'] = round(best_score, 4)
+    font_report['shared_row_font_family'] = (
+        {
+            'font_index': int(shared_font_index),
+            'font_name': next((
+                str(item.get('name', '')) for item in font_report.get('candidate_scores', [])
+                if int(item.get('font_index', -1)) == int(shared_font_index)
+            ), ''),
+            'all_sparse_output_characters_excluded_from_fit': list(shared_sparse_characters or []),
+            'family_lock_applied': True,
+        } if shared_font_index is not None else None
+    )
     font_report['target_glyph_aspect_ratio'] = round(aspect, 4)
     font_report['target_glyph_natural_width_px'] = max(5, int(round(int(target.h) * aspect)))
     if width_selection_report is not None:
@@ -2009,6 +2027,93 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             'allocation_failures': allocation_failures,
         }
 
+    # Sparse fallback is a row decision, not a per-character font roulette.
+    # First fit one licensed font family to the untouched peer glyphs while
+    # excluding every requested output digit. Every generated digit in this row
+    # then uses that same family and the same fitted weight/slant parameters.
+    # If that family cannot naturally fit a particular target cell or pass its
+    # glyph checks, the batch fails rather than silently switching typefaces.
+    sparse_row_characters = sorted(
+        replacement for replacement, item in native_mode_reports.items()
+        if item['strategy'] == 'FONT_LIBRARY_SYNTHESIS'
+    )
+    shared_row_font_index = None
+    shared_row_font_report = None
+    shared_row_fit_glyphs = []
+    if sparse_row_characters:
+        probe_target_index = next(
+            index for index, item in enumerate(targets)
+            if str(item['replacement']) in sparse_row_characters
+        )
+        probe_target = target_glyphs[probe_target_index]
+        same_row_peers = [
+            glyph for glyph in inventory
+            if abs(float(glyph.baseline) - float(probe_target.baseline)) <= 2.2
+            and abs(int(glyph.h) - int(probe_target.h)) <= 2
+        ]
+        same_row_types = {
+            glyph.char for glyph in same_row_peers
+            if glyph.char not in sparse_row_characters
+        }
+        if len(same_row_peers) >= 6 and len(same_row_types) >= 3:
+            shared_row_fit_glyphs = same_row_peers
+            shared_row_fit_scope = 'same_visual_row'
+        else:
+            nearby_style = [
+                glyph for glyph in inventory
+                if abs(float(glyph.baseline) - float(probe_target.baseline)) <= 35.0
+                and abs(int(glyph.h) - int(probe_target.h)) <= 1
+                and abs(float(glyph.cx) - float(probe_target.cx)) <= 12.0 * max(1, int(probe_target.h))
+            ]
+            nearby_types = {
+                glyph.char for glyph in nearby_style
+                if glyph.char not in sparse_row_characters
+            }
+            if len(nearby_style) >= 6 and len(nearby_types) >= 3:
+                shared_row_fit_glyphs = nearby_style
+                shared_row_fit_scope = 'adjacent_same_size_rows'
+            else:
+                shared_row_fit_glyphs = inventory
+                shared_row_fit_scope = 'whole_image_last_resort'
+        shared_observations = [{
+            'text': glyph.char, 'x': int(glyph.x), 'y': int(glyph.y),
+            'w': int(glyph.w), 'h': int(glyph.h), 'pixel_label': int(glyph.label),
+        } for glyph in shared_row_fit_glyphs]
+        import receipt7_font_library_runtime as font_runtime
+        probe_character = next(
+            (value for value in sparse_row_characters if value != '1'),
+            sparse_row_characters[0],
+        )
+        _, shared_row_font_report = font_runtime.build_font_library_model(
+            bytes(font_library_bytes),
+            binary,
+            shared_observations,
+            top_count=font_runtime.TOP_FONTS,
+            target_class='digit',
+            target_character=probe_character,
+            labels=labels,
+            excluded_characters=sparse_row_characters,
+        )
+        shared_candidates = shared_row_font_report.get('candidate_scores', [])
+        if not shared_candidates:
+            raise RuntimeError(
+                'SPARSE_ROW_FONT_FAMILY_FIT_HAS_NO_CANDIDATES: ' +
+                json.dumps(shared_row_font_report, ensure_ascii=False)
+            )
+        shared_best = shared_candidates[0]
+        if float(shared_best.get('train_iou', 0.0)) < 0.55:
+            raise RuntimeError(
+                'SPARSE_ROW_FONT_FAMILY_FIT_BELOW_STRICT_MINIMUM: ' +
+                json.dumps(shared_best, ensure_ascii=False)
+            )
+        shared_row_font_index = int(shared_best['font_index'])
+        shared_row_font_report['row_font_fit_scope'] = shared_row_fit_scope
+        shared_row_font_report['sparse_output_characters'] = sparse_row_characters
+        shared_row_font_report['source_peer_glyph_boxes'] = [
+            list(glyph.box) for glyph in shared_row_fit_glyphs
+        ]
+        shared_row_font_report['selected_row_font_family'] = dict(shared_best)
+
     plans=[]
     font_synthesis_cache = {}
     for idx,(tg,item) in enumerate(zip(target_glyphs,targets)):
@@ -2038,6 +2143,10 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         style_refs = replacement_row_refs if len(replacement_row_refs) >= 2 else row_refs
 
         allocation_report = native_mode_reports[str(replacement)]
+        if allocation_report['strategy'] == 'FONT_LIBRARY_SYNTHESIS':
+            # Every sparse synthetic glyph uses the same row-wide peer style
+            # profile, not a different character-specific subset.
+            style_refs = row_refs
         allocated_target = native_donor_allocations[str(replacement)].get(tg.label)
         if allocated_target is not None:
             pixel_donor, donor_selection_report = allocated_target
@@ -2079,7 +2188,11 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         # colour for each character: that creates visible light/dark drift.
         overlay_color = row_color if len(target_glyphs) > 1 and row_color is not None else target_color
         target_render_alpha_q = (
-            row_alpha_quantiles if replacement_counts.get(replacement, 0) > 1
+            row_alpha_quantiles
+            if len(target_glyphs) > 1 and (
+                allocation_report['strategy'] == 'FONT_LIBRARY_SYNTHESIS'
+                or replacement_counts.get(replacement, 0) > 1
+            )
             else target_core_alpha_q
         )
         if pixel_donor is not None:
@@ -2199,6 +2312,8 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             # document glyphs. Peer pixels are style observations only.
             font_cache_key = (
                 str(replacement), int(render_height), int(cell['cell_width']),
+                shared_row_font_index,
+                tuple(sparse_row_characters),
                 tuple((int(g.label), str(g.char), int(g.h), int(g.w)) for g in style_refs),
             )
             cached_font_model = font_synthesis_cache.get(font_cache_key)
@@ -2206,6 +2321,8 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                 cached_font_model = _font_fitted_glyph_model(
                     replacement, render_tg, inventory, binary, labels, font_library_bytes,
                     max_cell_width=int(cell['cell_width']),
+                    shared_font_index=shared_row_font_index,
+                    shared_sparse_characters=sparse_row_characters,
                 )
                 font_synthesis_cache[font_cache_key] = cached_font_model
             model, aspect, font_report = cached_font_model
@@ -2228,6 +2345,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             shape_source_report = {
                 'method': 'licensed_font_library_fitted_to_untouched_same_image_peers',
                 'font_fit': font_report,
+                'shared_row_font_family_fit': shared_row_font_report,
                 'edge_profile_match': edge_profile_report,
                 'native_other_digit_shape_used': False,
                 'document_shape_donor_used': False,
