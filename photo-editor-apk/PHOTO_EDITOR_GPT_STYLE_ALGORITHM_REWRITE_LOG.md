@@ -326,3 +326,11 @@
 - 金额批次测试 SHA-256：`992033a7e3c16ca449e884aa23c5e1ed8717492345ae7c3132a7551ba89e0ed0`；Total Paid 单字符测试 SHA-256：`a7ad2a7f140807e6fdf683608a6798e2256fdad4974a97dc4a34c44e3f179cff`。
 - 交付包 `photo_editor_stageB_receipt_v016_fix.zip` SHA-256：`323a7e546b0c913b8a0537117a1c734b0d344c1d9d49786e0172cd21511db1d1`；包含参考引擎、原票、正/倒序整票、金额行放大图、每个供体/输出数字并排图、Total Paid 5→6、日期稀疏 0→8 回归、逐目标 JSON 和复现脚本。
 - 当前状态：本地桌面 Python 参考引擎已在这一张真实小票的金额批次、同票 5→6 单目标和一张稀疏日期图回归中验证。仍未移植 Android 生产入口、未构建 APK、未运行模拟器；也不能外推为其他票据、缴费页、手写或任意字体均通过。
+
+### v0.1.6 最终交付包复现补记（2026-12-29）
+
+- 将 ZIP 解压到独立目录后，在该目录内重新运行三组脚本，确认不依赖原开发工作目录：金额 8 字符正/倒序均 8/8 且逐像素一致，包内复现合计 6.5049 秒；Total Paid 5→6 通过，5.1663 秒；稀疏日期无原生 8 的 0→8 通过，0.3726 秒。三个脚本均退出码 0。
+- ZIP SHA-256：`1e4e0417925f7524c38854282c60195887d3f39b5496b8f5cf2da54237c7faa1`。
+- 最终 ZIP 内放大图 SHA：`v016_native_donor_vs_output_18x.png` = `19dac87fa7fcf74351826c4f1c6b1d7f32f920a7188d447c30715ca55b8be154`；`v016_total_paid_5_to_6_zoom.png` = `0b02974e83439420a0d51d0e28b17d7e2be4bce672683c3719c7af00cfe8cc43`。
+- `VISUAL_REVIEW.md` 列出金额 `1–8` 的逐字核对点与展示图；`PACKAGE_REPRODUCTION.md` 和 `reports/package_repro_*_stdout.json` 保存解压后的复现结果。
+- 以上仍是桌面参考引擎的局部真实图回归，不是 APK/手机端验收。
