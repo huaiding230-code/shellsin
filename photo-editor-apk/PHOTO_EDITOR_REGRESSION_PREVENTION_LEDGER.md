@@ -171,3 +171,35 @@
 6. 不改整体算法目标；不把旧 SDF 路线重新当主算法；不放宽同行阈值。
 7. 只有代码实际写入权威引擎、测试报告留存、输出哈希发生预期变化、全部 final gates 都严格 PASS 时，才可更新阶段记录。否则如实保留 FAIL/PARTIAL。
 
+
+
+## 7. 2026-12-29：真实代码复测结果（不是单纯记录）
+
+> 重要更正：上一条建立台账时只保存了历史诊断与规则，**当时没有把修复整合进引擎，也没有运行代码回归**。此前不应让人误以为该台账就是测试通过证明。本节记录本轮实际运行的隔离实验结果。
+
+### 基线 v0.3.2 的真实复现
+
+- 使用原始小票 `5618.png`（974×1615，SHA-256 `5b2e028d08cdab136819a48de76c65639276935d3fbf8cfeeb524df35715cb29`）重新运行 3/4/5/6/8。
+- 结果：3、4、6、8 返回 machine pass；5 在 0.468 秒后抛出 `AUTO_REDRAW_EXHAUSTED`。
+- 5 的首轮指标冲突：binary stroke ratio `1.214`，coverage stroke ratio `0.896`。binary 已超出修复窗口，旧验证器却只看 coverage 并继续减小笔画宽度。
+- 历史 `focus_5_v032.json` 顶层仍记录 `pass=true`，但其第 4 次候选仍存在上述错误指标，最终额外 readback retry 被标为 accepted；报告没有 `geometry_validation`，没有 `final_gates`。旧顶层 pass 只看像素审计与 OCR 回读。这证实 R7 的假 PASS 真实存在。
+
+### v0.3.3 隔离实验修正与测试
+
+- 新实验引擎版本：`style-redraw-0.3.3-dual-metric-strict-final-gates`。
+- 引擎 SHA-256：`31692e6f23680e403e48c31569fc1a7358273a2a78aa0b6628f5e235cd2d1557`。
+- 实验规则：binary 与 coverage 两项各自执行 strict/repair 双阈值；任一项 HARD_FAIL，整体 HARD_FAIL；不得以另一项 near-miss 抵消。按失败指标选择修复方向；hard fail 不重复做小幅笔宽重试。最终生成路径增加实际几何硬门槛；最终 pass 需要像素审计、严格回读、双笔画/拓扑和几何全部通过。
+- 双阈值状态单元测试：4/4 通过（strict、near miss、binary hard + coverage near、双指标 hard）。
+- 真实小票单字重测：3 machine pass（0.330 s）、4 hard fail（0.256 s）、5 hard fail（0.283 s）、6 machine pass（0.368 s）、8 machine pass（0.489 s）。这些是机器门槛状态，不是用户最终视觉验收。
+- 4 指标：binary `0.714`、coverage `0.740`，都低于 repair 下限 `0.88`，拒绝是正确行为；生成策略尚待修复。
+- 5 指标：binary `1.214` 超出 repair 上限 `1.12`；coverage `0.896` 仅是 near miss。组合状态为 HARD_FAIL，不能对 coverage 做小修后判通过。
+- 五目标独立批次：`PARTIAL`，3/5 machine returned，2/5 hard rejected；失败目标 4/5 后其余 6/8 仍继续处理；elapsed `1.847 s`；batch `pass=false`。这证明批次不因单目标失败提前退出，也不把 PARTIAL 当 PASS。
+- 可复现包：`photo_editor_v033_dual_gate_repro.zip`，SHA-256 `89f16244fed0b3da4b336e34d52683c82cd25b8f161b6dbd500cf3f86f7713dc`。包内含隔离实验引擎、原图、测试脚本、JSON 报告与放大对照。
+
+### 当前结论与限制
+
+- **已验证修正：** 单项指标不能覆盖另一项；双指标冲突会被拒绝；旧 PASS 状态漏洞得到隔离实验级修正；批次失败隔离和继续处理得到实际测试。
+- **尚未修复：** 4、5 的字形风格生成目前被严格拒绝，尚无合格输出；完整 `460000.00→123456.78` 没通过。
+- 3、6、8 目前只有 machine gate pass；必须继续人工放大复核颜色、字形、抗锯齿、基线和完整轮廓。不得标记为视觉最终通过。
+- v0.3.3 目前只是隔离实验文件，没有提交为 GitHub 正式参考入口，未移植 APK、未构建 APK、未运行模拟器或手机测试。
+- 旧的 `patch_v033_row_gates.py` 因源码匹配块不存在而没有成功应用；它不是本节实测引擎。本节实测的是上述 SHA-256 对应的独立实验引擎。
