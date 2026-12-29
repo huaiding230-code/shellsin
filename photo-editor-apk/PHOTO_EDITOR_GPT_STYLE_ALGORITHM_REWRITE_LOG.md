@@ -456,3 +456,16 @@
 ## 2026-12-29：回归防丢失台账已建立（禁止重复从头分析）
 
 本条的详细根因、历史版本证据、修复方法、双阈值状态机和下一轮防回退规则已单独保存于 `photo-editor-apk/PHOTO_EDITOR_REGRESSION_PREVENTION_LEDGER.md`。该文件为后续修复的强制前置记录。它特别标记：v0.2.4 alpha 双轨、v0.2.6 画布裁切、v0.2.7 供体分流、v0.2.8 字形碎片分组以及 v0.3.0–v0.3.2 双阈值状态传播问题都不是新问题；不得重新包装成新发现。实验补丁 v0.3.3 尚未成为正式通过代码。当前不宣称视觉 PASS；下一步先修最终 PASS 状态机，再把已知修复整合到唯一权威引擎。
+
+
+### 2026-12-29：v0.3.2 真实小票复测与 v0.3.3 双指标硬验收实验
+
+- 纠正说明：回归防丢失台账最初提交时仅保存历史根因和规则，没有做代码整合或运行回归；本节才是本轮实际执行的代码测试记录。
+- 原始真实小票 `5618.png`，974×1615，SHA-256 `5b2e028d08cdab136819a48de76c65639276935d3fbf8cfeeb524df35715cb29`。
+- v0.3.2 复测：3、4、6、8 可返回 machine pass；5 抛出 `AUTO_REDRAW_EXHAUSTED`。5 首轮 binary stroke ratio=1.214（超过 repair 窗口），coverage ratio=0.896（near miss）；旧验证器只看 coverage，导致错误的笔宽重试。历史 `focus_5_v032.json` 仍顶层 `pass=true`，却同时存在 hard-fail 指标和空 geometry，证实假 PASS。
+- 隔离实验引擎 `style-redraw-0.3.3-dual-metric-strict-final-gates`，SHA-256 `31692e6f23680e403e48c31569fc1a7358273a2a78aa0b6628f5e235cd2d1557`：binary/coverage 分别执行双阈值；有任一硬失败即 hard fail；hard fail 不进行同一参数的微调重试；最终几何与像素/读回/双笔画 gate 全部通过才 machine pass。
+- 双阈值单元测试 4/4 通过。真实小票 3/4/5/6/8 单字结果：3/6/8 machine gate pass，4/5 hard rejected。4 的 binary/coverage ratio=0.714/0.740；5 为 1.214/0.896。
+- 五目标 batch：PARTIAL 3/5，2 个 hard reject，其他目标继续处理；约 1.847 秒；batch pass=false。没有完整金额串通过。
+- 可复现包 `photo_editor_v033_dual_gate_repro.zip` SHA-256：`89f16244fed0b3da4b336e34d52683c82cd25b8f161b6dbd500cf3f86f7713dc`。
+- 状态边界：v0.3.3 仍是隔离实验，未写入 GitHub 正式引擎、未移植/构建 APK；3/6/8 的机器 gate 结果不能代替用户视觉验收；4/5 尚未修好。旧 `patch_v033_row_gates.py` 本身因源码块不匹配未应用，不应被称作有效补丁。
+- 后续优先项：在保留双阈值硬门槛的前提下，改进 4/5 的目标字形结构/风格生成策略，不能降低阈值；之后重新执行五目标与完整八目标测试。
