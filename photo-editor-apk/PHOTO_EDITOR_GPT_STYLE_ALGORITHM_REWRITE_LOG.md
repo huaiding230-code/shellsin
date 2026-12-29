@@ -424,3 +424,15 @@
 - 交付包 `photo_editor_stageB_receipt_v026_no_crop_fix.zip` SHA-256 `367c147524f4a556081092b5132905be1dba48ea481b738885b54c722bdfb4dd`；独立引擎 `photo_editor_gpt_style_redraw_engine_v026.py` SHA-256 `1483b89e9f269d86f8ef3950cb03c1d8c988663c4279b58771d43815ea10a7e9`。
 - 五字合并诊断金额为 `463456.08`，不是完整 `123456.78`；1/2/7 和完整八字符批次未完成。
 - `6` 仍采用同一行原生供体，因此本次只修裁切/画布，不宣称已修复其供体自身的倾斜。未移植 Android 生产入口、未构建 APK、未运行模拟器。
+
+
+### 2026-12-29：用户复核后撤销 v0.1.9–v0.2.6 的 3 字形视觉通过结论（八次重复缺陷审计）
+
+> 用户指出同一张小票中的数字 3 多轮修改仍反复缺口。对实际归档的每一版放大图/测试 PNG 逐一复查后确认：v0.1.9、v0.2.0、v0.2.1、v0.2.2、v0.2.3、v0.2.4、v0.2.5、v0.2.6 共 8 个版本结果均未消除 3 的视觉缺损/截边问题。之前对应版本的“机器专项通过”不构成视觉通过，全部降级为 `VISUAL_REVIEW_FAILED`。
+
+- 重复产物 1：v0.2.0 与 v0.2.1 的 `focus_3.png` 完全相同，SHA-256 均为 `14c7b8001dae279d39cbda09fddd465f05d174333f46e2e157f10673718dc211`。v0.2.1 没有重新生成/改善 3 的输出。
+- 重复产物 2：v0.2.5 与 v0.2.6 的 `focus_3.png` 完全相同，SHA-256 均为 `233ebdca4a0c298884668ad16cce59b3d03d470526a2d5bf8ed0f9b492dbdc15`；两版的五字整图 `receipt_34568_merged.png` 也完全相同，SHA-256 均为 `e449a366379eae8ece974d5671f6027f3dff135aee4dd41ae0f7fdcff96b92bc`。因此 v0.2.6 宣称的防裁切修复没有改变实际交付位图。
+- v0.2.5 的 `reports/focus_3.json` 显示：单字符 OCR 回读 `3` 正确；connected component=1、robust component=1、coverage ratio=0.959、shape_feature_gates_pass=true、core pixels retained=74/74、baseline_delta=0.3081 px、geometry pass=true；因此机器报告给出 `pass=true`。这些项目没有检测最终轮廓的上下端部是否被截平、是否保留完整端点/曲线，也没有直接比较最终合成输出与完整同字符模板的边缘连续性。`top_halo_rows=1`、`bottom_halo_rows=0` 还说明输出底端没有额外 AA 保护行，但旧门槛并未把该情况拒绝。
+- 之前给出的 0.3–0.5 px baseline delta 只是组件底边相对拟合行线的单个标量残差，不是上下轮廓完整性或整行光学对齐的证明；不得继续当作视觉 PASS 依据。
+- 历史八版对照图：`photo_editor_3_gap_history_audit.png`。它按版本顺序展示 3 的供体、原目标和对应输出/放大结果。
+- 修复状态：**没有完成根因修复。** 需要先从 `3` 的实际软 alpha、缩放后 core bbox、顶部/底部 halo 行和最终合成位图逐像素追踪丢失区域；补上明确的 top/bottom endpoint and contour-completeness rejection。不能再只凭 OCR、连通域、覆盖率和几何残差判通过。此项完成前，不再进行 8 字符压力批次，也不移植 APK。
