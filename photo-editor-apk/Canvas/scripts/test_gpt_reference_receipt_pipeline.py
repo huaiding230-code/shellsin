@@ -614,9 +614,36 @@ def main() -> None:
     )
     rendered_boxes = [item["rendered_bbox_xywh"] for item in user_report["targets"]]
     assert len(rendered_boxes) == 6
-    assert len({int(box[1] + box[3]) for box in rendered_boxes}) == 1, (
-        "USER_230000_OUTPUTS_MUST_SHARE_ROW_BASELINE: " + json.dumps(rendered_boxes)
+    # Verify the actual shared rendering baseline, not the last visible ink
+    # row. Different glyph contours may or may not touch the baseline pixel.
+    shared_baselines = {
+        int(item["render_report"]["shared_render_baseline_y"])
+        for item in user_report["targets"]
+    }
+    shared_heights = {
+        int(item["render_report"]["shared_render_height_px"])
+        for item in user_report["targets"]
+    }
+    assert shared_baselines == {1073}, (
+        "USER_230000_OUTPUTS_MUST_SHARE_EXACT_RENDER_BASELINE: "
+        + json.dumps({
+            "baselines": sorted(shared_baselines),
+            "rendered_ink_boxes": rendered_boxes,
+        })
     )
+    assert shared_heights == {21}, (
+        "USER_230000_OUTPUTS_MUST_SHARE_EXACT_RENDER_HEIGHT: "
+        + json.dumps({
+            "heights": sorted(shared_heights),
+            "rendered_ink_boxes": rendered_boxes,
+        })
+    )
+    for box in rendered_boxes:
+        ink_top, ink_bottom = int(box[1]), int(box[1] + box[3])
+        assert ink_top >= 1073 - 21 - 1 and ink_bottom <= 1073 + 1, (
+            "USER_230000_GLYPH_INK_OUTSIDE_SHARED_RENDER_BAND: "
+            + json.dumps({"box": box, "baseline_y": 1073, "height": 21})
+        )
     assert len(user_archives) == 6
     assert user_report["final_pixel_audit"]["pass"] is True
     assert user_report["final_pixel_audit"]["outside_allowed_pixels"] == 0

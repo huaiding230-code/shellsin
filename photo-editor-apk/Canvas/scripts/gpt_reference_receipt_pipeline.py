@@ -2890,6 +2890,12 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         item['target_component_label'] = int(plan['glyph'].label)
         item['rendered_bbox_xywh'] = bounds
         item['render_origin_xy'] = [int(plan['origin'][0]), int(plan['origin'][1])]
+        # Ink bounds can differ by a pixel across glyphs because some contours
+        # reach the baseline row and others stop above it. Record the actual
+        # common typographic baseline used by every renderer, separately from
+        # the visible ink bbox, so tests measure alignment rather than glyph shape.
+        item['shared_render_baseline_y'] = int(render_y + render_height)
+        item['shared_render_height_px'] = int(render_height)
         item['render_mode'] = plan['mode']
         render_report_items.append(item)
     report={
