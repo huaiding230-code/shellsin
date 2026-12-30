@@ -1115,8 +1115,7 @@ def make_sdf_model(replacement: str, target_glyph: Glyph, inventory: list[Glyph]
     }
 
 
-def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=None,
-              minimum_stroke_offset: float = -1.50):
+def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=None):
     # Models are retained at 4x source resolution. Only one area downsample is
     # performed, so diagonal strokes receive real sub-pixel coverage instead of
     # being rasterized twice at the final 10-11 px glyph size.
@@ -1130,8 +1129,7 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     target_med = float(np.median([r['median'] for r in ref]))
     target_mean = float(np.median([r['mean'] for r in ref]))
     best = None
-    search_minimum_offset = min(-1.50, float(minimum_stroke_offset))
-    for offset in np.arange(search_minimum_offset, 1.101, 0.0125):
+    for offset in np.arange(-1.50, 1.101, 0.0125):
         alpha_hi = np.clip(0.5 + sdf_hi - float(offset), 0.0, 1.0)
         alpha = cv2.resize(alpha_hi, (target_w, target_h), interpolation=cv2.INTER_AREA)
         solid = (alpha >= 0.5).astype(np.uint8)
@@ -1150,7 +1148,7 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
         raise RuntimeError(
             f'SDF_STROKE_STYLE_MISMATCH median={prof["median"]:.3f}/{target_med:.3f} '
             f'mean={prof["mean"]:.3f}/{target_mean:.3f} strict_tolerance=({med_tol:.3f},{mean_tol:.3f}) '
-            f'best_offset={offset:.4f} search_minimum_offset={search_minimum_offset:.4f} '
+            f'best_offset={offset:.4f} '
             f'output_profile={json.dumps(prof, ensure_ascii=False)} '
             f'target_shape={(int(target_w), int(target_h))} model_shape={tuple(model.shape)}'
         )
@@ -1197,19 +1195,36 @@ def single_document_shape_donor_is_reliable(report: dict | None) -> tuple[bool, 
     }
 
 
-def single_native_glyph_sdf(donor: Glyph, target: Glyph, inventory, labels, target_width: int | None = None):
-    """Build a high-resolution SDF from one real document glyph, preserving its topology."""
+def single_native_glyph_sdf(donor: Glyph, target: Glyph, inventory, labels,
+                           target_width: int | None = None, padding_x_px: int = 0):
+    """Build a high-resolution SDF from one real document glyph, preserving topology.
+
+    Optional horizontal background padding gives the SDF room to reconstruct a
+    heavier row-matched shaft without clipping at the original tight glyph bounds.
+    Vertical geometry is deliberately not padded or rescaled: cap height and
+    baseline remain exactly fixed to the target row.
+    """
     mask = component_mask(labels, donor)
-    sdf = signed_distance(mask)
+    padding_x_px = max(0, int(padding_x_px))
+    sdf_mask = (
+        np.pad(mask, ((0, 0), (padding_x_px, padding_x_px)),
+               mode='constant', constant_values=0)
+        if padding_x_px else mask
+    )
+    sdf = signed_distance(sdf_mask)
     output_width = int(target_width if target_width is not None else target.w)
     if output_width < 2 or output_width > max(target.w + 6, 2 * target.w):
         raise RuntimeError(f'SINGLE_DOCUMENT_GLYPH_TARGET_WIDTH_UNSAFE width={output_width} target={target.box}')
-    model = cv2.resize(sdf, (output_width * 4, target.h * 4), interpolation=cv2.INTER_CUBIC)
+    render_width = output_width + 2 * padding_x_px
+    model = cv2.resize(sdf, (render_width * 4, target.h * 4), interpolation=cv2.INTER_CUBIC)
     return model, {
         'method': 'single_native_document_glyph_sdf_4x',
         'donor_box': list(donor.box),
         'target_box': list(target.box),
-        'render_size_wh': [output_width, int(target.h)],
+        'render_size_wh': [render_width, int(target.h)],
+        'base_character_width_px': output_width,
+        'horizontal_sdf_padding_px_each_side': padding_x_px,
+        'vertical_padding_px': 0,
         'donor_native_aspect_ratio': round(float(donor.w) / max(float(donor.h), 1.0), 4),
         'sample_count': 1,
         'shape_source_is_actual_document_glyph': True,
@@ -2378,13 +2393,23 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             if shape_allocation is not None:
                 shape_donor, shape_donor_report = shape_allocation
                 shape_width = int(shape_donor_report['render_width_from_source_aspect_ratio'])
+                shape_padding_x = min(
+                    1, max(0, (int(cell['cell_width']) - shape_width) // 2)
+                )
+                if shape_padding_x < 1:
+                    raise RuntimeError(
+                        'SAME_CHARACTER_SHAPE_SDF_HORIZONTAL_PADDING_UNAVAILABLE '
+                        f'character={replacement!r} shape_width={shape_width} '
+                        f'cell_width={cell["cell_width"]}'
+                    )
                 model, shape_sdf_report = single_native_glyph_sdf(
                     shape_donor, render_tg, inventory, labels,
-                    target_width=shape_width,
+                    target_width=shape_width, padding_x_px=shape_padding_x,
                 )
+                render_shape_width = shape_width + 2 * shape_padding_x
                 alpha, stroke_report = render_sdf(
-                    model, shape_width, render_height, row_refs, labels,
-                    stroke_cache=stroke_cache, minimum_stroke_offset=-2.50,
+                    model, render_shape_width, render_height, row_refs, labels,
+                    stroke_cache=stroke_cache,
                 )
                 alpha, edge_profile_report = _match_synthesized_alpha_profile(
                     alpha, target_render_alpha_q, replacement
