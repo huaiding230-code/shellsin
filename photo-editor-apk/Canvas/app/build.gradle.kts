@@ -49,7 +49,12 @@ abstract class AssembleGptReferencePayloadsTask : DefaultTask() {
         }
 
         assembleAsset("engine_", 7, "gpt_style_redraw_engine.py.xz")
-        assembleAsset("fonts_", 6, "gpt_style_fonts_v044_subset.zip")
+        val generatedFontBundle = project.file("src/main/assets/gpt_style_fonts_v044_subset.zip")
+        if (generatedFontBundle.isFile && generatedFontBundle.length() > 0L) {
+            generatedFontBundle.copyTo(output.resolve("gpt_style_fonts_v044_subset.zip"), overwrite = true)
+        } else {
+            assembleAsset("fonts_", 6, "gpt_style_fonts_v044_subset.zip")
+        }
         assembleAsset("adapter_", 1, "gpt_android_reference_adapter.py.xz")
     }
 }
