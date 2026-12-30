@@ -14,6 +14,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from receipt7_font_library_runtime import digit_candidates_meeting_strict_iou
 from gpt_reference_receipt_pipeline import (
     Glyph,
     audit_overlay_composite,
@@ -144,6 +145,19 @@ def run(requests: list[dict], ocr_hints: list[dict] | None = None) -> tuple[np.n
 
 def main() -> None:
     import hashlib
+
+    # Strict font-fit filtering must happen before pen-width ranking. A weak
+    # low-IoU family cannot win merely because its stroke is the right thickness.
+    fit_pool = [
+        {"name": "weak stroke-lookalike", "train_iou": 0.4593},
+        {"name": "strict family", "train_iou": 0.6120},
+        {"name": "boundary family", "train_iou": 0.5500},
+        {"name": "invalid score", "train_iou": float("nan")},
+    ]
+    qualified_fit_pool = digit_candidates_meeting_strict_iou(fit_pool)
+    assert [item["name"] for item in qualified_fit_pool] == [
+        "strict family", "boundary family"
+    ], "LOW_IOU_FONT_MUST_BE_FILTERED_BEFORE_STROKE_RANKING"
 
     # Regression: the photographed watermark's native '1' is 13x33 while
     # the edited date row is 34 px high. A one-pixel correction must keep the
