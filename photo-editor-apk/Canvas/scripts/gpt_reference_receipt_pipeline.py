@@ -2040,6 +2040,55 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             'allocation_failures': allocation_failures,
         }
 
+    # A failed bitmap-copy fit does not mean the character's shape is unavailable.
+    # Before generic-font synthesis, allow an exact same-character glyph from this
+    # document, in the same/adjacent row and at the same scale, to supply topology.
+    # Its pixels are NOT copied: a high-resolution SDF is rendered and calibrated
+    # to this target row's measured stroke distribution and AA coverage.
+    shape_donor_allocations = {}
+    reserved_shape_labels = set(target_labels)
+    for replacement, mode_report in native_mode_reports.items():
+        if mode_report['strategy'] != 'FONT_LIBRARY_SYNTHESIS':
+            continue
+        group_targets = [
+            (index, glyph, targets[index])
+            for index, glyph in enumerate(target_glyphs)
+            if str(targets[index]['replacement']) == replacement
+        ]
+        pending_allocations = {}
+        pending_labels = set()
+        for index, glyph, request in group_targets:
+            cell = target_cell_geometry(glyph, stats, target_labels)
+            other_centers = [
+                abs(float(other.cx) - float(glyph.cx))
+                for other in target_glyphs if other.label != glyph.label
+            ]
+            if other_centers:
+                advance_cap = int(math.floor(min(other_centers) - 2.0))
+                max_original_width = max(int(other.w) for other in target_glyphs)
+                cell['cell_width'] = min(
+                    int(cell['cell_width']), advance_cap, max_original_width + 1
+                )
+            donor, shape_report = choose_single_document_shape_donor(
+                replacement, glyph, inventory, labels, row_refs,
+                reserved_shape_labels | pending_labels,
+                int(cell['cell_width']), stroke_cache=stroke_cache,
+            )
+            if donor is None:
+                pending_allocations = {}
+                break
+            pending_allocations[glyph.label] = (donor, dict(shape_report or {}))
+            pending_labels.add(int(donor.label))
+        if len(pending_allocations) == len(group_targets) and pending_allocations:
+            shape_donor_allocations.update(pending_allocations)
+            reserved_shape_labels.update(pending_labels)
+            mode_report['strategy'] = 'SAME_DOCUMENT_EXACT_CHARACTER_SHAPE_SDF'
+            mode_report['synthesis_reason'] = 'PIXEL_DONOR_STYLE_REJECTED_EXACT_CHARACTER_SHAPE_AVAILABLE'
+            mode_report['shape_donor_count'] = len(pending_allocations)
+            mode_report['shape_donor_boxes'] = [
+                list(value[0].box) for value in pending_allocations.values()
+            ]
+
     # Sparse fallback is a row decision, not a per-character font roulette.
     # First fit one licensed font family to the untouched peer glyphs while
     # excluding every requested output digit. Every generated digit in this row
@@ -2203,7 +2252,10 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         target_render_alpha_q = (
             row_alpha_quantiles
             if len(target_glyphs) > 1 and (
-                allocation_report['strategy'] == 'FONT_LIBRARY_SYNTHESIS'
+                allocation_report['strategy'] in (
+                    'FONT_LIBRARY_SYNTHESIS',
+                    'SAME_DOCUMENT_EXACT_CHARACTER_SHAPE_SDF',
+                )
                 or replacement_counts.get(replacement, 0) > 1
             )
             else target_core_alpha_q
@@ -2317,6 +2369,60 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                                                'donor_coverage_calibration':coverage_report,
                                                'target_overlay_foreground_bgr':list(map(int,overlay_color))}})
         if pixel_donor is None:
+            shape_allocation = shape_donor_allocations.get(tg.label)
+            if shape_allocation is not None:
+                shape_donor, shape_donor_report = shape_allocation
+                shape_width = int(shape_donor_report['render_width_from_source_aspect_ratio'])
+                model, shape_sdf_report = single_native_glyph_sdf(
+                    shape_donor, render_tg, inventory, labels,
+                    target_width=shape_width,
+                )
+                alpha, stroke_report = render_sdf(
+                    model, shape_width, render_height, row_refs, labels,
+                    stroke_cache=stroke_cache,
+                )
+                alpha, edge_profile_report = _match_synthesized_alpha_profile(
+                    alpha, target_render_alpha_q, replacement
+                )
+                donor_binary = (component_mask(labels, shape_donor) > 0).astype(np.uint8)
+                output_binary = (alpha >= 128).astype(np.uint8)
+                donor_n, _ = cv2.connectedComponents(donor_binary, 8)
+                output_n, _ = cv2.connectedComponents(output_binary, 8)
+                donor_components = max(0, donor_n - 1)
+                output_components = max(0, output_n - 1)
+                if donor_components != output_components or output_components != 1:
+                    raise RuntimeError(
+                        'SAME_CHARACTER_SHAPE_SDF_TOPOLOGY_BROKEN '
+                        f'character={replacement!r} '
+                        f'source_components={donor_components} output_components={output_components}'
+                    )
+                render_x = int(round(render_tg.cx - alpha.shape[1] / 2.0))
+                plans.append({
+                    'mode': 'single_native_same_character_shape_sdf_weight_matched_v4',
+                    'glyph': tg, 'replacement': replacement, 'alpha': alpha,
+                    'origin': (render_x, int(render_y)), 'donor': shape_donor,
+                    'alpha_report': None, 'cell_geometry': cell,
+                    'max_ocr_bbox_width': float(cell['cell_width'] + 1),
+                    'overlay_color': list(map(int, overlay_color)),
+                    'render_report': {
+                        'shape_source': {
+                            'method': 'same_document_exact_character_shape_only',
+                            'donor_selection': shape_donor_report,
+                            'shape_sdf': shape_sdf_report,
+                            'native_pixel_copy_used': False,
+                            'other_character_contour_used': False,
+                        },
+                        'stroke': stroke_report,
+                        'edge_profile_match': edge_profile_report,
+                        'target_color': target_color_report,
+                        'target_original_alpha': target_alpha_report,
+                        'target_original_core_alpha_median': round(target_core_alpha, 4),
+                        'target_original_core_alpha_quantiles': target_core_alpha_q,
+                        'row_render_alpha_quantiles': target_render_alpha_q,
+                        'target_overlay_foreground_bgr': list(map(int, overlay_color)),
+                    },
+                })
+                continue
             # The replacement glyph is absent or no unused native sample passed
             # the strict photographic-alpha/geometry checks. Synthesize the
             # requested character from the fitted licensed font library first.
