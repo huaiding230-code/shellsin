@@ -1944,6 +1944,28 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
     )
     font_report['target_glyph_aspect_ratio'] = round(aspect, 4)
     font_report['target_glyph_natural_width_px'] = max(5, int(round(int(target.h) * aspect)))
+    # The full candidate pool has already been used for target-specific geometry,
+    # row-stroke ranking and width fallback. Keep only the best 120 peer-IoU
+    # configs in the emitted diagnostic report; always retain the selected one.
+    candidate_scores = list(font_report.get('candidate_scores', []))
+    if len(candidate_scores) > 120:
+        trimmed = sorted(
+            candidate_scores,
+            key=lambda item: float(item.get('train_iou', 0.0)),
+            reverse=True,
+        )[:120]
+        selected_configs = list(font_report.get('selected_candidates', []))
+        for selected in selected_configs:
+            if not any(
+                int(item.get('font_index', -1)) == int(selected.get('font_index', -2))
+                and float(item.get('xscale', -9)) == float(selected.get('xscale', -8))
+                and int(item.get('weight', -9)) == int(selected.get('weight', -8))
+                and float(item.get('shear', -9)) == float(selected.get('shear', -8))
+                for item in trimmed
+            ):
+                trimmed.append(selected)
+        font_report['candidate_scores_total'] = len(candidate_scores)
+        font_report['candidate_scores'] = trimmed
     if width_selection_report is not None:
         font_report['width_selection'] = width_selection_report
     font_report['candidate_target_aspect_ratios'] = candidate_aspects

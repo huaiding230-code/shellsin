@@ -219,7 +219,7 @@ def build_font_library_model(
             if target_class == "digit" else [tuple(int(v) for v in WEIGHTS)]
         )
         for weight_trial in weight_trials:
-            best=None
+            fitted=[]
             for xs in X_SCALES:
                 for weight in weight_trial:
                     for shear in SHEAR_SCALES:
@@ -238,18 +238,43 @@ def build_font_library_model(
                         if len(grouped)<min_types:
                             continue
                         score=float(np.mean([np.median(values) for values in grouped.values()]))
-                        if best is None or score>best['train_iou']:
-                            best={
-                                'font_index':int(fi),
-                                'name':metadata[fi]['name'],
-                                'train_iou':score,
-                                'xscale':float(xs),
-                                'weight':int(weight),
-                                'shear':float(shear),
-                                'matched_char_types':len(grouped),
-                            }
-            if best is not None:
-                results.append(best)
+                        fitted.append({
+                            'font_index':int(fi),
+                            'name':metadata[fi]['name'],
+                            'train_iou':score,
+                            'xscale':float(xs),
+                            'weight':int(weight),
+                            'shear':float(shear),
+                            'matched_char_types':len(grouped),
+                        })
+            if target_class == "digit":
+                # Keep three distinct geometry/scale candidates per pen weight.
+                # A single top-IoU transform can preserve peer silhouettes but
+                # lose the target glyph's complete flag, foot or stroke spread.
+                fitted.sort(
+                    key=lambda item: (
+                        -float(item['train_iou']),
+                        float(item['xscale']),
+                        abs(float(item['shear'])),
+                        float(item['shear']),
+                    )
+                )
+                chosen_configs=[]
+                seen_transforms=set()
+                for item in fitted:
+                    transform_key=(
+                        round(float(item['xscale']),4),
+                        round(float(item['shear']),4),
+                    )
+                    if transform_key in seen_transforms:
+                        continue
+                    seen_transforms.add(transform_key)
+                    chosen_configs.append(item)
+                    if len(chosen_configs)>=3:
+                        break
+                results.extend(chosen_configs)
+            elif fitted:
+                results.append(max(fitted,key=lambda item:item['train_iou']))
     minimum_candidates = 3 if target_class == "digit" else min(3,top_count)
     if len(results)<minimum_candidates:
         raise RuntimeError(
