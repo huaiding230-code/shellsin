@@ -435,16 +435,10 @@ def build_font_library_model(
             else:
                 fallback_family_compatible.append(entry)
 
-        family_fallback_applied = bool(
-            preferred_family is not None
-            and not same_family_compatible
-            and fallback_family_compatible
-        )
-        compatible = (
-            same_family_compatible
-            if same_family_compatible
-            else fallback_family_compatible
-        )
+        # Compare all structurally valid candidates. The preferred family is
+        # a tie-breaker after actual row-stroke fidelity, not a hard lock that
+        # can force a visibly wrong weight when a better licensed family exists.
+        compatible = same_family_compatible + fallback_family_compatible
         if not compatible:
             raise RuntimeError(
                 f"FONT_LIBRARY_NO_COMPLETE_STYLE_MATCHED_DIGIT character={target_character!r}: "
@@ -460,12 +454,17 @@ def build_font_library_model(
                 float(row[2]["stroke_errors"]["median"])
                 + float(row[2]["stroke_errors"]["mean"]),
                 float(row[2]["stroke_errors"]["p90"]),
+                0 if row[2]["preferred_family_match"] else 1,
                 -float(row[0]["train_iou"]),
                 abs(float(row[2]["width_ratio_to_peer_digits"]) - 1.0),
                 str(row[0]["name"]),
             )
         )
         selected_candidate, selected_mask, selected_report = compatible[0]
+        family_fallback_applied = bool(
+            preferred_family is not None
+            and not bool(selected_report["preferred_family_match"])
+        )
         model_reference_height = int(target_reference_height)
         model = _normalize_sdf(selected_mask)
         chosen = [dict(selected_candidate)]
@@ -482,6 +481,7 @@ def build_font_library_model(
             ),
             "preferred_shared_font_family": preferred_family,
             "family_fallback_applied": family_fallback_applied,
+            "family_preference_used_as_tie_breaker": True,
             "preferred_family_compatible_candidate_count": len(same_family_compatible),
             "fallback_family_compatible_candidate_count": len(fallback_family_compatible),
             "strictly_compatible_font_indexes": [
