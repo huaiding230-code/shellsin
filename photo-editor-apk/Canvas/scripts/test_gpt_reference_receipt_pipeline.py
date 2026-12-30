@@ -518,10 +518,15 @@ def main() -> None:
                 "family": selection.get("selected_font_family"),
                 "width_px": natural_width,
                 "selector_rendered_stroke_errors": selection.get("rendered_stroke_errors"),
+                "current_phase_pass": digit_stroke.get("current_phase_pass") is True,
                 "final_render_stroke_errors": digit_stroke.get("final_stroke_errors_px"),
-                "final_precision_pass": digit_stroke.get("final_precision_pass"),
+                "final_precision_pass": digit_stroke.get("final_precision_pass") is True,
                 "render_alpha_nonzero": int(np.count_nonzero(digit_alpha)),
-                "result": "PASS",
+                "result": (
+                    "PASS_FINAL_PRECISION"
+                    if digit_stroke.get("final_precision_pass") is True
+                    else "PASS_CURRENT_PHASE_ONLY"
+                ),
             }
         except Exception as failure:
             selection = (
@@ -553,6 +558,12 @@ def main() -> None:
         "shared_row_font_index": shared_font_index,
         "current_phase_required_px": "<0.1",
         "final_precision_target_px": "<0.01",
+        "final_precision_pass_count": sum(
+            1 for item in digit_selector_audit.values()
+            if item.get("final_precision_pass") is True
+        ),
+        "digit_count": len(digit_selector_audit),
+        "result_scope": "CURRENT_PHASE_ONLY_UNLESS_EVERY_DIGIT_REACHES_FINAL_PRECISION",
     }, ensure_ascii=False, indent=2))
     user_output, user_report, user_archives = run(USER_230000_REQUESTS, USER_230000_HINTS)
     assert user_report["algorithm"] == "gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6", (
@@ -749,7 +760,7 @@ def main() -> None:
             "pixel_audit": reproduction_report["final_pixel_audit"],
             "result": "PASS",
         },
-        "result": "PASS",
+        "result": "PASS_CURRENT_PHASE_ONLY",
     }, ensure_ascii=False, indent=2))
 
     if digit_render_failures:
