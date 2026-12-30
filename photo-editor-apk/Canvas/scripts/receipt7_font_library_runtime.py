@@ -163,6 +163,8 @@ def build_font_library_model(
     excluded_characters=None,
     preferred_font_index=None,
     max_target_width=None,
+    target_render_height=None,
+    stroke_reference_masks=None,
 ):
     """Fit candidate typefaces to untouched peers and optionally lock a row family."""
     library = np.load(io.BytesIO(bytes(font_library_bytes)), allow_pickle=False)
@@ -304,11 +306,16 @@ def build_font_library_model(
             glyph.shape[1] * target_reference_height / max(glyph.shape[0], 1)
             for glyph in digit_masks
         ]))
+        reference_masks = (
+            [np.asarray(mask, dtype=np.uint8) for mask in stroke_reference_masks]
+            if stroke_reference_masks is not None else
+            [glyph for _, glyph in observed]
+        )
         row_strokes = [
             profile for profile in (
                 render_runtime.stroke_stats(
-                    glyph, measurement_scale=render_runtime.STROKE_MEASURE_SCALE
-                ) for _, glyph in observed
+                    mask, measurement_scale=render_runtime.STROKE_MEASURE_SCALE
+                ) for mask in reference_masks
             )
             if profile is not None
         ]
@@ -326,6 +333,11 @@ def build_font_library_model(
         row_p90 = float(np.median([
             float(profile["p90"]) for profile in row_strokes
         ]))
+        output_height = int(target_render_height or target_reference_height)
+        if output_height < 7:
+            raise RuntimeError(
+                f"FONT_LIBRARY_DIGIT_RENDER_HEIGHT_INVALID value={output_height}"
+            )
 
         preferred_family = None
         if preferred_font_index is not None:
@@ -420,6 +432,111 @@ def build_font_library_model(
             median_error = abs(float(profile["median"]) - row_median)
             mean_error = abs(float(profile["mean"]) - row_mean)
             p90_error = abs(float(profile["p90"]) - row_p90)
+
+            # Rank the candidate by the stroke profile of the ACTUAL final
+            # source-resolution render, not by the pre-normalized font mask.
+            # _normalize_sdf + cubic 8x resize + 0.5 contour + INTER_AREA is
+            # the exact sequence used by gpt_reference_receipt_pipeline.render_sdf.
+            rendered_stroke = None
+            rendered_stroke_errors = None
+            rendered_best_offset = None
+            rendered_width = max(
+                5,
+                int(round(
+                    output_height * float(target_mask.shape[1])
+                    / max(float(target_mask.shape[0]), 1.0)
+                )),
+            )
+            if max_target_width is not None and rendered_width > int(max_target_width):
+                continue
+            candidate_model = _normalize_sdf(target_mask)
+            candidate_sdf_hi = cv2.resize(
+                candidate_model,
+                (rendered_width * 8, output_height * 8),
+                interpolation=cv2.INTER_CUBIC,
+            )
+            best_render_rank = None
+            for candidate_offset in np.arange(-1.50, 1.1001, 0.025):
+                alpha_hi = np.clip(0.5 + candidate_sdf_hi - float(candidate_offset), 0.0, 1.0)
+                candidate_alpha = cv2.resize(
+                    alpha_hi,
+                    (rendered_width, output_height),
+                    interpolation=cv2.INTER_AREA,
+                )
+                candidate_profile = render_runtime.stroke_stats(
+                    candidate_alpha,
+                    measurement_scale=render_runtime.STROKE_MEASURE_SCALE,
+                )
+                if candidate_profile is None:
+                    continue
+                output_solid = (candidate_alpha >= 0.5).astype(np.uint8)
+                output_components, _, output_stats, _ = cv2.connectedComponentsWithStats(
+                    output_solid, 8
+                )
+                if output_components != 2:
+                    continue
+                output_rows = np.count_nonzero(output_solid, axis=1)
+                output_coverage = float(np.count_nonzero(output_rows)) / max(output_height, 1)
+                if output_coverage < 0.80:
+                    continue
+                if target_character == "1":
+                    output_top = output_rows[:max(2, int(round(output_height * 0.28)))]
+                    output_bottom = output_rows[int(round(output_height * 0.78)):]
+                    output_middle = output_rows[
+                        int(round(output_height * 0.34)):max(
+                            int(round(output_height * 0.72)),
+                            int(round(output_height * 0.34)) + 1,
+                        )
+                    ]
+                    output_stem = (
+                        float(np.median(output_middle[output_middle > 0]))
+                        if np.any(output_middle > 0) else 0.0
+                    )
+                    if (
+                        int(np.count_nonzero(output_solid)) < max(
+                            18, int(round(output_height * 1.4))
+                        )
+                        or int(output_top.max(initial=0)) < max(
+                            3, int(round(rendered_width * 0.40))
+                        )
+                        or int(output_bottom.max(initial=0)) < max(
+                            3, int(round(rendered_width * 0.40))
+                        )
+                        or not len(output_middle)
+                        or np.any(output_middle == 0)
+                        or output_stem < 1.0
+                        or output_stem > 3.0
+                        or int(output_middle.max(initial=0)) > 4
+                    ):
+                        continue
+                render_median_error = abs(
+                    float(candidate_profile["median"]) - row_median
+                )
+                render_mean_error = abs(
+                    float(candidate_profile["mean"]) - row_mean
+                )
+                render_p90_error = abs(
+                    float(candidate_profile["p90"]) - row_p90
+                )
+                render_rank = (
+                    max(render_median_error, render_mean_error),
+                    render_median_error + render_mean_error,
+                    render_p90_error,
+                    abs(float(candidate_offset)),
+                    float(candidate_offset),
+                )
+                if best_render_rank is None or render_rank < best_render_rank:
+                    best_render_rank = render_rank
+                    rendered_stroke = candidate_profile
+                    rendered_stroke_errors = {
+                        "median": render_median_error,
+                        "mean": render_mean_error,
+                        "p90": render_p90_error,
+                    }
+                    rendered_best_offset = float(candidate_offset)
+            if rendered_stroke is None or rendered_stroke_errors is None:
+                continue
+
             item_report = {
                 "character": target_character,
                 "name": str(candidate["name"]),
@@ -452,6 +569,18 @@ def build_font_library_model(
                     "mean": round(mean_error, 4),
                     "p90": round(p90_error, 4),
                 },
+                "rendered_stroke": {
+                    "median": round(float(rendered_stroke["median"]), 5),
+                    "mean": round(float(rendered_stroke["mean"]), 5),
+                    "p90": round(float(rendered_stroke["p90"]), 5),
+                    "width_px": int(rendered_width),
+                    "height_px": int(output_height),
+                    "best_offset_px": round(float(rendered_best_offset), 5),
+                },
+                "rendered_stroke_errors": {
+                    key: round(float(value), 5)
+                    for key, value in rendered_stroke_errors.items()
+                },
             }
             candidate_geometry.append(item_report)
             entry = (candidate, target_mask, item_report)
@@ -473,12 +602,12 @@ def build_font_library_model(
         compatible.sort(
             key=lambda row: (
                 max(
-                    float(row[2]["stroke_errors"]["median"]),
-                    float(row[2]["stroke_errors"]["mean"]),
+                    float(row[2]["rendered_stroke_errors"]["median"]),
+                    float(row[2]["rendered_stroke_errors"]["mean"]),
                 ),
-                float(row[2]["stroke_errors"]["median"])
-                + float(row[2]["stroke_errors"]["mean"]),
-                float(row[2]["stroke_errors"]["p90"]),
+                float(row[2]["rendered_stroke_errors"]["median"])
+                + float(row[2]["rendered_stroke_errors"]["mean"]),
+                float(row[2]["rendered_stroke_errors"]["p90"]),
                 0 if row[2]["preferred_family_match"] else 1,
                 -float(row[0]["train_iou"]),
                 abs(float(row[2]["width_ratio_to_peer_digits"]) - 1.0),
@@ -499,6 +628,8 @@ def build_font_library_model(
             "candidate_count": len(candidate_geometry),
             "compatible_candidate_count": len(compatible),
             "reference_height_px": int(target_reference_height),
+            "render_height_px": int(output_height),
+            "rendered_stroke_errors": selected_report["rendered_stroke_errors"],
             "selected_font_index": int(selected_candidate["font_index"]),
             "selected_style_name": str(selected_candidate["name"]),
             "selected_font_family": str(
@@ -519,9 +650,13 @@ def build_font_library_model(
             "candidate_audit_top8": sorted(
                 candidate_geometry,
                 key=lambda item: (
-                    max(item["stroke_errors"]["median"], item["stroke_errors"]["mean"]),
-                    item["stroke_errors"]["median"] + item["stroke_errors"]["mean"],
-                    item["stroke_errors"]["p90"],
+                    max(
+                        item["rendered_stroke_errors"]["median"],
+                        item["rendered_stroke_errors"]["mean"],
+                    ),
+                    item["rendered_stroke_errors"]["median"]
+                    + item["rendered_stroke_errors"]["mean"],
+                    item["rendered_stroke_errors"]["p90"],
                     -item["train_iou"],
                 ),
             )[:8],

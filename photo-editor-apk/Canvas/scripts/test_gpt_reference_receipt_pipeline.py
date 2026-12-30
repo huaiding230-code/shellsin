@@ -389,6 +389,95 @@ def main() -> None:
         {"text": "0", "anchor_xy": [680.97, 1061.73], "confidence": 0.99, "selected": True},
         {"text": "0", "anchor_xy": [698.36, 1061.59], "confidence": 0.99, "selected": True},
     ])
+    # Run the complete 0-9 synthesis/render matrix BEFORE any batch assertion.
+    # Each digit is isolated so one failed target cannot hide the remaining nine.
+    original = cv2.imdecode(np.frombuffer(source_bytes, np.uint8), cv2.IMREAD_COLOR)
+    digit_prepared = prepare_reference_image_from_android(
+        original, USER_230000_HINTS, actual_sha, 25, 11
+    )
+    digit_reference_target = min(
+        (
+            glyph for glyph in digit_prepared["inventory"]
+            if glyph.char in "230" and abs(glyph.baseline - 1062.0) <= 3.0
+        ),
+        key=lambda glyph: abs(glyph.x - 622.27),
+    )
+    digit_style_refs = [
+        glyph for glyph in digit_prepared["inventory"]
+        if glyph.char.isascii() and glyph.char.isalnum()
+        and abs(glyph.baseline - digit_reference_target.baseline) <= 2.2
+        and abs(glyph.h - digit_reference_target.h) <= 2.0
+    ]
+    if len(digit_style_refs) < 3:
+        digit_style_refs = [digit_reference_target]
+    digit_render_height = int(round(np.median([g.h for g in digit_style_refs])))
+    digit_max_width = 24
+    font_bytes = FONT_LIBRARY.read_bytes()
+    digit_selector_audit = {}
+    digit_render_failures = {}
+    for digit in "0123456789":
+        try:
+            digit_model, digit_aspect, digit_fit = _font_fitted_glyph_model(
+                digit,
+                digit_reference_target,
+                digit_prepared["inventory"],
+                digit_prepared["binary"],
+                digit_prepared["labels"],
+                font_bytes,
+                max_cell_width=digit_max_width,
+                stroke_reference_glyphs=digit_style_refs,
+                target_render_height=digit_render_height,
+            )
+            natural_width = max(5, int(round(digit_render_height * digit_aspect)))
+            digit_alpha, digit_stroke = render_sdf(
+                digit_model,
+                natural_width,
+                digit_render_height,
+                digit_style_refs,
+                digit_prepared["labels"],
+            )
+            selection = digit_fit.get("target_shape_selection") or {}
+            assert digit_model.ndim == 2 and digit_model.size > 0
+            assert 0.0 < digit_aspect <= 1.5
+            assert selection.get("method") == "one_shared_digit_selector_0_to_9", (
+                f"DIGIT_SELECTOR_NOT_SHARED_FOR_{digit}: " + json.dumps(selection)
+            )
+            assert selection.get("character") == digit
+            assert selection.get("connected_components") == 1, (
+                f"DIGIT_GLYPH_TOPOLOGY_INVALID_{digit}: " + json.dumps(selection)
+            )
+            assert natural_width <= digit_max_width
+            assert digit_stroke.get("current_phase_pass") is True, (
+                f"DIGIT_RENDER_STROKE_STYLE_FAILED_{digit}: " + json.dumps(digit_stroke)
+            )
+            digit_selector_audit[digit] = {
+                "font": selection.get("selected_style_name"),
+                "family": selection.get("selected_font_family"),
+                "width_px": natural_width,
+                "selector_rendered_stroke_errors": selection.get("rendered_stroke_errors"),
+                "final_render_stroke_errors": digit_stroke.get("final_stroke_errors_px"),
+                "final_precision_pass": digit_stroke.get("final_precision_pass"),
+                "render_alpha_nonzero": int(np.count_nonzero(digit_alpha)),
+                "result": "PASS",
+            }
+        except Exception as failure:
+            digit_render_failures[digit] = str(failure)
+            digit_selector_audit[digit] = {
+                "result": "FAIL",
+                "reason": str(failure),
+            }
+    print(json.dumps({
+        "all_digit_render_matrix": digit_selector_audit,
+        "failed_digits": digit_render_failures,
+        "current_phase_required_px": "<0.1",
+        "final_precision_target_px": "<0.01",
+    }, ensure_ascii=False, indent=2))
+    if digit_render_failures:
+        raise RuntimeError(
+            "ALL_DIGIT_RENDER_MATRIX_FAILED: " +
+            json.dumps(digit_render_failures, ensure_ascii=False)
+        )
+
     user_output, user_report, user_archives = run(USER_230000_REQUESTS, USER_230000_HINTS)
     assert user_report["algorithm"] == "gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6", (
         "USER_230000_BATCH_MUST_REMAIN_ON_PRE_V5_RENDERER: "
@@ -412,50 +501,6 @@ def main() -> None:
     assert user_report["final_pixel_audit"]["pass"] is True
     assert user_report["final_pixel_audit"]["outside_allowed_pixels"] == 0
     assert user_report["final_pixel_audit"]["donor_source_changed_pixels"] == 0
-
-    # Exercise the same selector for all ten digits on the immutable receipt.
-    original = cv2.imdecode(np.frombuffer(source_bytes, np.uint8), cv2.IMREAD_COLOR)
-    digit_prepared = prepare_reference_image_from_android(
-        original, USER_230000_HINTS, actual_sha, 25, 11
-    )
-    digit_reference_target = min(
-        (
-            glyph for glyph in digit_prepared["inventory"]
-            if glyph.char in "230" and abs(glyph.baseline - 1062.0) <= 3.0
-        ),
-        key=lambda glyph: abs(glyph.x - 622.27),
-    )
-    font_bytes = FONT_LIBRARY.read_bytes()
-    digit_selector_audit = {}
-    for digit in "0123456789":
-        digit_model, digit_aspect, digit_fit = _font_fitted_glyph_model(
-            digit,
-            digit_reference_target,
-            digit_prepared["inventory"],
-            digit_prepared["binary"],
-            digit_prepared["labels"],
-            font_bytes,
-            max_cell_width=24,
-        )
-        selection = digit_fit.get("target_shape_selection") or {}
-        assert digit_model.ndim == 2 and digit_model.size > 0
-        assert 0.0 < digit_aspect <= 1.5
-        assert selection.get("method") == "one_shared_digit_selector_0_to_9", (
-            f"DIGIT_SELECTOR_NOT_SHARED_FOR_{digit}: " + json.dumps(selection)
-        )
-        assert selection.get("character") == digit
-        assert selection.get("connected_components") == 1, (
-            f"DIGIT_GLYPH_TOPOLOGY_INVALID_{digit}: " + json.dumps(selection)
-        )
-        assert selection.get("natural_width_px", 0) <= 24
-        assert selection.get("stroke_errors", {}).get("median") is not None
-        assert selection.get("stroke_errors", {}).get("mean") is not None
-        digit_selector_audit[digit] = {
-            "font": selection.get("selected_style_name"),
-            "family": selection.get("selected_font_family"),
-            "stroke_errors": selection.get("stroke_errors"),
-            "natural_width_px": selection.get("natural_width_px"),
-        }
 
     forward, report, archives = run(REQUESTS)
     reverse, reverse_report, reverse_archives = run(list(reversed(REQUESTS)))
@@ -618,7 +663,7 @@ def main() -> None:
         "pixel_audit": report["final_pixel_audit"],
         "forward_reverse_pixel_identical": True,
         "source_archives": len(archives),
-        "all_digit_font_selector_matrix": digit_selector_audit,
+        "all_digit_render_matrix": digit_selector_audit,
         "user_failure_reproduction": {
             "operation": "1032 -> 7789",
             "source_anchors": [request["target_anchor_xy"] for request in USER_FAILURE_REPRODUCTION_REQUESTS],

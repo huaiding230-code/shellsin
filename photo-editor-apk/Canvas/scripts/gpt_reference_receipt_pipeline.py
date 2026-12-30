@@ -569,56 +569,18 @@ def match_donor_alpha_to_target(alpha: np.ndarray, donor: Glyph, target: Glyph,
 
 
 def stroke_profile(mask, measurement_scale: int = 1):
-    """Measure medial-shaft width, optionally at subpixel edge precision.
-
-    At scale > 1, the input coverage is linearly supersampled before its
-    0.5 contour is measured. Source glyphs and rendered alpha therefore use
-    the same edge convention, while the returned widths remain in image pixels.
-    """
-    scale = max(1, int(measurement_scale))
-    coverage = np.asarray(mask, dtype=np.float32)
-    if coverage.ndim != 2 or coverage.size == 0:
+    """Use the same 32x distance-ridge measurement implementation as the APK."""
+    profile = _render_runtime.stroke_stats(
+        mask, measurement_scale=measurement_scale
+    )
+    if profile is None:
         return None
-    if float(np.max(coverage)) > 1.0:
-        coverage = coverage / 255.0
-    if scale > 1:
-        high = cv2.resize(
-            coverage,
-            (coverage.shape[1] * scale, coverage.shape[0] * scale),
-            interpolation=cv2.INTER_LINEAR,
-        )
-        solid = (high >= 0.5).astype(np.uint8)
-    else:
-        solid = (coverage > 0).astype(np.uint8)
-    if not np.any(solid):
-        return None
-    padded = np.pad(solid, 1, mode='constant')
-    distance = cv2.distanceTransform(
-        padded, cv2.DIST_L2, cv2.DIST_MASK_PRECISE
-    )[1:-1, 1:-1]
-    local_max = cv2.dilate(distance, np.ones((3, 3), np.uint8))
-    ridges = (distance > 0) & (distance >= local_max - 1e-4)
-    values = (distance[ridges] * 2.0 / float(scale)).astype(np.float32)
-    method = 'supersampled_distance_transform_local_ridges' if scale > 1 else 'distance_transform_local_ridges'
-    if values.size < 4:
-        values = (distance[solid > 0] * 2.0 / float(scale)).astype(np.float32)
-        method = 'supersampled_foreground_distance_fallback' if scale > 1 else 'foreground_distance_fallback'
-    if values.size == 0:
-        return None
-    low, high = np.percentile(values, [10.0, 90.0])
-    central = values[(values >= low) & (values <= high)]
-    if central.size < 4:
-        central = values
+    # Preserve the host report keys used by existing diagnostics/tests while
+    # sharing the exact measurement calculation with Chaquopy.
     return {
-        'median': float(np.median(values)),
-        'mean': float(np.mean(central)),
-        'p90': float(np.percentile(values, 90)),
-        'samples': int(len(values)),
-        'mean_samples': int(len(central)),
-        'measurement': method,
-        'measurement_scale': scale,
-        'ridge_mean': '10th_to_90th_percentile_trimmed',
-        'skeleton_implementation': 'opencv_distance_transform_ridge_v1',
+        **profile,
+        "measurement": profile.get("sample_method", "distance_transform_local_ridges"),
+        "skeleton_implementation": "opencv_distance_transform_ridge_v1",
     }
 
 
@@ -1733,7 +1695,9 @@ def _font_library_target_aspect_ratio(font_library_bytes: bytes, replacement: st
 def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, font_library_bytes,
                              max_cell_width: int | None = None,
                              shared_font_index: int | None = None,
-                             shared_sparse_characters: list[str] | None = None):
+                             shared_sparse_characters: list[str] | None = None,
+                             stroke_reference_glyphs: list | None = None,
+                             target_render_height: int | None = None):
     """Fit bundled licensed typefaces to untouched glyphs, then model the missing glyph."""
     if not font_library_bytes:
         raise RuntimeError(f'FONT_LIBRARY_UNAVAILABLE_FOR_SYNTHESIS character={replacement!r}')
@@ -1767,6 +1731,12 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         'text': g.char, 'x': int(g.x), 'y': int(g.y), 'w': int(g.w), 'h': int(g.h),
         'pixel_label': int(g.label),
     } for g in fit_glyphs]
+    render_height = int(target_render_height or target.h)
+    reference_glyphs = list(stroke_reference_glyphs or same_row)
+    stroke_reference_masks = [
+        component_mask(labels, glyph).astype(np.uint8)
+        for glyph in reference_glyphs
+    ]
     model, font_report = font_runtime.build_font_library_model(
         bytes(font_library_bytes), binary, observations,
         top_count=font_runtime.TOP_FONTS,
@@ -1776,12 +1746,14 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         excluded_characters=shared_sparse_characters,
         preferred_font_index=shared_font_index,
         max_target_width=max_cell_width,
+        target_render_height=render_height,
+        stroke_reference_masks=stroke_reference_masks,
     )
     best_score = max((float(item.get('train_iou', 0.0)) for item in font_report.get('candidate_scores', [])), default=0.0)
     if best_score < 0.55:
         raise RuntimeError(f'FONT_LIBRARY_STYLE_FIT_TOO_LOW character={replacement!r} score={best_score:.4f} required=0.55')
     aspect, candidate_aspects = _font_library_target_aspect_ratio(font_library_bytes, replacement, font_report)
-    unconstrained_width = max(5, int(round(int(target.h) * aspect)))
+    unconstrained_width = max(5, int(round(render_height * aspect)))
     width_selection_report = None
     if max_cell_width is not None and unconstrained_width > int(max_cell_width):
         # Do not squeeze a wide consensus glyph into the target cell. Re-rank
@@ -2614,6 +2586,8 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                     max_cell_width=int(cell['cell_width']),
                     shared_font_index=shared_row_font_index,
                     shared_sparse_characters=sparse_row_characters,
+                    stroke_reference_glyphs=style_refs,
+                    target_render_height=int(render_height),
                 )
                 font_synthesis_cache[font_cache_key] = cached_font_model
             model, aspect, font_report = cached_font_model
