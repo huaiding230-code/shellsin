@@ -1609,9 +1609,11 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         ).strip()
         shared_family = (
             selected_shape_family
-            or str(font_metadata[int(shared_font_index)].get('family', ''))
-            if shared_font_index is not None and replacement == '1' else None
-        )
+            or (
+                str(font_metadata[int(shared_font_index)].get('family', ''))
+                if shared_font_index is not None else ''
+            )
+        ) if replacement == '1' else None
         strictly_compatible_font_indexes = {
             int(value) for value in target_shape_selection.get(
                 'strictly_compatible_font_indexes', []
@@ -1622,20 +1624,22 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         width_candidates = []
         for candidate in font_report.get('candidate_scores', []):
             candidate_index = int(candidate.get('font_index', -1))
-            if shared_font_index is not None:
-                if replacement == '1' and shared_family:
-                    if str(font_metadata[candidate_index].get('family', '')) != shared_family:
-                        continue
-                    # Width fallback may only reconsider numeral-one designs
-                    # that passed the complete shape/stroke gate in the main
-                    # selector. A merely narrow but invalid glyph is not safe.
-                    if (
-                        strictly_compatible_font_indexes
-                        and candidate_index not in strictly_compatible_font_indexes
-                    ):
-                        continue
-                elif candidate_index != int(shared_font_index):
+            if replacement == '1':
+                if (
+                    shared_family
+                    and str(font_metadata[candidate_index].get('family', '')) != shared_family
+                ):
                     continue
+                # Width fallback may only reconsider numeral-one designs
+                # that passed the complete shape/stroke gate in the main
+                # selector. A merely narrow but invalid glyph is not safe.
+                if (
+                    strictly_compatible_font_indexes
+                    and candidate_index not in strictly_compatible_font_indexes
+                ):
+                    continue
+            elif shared_font_index is not None and candidate_index != int(shared_font_index):
+                continue
             candidate_score = float(candidate.get('train_iou', 0.0))
             if candidate_score < 0.55:
                 continue
