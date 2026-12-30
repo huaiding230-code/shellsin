@@ -17,6 +17,28 @@ CANONICAL_W = 128
 CANONICAL_H = 256
 MODEL_HEIGHT = 24
 
+STRICT_DIGIT_FONT_FIT_IOU_MINIMUM = 0.55
+
+
+def digit_candidates_meeting_strict_iou(candidates, minimum_iou=STRICT_DIGIT_FONT_FIT_IOU_MINIMUM):
+    """Filter by glyph-family similarity BEFORE stroke-width ranking.
+
+    Stroke width is only one part of style. A low-IoU font can accidentally win
+    the stroke-only ranking even when a more faithful family exists. Never let
+    that weaker candidate displace a font that meets the strict silhouette fit.
+    """
+    qualified = []
+    for candidate in candidates:
+        try:
+            score = float(candidate.get("train_iou", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(score) and score >= float(minimum_iou):
+            qualified.append(candidate)
+    return qualified
+
+
+
 
 def _tight_binary(mask):
     yy, xx = np.where(mask > 0)
@@ -366,7 +388,11 @@ def build_font_library_model(
         same_family_compatible = []
         fallback_family_compatible = []
         candidate_geometry = []
-        for candidate in results:
+        # Enforce strict silhouette similarity before comparing stroke widths.
+        # Otherwise a visually wrong font with matching thickness can win, then
+        # trigger a late failure even though better-fitting families exist.
+        strict_fit_candidates = digit_candidates_meeting_strict_iou(results)
+        for candidate in strict_fit_candidates:
             candidate_index = int(candidate["font_index"])
             candidate_family = str(metadata[candidate_index].get("family", ""))
             is_preferred_family = (
@@ -608,15 +634,40 @@ def build_font_library_model(
             else same_family_compatible + fallback_family_compatible
         )
         if not compatible:
+            top_fit_scores = sorted(
+                [
+                    {
+                        "font_index": int(item.get("font_index", -1)),
+                        "name": str(item.get("name", "")),
+                        "train_iou": round(float(item.get("train_iou", 0.0)), 6),
+                    }
+                    for item in results
+                ],
+                key=lambda item: item["train_iou"],
+                reverse=True,
+            )[:10]
+            strict_fit_diagnostic = {
+                "minimum_train_iou": STRICT_DIGIT_FONT_FIT_IOU_MINIMUM,
+                "qualified_candidate_count": len(strict_fit_candidates),
+                "all_candidate_count": len(results),
+                "top_training_candidates": top_fit_scores,
+                "geometry_compatible_candidate_count": len(candidate_geometry),
+            }
             if preferred_family is not None:
                 raise RuntimeError(
                     f"FONT_LIBRARY_SHARED_ROW_FAMILY_DIGIT_UNAVAILABLE "
                     f"character={target_character!r} family={preferred_family!r}: "
-                    + json.dumps(candidate_geometry, ensure_ascii=False)
+                    + json.dumps({
+                        **strict_fit_diagnostic,
+                        "candidate_geometry": candidate_geometry,
+                    }, ensure_ascii=False)
                 )
             raise RuntimeError(
                 f"FONT_LIBRARY_NO_COMPLETE_STYLE_MATCHED_DIGIT character={target_character!r}: "
-                + json.dumps(candidate_geometry, ensure_ascii=False)
+                + json.dumps({
+                    **strict_fit_diagnostic,
+                    "candidate_geometry": candidate_geometry,
+                }, ensure_ascii=False)
             )
 
         compatible.sort(
@@ -721,6 +772,13 @@ def build_font_library_model(
             and str(metadata[int(chosen[0]["font_index"])].get("family", "")) != preferred_family
         ),
         'training_char_types':char_types,'training_glyph_samples':len(observed),
+        'strict_digit_fit_iou_minimum': (
+            STRICT_DIGIT_FONT_FIT_IOU_MINIMUM if target_class == "digit" else None
+        ),
+        'strict_digit_fit_candidate_count': (
+            len(digit_candidates_meeting_strict_iou(results))
+            if target_class == "digit" else None
+        ),
         'sparse_peer_fit': len(observed) < (6 if target_class == "digit" else 12),
         'fit_evidence_level': ('ROBUST' if len(observed) >= (6 if target_class == "digit" else 12)
                                and char_types >= (3 if target_class == "digit" else 6)
