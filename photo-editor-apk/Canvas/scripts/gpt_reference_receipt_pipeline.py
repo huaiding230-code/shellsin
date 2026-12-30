@@ -928,16 +928,6 @@ def choose_document_pixel_donor(replacement: str, target: Glyph, inventory: list
         max_width_delta = max(2, int(round(target.h * 0.40)))
         if abs(g.h - target.h) > 2 or abs(g.w - target.w) > max_width_delta:
             continue
-        # A native donor is eligible only when its pixel geometry can be moved
-        # to the target cell without a fractional horizontal shift. This keeps
-        # the copied antialias mask 1:1; parity-mismatched donors are rejected.
-        target_box_center = float(target.x) + float(target.w) / 2.0
-        donor_center_error = abs(
-            (target_box_center - float(g.w) / 2.0)
-            - round(target_box_center - float(g.w) / 2.0)
-        )
-        if donor_center_error > 0.01:
-            continue
         profile = cached_stroke_profile(labels, g, cache)
         if not profile:
             continue
@@ -945,25 +935,13 @@ def choose_document_pixel_donor(replacement: str, target: Glyph, inventory: list
         mean_err = abs(float(profile['mean']) - ref_mean)
         baseline_delta = abs(g.baseline-target.baseline)
         same_row = (baseline_delta <= 1.0 and abs(g.h-target.h) <= 1.0)
-        # Preserve the original glyph pixels when the exact requested character
-        # exists in this document at the same cap-height and its width can be
-        # centred on the destination without resampling. The row-wide stroke
-        # median is not a valid rejection test for a different digit's natural
-        # shaft shape (for example, a 5 can be heavier than a 0).
-        same_character_cap_height_native = (
-            abs(g.h-target.h) <= 1.0
-            and abs(g.w-target.w) <= 2
-            and abs(g.angle_deg-target.angle_deg) <= 0.25
-            and donor_center_error <= 0.01
-        )
         # In a monospaced receipt, the immediately adjacent printed row often
         # contains the only native 5/7. A one-pixel size match and <= one row
         # pitch are accepted as a real glyph donor, with baseline normalized.
         near_same_style_row = (baseline_delta <= 35.0 and abs(g.h-target.h) <= 1.0
                                and abs(g.w-target.w) <= 1.0)
         exact_geometry_native = (g.h == target.h and g.w == target.w)
-        if (not same_row and not near_same_style_row and not exact_geometry_native
-                and not same_character_cap_height_native):
+        if not same_row and not near_same_style_row and not exact_geometry_native:
             if med_err > max(0.45, ref_med * 0.16):
                 continue
             if mean_err > max(0.30, ref_mean * 0.12):
@@ -973,19 +951,14 @@ def choose_document_pixel_donor(replacement: str, target: Glyph, inventory: list
             + 1.2 * med_err + 0.9 * mean_err
             + 0.0030 * baseline_delta
         )
-        priority = 0 if same_row else (
-            1 if near_same_style_row else (
-                2 if (exact_geometry_native or same_character_cap_height_native) else 3
-            )
-        )
-        candidates.append((priority, score, g, profile, med_err, mean_err, same_row,
-                           near_same_style_row, baseline_delta, same_character_cap_height_native))
+        priority = 0 if same_row else (1 if near_same_style_row else (2 if exact_geometry_native else 3))
+        candidates.append((priority, score, g, profile, med_err, mean_err, same_row, near_same_style_row, baseline_delta))
     if not candidates:
         return None, {'reason':'NO_STYLE_COMPATIBLE_DOCUMENT_PIXEL_DONOR',
                       'replacement':replacement,'target_box':list(target.box),
                       'row_reference':{'median':ref_med,'mean':ref_mean}}
     candidates.sort(key=lambda x:(x[0],x[1],x[2].label))
-    _, _, donor, profile, med_err, mean_err, same_row, near_same_style_row, baseline_delta, same_character_cap_height_native = candidates[0]
+    _, _, donor, profile, med_err, mean_err, same_row, near_same_style_row, baseline_delta = candidates[0]
     return donor, {
         'method':'same_document_native_antialiased_pixel_donor',
         'donor_box':list(donor.box),
@@ -996,8 +969,6 @@ def choose_document_pixel_donor(replacement: str, target: Glyph, inventory: list
         'same_visual_row_donor':bool(same_row),
         'near_same_style_row_donor':bool(near_same_style_row),
         'exact_geometry_native_donor':bool(donor.w == target.w and donor.h == target.h),
-        'same_character_cap_height_native_donor':bool(same_character_cap_height_native),
-        'donor_center_alignment_error_px':0.0,
         'baseline_delta_px':round(float(baseline_delta),2),
         'no_glyph_style_resynthesis':True,
     }
@@ -1176,10 +1147,7 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     if abs(prof['median']-target_med) > med_tol or abs(prof['mean']-target_mean) > mean_tol:
         raise RuntimeError(
             f'SDF_STROKE_STYLE_MISMATCH median={prof["median"]:.3f}/{target_med:.3f} '
-            f'mean={prof["mean"]:.3f}/{target_mean:.3f} strict_tolerance=({med_tol:.3f},{mean_tol:.3f}) '
-            f'best_offset={offset:.4f} '
-            f'output_profile={json.dumps(prof, ensure_ascii=False)} '
-            f'target_shape={(int(target_w), int(target_h))} model_shape={tuple(model.shape)}'
+            f'mean={prof["mean"]:.3f}/{target_mean:.3f} strict_tolerance=({med_tol:.3f},{mean_tol:.3f})'
         )
     return (np.clip(alpha*255,0,255).astype(np.uint8)), {
         'supersampling_scale': scale,
@@ -1224,36 +1192,19 @@ def single_document_shape_donor_is_reliable(report: dict | None) -> tuple[bool, 
     }
 
 
-def single_native_glyph_sdf(donor: Glyph, target: Glyph, inventory, labels,
-                           target_width: int | None = None, padding_x_px: int = 0):
-    """Build a high-resolution SDF from one real document glyph, preserving topology.
-
-    Optional horizontal background padding gives the SDF room to reconstruct a
-    heavier row-matched shaft without clipping at the original tight glyph bounds.
-    Vertical geometry is deliberately not padded or rescaled: cap height and
-    baseline remain exactly fixed to the target row.
-    """
+def single_native_glyph_sdf(donor: Glyph, target: Glyph, inventory, labels, target_width: int | None = None):
+    """Build a high-resolution SDF from one real document glyph, preserving its topology."""
     mask = component_mask(labels, donor)
-    padding_x_px = max(0, int(padding_x_px))
-    sdf_mask = (
-        np.pad(mask, ((0, 0), (padding_x_px, padding_x_px)),
-               mode='constant', constant_values=0)
-        if padding_x_px else mask
-    )
-    sdf = signed_distance(sdf_mask)
+    sdf = signed_distance(mask)
     output_width = int(target_width if target_width is not None else target.w)
     if output_width < 2 or output_width > max(target.w + 6, 2 * target.w):
         raise RuntimeError(f'SINGLE_DOCUMENT_GLYPH_TARGET_WIDTH_UNSAFE width={output_width} target={target.box}')
-    render_width = output_width + 2 * padding_x_px
-    model = cv2.resize(sdf, (render_width * 4, target.h * 4), interpolation=cv2.INTER_CUBIC)
+    model = cv2.resize(sdf, (output_width * 4, target.h * 4), interpolation=cv2.INTER_CUBIC)
     return model, {
         'method': 'single_native_document_glyph_sdf_4x',
         'donor_box': list(donor.box),
         'target_box': list(target.box),
-        'render_size_wh': [render_width, int(target.h)],
-        'base_character_width_px': output_width,
-        'horizontal_sdf_padding_px_each_side': padding_x_px,
-        'vertical_padding_px': 0,
+        'render_size_wh': [output_width, int(target.h)],
         'donor_native_aspect_ratio': round(float(donor.w) / max(float(donor.h), 1.0), 4),
         'sample_count': 1,
         'shape_source_is_actual_document_glyph': True,
@@ -1304,20 +1255,14 @@ def choose_single_document_shape_donor(replacement: str, target: Glyph, inventor
         med_err = abs(float(profile['median']) - row_med) if row_med else 0.0
         mean_err = abs(float(profile['mean']) - row_mean) if row_mean else 0.0
         baseline_delta = abs(float(glyph.baseline) - float(target.baseline))
-        # Use exact-character samples from other printed rows when no reliable
-        # nearby sample exists. Cap height/advance remain mandatory, and the
-        # larger distance is bounded to receipt-scale rows (not arbitrary UI text).
-        max_shape_source_baseline_delta = max(35.0, min(600.0, target_h * 12.0))
+        # Shape evidence must be from the target visual row or a genuinely
+        # adjacent row of the same scale. Never borrow the status-bar clock
+        # merely because its character, height and aspect ratio happen to fit.
+        max_shape_source_baseline_delta = max(4.0, min(35.0, target_h * 1.30))
         if baseline_delta > max_shape_source_baseline_delta:
             continue
-        reliability_ok, reliability_report = single_document_shape_donor_is_reliable({
-            'donor_stroke': profile,
-            'target_row_stroke_reference': {'median': row_med, 'mean': row_mean},
-        })
-        if not reliability_ok:
-            continue
         # Shape evidence is preferred by size/aspect and proximity; unlike a pixel
-        # donor, stable same-character contour weight is reconstructed to the row.
+        # donor, stroke mismatch is not a rejection because render_sdf recalibrates it.
         score = (height_delta * 2.0 + abs(expected_width - int(cell_width)) * 0.35
                  + abs(source_ratio - float(target.w) / max(float(target.h), 1.0)) * 12.0
                  + med_err * 0.65 + mean_err * 0.35
@@ -1342,9 +1287,6 @@ def choose_single_document_shape_donor(replacement: str, target: Glyph, inventor
         'candidate_count': len(candidates),
         'score': round(float(score), 4),
         'baseline_delta_px': round(float(abs(glyph.baseline - target.baseline)), 2),
-        'stroke_measurement': profile.get('measurement'),
-        'stroke_profile_is_stable_for_shape_sourcing': bool(reliability_ok),
-        'cross_row_shape_source_max_baseline_delta_px': round(float(max_shape_source_baseline_delta), 2),
     }
 
 
@@ -2098,55 +2040,6 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             'allocation_failures': allocation_failures,
         }
 
-    # A failed bitmap-copy fit does not mean the character's shape is unavailable.
-    # Before generic-font synthesis, allow an exact same-character glyph from this
-    # document, in the same/adjacent row and at the same scale, to supply topology.
-    # Its pixels are NOT copied: a high-resolution SDF is rendered and calibrated
-    # to this target row's measured stroke distribution and AA coverage.
-    shape_donor_allocations = {}
-    reserved_shape_labels = set(target_labels)
-    for replacement, mode_report in native_mode_reports.items():
-        if mode_report['strategy'] != 'FONT_LIBRARY_SYNTHESIS':
-            continue
-        group_targets = [
-            (index, glyph, targets[index])
-            for index, glyph in enumerate(target_glyphs)
-            if str(targets[index]['replacement']) == replacement
-        ]
-        pending_allocations = {}
-        pending_labels = set()
-        for index, glyph, request in group_targets:
-            cell = target_cell_geometry(glyph, stats, target_labels)
-            other_centers = [
-                abs(float(other.cx) - float(glyph.cx))
-                for other in target_glyphs if other.label != glyph.label
-            ]
-            if other_centers:
-                advance_cap = int(math.floor(min(other_centers) - 2.0))
-                max_original_width = max(int(other.w) for other in target_glyphs)
-                cell['cell_width'] = min(
-                    int(cell['cell_width']), advance_cap, max_original_width + 1
-                )
-            donor, shape_report = choose_single_document_shape_donor(
-                replacement, glyph, inventory, labels, row_refs,
-                reserved_shape_labels | pending_labels,
-                int(cell['cell_width']), stroke_cache=stroke_cache,
-            )
-            if donor is None:
-                pending_allocations = {}
-                break
-            pending_allocations[glyph.label] = (donor, dict(shape_report or {}))
-            pending_labels.add(int(donor.label))
-        if len(pending_allocations) == len(group_targets) and pending_allocations:
-            shape_donor_allocations.update(pending_allocations)
-            reserved_shape_labels.update(pending_labels)
-            mode_report['strategy'] = 'SAME_DOCUMENT_EXACT_CHARACTER_SHAPE_SDF'
-            mode_report['synthesis_reason'] = 'PIXEL_DONOR_STYLE_REJECTED_EXACT_CHARACTER_SHAPE_AVAILABLE'
-            mode_report['shape_donor_count'] = len(pending_allocations)
-            mode_report['shape_donor_boxes'] = [
-                list(value[0].box) for value in pending_allocations.values()
-            ]
-
     # Sparse fallback is a row decision, not a per-character font roulette.
     # First fit one licensed font family to the untouched peer glyphs while
     # excluding every requested output digit. Every generated digit in this row
@@ -2310,10 +2203,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         target_render_alpha_q = (
             row_alpha_quantiles
             if len(target_glyphs) > 1 and (
-                allocation_report['strategy'] in (
-                    'FONT_LIBRARY_SYNTHESIS',
-                    'SAME_DOCUMENT_EXACT_CHARACTER_SHAPE_SDF',
-                )
+                allocation_report['strategy'] == 'FONT_LIBRARY_SYNTHESIS'
                 or replacement_counts.get(replacement, 0) > 1
             )
             else target_core_alpha_q
@@ -2326,11 +2216,8 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             row_mean = float(np.median([v['mean'] for v in row_profiles])) if row_profiles else 0.0
             # 5/7 are sensitive to low-resolution diagonal aliasing. Normalize
             # them and any donor with a visibly different stroke distribution.
-            donor_is_same_row_style_source = (
-                donor_selection_report.get('same_visual_row_donor')
-                or donor_selection_report.get('near_same_style_row_donor')
-                or donor_selection_report.get('same_character_cap_height_native_donor')
-            )
+            donor_is_same_row_style_source = (donor_selection_report.get('same_visual_row_donor') or
+                                               donor_selection_report.get('near_same_style_row_donor'))
             exact_native_geometry = (pixel_donor.w == tg.w and pixel_donor.h == tg.h)
             native_fit_unsafe = native_pixel_donor_fit_is_unsafe(
                 pixel_donor.w, pixel_donor.h, tg.h,
@@ -2390,49 +2277,14 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                 alpha, donor_origin, alpha_report = local_background_and_alpha(
                     source, labels, pixel_donor, donor_color
                 )
-                if donor_selection_report.get('same_character_cap_height_native_donor'):
-                    # Exact-character, same-cap-height source pixels are the
-                    # reference glyph. Do not reshape their antialias coverage
-                    # to imitate a different digit's q10 profile.
-                    donor_median, donor_quantiles = centerline_alpha_median(
-                        alpha, donor_origin, labels, pixel_donor
-                    )
-                    coverage_report = {
-                        'method': 'preserve_exact_same_character_native_antialias_1_to_1',
-                        'donor_centerline_alpha_median': round(float(donor_median), 4),
-                        'donor_centerline_alpha_quantiles': donor_quantiles,
-                        'gamma_remap_applied': False,
-                        'edge_smoothing_applied': False,
-                        'alpha_resampling_applied': False,
-                        'reason': 'same_character_same_cap_height_pixel_donor',
-                    }
-                    # A donor may be one source pixel narrower than the OCR
-                    # component box while its antialiased support reaches the
-                    # original target width. The target's unedited source width
-                    # is therefore the native copy ceiling; never compress it.
-                    cell['cell_width_before_native_allowance'] = int(cell['cell_width'])
-                    native_width_allowance = max(
-                        int(cell['cell_width']), int(tg.w), int(pixel_donor.w)
-                    )
-                    cell['cell_width'] = native_width_allowance
-                    alpha = np.clip(np.rint(np.asarray(alpha, np.float32) * 255.0),
-                                    0, 255).astype(np.uint8)
-                else:
-                    alpha, coverage_report = match_donor_alpha_to_target(
-                        alpha, pixel_donor, tg, donor_origin, labels, target_core_alpha,
-                        target_core_q10=target_core_alpha_q[0],
-                        target_core_quantiles=target_core_alpha_q,
-                    )
+                alpha, coverage_report = match_donor_alpha_to_target(
+                    alpha, pixel_donor, tg, donor_origin, labels, target_core_alpha,
+                    target_core_q10=target_core_alpha_q[0],
+                    target_core_quantiles=target_core_alpha_q,
+                )
                 alpha, render_origin, fit_report = fit_native_alpha_to_cell(
                     alpha, pixel_donor, render_tg, cell['cell_width']
                 )
-                if (donor_selection_report.get('same_character_cap_height_native_donor')
-                        and fit_report.get('interpolation') != 'none'):
-                    raise RuntimeError(
-                        'NATIVE_SAME_CHARACTER_ALPHA_RESAMPLING_FORBIDDEN ' +
-                        json.dumps({'donor': list(pixel_donor.box), 'target': list(tg.box),
-                                    'fit': fit_report}, ensure_ascii=False)
-                    )
             except RuntimeError as failure:
                 message = str(failure)
                 if not message.startswith((
@@ -2465,70 +2317,6 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                                                'donor_coverage_calibration':coverage_report,
                                                'target_overlay_foreground_bgr':list(map(int,overlay_color))}})
         if pixel_donor is None:
-            shape_allocation = shape_donor_allocations.get(tg.label)
-            if shape_allocation is not None:
-                shape_donor, shape_donor_report = shape_allocation
-                shape_width = int(shape_donor_report['render_width_from_source_aspect_ratio'])
-                shape_padding_x = min(
-                    1, max(0, (int(cell['cell_width']) - shape_width) // 2)
-                )
-                if shape_padding_x < 1:
-                    raise RuntimeError(
-                        'SAME_CHARACTER_SHAPE_SDF_HORIZONTAL_PADDING_UNAVAILABLE '
-                        f'character={replacement!r} shape_width={shape_width} '
-                        f'cell_width={cell["cell_width"]}'
-                    )
-                model, shape_sdf_report = single_native_glyph_sdf(
-                    shape_donor, render_tg, inventory, labels,
-                    target_width=shape_width, padding_x_px=shape_padding_x,
-                )
-                render_shape_width = shape_width + 2 * shape_padding_x
-                alpha, stroke_report = render_sdf(
-                    model, render_shape_width, render_height, row_refs, labels,
-                    stroke_cache=stroke_cache,
-                )
-                alpha, edge_profile_report = _match_synthesized_alpha_profile(
-                    alpha, target_render_alpha_q, replacement
-                )
-                donor_binary = (component_mask(labels, shape_donor) > 0).astype(np.uint8)
-                output_binary = (alpha >= 128).astype(np.uint8)
-                donor_n, _ = cv2.connectedComponents(donor_binary, 8)
-                output_n, _ = cv2.connectedComponents(output_binary, 8)
-                donor_components = max(0, donor_n - 1)
-                output_components = max(0, output_n - 1)
-                if donor_components != output_components or output_components != 1:
-                    raise RuntimeError(
-                        'SAME_CHARACTER_SHAPE_SDF_TOPOLOGY_BROKEN '
-                        f'character={replacement!r} '
-                        f'source_components={donor_components} output_components={output_components}'
-                    )
-                render_x = int(round(render_tg.cx - alpha.shape[1] / 2.0))
-                plans.append({
-                    'mode': 'single_native_same_character_shape_sdf_weight_matched_v4',
-                    'glyph': tg, 'replacement': replacement, 'alpha': alpha,
-                    'origin': (render_x, int(render_y)), 'donor': shape_donor,
-                    'alpha_report': None, 'cell_geometry': cell,
-                    'max_ocr_bbox_width': float(cell['cell_width'] + 1),
-                    'overlay_color': list(map(int, overlay_color)),
-                    'render_report': {
-                        'shape_source': {
-                            'method': 'same_document_exact_character_shape_only',
-                            'donor_selection': shape_donor_report,
-                            'shape_sdf': shape_sdf_report,
-                            'native_pixel_copy_used': False,
-                            'other_character_contour_used': False,
-                        },
-                        'stroke': stroke_report,
-                        'edge_profile_match': edge_profile_report,
-                        'target_color': target_color_report,
-                        'target_original_alpha': target_alpha_report,
-                        'target_original_core_alpha_median': round(target_core_alpha, 4),
-                        'target_original_core_alpha_quantiles': target_core_alpha_q,
-                        'row_render_alpha_quantiles': target_render_alpha_q,
-                        'target_overlay_foreground_bgr': list(map(int, overlay_color)),
-                    },
-                })
-                continue
             # The replacement glyph is absent or no unused native sample passed
             # the strict photographic-alpha/geometry checks. Synthesize the
             # requested character from the fitted licensed font library first.
