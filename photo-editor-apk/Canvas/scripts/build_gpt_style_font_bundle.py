@@ -19,7 +19,7 @@ FONT_SOURCES = {
     "noto_semicondensed.ttf": Path("/usr/share/fonts/truetype/noto/NotoSans-SemiCondensedExtraLight.ttf"),
 }
 LICENSE_SOURCES = {
-    "LICENSE-Liberation.txt": Path("/usr/share/doc/fonts-liberation2/copyright"),
+    "LICENSE-Liberation.txt": Path("/usr/share/doc/fonts-liberation-sans-narrow/copyright"),
     "LICENSE-Noto.txt": Path("/usr/share/doc/fonts-noto-core/copyright"),
     "LICENSE-Roboto.txt": Path("/usr/share/doc/fonts-roboto-unhinted/copyright"),
     "LICENSE-URW-Base35.txt": Path("/usr/share/doc/fonts-urw-base35/copyright"),
