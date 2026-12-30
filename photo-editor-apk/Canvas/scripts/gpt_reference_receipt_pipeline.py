@@ -1603,10 +1603,20 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         char_index = {char: index for index, char in enumerate(charset)}
         if replacement not in char_index:
             raise RuntimeError(f'FONT_LIBRARY_TARGET_GLYPH_MISSING character={replacement!r}')
+        target_shape_selection = font_report.get('target_shape_selection', {}) or {}
+        selected_shape_family = str(
+            target_shape_selection.get('selected_font_family', '')
+        ).strip()
         shared_family = (
-            str(font_metadata[int(shared_font_index)].get('family', ''))
+            selected_shape_family
+            or str(font_metadata[int(shared_font_index)].get('family', ''))
             if shared_font_index is not None and replacement == '1' else None
         )
+        strictly_compatible_font_indexes = {
+            int(value) for value in target_shape_selection.get(
+                'strictly_compatible_font_indexes', []
+            )
+        }
         packed, offsets, shapes = library['data'], library['offsets'], library['shapes']
         compatible = []
         width_candidates = []
@@ -1615,6 +1625,14 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
             if shared_font_index is not None:
                 if replacement == '1' and shared_family:
                     if str(font_metadata[candidate_index].get('family', '')) != shared_family:
+                        continue
+                    # Width fallback may only reconsider numeral-one designs
+                    # that passed the complete shape/stroke gate in the main
+                    # selector. A merely narrow but invalid glyph is not safe.
+                    if (
+                        strictly_compatible_font_indexes
+                        and candidate_index not in strictly_compatible_font_indexes
+                    ):
                         continue
                 elif candidate_index != int(shared_font_index):
                     continue
