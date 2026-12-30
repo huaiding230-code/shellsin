@@ -48,8 +48,8 @@ abstract class AssembleGptReferencePayloadsTask : DefaultTask() {
             output.resolve(fileName).writeBytes(bytes)
         }
 
-        assembleAsset("engine_", 4, "gpt_style_redraw_engine.py.xz")
-        assembleAsset("fonts_", 3, "gpt_style_fonts_v044_subset.zip")
+        assembleAsset("engine_", 7, "gpt_style_redraw_engine.py.xz")
+        assembleAsset("fonts_", 6, "gpt_style_fonts_v044_subset.zip")
         assembleAsset("adapter_", 1, "gpt_android_reference_adapter.py.xz")
     }
 }
