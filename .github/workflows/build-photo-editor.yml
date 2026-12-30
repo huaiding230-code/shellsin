@@ -251,7 +251,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   build-release-apk:
-    needs: prepare-garnet-model
+    needs:
+      - prepare-garnet-model
+      - build
+      - android-instrumentation
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
