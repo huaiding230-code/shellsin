@@ -25,7 +25,7 @@ LICENSE_SOURCES = {
     "LICENSE-URW-Base35.txt": Path("/usr/share/doc/fonts-urw-base35/copyright"),
 }
 ASCII = "".join(chr(code) for code in range(32, 127))
-DIGITS = "0123456789"
+SUPPORTED_CHARS = ASCII[1:]
 
 def subset_font(source: Path, target: Path) -> None:
     font = TTFont(str(source), recalcBBoxes=False, recalcTimestamp=False)
@@ -52,7 +52,7 @@ def main() -> None:
         root = Path(tmp)
         for name, source in FONT_SOURCES.items():
             subset_font(source, root / name)
-        paths = {digit: list(FONT_SOURCES.keys()) for digit in DIGITS}
+        paths = {character: list(FONT_SOURCES.keys()) for character in SUPPORTED_CHARS}
         (root / "font_paths.json").write_text(
             json.dumps(paths, ensure_ascii=False, sort_keys=True), encoding="utf-8"
         )
@@ -68,7 +68,7 @@ def main() -> None:
         names = set(bundle.namelist())
         if "font_paths.json" not in names or not set(FONT_SOURCES).issubset(names):
             raise SystemExit("GPT_FONT_BUNDLE_SELF_CHECK_FAILED")
-        if len(json.loads(bundle.read("font_paths.json"))) != 10:
+        if len(json.loads(bundle.read("font_paths.json"))) != len(SUPPORTED_CHARS):
             raise SystemExit("GPT_FONT_BUNDLE_DIGIT_MAP_SELF_CHECK_FAILED")
     print(f"GPT 0.4.4 font bundle: {output.stat().st_size} bytes")
     
