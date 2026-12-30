@@ -1275,14 +1275,20 @@ def choose_single_document_shape_donor(replacement: str, target: Glyph, inventor
         med_err = abs(float(profile['median']) - row_med) if row_med else 0.0
         mean_err = abs(float(profile['mean']) - row_mean) if row_mean else 0.0
         baseline_delta = abs(float(glyph.baseline) - float(target.baseline))
-        # Shape evidence must be from the target visual row or a genuinely
-        # adjacent row of the same scale. Never borrow the status-bar clock
-        # merely because its character, height and aspect ratio happen to fit.
-        max_shape_source_baseline_delta = max(4.0, min(35.0, target_h * 1.30))
+        # Use exact-character samples from other printed rows when no reliable
+        # nearby sample exists. Cap height/advance remain mandatory, and the
+        # larger distance is bounded to receipt-scale rows (not arbitrary UI text).
+        max_shape_source_baseline_delta = max(35.0, min(600.0, target_h * 12.0))
         if baseline_delta > max_shape_source_baseline_delta:
             continue
+        reliability_ok, reliability_report = single_document_shape_donor_is_reliable({
+            'donor_stroke': profile,
+            'target_row_stroke_reference': {'median': row_med, 'mean': row_mean},
+        })
+        if not reliability_ok:
+            continue
         # Shape evidence is preferred by size/aspect and proximity; unlike a pixel
-        # donor, stroke mismatch is not a rejection because render_sdf recalibrates it.
+        # donor, stable same-character contour weight is reconstructed to the row.
         score = (height_delta * 2.0 + abs(expected_width - int(cell_width)) * 0.35
                  + abs(source_ratio - float(target.w) / max(float(target.h), 1.0)) * 12.0
                  + med_err * 0.65 + mean_err * 0.35
@@ -1307,6 +1313,9 @@ def choose_single_document_shape_donor(replacement: str, target: Glyph, inventor
         'candidate_count': len(candidates),
         'score': round(float(score), 4),
         'baseline_delta_px': round(float(abs(glyph.baseline - target.baseline)), 2),
+        'stroke_measurement': profile.get('measurement'),
+        'stroke_profile_is_stable_for_shape_sourcing': bool(reliability_ok),
+        'cross_row_shape_source_max_baseline_delta_px': round(float(max_shape_source_baseline_delta), 2),
     }
 
 
