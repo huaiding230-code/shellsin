@@ -382,8 +382,8 @@ def build_font_library_model(
                 and top_span >= 3
                 and bottom_span >= 3
                 and tapered_flag
-                and median_error <= 0.35
-                and mean_error <= 0.45
+                and median_error < 0.1
+                and mean_error < 0.1
             ):
                 if is_preferred_family:
                     same_family_compatible.append((candidate, target_mask, item_report))
