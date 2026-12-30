@@ -168,13 +168,24 @@ jobs:
           set -euo pipefail
           python -m pip install --only-binary=:all: opencv-python-headless==4.10.0.84
 
-      - name: Run glyph transform regression tests
+      - name: Run glyph and Android unit-test regressions
         working-directory: photo-editor-apk/Canvas
         run: |
-          set -euo pipefail
-          python scripts/test_gpt_reference_receipt_pipeline.py
+          set -uo pipefail
+          python_status=0
+          unit_status=0
+
+          python scripts/test_gpt_reference_receipt_pipeline.py || python_status=$?
+
           chmod +x gradlew
-          ./gradlew --no-daemon testDebugUnitTest
+          ./gradlew --no-daemon testDebugUnitTest || unit_status=$?
+
+          echo "Python glyph regression exit: $python_status"
+          echo "Android/Kotlin unit-test exit: $unit_status"
+          if [ "$python_status" -ne 0 ] || [ "$unit_status" -ne 0 ]; then
+            echo "One or more regression suites failed; release will remain blocked."
+            exit 1
+          fi
 
       - name: Download and verify standalone models
         env:
