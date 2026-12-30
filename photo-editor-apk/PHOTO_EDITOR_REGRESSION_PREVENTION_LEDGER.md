@@ -274,3 +274,14 @@
 - 完整本地回归运行继续通过了 0–9 单字矩阵（10/10 当前阶段 <0.1px；最终 <0.01px 仍只有 1/10）、937 原失败的 `1→9` 请求及随后 4 字请求的像素审计；之后在已有的行颜色断言 `report["color_vote"]["colour_reference_scope"]` 处停止。该套件不能记为全通过。
 - 938 CI（提交 `824074c`）也已越过原 937 的 `count=1` 失败点，随后在同一条颜色范围断言失败；Kotlin 单测通过，instrumentation 和 APK release 被门禁跳过。
 - 定位结论：当前 300 秒超时是旧临时 SDF/字体库候选拟合中的重复 32x 距离变换造成，不是像素合成/背景修复天然需要这么久。coarse-to-fine 是保持最终测量精度的性能缓解，不是最终算法架构；稀疏字形仍须回归既定的字符结构生成主链，字体库只可辅助核验。没有放宽最终 <0.01px 目标，也没有把当前阶段通过写成最终通过。
+
+
+### #939 正确性复核、撤回近似搜索与重复计算清理（2026-12-30）
+
+- #939 / run 52773216774 使用提交 2be3693 的 coarse-to-fine offset 搜索；Python 回归失败于四目标颜色来源断言（line 824），Kotlin 单元测试通过，instrumentation / APK 发布被门禁跳过。
+- 复核 #938（完整 105 点穷举）与 #939（0.25px 粗搜 + 局部 0.025px 精搜）的 0–9 输出发现不可接受的字形变化：数字 3 从 Cousine Regular / 10px 变成 Cousine Italic / 19px，输出 alpha 从 164 变成 242；数字 1 的输出宽度从 18px 变成 17px，笔画 mean error 从 0.04809 变成 0.0891。说明粗搜跳过全局最优候选。**2be3693 的近似搜索已撤回；完整 105 点 / 0.025px 搜索恢复。** 不再声称它是等价优化。
+- 938/939 颜色断言的根因是测试预期错误，而不是颜色算法：Tea Service Fee 行四个字形全部选中，真实原图中严格同行未选中参考数为 0。按既定规则必须回退到这四个目标的不可变原图中心线像素。针对同一 974×1615 小票的本地像素档案核验（0.25 秒）确认 target boxes 为 [735,1211,11,20]、[748,1211,12,20]、[764,1211,12,20]、[778,1211,13,19]；颜色报告 scope 为 selected_target_centerlines_fallback，样本数 4，四个样本框与目标框完全一致，all_candidates_are_original_source_colors=true。测试现改为验证这组真实证据，不再强求不存在的未选中同行字。
+- 已删除两处可证明重复的计算：① 每个字体候选在选择循环内已生成 candidate_model，选中后不再对同一个 selected_mask 第二次调用 _normalize_sdf；② 对同一不可变图像、同一 pixel label、同一 32×测量尺度的原字形笔画统计，复用 prepare image 的 stroke_profiles cache；共享拟合和后续每个稀疏输出均从同一缓存取 profile。该缓存只属于当前 prepared image，不是跨图持久缓存。
+- 本地编译检查：receipt7_font_library_runtime.py、gpt_reference_receipt_pipeline.py、test_gpt_reference_receipt_pipeline.py 均通过 py_compile。完整穷举的 0.025px 搜索代码与提交 824074c 的已验证代码逐字一致。当前容器 Python 3.13.5 / NumPy 2.3.5 / OpenCV 4.13.0 下完整 1→9 与完整回归均未在本地时限内完成；不能把超时写成通过。下一步由固定 CI Python 3.10.22 / NumPy 1.26.4 / OpenCV 4.10.0.84 验证。
+- 性能边界：本次只删除已证实完全重复的 source profile / normalization；没有减少任何独立候选、offset、32×测量或最终验收。完整 105 点搜索仍昂贵，但不允许用粗搜跳过可能决定 3、1 字形形状的候选。
+- 总目标未改变：稀疏字符仍需回到目标字符结构生成主链；字体库 SDF 仍是临时实验，不能作为最终算法已完成的证明。0–9 的既有结果只有 10/10 当前阶段 <0.1px，最终 <0.01px 仍只有 1/10。3/4/5/6/8 的最终视觉修复、完整金额 460000.00→123456.78、Android instrumentation 与真机测试仍未完成。

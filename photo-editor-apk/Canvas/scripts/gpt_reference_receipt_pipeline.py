@@ -1698,7 +1698,8 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
                              shared_sparse_characters: list[str] | None = None,
                              stroke_reference_glyphs: list | None = None,
                              target_render_height: int | None = None,
-                             shared_font_style_lock: dict | None = None):
+                             shared_font_style_lock: dict | None = None,
+                             stroke_reference_profiles: list | None = None):
     """Fit bundled licensed typefaces to untouched glyphs, then model the missing glyph."""
     if not font_library_bytes:
         raise RuntimeError(f'FONT_LIBRARY_UNAVAILABLE_FOR_SYNTHESIS character={replacement!r}')
@@ -1734,10 +1735,12 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
     } for g in fit_glyphs]
     render_height = int(target_render_height or target.h)
     reference_glyphs = list(stroke_reference_glyphs or same_row)
-    stroke_reference_masks = [
-        component_mask(labels, glyph).astype(np.uint8)
-        for glyph in reference_glyphs
-    ]
+    stroke_reference_masks = (
+        None if stroke_reference_profiles is not None else [
+            component_mask(labels, glyph).astype(np.uint8)
+            for glyph in reference_glyphs
+        ]
+    )
     model, font_report = font_runtime.build_font_library_model(
         bytes(font_library_bytes), binary, observations,
         top_count=font_runtime.TOP_FONTS,
@@ -1750,6 +1753,7 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         target_render_height=render_height,
         stroke_reference_masks=stroke_reference_masks,
         shared_font_style_lock=shared_font_style_lock,
+        stroke_reference_profiles=stroke_reference_profiles,
     )
     best_score = max((float(item.get('train_iou', 0.0)) for item in font_report.get('candidate_scores', [])), default=0.0)
     if best_score < 0.55:
@@ -2392,8 +2396,11 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         # Keep the stroke evidence set identical to the glyph set used for fitting.
         # The selected fallback may be adjacent rows or the whole image; row_refs
         # can contain only the selected target when no same-row peers are available.
-        shared_probe_stroke_masks = [
-            component_mask(labels, glyph).astype(np.uint8)
+        shared_probe_stroke_profiles = [
+            cached_stroke_profile(
+                labels, glyph, stroke_cache,
+                measurement_scale=_render_runtime.STROKE_MEASURE_SCALE,
+            )
             for glyph in shared_row_fit_glyphs
         ]
         import receipt7_font_library_runtime as font_runtime
@@ -2408,7 +2415,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             excluded_characters=sparse_row_characters,
             max_target_width=shared_probe_max_width,
             target_render_height=render_height,
-            stroke_reference_masks=shared_probe_stroke_masks,
+            stroke_reference_profiles=shared_probe_stroke_profiles,
         )
         shared_row_font_report['shared_sparse_target_cell_widths'] = sparse_cell_widths
         shared_row_font_report['shared_probe_max_width'] = shared_probe_max_width
@@ -2655,6 +2662,13 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                     stroke_reference_glyphs=style_refs,
                     target_render_height=int(render_height),
                     shared_font_style_lock=shared_row_font_style_lock,
+                    stroke_reference_profiles=[
+                        cached_stroke_profile(
+                            labels, glyph, stroke_cache,
+                            measurement_scale=_render_runtime.STROKE_MEASURE_SCALE,
+                        )
+                        for glyph in style_refs
+                    ],
                 )
                 font_synthesis_cache[font_cache_key] = cached_font_model
             model, aspect, font_report = cached_font_model

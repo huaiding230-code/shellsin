@@ -821,7 +821,26 @@ def main() -> None:
 
     assert report["algorithm"] == "gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6"
     if report["target_count"] > 1:
-        assert report["color_vote"]["colour_reference_scope"] == "untouched_same_visual_row_peer_centerlines"
+        colour = report["color_vote"]
+        assert colour["colour_reference_scope"] == "selected_target_centerlines_fallback", (
+            "FULLY_SELECTED_ROW_MUST_USE_ORIGINAL_SELECTED_GLYPH_CENTERLINES: "
+            + json.dumps(colour, ensure_ascii=False)
+        )
+        assert colour["candidate_count"] == report["target_count"]
+        assert colour["all_candidates_are_original_source_colors"] is True
+        sampled_source_boxes = {
+            tuple(item["bbox_xywh"]) for item in colour["per_glyph_evidence"]
+        }
+        target_source_boxes = {
+            tuple(item["target_bbox_xywh"]) for item in archives
+        }
+        assert sampled_source_boxes == target_source_boxes, (
+            "FULLY_SELECTED_ROW_COLOR_MUST_USE_ALL_AND_ONLY_ORIGINAL_TARGETS: "
+            + json.dumps({
+                "sampled": sorted(sampled_source_boxes),
+                "targets": sorted(target_source_boxes),
+            })
+        )
     assert report["segmentation"]["scan_count"] == 1
     assert report["segmentation"]["block_size"] == 25
     assert report["segmentation"]["C"] == 11

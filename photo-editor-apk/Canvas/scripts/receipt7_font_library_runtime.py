@@ -166,6 +166,7 @@ def build_font_library_model(
     target_render_height=None,
     stroke_reference_masks=None,
     shared_font_style_lock=None,
+    stroke_reference_profiles=None,
 ):
     """Fit candidate typefaces to untouched peers and optionally lock a row family."""
     library = np.load(io.BytesIO(bytes(font_library_bytes)), allow_pickle=False)
@@ -354,18 +355,27 @@ def build_font_library_model(
             for glyph in digit_masks
         ]))
         reference_masks = (
-            [np.asarray(mask, dtype=np.uint8) for mask in stroke_reference_masks]
-            if stroke_reference_masks is not None else
-            [glyph for _, glyph in observed]
+            [] if stroke_reference_profiles is not None else
+            ([np.asarray(mask, dtype=np.uint8) for mask in stroke_reference_masks]
+             if stroke_reference_masks is not None else
+             [glyph for _, glyph in observed])
         )
-        row_strokes = [
-            profile for profile in (
-                render_runtime.stroke_stats(
-                    mask, measurement_scale=render_runtime.STROKE_MEASURE_SCALE
-                ) for mask in reference_masks
-            )
-            if profile is not None
-        ]
+        if stroke_reference_profiles is not None:
+            # Identical 32x source-pixel profiles are cached once per immutable
+            # glyph ID and reused when more than one output character is fitted.
+            row_strokes = [
+                profile for profile in stroke_reference_profiles
+                if profile is not None
+            ]
+        else:
+            row_strokes = [
+                profile for profile in (
+                    render_runtime.stroke_stats(
+                        mask, measurement_scale=render_runtime.STROKE_MEASURE_SCALE
+                    ) for mask in reference_masks
+                )
+                if profile is not None
+            ]
         if len(row_strokes) < 2:
             raise RuntimeError(
                 f"FONT_LIBRARY_DIGIT_STROKE_REFERENCES_INSUFFICIENT "
@@ -493,8 +503,8 @@ def build_font_library_model(
                 (rendered_width * 8, output_height * 8),
                 interpolation=cv2.INTER_CUBIC,
             )
-            def evaluate_render_offset(candidate_offset):
-                """Exact final-scale measurement for one candidate edge offset."""
+            best_render_rank = None
+            for candidate_offset in np.arange(-1.50, 1.1001, 0.025):
                 alpha_hi = np.clip(0.5 + candidate_sdf_hi - float(candidate_offset), 0.0, 1.0)
                 candidate_alpha = cv2.resize(
                     alpha_hi,
@@ -506,17 +516,17 @@ def build_font_library_model(
                     measurement_scale=render_runtime.STROKE_MEASURE_SCALE,
                 )
                 if candidate_profile is None:
-                    return None
+                    continue
                 output_solid = (candidate_alpha >= 0.5).astype(np.uint8)
                 output_components, _, output_stats, _ = cv2.connectedComponentsWithStats(
                     output_solid, 8
                 )
                 if output_components != 2:
-                    return None
+                    continue
                 output_rows = np.count_nonzero(output_solid, axis=1)
                 output_coverage = float(np.count_nonzero(output_rows)) / max(output_height, 1)
                 if output_coverage < 0.80:
-                    return None
+                    continue
                 if target_character == "1":
                     output_top = output_rows[:max(2, int(round(output_height * 0.28)))]
                     output_bottom = output_rows[int(round(output_height * 0.78)):]
@@ -546,7 +556,7 @@ def build_font_library_model(
                         or output_stem > 3.0
                         or int(output_middle.max(initial=0)) > 4
                     ):
-                        return None
+                        continue
                 render_median_error = abs(
                     float(candidate_profile["median"]) - row_median
                 )
@@ -563,73 +573,15 @@ def build_font_library_model(
                     abs(float(candidate_offset)),
                     float(candidate_offset),
                 )
-                errors = {
-                    "median": render_median_error,
-                    "mean": render_mean_error,
-                    "p90": render_p90_error,
-                }
-                return render_rank, candidate_profile, errors
-
-            # Coarse-to-fine search keeps the exact 32x stroke measurement and
-            # every topology gate. Coarse steps locate the best offset basin;
-            # the original 0.025px grid is then evaluated locally. If no coarse
-            # point is valid, the complete 105-point sweep remains the fallback.
-            offset_min = -1.50
-            offset_max = 1.10
-            offset_coarse_step = 0.25
-            offset_fine_step = 0.025
-            offset_fine_radius_steps = 6
-            coarse_results = {}
-            for candidate_offset in np.arange(
-                offset_min, offset_max + 0.0001, offset_coarse_step
-            ):
-                candidate_offset = round(float(candidate_offset), 6)
-                evaluated = evaluate_render_offset(candidate_offset)
-                if evaluated is not None:
-                    coarse_results[candidate_offset] = evaluated
-            if coarse_results:
-                coarse_best_offset = min(
-                    coarse_results,
-                    key=lambda value: coarse_results[value][0],
-                )
-                nearest_grid_index = int(round(
-                    (coarse_best_offset - offset_min) / offset_fine_step
-                ))
-                fine_grid_count = int(round(
-                    (offset_max - offset_min) / offset_fine_step
-                ))
-                fine_start = max(0, nearest_grid_index - offset_fine_radius_steps)
-                fine_end = min(
-                    fine_grid_count,
-                    nearest_grid_index + offset_fine_radius_steps,
-                )
-                for grid_index in range(fine_start, fine_end + 1):
-                    candidate_offset = round(
-                        offset_min + grid_index * offset_fine_step, 6
-                    )
-                    if candidate_offset in coarse_results:
-                        continue
-                    evaluated = evaluate_render_offset(candidate_offset)
-                    if evaluated is not None:
-                        coarse_results[candidate_offset] = evaluated
-            else:
-                for candidate_offset in np.arange(
-                    offset_min, offset_max + 0.0001, offset_fine_step
-                ):
-                    candidate_offset = round(float(candidate_offset), 6)
-                    evaluated = evaluate_render_offset(candidate_offset)
-                    if evaluated is not None:
-                        coarse_results[candidate_offset] = evaluated
-
-            if coarse_results:
-                rendered_best_offset = min(
-                    coarse_results,
-                    key=lambda value: coarse_results[value][0],
-                )
-                best_render_rank, rendered_stroke, rendered_stroke_errors = (
-                    coarse_results[rendered_best_offset]
-                )
-                rendered_best_offset = float(rendered_best_offset)
+                if best_render_rank is None or render_rank < best_render_rank:
+                    best_render_rank = render_rank
+                    rendered_stroke = candidate_profile
+                    rendered_stroke_errors = {
+                        "median": render_median_error,
+                        "mean": render_mean_error,
+                        "p90": render_p90_error,
+                    }
+                    rendered_best_offset = float(candidate_offset)
             if rendered_stroke is None or rendered_stroke_errors is None:
                 continue
 
@@ -679,7 +631,7 @@ def build_font_library_model(
                 },
             }
             candidate_geometry.append(item_report)
-            entry = (candidate, target_mask, item_report)
+            entry = (candidate, target_mask, item_report, candidate_model)
             if is_preferred_family:
                 same_family_compatible.append(entry)
             else:
@@ -720,13 +672,12 @@ def build_font_library_model(
                 str(row[0]["name"]),
             )
         )
-        selected_candidate, selected_mask, selected_report = compatible[0]
+        selected_candidate, selected_mask, selected_report, model = compatible[0]
         family_fallback_applied = bool(
             preferred_family is not None
             and not bool(selected_report["preferred_family_match"])
         )
         model_reference_height = int(target_reference_height)
-        model = _normalize_sdf(selected_mask)
         chosen = [dict(selected_candidate)]
         target_shape_selection = dict(selected_report)
         target_shape_selection.update({
