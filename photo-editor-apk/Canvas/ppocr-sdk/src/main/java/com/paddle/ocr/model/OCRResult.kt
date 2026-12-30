@@ -19,6 +19,8 @@ data class OCRCharacter(
     val box: OCRBox,
     val confidence: Float = 0f,
     val isVertical: Boolean = false,
+    /** CTC-aligned character center in original-image coordinates. */
+    val anchor: android.graphics.PointF? = null,
 )
 
 data class OCRResult(

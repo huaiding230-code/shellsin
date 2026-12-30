@@ -507,8 +507,12 @@ internal fun buildVisualCharacterHints(
         val suspectedLetterMisreads = suspectedLatinLetterDigitConfusions(region)
         region.characters.mapNotNull { character ->
             if (character.quadrilateral.size != 4 || character.text.isBlank()) return@mapNotNull null
-            val centerX = character.quadrilateral.map { it.x }.average().toFloat() / imageWidth
-            val centerY = character.quadrilateral.map { it.y }.average().toFloat() / imageHeight
+            val semanticAnchor = character.anchor ?: androidx.compose.ui.geometry.Offset(
+                character.quadrilateral.map { it.x }.average().toFloat(),
+                character.quadrilateral.map { it.y }.average().toFloat(),
+            )
+            val centerX = semanticAnchor.x / imageWidth
+            val centerY = semanticAnchor.y / imageHeight
             if (!centerX.isFinite() || !centerY.isFinite() ||
                 centerX !in 0f..1f || centerY !in 0f..1f
             ) return@mapNotNull null

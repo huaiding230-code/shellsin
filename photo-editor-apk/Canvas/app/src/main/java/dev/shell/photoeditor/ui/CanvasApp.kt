@@ -85,6 +85,8 @@ internal data class OcrCharacterRegion(
     val confidence: Float,
     val isVertical: Boolean,
     val regionId: Int,
+    /** CTC-aligned semantic anchor; unlike the quad center, it is not a cell-boundary midpoint. */
+    val anchor: Offset? = null,
 ) {
     val bounds: IntRect
         get() = IntRect(
@@ -169,6 +171,7 @@ internal fun buildOcrTextRegions(results: List<OCRResult>): List<OcrTextRegion> 
                     confidence = character.confidence,
                     isVertical = character.isVertical,
                     regionId = index,
+                    anchor = character.anchor?.let { Offset(it.x, it.y) },
                 )
             }
         }

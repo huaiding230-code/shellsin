@@ -268,6 +268,25 @@ class ReplacementInstructionTest {
         assertEquals(listOf(93), result.candidates.map { it.id })
     }
 
+    @Test
+    fun visualHintUsesCtcAnchorInsteadOfCharacterCellMidpoint() {
+        val region = OcrTextRegion(
+            id = 77,
+            text = "12",
+            left = 0f,
+            top = 0f,
+            right = 100f,
+            bottom = 20f,
+            characters = listOf(
+                ocrCharacter(770, "1", 0f, 0f, 50f, 20f)
+                    .copy(anchor = androidx.compose.ui.geometry.Offset(10f, 10f)),
+            ),
+        )
+        val hint = buildVisualCharacterHints(listOf(region), 100, 20).single()
+        assertEquals(0.1f, hint.normalizedCenterX, 0.0001f)
+        assertEquals(0.5f, hint.normalizedCenterY, 0.0001f)
+    }
+
     private fun ocrCharacter(
         id: Int,
         text: String,

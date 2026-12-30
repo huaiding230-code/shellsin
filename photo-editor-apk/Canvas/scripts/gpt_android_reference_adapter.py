@@ -8,10 +8,29 @@ import types
 _impl = None
 
 
-def _nearest_with_bbox_fallback(engine, labels, stats, anchor, radius):
+def _nearest_pixel_component(engine, labels, anchor, radius):
+    """Bind only to measured foreground pixels; never to a component's bbox.
+
+    An anchor can fall in white space (for example between the dot and
+    stem of a printed i). The engine's pixel resolver may then report an
+    ambiguity. That is useful evidence and must not be converted into a zero
+    distance merely because the anchor falls inside an unrelated component's
+    rectangular bbox.
+    """
+    label, distance = engine._nearest_component(labels, anchor, radius)
+    return int(label), float(distance), "nearest_foreground_pixel"
+
+
+def _bind_with_pixel_only_recovery(engine, original_bind, image, hints, polarity=None):
+    """Recover a failed batch bind one semantic hint at a time using real pixels.
+
+    Selected targets remain strict and unique. An uncertain or colliding
+    non-selected hint is excluded from the style inventory instead of stealing
+    a neighbouring component or aborting the requested numeric replacement.
+    """
+    fallback_reason = None
     try:
-        label, distance = engine._nearest_component(labels, anchor, radius)
-        return int(label), float(distance), "nearest_foreground_pixel"
+        return original_bind(image, hints, polarity)
     except engine.RedrawError as exc:
         message = str(exc)
         if message.startswith("PIXEL_COMPONENT_NOT_FOUND"):
@@ -21,65 +40,9 @@ def _nearest_with_bbox_fallback(engine, labels, stats, anchor, radius):
         else:
             raise
 
-    ax, ay = map(float, anchor)
-    image_h, image_w = labels.shape
-    image_area = float(image_h * image_w)
-    max_w = max(64, int(round(image_w * 0.025)))
-    max_h = max(80, int(round(image_h * 0.025)))
-    max_area = max(8000, int(round(image_area * 0.0008)))
-    candidates = []
-    for label in range(1, int(stats.shape[0])):
-        x, y, width, height, area = map(int, stats[label])
-        if width <= 0 or height <= 0 or area < 4:
-            continue
-        if width > max_w or height > max_h or area > max_area:
-            continue
-        ratio = width / float(height)
-        if ratio > 3.2 or 1.0 / ratio > 24.0:
-            continue
-        dx = max(float(x) - ax, 0.0, ax - float(x + width))
-        dy = max(float(y) - ay, 0.0, ay - float(y + height))
-        box_distance = math.hypot(dx, dy)
-        allowance = max(float(radius), 0.16 * float(height))
-        if box_distance <= allowance:
-            candidates.append((box_distance, label, (x, y, width, height, area)))
-
-    if not candidates:
-        raise engine.RedrawError(
-            f"PIXEL_COMPONENT_NOT_FOUND anchor={anchor} radius={radius:.1f} "
-            "bbox_fallback=NO_PLAUSIBLE_PIXEL_COMPONENT"
-        )
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    best_distance, best_label, best_box = candidates[0]
-    ambiguity = max(0.75, 0.04 * float(best_box[3]))
-    near = [item for item in candidates if item[0] - best_distance <= ambiguity]
-    if len(near) > 1:
-        raise engine.RedrawError(
-            f"PIXEL_COMPONENT_AMBIGUOUS_BBOX anchor={anchor} "
-            f"labels={[item[1] for item in near[:8]]} "
-            f"distances={[round(item[0], 3) for item in near[:4]]}"
-        )
-    return (
-        int(best_label),
-        float(best_distance),
-        f"pixel_component_bbox_fallback_after_{fallback_reason}",
-    )
-
-
-def _bind_with_bbox_fallback(engine, original_bind, image, hints, polarity=None):
-    fallback_error = None
-    try:
-        return original_bind(image, hints, polarity)
-    except engine.RedrawError as exc:
-        message = str(exc)
-        if message.startswith("PIXEL_COMPONENT_NOT_FOUND"):
-            fallback_error = "not_found"
-        elif message.startswith("PIXEL_COMPONENT_AMBIGUOUS"):
-            fallback_error = "ambiguous_nearest"
-        else:
-            raise
     if not hints:
         raise engine.RedrawError("OCR_SEMANTIC_HINTS_REQUIRED")
+
     gray = engine._gray(image)
     if polarity:
         chosen, polarity_report = polarity, {"method": "caller_supplied"}
@@ -88,33 +51,116 @@ def _bind_with_bbox_fallback(engine, original_bind, image, hints, polarity=None)
     binary, labels, stats, centers, threshold, component_count = (
         engine._threshold_and_components(image, chosen)
     )
-    used, glyphs, binding_methods, anchor_distances = {}, [], {}, {}
-    for hint in hints:
-        radius = max(8.0, 0.36 * (
-            hint.ocr_box_xywh[3] if hint.ocr_box_xywh else 26.0
-        ))
-        label, distance, method = _nearest_with_bbox_fallback(
-            engine, labels, stats, hint.anchor_xy, radius
-        )
-        if label in used:
-            prev = used[label]
-            raise engine.RedrawError(
-                f"OCR_PIXEL_LABEL_DUPLICATE label={label} "
-                f"hints={prev.text!r},{hint.text!r}"
+
+    used = {}
+    glyphs_by_label = {}
+    binding_methods = {}
+    anchor_distances = {}
+    skipped_reference_hints = []
+    selected_failures = []
+    blocked_reference_labels = set()
+
+    # Reserve selected targets first. A reference hint must never claim a
+    # component needed by a user-selected source digit.
+    ordered_hints = sorted(
+        enumerate(hints),
+        key=lambda pair: (not bool(getattr(pair[1], "selected", False)), pair[0]),
+    )
+    for _original_index, hint in ordered_hints:
+        is_selected = bool(getattr(hint, "selected", False))
+        try:
+            anchor = tuple(map(float, hint.anchor_xy))
+            radius = max(8.0, 0.36 * (
+                hint.ocr_box_xywh[3] if getattr(hint, "ocr_box_xywh", None) else 26.0
+            ))
+            label, distance, method = _nearest_pixel_component(
+                engine, labels, anchor, radius
             )
-        used[label] = hint
+        except engine.RedrawError as exc:
+            detail = (
+                f"id={getattr(hint, 'hint_id', '?')} text={getattr(hint, 'text', '')!r} "
+                f"anchor={getattr(hint, 'anchor_xy', None)} reason={exc}"
+            )
+            if is_selected:
+                selected_failures.append(detail)
+            else:
+                skipped_reference_hints.append(detail)
+            continue
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            detail = (
+                f"id={getattr(hint, 'hint_id', '?')} text={getattr(hint, 'text', '')!r} "
+                f"anchor={getattr(hint, 'anchor_xy', None)} reason=INVALID_HINT:{exc}"
+            )
+            if is_selected:
+                selected_failures.append(detail)
+            else:
+                skipped_reference_hints.append(detail)
+            continue
+
+        if label in blocked_reference_labels:
+            skipped_reference_hints.append(
+                f"id={hint.hint_id} text={hint.text!r} anchor={anchor} "
+                f"reason=PIXEL_LABEL_ALREADY_REJECTED_AS_REFERENCE_COLLISION label={label}"
+            )
+            continue
+
+        previous = used.get(label)
+        if previous is not None:
+            previous_hint, _previous_glyph = previous
+            previous_selected = bool(getattr(previous_hint, "selected", False))
+            detail = (
+                f"label={label} first={getattr(previous_hint, 'text', '')!r}#"
+                f"{getattr(previous_hint, 'hint_id', '?')}@{getattr(previous_hint, 'anchor_xy', None)} "
+                f"second={getattr(hint, 'text', '')!r}#{getattr(hint, 'hint_id', '?')}@{anchor}"
+            )
+            if is_selected and previous_selected:
+                selected_failures.append("SELECTED_TARGET_PIXEL_LABEL_DUPLICATE " + detail)
+                continue
+            if is_selected and not previous_selected:
+                # Defensive: selected targets have priority even if the caller
+                # does not preserve the expected ordering.
+                previous_id = str(previous_hint.hint_id)
+                binding_methods.pop(previous_id, None)
+                anchor_distances.pop(str(label), None)
+                used.pop(label, None)
+                glyphs_by_label.pop(label, None)
+            elif previous_selected:
+                skipped_reference_hints.append(
+                    f"id={hint.hint_id} text={hint.text!r} anchor={anchor} "
+                    f"reason=PIXEL_LABEL_RESERVED_BY_SELECTED_TARGET label={label}"
+                )
+                continue
+            else:
+                # Two reference OCR boxes claiming one connected component do
+                # not provide a trustworthy donor label. Reject both samples.
+                previous_id = str(previous_hint.hint_id)
+                binding_methods.pop(previous_id, None)
+                anchor_distances.pop(str(label), None)
+                used.pop(label, None)
+                glyphs_by_label.pop(label, None)
+                blocked_reference_labels.add(label)
+                skipped_reference_hints.append("REFERENCE_PIXEL_LABEL_COLLISION " + detail)
+                continue
+
         glyph = engine._glyph_from_label(hint.text, label, stats, centers)
-        glyphs.append(glyph)
+        used[label] = (hint, glyph)
+        glyphs_by_label[label] = glyph
         binding_methods[str(hint.hint_id)] = {
             "method": method,
             "distance": round(float(distance), 3),
+            "anchor_xy": [round(float(anchor[0]), 3), round(float(anchor[1]), 3)],
             "pixel_bbox_xywh": list(glyph.box),
         }
-        # Keep the measured semantic-anchor distance. Re-querying a broad
-        # neighborhood around the component centroid can reintroduce the same
-        # multi-component ambiguity before fragment grouping has been audited.
-        anchor_distances[str(glyph.label)] = round(float(distance), 2)
+        anchor_distances[str(label)] = round(float(distance), 2)
 
+    if selected_failures:
+        raise engine.RedrawError(
+            "ANDROID_SELECTED_TARGET_ANCHOR_MAPPING_FAILED: " + " | ".join(selected_failures)
+        )
+    if not glyphs_by_label:
+        raise engine.RedrawError("ANDROID_OCR_HINT_INVENTORY_EMPTY_AFTER_PIXEL_BINDING")
+
+    glyphs = list(glyphs_by_label.values())
     fragment_report = engine._merge_visual_fragment_components(
         labels, stats, centers, glyphs
     )
@@ -134,7 +180,9 @@ def _bind_with_bbox_fallback(engine, original_bind, image, hints, polarity=None)
         "visual_fragment_groups": fragment_report,
         "anchor_distances": anchor_distances,
         "anchor_binding_methods": binding_methods,
-        "binding_fallback_reason": fallback_error,
+        "binding_fallback_reason": fallback_reason,
+        "binding_fallback_policy": "nearest_foreground_pixels_only",
+        "skipped_reference_hints": skipped_reference_hints,
     }
 
 
@@ -149,7 +197,7 @@ def _install_binding_fallback():
             original_bind = _impl._ORIGINAL_BIND
 
             def safe_bind(image, hints, polarity=None):
-                return _bind_with_bbox_fallback(
+                return _bind_with_pixel_only_recovery(
                     engine, original_bind, image, hints, polarity
                 )
 

@@ -23,6 +23,7 @@ import com.paddle.ocr.model.OCRError
 import com.paddle.ocr.model.OCRResult
 import com.paddle.ocr.model.OCRCharacter
 import com.paddle.ocr.postprocess.CTCDecoder
+import com.paddle.ocr.postprocess.CharacterAnchorGeometry
 import com.paddle.ocr.postprocess.BoxSorter
 import com.paddle.ocr.postprocess.QuadTextCrop
 import com.paddle.ocr.util.BitmapUtils
@@ -325,11 +326,18 @@ class OCREngine(
                     listOf(topStart, topEnd, bottomEnd, bottomStart)
                 )
             }
+            val ctcCenterFraction = (piece.centerStep / timeSteps).coerceIn(0f, 1f)
+            val ctcAnchor = CharacterAnchorGeometry.atNormalizedStep(
+                points = points,
+                normalizedStep = ctcCenterFraction,
+                isVertical = isVertical,
+            )
             OCRCharacter(
                 text = piece.text,
                 box = characterBox,
                 confidence = piece.confidence,
                 isVertical = isVertical,
+                anchor = ctcAnchor,
             )
         }
     }
