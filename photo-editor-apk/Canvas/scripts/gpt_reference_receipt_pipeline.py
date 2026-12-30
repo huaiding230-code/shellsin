@@ -1128,35 +1128,133 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
         raise RuntimeError('ROW_STROKE_REFERENCE_MISSING')
     target_med = float(np.median([r['median'] for r in ref]))
     target_mean = float(np.median([r['mean'] for r in ref]))
-    best = None
-    for offset in np.arange(-1.50, 1.101, 0.0125):
+
+    def evaluate(offset):
         alpha_hi = np.clip(0.5 + sdf_hi - float(offset), 0.0, 1.0)
         alpha = cv2.resize(alpha_hi, (target_w, target_h), interpolation=cv2.INTER_AREA)
         solid = (alpha >= 0.5).astype(np.uint8)
-        prof = stroke_profile(solid)
-        if not prof:
+        profile = stroke_profile(solid)
+        if not profile:
+            return None
+        median_error = abs(float(profile['median']) - target_med)
+        mean_error = abs(float(profile['mean']) - target_mean)
+        loss = median_error + 0.65 * mean_error
+        return {
+            'loss': float(loss),
+            'offset': float(offset),
+            'alpha': alpha,
+            'profile': profile,
+            'median_error': median_error,
+            'mean_error': mean_error,
+        }
+
+    def rank(candidate):
+        return (
+            max(candidate['median_error'], candidate['mean_error']),
+            candidate['median_error'] + candidate['mean_error'],
+            candidate['loss'],
+            abs(candidate['offset']),
+            candidate['offset'],
+        )
+
+    initial = evaluate(0.0)
+    if initial is None:
+        raise RuntimeError('SDF_STROKE_CALIBRATION_NO_INITIAL_RENDER')
+    best = initial
+    initial_errors = {
+        'median': round(initial['median_error'], 4),
+        'mean': round(initial['mean_error'], 4),
+    }
+    attempts = []
+    search_grids = [
+        np.arange(-1.50, 1.1001, 0.0125),
+    ]
+    for attempt_index in range(1, 4):
+        if attempt_index == 1:
+            offsets = search_grids[0]
+        elif attempt_index == 2:
+            offsets = np.arange(
+                max(-1.50, best['offset'] - 0.025),
+                min(1.10, best['offset'] + 0.025) + 0.00125,
+                0.0025,
+            )
+        else:
+            offsets = np.arange(
+                max(-1.50, best['offset'] - 0.0025),
+                min(1.10, best['offset'] + 0.0025) + 0.000125,
+                0.00025,
+            )
+        round_candidates = [
+            candidate for candidate in (evaluate(float(value)) for value in offsets)
+            if candidate is not None
+        ]
+        if not round_candidates:
+            attempts.append({'attempt': attempt_index, 'status': 'NO_VALID_RENDER'})
             continue
-        loss = abs(prof['median']-target_med) + 0.65*abs(prof['mean']-target_mean)
-        if best is None or loss < best[0]:
-            best = (loss, offset, alpha, prof)
-    if best is None:
-        raise RuntimeError('SDF_STROKE_CALIBRATION_NO_RENDER')
-    loss, offset, alpha, prof = best
-    med_tol = max(0.35, target_med*0.12)
-    mean_tol = max(0.35, target_mean*0.12)
-    if abs(prof['median']-target_med) > med_tol or abs(prof['mean']-target_mean) > mean_tol:
+        round_best = min(round_candidates, key=rank)
+        if rank(round_best) < rank(best):
+            best = round_best
+        attempts.append({
+            'attempt': attempt_index,
+            'selected_offset': round(best['offset'], 6),
+            'median_error_px': round(best['median_error'], 4),
+            'mean_error_px': round(best['mean_error'], 4),
+            'max_error_px': round(max(best['median_error'], best['mean_error']), 4),
+            'status': (
+                'PRECISION_TARGET_REACHED'
+                if max(best['median_error'], best['mean_error']) < 0.01
+                else 'WITHIN_0_1'
+                if max(best['median_error'], best['mean_error']) < 0.1
+                else 'REPAIR_REQUIRED'
+            ),
+        })
+        if max(best['median_error'], best['mean_error']) < 0.01:
+            break
+
+    loss = best['loss']
+    offset = best['offset']
+    alpha = best['alpha']
+    prof = best['profile']
+    median_error = best['median_error']
+    mean_error = best['mean_error']
+    max_error = max(median_error, mean_error)
+    stroke_style_pass = max_error < 0.1
+    if not stroke_style_pass:
         raise RuntimeError(
-            f'SDF_STROKE_STYLE_MISMATCH median={prof["median"]:.3f}/{target_med:.3f} '
-            f'mean={prof["mean"]:.3f}/{target_mean:.3f} strict_tolerance=({med_tol:.3f},{mean_tol:.3f})'
+            'SDF_STROKE_STYLE_MISMATCH: ' + json.dumps({
+                'initial_errors_px': initial_errors,
+                'final_median_error_px': round(median_error, 4),
+                'final_mean_error_px': round(mean_error, 4),
+                'required_max_error_px': '<0.1',
+                'precision_target_px': '<0.01',
+                'repair_attempts': attempts,
+                'attempt_limit': 3,
+            }, ensure_ascii=False)
         )
     return (np.clip(alpha*255,0,255).astype(np.uint8)), {
         'supersampling_scale': scale,
-        'row_reference_median':round(target_med,4),
-        'row_reference_mean':round(target_mean,4),
-        'output_stroke':{k:round(float(v),4) if isinstance(v,(int,float)) else v for k,v in prof.items()},
-        'offset':round(float(offset),4),
-        'loss':round(float(loss),5),
-        'strict_tolerance':{'median':round(med_tol,4),'mean':round(mean_tol,4)},
+        'row_reference_median': round(target_med, 4),
+        'row_reference_mean': round(target_mean, 4),
+        'output_stroke': {
+            k: round(float(v), 4) if isinstance(v, (int, float)) else v
+            for k, v in prof.items()
+        },
+        'offset': round(float(offset), 6),
+        'loss': round(float(loss), 5),
+        'strict_tolerance': {'median': 0.1, 'mean': 0.1},
+        'precision_target': 0.01,
+        'initial_stroke_errors_px': initial_errors,
+        'final_stroke_errors_px': {
+            'median': round(median_error, 4),
+            'mean': round(mean_error, 4),
+        },
+        'repair_attempt_count': len(attempts),
+        'repair_attempts': attempts,
+        'repair_status': (
+            'PRECISION_TARGET_REACHED'
+            if max_error < 0.01
+            else 'WITHIN_0_1_AFTER_THREE_ATTEMPTS'
+        ),
     }
 
 
@@ -1607,39 +1705,46 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         selected_shape_family = str(
             target_shape_selection.get('selected_font_family', '')
         ).strip()
-        shared_family = (
-            selected_shape_family
-            or (
+        is_digit_target = str(replacement).isdigit()
+        shared_family = None
+        if is_digit_target:
+            shared_family = selected_shape_family or (
                 str(font_metadata[int(shared_font_index)].get('family', ''))
                 if shared_font_index is not None else ''
             )
-        ) if replacement == '1' else None
+            shared_family = shared_family.strip() or None
         strictly_compatible_font_indexes = {
             int(value) for value in target_shape_selection.get(
                 'strictly_compatible_font_indexes', []
             )
         }
         packed, offsets, shapes = library['data'], library['offsets'], library['shapes']
-        compatible = []
+        same_family_compatible = []
+        fallback_family_compatible = []
         width_candidates = []
+        same_family_tested = 0
+        fallback_family_tested = 0
         for candidate in font_report.get('candidate_scores', []):
             candidate_index = int(candidate.get('font_index', -1))
-            if replacement == '1':
-                if (
-                    shared_family
-                    and str(font_metadata[candidate_index].get('family', '')) != shared_family
-                ):
-                    continue
-                # Width fallback may only reconsider numeral-one designs
-                # that passed the complete shape/stroke gate in the main
-                # selector. A merely narrow but invalid glyph is not safe.
-                if (
-                    strictly_compatible_font_indexes
-                    and candidate_index not in strictly_compatible_font_indexes
-                ):
-                    continue
-            elif shared_font_index is not None and candidate_index != int(shared_font_index):
+            candidate_family = str(font_metadata[candidate_index].get('family', ''))
+            preferred_family_match = (
+                not is_digit_target or shared_family is None
+                or candidate_family == shared_family
+            )
+            # Width fitting may use sibling styles within the fitted family,
+            # not only the one font_index selected for the peer-character fit.
+            # For numeral one, keep the hard topology/flag/foot eligibility
+            # decisions made by the main selector; stroke errors are calibrated
+            # later by the three-attempt <0.1px renderer audit.
+            if (
+                replacement == '1'
+                and strictly_compatible_font_indexes
+                and candidate_index not in strictly_compatible_font_indexes
+            ):
                 continue
+            if not is_digit_target and shared_font_index is not None:
+                if candidate_index != int(shared_font_index):
+                    continue
             candidate_score = float(candidate.get('train_iou', 0.0))
             if candidate_score < 0.55:
                 continue
@@ -1664,24 +1769,44 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
             candidate_width = max(5, int(round(int(target.h) * candidate_aspect)))
             width_candidates.append({
                 'name': str(candidate.get('name', '')),
+                'family': candidate_family,
+                'preferred_family_match': preferred_family_match,
                 'train_iou': round(candidate_score, 4),
                 'natural_width_px': candidate_width,
                 'xscale': float(candidate['xscale']),
                 'weight': int(candidate['weight']),
             })
+            if preferred_family_match:
+                same_family_tested += 1
+            else:
+                fallback_family_tested += 1
             if candidate_width <= int(max_cell_width):
-                compatible.append((
+                item = (
                     candidate_score, candidate, rendered_target,
                     candidate_aspect, candidate_width,
-                ))
+                )
+                if preferred_family_match:
+                    same_family_compatible.append(item)
+                else:
+                    fallback_family_compatible.append(item)
+        # Do not distort glyph width. Preserve the shared row family when it
+        # has any natural-width candidate; otherwise search the rest of the
+        # installed 51-style library and use the best peer-fit alternative.
+        compatible = (
+            same_family_compatible
+            if same_family_compatible
+            else fallback_family_compatible
+        )
         if not compatible:
             closest = sorted(
                 width_candidates,
                 key=lambda item: (item['natural_width_px'], -item['train_iou'])
-            )[:5]
+            )[:8]
             raise RuntimeError(
                 f'FONT_LIBRARY_NO_NATURAL_WIDTH_CANDIDATE character={replacement!r} '
                 f'cell_width={int(max_cell_width)} unconstrained_width={unconstrained_width} '
+                f'shared_family={shared_family!r} same_family_tested={same_family_tested} '
+                f'fallback_family_tested={fallback_family_tested} '
                 f'best_style_iou={best_score:.4f} candidates={json.dumps(closest, ensure_ascii=False)}'
             )
         compatible.sort(
@@ -1704,6 +1829,12 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
             'selected_weight': int(selected_font['weight']),
             'natural_target_width_px': int(selected_width),
             'horizontal_rescaling_applied': False,
+            'shared_font_family': shared_family,
+            'same_family_candidates_tested': same_family_tested,
+            'fallback_family_candidates_tested': fallback_family_tested,
+            'font_family_fallback_applied': (
+                not bool(same_family_compatible) and bool(fallback_family_compatible)
+            ),
         }
         font_report['width_compatible_candidate'] = width_selection_report
     font_report['best_font_fit_iou'] = round(best_score, 4)

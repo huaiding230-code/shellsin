@@ -329,40 +329,47 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         iterations=1,
     )>0
     neighbour_protection=neighbour_protection_full[top:top+dh,left:left+dw]
-    options=[]
-    for offset in np.round(np.arange(-0.10,0.81,0.025),3):
-        raw_alpha=render_alpha_with_offset(model_sdf,dw,dh,profile,float(offset),model_height)
-        raw_support=raw_alpha>0
-        blocked=int(np.count_nonzero(raw_support&neighbour_protection))
-        alpha=raw_alpha.copy()
-        alpha[neighbour_protection]=0.0
-        solid=(alpha>=0.5).astype(np.uint8)
-        st=stroke_stats(solid)
-        if not st: continue
-        geometry_report=None
+    def evaluate_offset(offset):
+        raw_alpha = render_alpha_with_offset(
+            model_sdf, dw, dh, profile, float(offset), model_height
+        )
+        raw_support = raw_alpha > 0
+        blocked = int(np.count_nonzero(raw_support & neighbour_protection))
+        alpha = raw_alpha.copy()
+        alpha[neighbour_protection] = 0.0
+        solid = (alpha >= 0.5).astype(np.uint8)
+        stroke = stroke_stats(solid)
+        if not stroke:
+            return None
+        geometry_report = None
         if str(target_character) == "1":
             # A width statistic alone can be fooled by a tiny surviving flag.
-            # Require the complete generated numeral: one connected glyph,
-            # near-full vertical coverage, visible top flag and bottom foot,
-            # and a continuous narrow stem through the middle.
+            # Require the complete generated numeral and continuous narrow stem.
             component_count, component_labels, component_stats, _ = (
                 cv2.connectedComponentsWithStats(solid, 8)
             )
             if component_count != 2:
-                continue
+                return None
             gx, gy, gw, gh, ink_area = map(int, component_stats[1])
-            row_widths=np.count_nonzero(solid,axis=1)
-            occupied_rows=int(np.count_nonzero(row_widths))
-            top_rows=row_widths[:max(2,int(round(dh*0.28)))]
-            bottom_rows=row_widths[int(round(dh*0.78)):]
-            middle_rows=row_widths[int(round(dh*0.34)):max(int(round(dh*0.72)),int(round(dh*0.34))+1)]
-            top_span=int(top_rows.max(initial=0))
-            foot_span=int(bottom_rows.max(initial=0))
-            stem_median=float(np.median(middle_rows[middle_rows>0])) if np.any(middle_rows>0) else 0.0
-            min_ink=max(18,int(round(dh*1.4)))
-            min_end_span=max(3,int(round(dw*0.40)))
+            row_widths = np.count_nonzero(solid, axis=1)
+            occupied_rows = int(np.count_nonzero(row_widths))
+            top_rows = row_widths[:max(2, int(round(dh * 0.28)))]
+            bottom_rows = row_widths[int(round(dh * 0.78)):]
+            middle_rows = row_widths[
+                int(round(dh * 0.34)):max(
+                    int(round(dh * 0.72)), int(round(dh * 0.34)) + 1
+                )
+            ]
+            top_span = int(top_rows.max(initial=0))
+            foot_span = int(bottom_rows.max(initial=0))
+            stem_median = (
+                float(np.median(middle_rows[middle_rows > 0]))
+                if np.any(middle_rows > 0) else 0.0
+            )
+            min_ink = max(18, int(round(dh * 1.4)))
+            min_end_span = max(3, int(round(dw * 0.40)))
             if (
-                occupied_rows < int(np.ceil(dh*0.80))
+                occupied_rows < int(np.ceil(dh * 0.80))
                 or ink_area < min_ink
                 or top_span < min_end_span
                 or foot_span < min_end_span
@@ -372,58 +379,138 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
                 or stem_median > 3.0
                 or int(middle_rows.max(initial=0)) > 4
             ):
-                continue
-            geometry_report={
-                "connected_components":component_count-1,
-                "occupied_rows":occupied_rows,
-                "vertical_coverage":round(occupied_rows/max(dh,1),4),
-                "ink_pixels":ink_area,
-                "top_flag_span_px":top_span,
-                "bottom_foot_span_px":foot_span,
-                "stem_median_width_px":round(stem_median,4),
-                "complete_glyph":True,
+                return None
+            geometry_report = {
+                "connected_components": component_count - 1,
+                "occupied_rows": occupied_rows,
+                "vertical_coverage": round(occupied_rows / max(dh, 1), 4),
+                "ink_pixels": ink_area,
+                "top_flag_span_px": top_span,
+                "bottom_foot_span_px": foot_span,
+                "stem_median_width_px": round(stem_median, 4),
+                "complete_glyph": True,
             }
-        loss=abs(st['median']-ref_median)+0.25*abs(st['mean']-ref_mean)
-        raw_support_count=max(1,int(np.count_nonzero(raw_support)))
-        blocked_fraction=blocked/raw_support_count
+        median_error = abs(float(stroke["median"]) - float(ref_median))
+        mean_error = abs(float(stroke["mean"]) - float(ref_mean))
+        raw_support_count = max(1, int(np.count_nonzero(raw_support)))
+        blocked_fraction = blocked / raw_support_count
+        loss = median_error + 0.25 * mean_error
         # Prefer a calibration that naturally clears the neighbour halo; the
         # explicit alpha mask remains the final guarantee against pixel bleed.
-        loss+=0.25*ref_median*blocked_fraction
-        options.append((loss,float(offset),alpha,st,blocked,geometry_report))
-    if not options:
-        reason=("SDF_TARGET_ONE_COMPLETE_GLYPH_GEOMETRY_NOT_FOUND"
-                if str(target_character) == "1" else
-                "SDF_RENDER_COLLIDES_WITH_NEIGHBOURS_OR_HAS_NO_SAFE_STROKES")
+        loss += 0.25 * ref_median * blocked_fraction
+        return (
+            loss, float(offset), alpha, stroke, blocked, geometry_report,
+            median_error, mean_error,
+        )
+
+    def option_rank(option):
+        return (
+            max(option[6], option[7]),
+            option[6] + option[7],
+            option[0],
+            option[4],
+        )
+
+    initial_option = evaluate_offset(0.0)
+    initial_errors = (
+        {
+            "median": round(initial_option[6], 4),
+            "mean": round(initial_option[7], 4),
+        }
+        if initial_option is not None else None
+    )
+    best_option = initial_option
+    repair_history = []
+    for attempt_index in range(1, 4):
+        if attempt_index == 1:
+            offsets = np.arange(-0.10, 0.8101, 0.025)
+        elif attempt_index == 2 and best_option is not None:
+            offsets = np.arange(
+                max(-0.10, best_option[1] - 0.025),
+                min(0.80, best_option[1] + 0.025) + 0.00125,
+                0.0025,
+            )
+        elif attempt_index == 3 and best_option is not None:
+            offsets = np.arange(
+                max(-0.10, best_option[1] - 0.0025),
+                min(0.80, best_option[1] + 0.0025) + 0.000125,
+                0.00025,
+            )
+        else:
+            offsets = np.arange(-0.10, 0.8101, 0.025)
+        round_options = [
+            option for option in (evaluate_offset(value) for value in offsets)
+            if option is not None
+        ]
+        if not round_options:
+            repair_history.append({
+                "attempt": attempt_index,
+                "status": "NO_VALID_GEOMETRY_OR_SAFE_RENDER",
+            })
+            continue
+        round_best = min(round_options, key=option_rank)
+        if best_option is None or option_rank(round_best) < option_rank(best_option):
+            best_option = round_best
+        repair_history.append({
+            "attempt": attempt_index,
+            "selected_offset": round(best_option[1], 6),
+            "median_error_px": round(best_option[6], 4),
+            "mean_error_px": round(best_option[7], 4),
+            "max_error_px": round(max(best_option[6], best_option[7]), 4),
+            "status": (
+                "PRECISION_TARGET_REACHED"
+                if max(best_option[6], best_option[7]) < 0.01
+                else "WITHIN_0_1"
+                if max(best_option[6], best_option[7]) < 0.1
+                else "REPAIR_REQUIRED"
+            ),
+        })
+        if max(best_option[6], best_option[7]) < 0.01:
+            break
+
+    if best_option is None:
+        reason = (
+            "SDF_TARGET_ONE_COMPLETE_GLYPH_GEOMETRY_NOT_FOUND"
+            if str(target_character) == "1" else
+            "SDF_RENDER_COLLIDES_WITH_NEIGHBOURS_OR_HAS_NO_SAFE_STROKES"
+        )
         raise RuntimeError(
             reason + ': ' +
             f'target={target_box}; neighbour_pixels={int(np.count_nonzero(neighbour_protection))}'
         )
-    loss,offset,alpha,generated,neighbor_alpha_blocked,one_geometry=min(
-        options,key=lambda row:(row[0],row[4])
-    )
-    median_error=abs(float(generated['median'])-float(ref_median))
-    mean_error=abs(float(generated['mean'])-float(ref_mean))
-    median_tolerance=max(0.50,float(ref_median)*0.20)
-    mean_tolerance=max(0.55,float(ref_mean)*0.22)
-    stroke_style_pass=(
-        median_error<=median_tolerance and mean_error<=mean_tolerance
-    )
-    stroke_style_audit={
-        'pass':stroke_style_pass,
-        'reference_median_px':round(float(ref_median),4),
-        'reference_mean_px':round(float(ref_mean),4),
-        'generated_median_px':round(float(generated['median']),4),
-        'generated_mean_px':round(float(generated['mean']),4),
-        'median_error_px':round(median_error,4),
-        'mean_error_px':round(mean_error,4),
-        'median_tolerance_px':round(median_tolerance,4),
-        'mean_tolerance_px':round(mean_tolerance,4),
-        'measurement':'padded_morphological_skeleton_distance_transform',
+    (
+        loss, offset, alpha, generated, neighbor_alpha_blocked, one_geometry,
+        median_error, mean_error,
+    ) = best_option
+    max_stroke_error = max(median_error, mean_error)
+    stroke_style_pass = max_stroke_error < 0.1
+    stroke_style_audit = {
+        'pass': stroke_style_pass,
+        'reference_median_px': round(float(ref_median), 4),
+        'reference_mean_px': round(float(ref_mean), 4),
+        'generated_median_px': round(float(generated['median']), 4),
+        'generated_mean_px': round(float(generated['mean']), 4),
+        'median_error_px': round(median_error, 4),
+        'mean_error_px': round(mean_error, 4),
+        'median_tolerance_px': 0.1,
+        'mean_tolerance_px': 0.1,
+        'precision_target_px': 0.01,
+        'initial_stroke_errors_px': initial_errors,
+        'repair_attempt_count': len(repair_history),
+        'repair_attempts': repair_history,
+        'repair_status': (
+            'PRECISION_TARGET_REACHED'
+            if max_stroke_error < 0.01
+            else 'WITHIN_0_1_AFTER_THREE_ATTEMPTS'
+            if stroke_style_pass
+            else 'FAILED_AFTER_THREE_ATTEMPTS'
+        ),
+        'measurement': 'padded_morphological_skeleton_distance_transform',
     }
     if not stroke_style_pass:
         raise RuntimeError(
             'GPT_SDF_STROKE_STYLE_MISMATCH: ' +
-            str(stroke_style_audit)
+            json.dumps(stroke_style_audit, ensure_ascii=False)
         )
     if not np.any(alpha>0):
         raise RuntimeError('SDF_RENDER_EMPTY_ALPHA')
