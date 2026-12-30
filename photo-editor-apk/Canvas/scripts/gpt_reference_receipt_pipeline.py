@@ -789,7 +789,69 @@ def fit_native_alpha_to_cell(alpha: np.ndarray, donor: Glyph, target: Glyph,
 
 
 
-def place_native_alpha_without_resampling(alpha: np.ndarray, target_center_x: float,
+
+def recover_native_donor_alpha_from_source_pixels(source, labels, donor: Glyph, foreground_bgr):
+    """Recover donor coverage from its original CC and a local inpainted paper estimate.
+
+    The source component mask is the immutable shape reference. A one-pixel
+    antialias halo is recovered from actual surrounding pixels; no dilation is
+    ever converted into solid ink.
+    """
+    height, width = labels.shape[:2]
+    pad = 3
+    x0 = max(0, int(donor.x) - pad)
+    y0 = max(0, int(donor.y) - pad)
+    x1 = min(width, int(donor.x + donor.w) + pad)
+    y1 = min(height, int(donor.y + donor.h) + pad)
+    crop = source[y0:y1, x0:x1]
+    label_crop = labels[y0:y1, x0:x1]
+    source_core = (label_crop == int(donor.label)).astype(np.uint8)
+    if int(source_core.sum()) < 3:
+        raise RuntimeError('NATIVE_DONOR_SOURCE_COMPONENT_EMPTY')
+    support = cv2.dilate(
+        source_core,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+        iterations=1,
+    )
+    support[(label_crop > 0) & (label_crop != int(donor.label))] = 0
+    background = cv2.inpaint(crop, support * 255, 2.0, cv2.INPAINT_TELEA).astype(np.float32)
+    observed = crop.astype(np.float32)
+    foreground = np.asarray(foreground_bgr, dtype=np.float32).reshape(1, 1, 3)
+    direction = background - foreground
+    denominator = np.sum(direction * direction, axis=2)
+    numerator = np.sum((background - observed) * direction, axis=2)
+    valid = (support > 0) & (denominator > 25.0)
+    alpha = np.zeros(crop.shape[:2], dtype=np.float32)
+    alpha[valid] = np.clip(numerator[valid] / denominator[valid], 0.0, 1.0)
+    alpha_u8 = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
+    source_mask = source_core.astype(bool)
+    core_at_128 = alpha_u8 >= 128
+    intersection = int(np.count_nonzero(source_mask & core_at_128))
+    union = int(np.count_nonzero(source_mask | core_at_128))
+    iou = intersection / float(max(1, union))
+    if iou < 0.88:
+        raise RuntimeError(
+            f'NATIVE_DONOR_ALPHA_CORE_DOES_NOT_MATCH_SOURCE_COMPONENT iou={iou:.4f}'
+        )
+    report = {
+        'method': 'original_cc_plus_local_telea_background_projection_v5',
+        'source_component_bbox_xywh': list(donor.box),
+        'source_component_pixels': int(source_core.sum()),
+        'alpha_support_pixels': int(np.count_nonzero(alpha_u8 > 5)),
+        'alpha_core_iou_with_source_component': round(iou, 5),
+        'alpha_core_bbox_xywh': (
+            cv2.boundingRect(core_at_128.astype(np.uint8))
+        ),
+        'source_alpha_sha256': hashlib.sha256(alpha_u8.tobytes()).hexdigest(),
+        'alpha_remapping': False,
+        'binary_core_forced_opaque': False,
+        'background_method': 'Telea radius=2px, original local ROI only',
+        'foreground_bgr': [int(v) for v in foreground.reshape(3)],
+    }
+    return alpha_u8.astype(np.float32) / 255.0, (x0, y0), report
+
+
+def place_native_alpha_without_resampling(def place_native_alpha_without_resampling(alpha: np.ndarray, target_center_x: float,
                                            row_baseline_y: float, expected_core_height: int,
                                            max_cell_width: int, core_threshold: int = 128):
     """Place a real antialiased glyph alpha map by integer translation only."""
@@ -892,7 +954,7 @@ def select_shape_preserving_native_batch(source, labels, stats, target_glyphs,
                     continue
             donor_colour, donor_colour_report = glyph_core_color_vote(source, labels, donor)
             try:
-                donor_alpha, donor_origin, alpha_report = local_background_and_alpha(
+                donor_alpha, donor_origin, alpha_report = recover_native_donor_alpha_from_source_pixels(
                     source, labels, donor, donor_colour
                 )
             except RuntimeError:
