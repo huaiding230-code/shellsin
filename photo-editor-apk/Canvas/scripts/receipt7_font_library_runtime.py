@@ -374,16 +374,15 @@ def build_font_library_model(
                 },
             }
             candidate_geometry.append(item_report)
-            # Require a real flag and foot, a naturally narrower '1' advance,
-            # and a shaft that already resembles this line. The renderer may
-            # fine-tune edge coverage; it must not have to erode away a heavy stem.
+            # Geometry/topology are hard eligibility gates. Stroke errors
+            # are intentionally NOT rejected here: they are the input to the
+            # final three-attempt stroke calibration, which must bring both
+            # median and mean below 0.1px (ideally below 0.01px).
             if (
                 width_ratio <= 0.93
                 and top_span >= 3
                 and bottom_span >= 3
                 and tapered_flag
-                and median_error < 0.1
-                and mean_error < 0.1
             ):
                 if is_preferred_family:
                     same_family_compatible.append((candidate, target_mask, item_report))
