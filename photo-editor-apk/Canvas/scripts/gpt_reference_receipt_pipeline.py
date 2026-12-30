@@ -851,7 +851,7 @@ def recover_native_donor_alpha_from_source_pixels(source, labels, donor: Glyph, 
     return alpha_u8.astype(np.float32) / 255.0, (x0, y0), report
 
 
-def place_native_alpha_without_resampling(def place_native_alpha_without_resampling(alpha: np.ndarray, target_center_x: float,
+def place_native_alpha_without_resampling(alpha: np.ndarray, target_center_x: float,
                                            row_baseline_y: float, expected_core_height: int,
                                            max_cell_width: int, core_threshold: int = 128):
     """Place a real antialiased glyph alpha map by integer translation only."""
