@@ -287,6 +287,26 @@ class ReplacementInstructionTest {
         assertEquals(0.5f, hint.normalizedCenterY, 0.0001f)
     }
 
+    @Test
+    fun visualHintKeepsOcrCellOnlyAsAnchorSearchEnvelope() {
+        val region = OcrTextRegion(
+            id = 78,
+            text = "1",
+            left = 40f,
+            top = 0f,
+            right = 68f,
+            bottom = 20f,
+            characters = listOf(
+                ocrCharacter(780, "1", 40f, 0f, 68f, 20f)
+                    .copy(anchor = androidx.compose.ui.geometry.Offset(42f, 10f)),
+            ),
+        )
+        val hint = buildVisualCharacterHints(listOf(region), 100, 20).single()
+        assertEquals(listOf(40f, 0f, 28f, 20f), hint.ocrBoxXYWH)
+        assertEquals(17.4f, hint.anchorSearchRadiusPx, 0.001f)
+        assertEquals(0.42f, hint.normalizedCenterX, 0.0001f)
+    }
+
     private fun ocrCharacter(
         id: Int,
         text: String,

@@ -7,6 +7,7 @@ from pathlib import Path
 import unittest
 
 import cv2
+import numpy as np
 import gpt_android_reference_adapter as adapter
 
 
@@ -80,6 +81,71 @@ class RealReceiptBindingTest(unittest.TestCase):
             for item in report["skipped_reference_hints"]
         ))
         self.assertEqual(1, len(self.bind(filtered)["glyphs"]))
+
+    def test_selected_binding_uses_ocr_cell_radius_not_fixed_9_36px(self):
+        class ProbeEngine:
+            class RedrawError(RuntimeError):
+                pass
+
+            class OCRHint:
+                def __init__(self, text, anchor_xy, ocr_box_xywh, hint_id):
+                    self.text = text
+                    self.anchor_xy = anchor_xy
+                    self.ocr_box_xywh = ocr_box_xywh
+                    self.hint_id = hint_id
+
+            def _gray(self, image):
+                return np.zeros(image.shape[:2], dtype=np.uint8)
+
+            def _infer_polarity(self, gray, hints):
+                return "dark_on_light", {"method": "test"}
+
+            def _threshold_and_components(self, image, polarity):
+                height, width = image.shape[:2]
+                return (
+                    np.zeros((height, width), dtype=np.uint8),
+                    np.zeros((height, width), dtype=np.int32),
+                    np.zeros((2, 5), dtype=np.int32),
+                    np.zeros((2, 2), dtype=np.float32),
+                    138.0,
+                    1,
+                )
+
+            def _nearest_component(self, labels, anchor, radius):
+                self.last_radius = radius
+                if radius < 17.0:
+                    raise self.RedrawError("PIXEL_COMPONENT_NOT_FOUND")
+                return 1, 3.0
+
+        engine = ProbeEngine()
+        image = np.zeros((40, 60, 3), dtype=np.uint8)
+        requests = [{
+            "hint_id": "0", "source": "1", "replacement": "7",
+            "anchor_radius": 10.0,
+        }]
+        records = [{
+            "id": "0", "text": "1", "anchor_xy": [20.0, 20.0],
+            "selected": True, "anchor_radius": 17.4,
+            "ocr_box_xywh": [6.0, 10.0, 28.0, 20.0],
+        }]
+        filtered, report = adapter._filter_duplicate_reference_hints(
+            image, requests, records, engine
+        )
+        self.assertEqual(["0"], [item["id"] for item in filtered])
+        self.assertAlmostEqual(17.4, engine.last_radius, places=4)
+        self.assertAlmostEqual(17.4, report["anchor_search_radii_px"]["0"], places=4)
+
+    def test_anchor_search_radius_uses_ocr_cell_but_stays_bounded(self):
+        self.assertAlmostEqual(
+            17.4,
+            adapter._anchor_search_radius([850.0, 1500.0, 28.0, 20.0], 10.0),
+            places=4,
+        )
+        self.assertAlmostEqual(10.0, adapter._anchor_search_radius(None, 10.0), places=4)
+        self.assertLessEqual(
+            adapter._anchor_search_radius([0.0, 0.0, 200.0, 200.0], 10.0),
+            24.0,
+        )
 
     def test_fast_sparse_selector_keeps_exact_final_precision_and_gates(self):
         selector = self.engine._select_sparse_font_candidate

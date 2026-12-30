@@ -36,6 +36,36 @@ def _load_adapter(adapter_source_xz):
         return _impl
 
 
+def _coerce_ocr_box_xywh(value):
+    """Validate OCR's per-character quad envelope; this is anchor metadata only."""
+    try:
+        box = tuple(float(item) for item in value)
+        if len(box) != 4 or not all(math.isfinite(item) for item in box):
+            return None
+        _x, _y, width, height = box
+        if width <= 0.0 or height <= 0.0:
+            return None
+        return box
+    except (TypeError, ValueError):
+        return None
+
+
+def _anchor_search_radius(ocr_box_xywh=None, requested_radius=None):
+    """Use the OCR cell only to bound pixel-anchor search, never glyph geometry."""
+    candidates = [9.36]
+    try:
+        value = float(requested_radius)
+        if math.isfinite(value) and value > 0.0:
+            candidates.append(value)
+    except (TypeError, ValueError):
+        pass
+    box = _coerce_ocr_box_xywh(ocr_box_xywh)
+    if box is not None:
+        width, height = box[2], box[3]
+        candidates.extend((0.36 * max(width, height), 0.55 * width + 2.0))
+    return min(24.0, max(8.0, *candidates))
+
+
 def _nearest_pixel_component(engine, labels, anchor, radius):
     """Bind only to measured foreground pixels; never to a component's bbox.
 
@@ -98,9 +128,13 @@ def _bind_with_pixel_only_recovery(engine, original_bind, image, hints, polarity
         is_selected = bool(getattr(hint, "selected", False))
         try:
             anchor = tuple(map(float, hint.anchor_xy))
-            radius = max(8.0, 0.36 * (
-                hint.ocr_box_xywh[3] if getattr(hint, "ocr_box_xywh", None) else 26.0
-            ))
+            hint_id = str(getattr(hint, "hint_id", "?"))
+            box_by_id = getattr(engine, "_android_ocr_box_by_hint_id", {})
+            radius_by_id = getattr(engine, "_android_anchor_search_by_hint_id", {})
+            ocr_box = _coerce_ocr_box_xywh(
+                getattr(hint, "ocr_box_xywh", None) or box_by_id.get(hint_id)
+            )
+            radius = _anchor_search_radius(ocr_box, radius_by_id.get(hint_id))
             label, distance, method = _nearest_pixel_component(
                 engine, labels, anchor, radius
             )
@@ -224,6 +258,7 @@ def _filter_duplicate_reference_hints(source_image, requests, records, engine):
         raise engine.RedrawError("ANDROID_OCR_HINTS_EMPTY")
 
     selected = {}
+    request_by_id = {}
     for index, request in enumerate(requests):
         hint_id = str(request.get("hint_id", ""))
         source_char = str(request.get("source", ""))
@@ -235,8 +270,11 @@ def _filter_duplicate_reference_hints(source_image, requests, records, engine):
         if hint_id in selected:
             raise engine.RedrawError(f"ANDROID_DUPLICATE_SELECTED_HINT id={hint_id}")
         selected[hint_id] = source_char
+        request_by_id[hint_id] = request
 
     hints, records_by_id = [], {}
+    boxes_by_id = {}
+    radii_by_id = {}
     for index, item in enumerate(records):
         hint_id = str(item.get("id", index))
         text = str(item.get("text", ""))
@@ -254,7 +292,28 @@ def _filter_duplicate_reference_hints(source_image, requests, records, engine):
                 f"ANDROID_SELECTED_SOURCE_MISMATCH id={hint_id} expected={selected[hint_id]} actual={text}"
             )
         records_by_id[hint_id] = item
-        hints.append(engine.OCRHint(text, (float(anchor[0]), float(anchor[1])), None, hint_id))
+        ocr_box = _coerce_ocr_box_xywh(item.get("ocr_box_xywh"))
+        request_radius = request_by_id.get(hint_id, {}).get("anchor_radius")
+        record_radius = item.get("anchor_radius")
+        requested_values = [
+            float(value) for value in (request_radius, record_radius)
+            if value is not None and math.isfinite(float(value)) and float(value) > 0.0
+        ]
+        radius = _anchor_search_radius(
+            ocr_box, max(requested_values, default=0.0)
+        )
+        if ocr_box is not None:
+            boxes_by_id[hint_id] = ocr_box
+        radii_by_id[hint_id] = radius
+        hints.append(
+            engine.OCRHint(text, (float(anchor[0]), float(anchor[1])), ocr_box, hint_id)
+        )
+
+    # The same engine instance is used by the replacement call. Keep the
+    # per-id anchor envelope there too, in case the inner adapter reconstructs
+    # OCRHint objects without retaining optional JSON fields.
+    engine._android_ocr_box_by_hint_id = boxes_by_id
+    engine._android_anchor_search_by_hint_id = radii_by_id
 
     missing = set(selected) - set(records_by_id)
     if missing:
@@ -280,8 +339,8 @@ def _filter_duplicate_reference_hints(source_image, requests, records, engine):
     for hint in sorted(hints, key=lambda item: (item.hint_id not in selected, item.hint_id)):
         hint_id = str(hint.hint_id)
         is_selected = hint_id in selected
-        radius = max(8.0, 0.36 * (
-            hint.ocr_box_xywh[3] if hint.ocr_box_xywh else 26.0
+        radius = radii_by_id.get(hint_id, _anchor_search_radius(
+            boxes_by_id.get(hint_id), request_by_id.get(hint_id, {}).get("anchor_radius")
         ))
         try:
             label, distance = engine._nearest_component(labels, hint.anchor_xy, radius)
@@ -356,6 +415,7 @@ def _filter_duplicate_reference_hints(source_image, requests, records, engine):
         "components": int(component_count),
         "threshold": float(threshold),
         "anchor_distances_px": distances,
+        "anchor_search_radii_px": radii_by_id,
     }
     return filtered, summary
 

@@ -193,7 +193,21 @@ internal data class VisualCharacterHint(
     val regionId: Int = -1,
     /** True when OCR reported a digit tightly between two Latin letters in one word. */
     val suspectedLetterMisread: Boolean = false,
-)
+    /** Original-image OCR character cell, used only to bound semantic anchor search. */
+    val ocrBoxXYWH: List<Float>? = null,
+) {
+    val anchorSearchRadiusPx: Float
+        get() {
+            val box = ocrBoxXYWH
+            if (box == null || box.size != 4) return 10f
+            val width = box[2].takeIf { it.isFinite() && it > 0f } ?: return 10f
+            val height = box[3].takeIf { it.isFinite() && it > 0f } ?: return 10f
+            return minOf(
+                24f,
+                maxOf(10f, 0.36f * maxOf(width, height), 0.55f * width + 2f),
+            )
+        }
+}
 
 private const val VISUAL_ROW_CENTER_TOLERANCE = 0.014f
 
@@ -516,6 +530,16 @@ internal fun buildVisualCharacterHints(
             if (!centerX.isFinite() || !centerY.isFinite() ||
                 centerX !in 0f..1f || centerY !in 0f..1f
             ) return@mapNotNull null
+            val quadLeft = character.quadrilateral.minOf { it.x }
+            val quadTop = character.quadrilateral.minOf { it.y }
+            val quadRight = character.quadrilateral.maxOf { it.x }
+            val quadBottom = character.quadrilateral.maxOf { it.y }
+            val ocrSearchBox = listOf(
+                quadLeft,
+                quadTop,
+                (quadRight - quadLeft).coerceAtLeast(1f),
+                (quadBottom - quadTop).coerceAtLeast(1f),
+            )
             VisualCharacterHint(
                 id = character.id,
                 text = character.text,
@@ -525,6 +549,7 @@ internal fun buildVisualCharacterHints(
                 context = contextByRegionId[region.id]?.takeIf(String::isNotBlank) ?: region.text,
                 regionId = region.id,
                 suspectedLetterMisread = character.id in suspectedLetterMisreads,
+                ocrBoxXYWH = ocrSearchBox,
             )
         }
     }.distinctBy { it.id }

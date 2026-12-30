@@ -308,7 +308,7 @@ internal object PythonReferenceReplacement {
                         .put("hint_id", target.id.toString())
                         .put("source", checkNotNull(singleGrapheme(target.text)))
                         .put("target_anchor_xy", JSONArray().put(anchorX.toDouble()).put(anchorY.toDouble()))
-                        .put("anchor_radius", 10.0)
+                        .put("anchor_radius", target.anchorSearchRadiusPx.toDouble())
                         .put("replacement", replacements[index])
                         .put("mode", "native")
                         .put("draw_fallback", true)
@@ -324,7 +324,7 @@ internal object PythonReferenceReplacement {
                 if (codePoint > 0x7F || !Character.isLetterOrDigit(codePoint)) {
                     return@mapNotNull null
                 }
-                JSONObject()
+                val semanticHint = JSONObject()
                     .put("id", hint.id)
                     .put("text", grapheme)
                     .put(
@@ -335,6 +335,14 @@ internal object PythonReferenceReplacement {
                     )
                     .put("confidence", hint.confidence.toDouble())
                     .put("selected", hint.id in selectedIds)
+                    .put("anchor_radius", hint.anchorSearchRadiusPx.toDouble())
+                hint.ocrBoxXYWH?.let { box ->
+                    semanticHint.put(
+                        "ocr_box_xywh",
+                        JSONArray().apply { box.forEach { coordinate -> put(coordinate.toDouble()) } },
+                    )
+                }
+                semanticHint
             }
         val ocrHintsJson = JSONArray().apply {
             semanticHints.forEach(::put)
