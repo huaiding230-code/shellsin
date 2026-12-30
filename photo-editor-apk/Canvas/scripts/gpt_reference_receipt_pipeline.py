@@ -402,7 +402,8 @@ def choose_same_row_color(source, labels, stats, target_glyphs: list[Glyph], inv
                 and abs(g.baseline-baseline) <= 2.2 and abs(g.h-height) <= 2.0
                 and abs(g.cx-midx) <= 12.0*height and g.char.isdigit()
                 and g.w >= 2 and g.h >= 7]
-    # Multi-character edits prefer untouched peers from the same row.
+    # Multi-character edits use untouched glyphs from the same visual row as
+    # the colour reference. Selected glyphs are excluded from this vote.
     peer_refs = [g for g in (reference_glyphs or []) if g.label not in targets]
     if len(target_glyphs) > 1 and len(peer_refs) >= 3:
         color_refs = peer_refs
@@ -786,249 +787,6 @@ def fit_native_alpha_to_cell(alpha: np.ndarray, donor: Glyph, target: Glyph,
     }
 
 
-
-
-
-
-def recover_native_donor_alpha_from_source_pixels(source, labels, donor: Glyph, foreground_bgr):
-    """Recover donor coverage from its original CC and a local inpainted paper estimate.
-
-    The source component mask is the immutable shape reference. A one-pixel
-    antialias halo is recovered from actual surrounding pixels; no dilation is
-    ever converted into solid ink.
-    """
-    height, width = labels.shape[:2]
-    pad = 3
-    x0 = max(0, int(donor.x) - pad)
-    y0 = max(0, int(donor.y) - pad)
-    x1 = min(width, int(donor.x + donor.w) + pad)
-    y1 = min(height, int(donor.y + donor.h) + pad)
-    crop = source[y0:y1, x0:x1]
-    label_crop = labels[y0:y1, x0:x1]
-    source_core = (label_crop == int(donor.label)).astype(np.uint8)
-    if int(source_core.sum()) < 3:
-        raise RuntimeError('NATIVE_DONOR_SOURCE_COMPONENT_EMPTY')
-    support = cv2.dilate(
-        source_core,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
-        iterations=1,
-    )
-    support[(label_crop > 0) & (label_crop != int(donor.label))] = 0
-    background = cv2.inpaint(crop, support * 255, 2.0, cv2.INPAINT_TELEA).astype(np.float32)
-    observed = crop.astype(np.float32)
-    foreground = np.asarray(foreground_bgr, dtype=np.float32).reshape(1, 1, 3)
-    direction = background - foreground
-    denominator = np.sum(direction * direction, axis=2)
-    numerator = np.sum((background - observed) * direction, axis=2)
-    valid = (support > 0) & (denominator > 25.0)
-    alpha = np.zeros(crop.shape[:2], dtype=np.float32)
-    alpha[valid] = np.clip(numerator[valid] / denominator[valid], 0.0, 1.0)
-    alpha_u8 = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
-    source_mask = source_core.astype(bool)
-    core_at_128 = alpha_u8 >= 128
-    intersection = int(np.count_nonzero(source_mask & core_at_128))
-    union = int(np.count_nonzero(source_mask | core_at_128))
-    iou = intersection / float(max(1, union))
-    if iou < 0.88:
-        raise RuntimeError(
-            f'NATIVE_DONOR_ALPHA_CORE_DOES_NOT_MATCH_SOURCE_COMPONENT iou={iou:.4f}'
-        )
-    report = {
-        'method': 'original_cc_plus_local_telea_background_projection_v5',
-        'source_component_bbox_xywh': list(donor.box),
-        'source_component_pixels': int(source_core.sum()),
-        'alpha_support_pixels': int(np.count_nonzero(alpha_u8 > 5)),
-        'alpha_core_iou_with_source_component': round(iou, 5),
-        'alpha_core_bbox_xywh': (
-            cv2.boundingRect(core_at_128.astype(np.uint8))
-        ),
-        'source_alpha_sha256': hashlib.sha256(alpha_u8.tobytes()).hexdigest(),
-        'alpha_remapping': False,
-        'binary_core_forced_opaque': False,
-        'background_method': 'Telea radius=2px, original local ROI only',
-        'foreground_bgr': [int(v) for v in foreground.reshape(3)],
-    }
-    return alpha_u8.astype(np.float32) / 255.0, (x0, y0), report
-
-
-def place_native_alpha_without_resampling(alpha: np.ndarray, target_center_x: float,
-                                           row_baseline_y: float, expected_core_height: int,
-                                           max_cell_width: int, core_threshold: int = 128):
-    """Place a real antialiased glyph alpha map by integer translation only."""
-    raw = np.asarray(alpha)
-    if raw.ndim != 2 or raw.size == 0:
-        raise RuntimeError('NATIVE_ALPHA_TRANSLATION_INPUT_INVALID')
-    if np.issubdtype(raw.dtype, np.floating):
-        scale = 255.0 if float(np.nanmax(raw)) <= 1.0 else 1.0
-        alpha_u8 = np.clip(np.rint(raw * scale), 0, 255).astype(np.uint8)
-    else:
-        alpha_u8 = np.clip(raw, 0, 255).astype(np.uint8, copy=True)
-    core = (alpha_u8 >= int(core_threshold)).astype(np.uint8)
-    count, _, component_stats, _ = cv2.connectedComponentsWithStats(core, 8)
-    if count != 2:
-        raise RuntimeError(f'NATIVE_ALPHA_TRANSLATION_CORE_TOPOLOGY components={max(0,count-1)}')
-    cx, cy, cw, ch, area = map(int, component_stats[1])
-    if ch != int(expected_core_height):
-        raise RuntimeError(f'NATIVE_ALPHA_TRANSLATION_HEIGHT_MISMATCH actual={ch} expected={int(expected_core_height)}')
-    if cw > int(max_cell_width):
-        raise RuntimeError(f'NATIVE_ALPHA_TRANSLATION_WIDTH_EXCEEDS_CELL actual={cw} cell={int(max_cell_width)}')
-    baseline = float(row_baseline_y)
-    left = int(round(float(target_center_x) - cw / 2.0))
-    top = int(round(baseline)) - ch
-    origin = (int(left - cx), int(top - cy))
-    center_error = abs((left + cw / 2.0) - float(target_center_x))
-    top_error = abs(top - (baseline - ch))
-    baseline_error = abs((top + ch) - baseline)
-    sha = hashlib.sha256(alpha_u8.tobytes()).hexdigest()
-    report = {
-        'method': 'native_antialiased_alpha_integer_translation_only_v5',
-        'source_alpha_sha256': sha, 'placed_alpha_sha256': sha,
-        'alpha_values_preserved': True, 'alpha_resampling_applied': False,
-        'shape_scaling_applied': False, 'rotation_applied': False,
-        'shear_applied': False, 'sdf_reconstruction_applied': False,
-        'interpolation': 'none',
-        'core_bbox_in_alpha_xywh': [cx, cy, cw, ch],
-        'destination_core_bbox_xywh': [left, top, cw, ch],
-        'core_area': area, 'common_cap_height_px': int(expected_core_height),
-        'common_top_y': int(top), 'common_baseline_y': float(top + ch),
-        'horizontal_center_error_px': round(float(center_error), 6),
-        'top_edge_error_px': round(float(top_error), 6),
-        'baseline_error_px': round(float(baseline_error), 6),
-        'strict_vertical_tolerance_px': 0.01,
-        'vertical_alignment_pass': bool(top_error <= 0.01 and baseline_error <= 0.01),
-        'core_threshold': int(core_threshold),
-    }
-    if not report['vertical_alignment_pass']:
-        raise RuntimeError('NATIVE_ALPHA_TRANSLATION_BASELINE_MISMATCH ' + json.dumps(report))
-    return alpha_u8, origin, report
-
-
-def select_shape_preserving_native_batch(source, labels, stats, target_glyphs,
-                                         targets, inventory, row_reference_glyphs,
-                                         stroke_cache=None):
-    """Select exact-character document donors sharing one native alpha-core height."""
-    if not target_glyphs or len(target_glyphs) != len(targets):
-        return None
-    target_labels = {int(g.label) for g in target_glyphs}
-    row_refs = [g for g in row_reference_glyphs if int(g.label) not in target_labels]
-    style_refs = row_refs if len(row_refs) >= 3 else list(target_glyphs)
-    row_profiles = [cached_stroke_profile(labels, g, stroke_cache) for g in style_refs]
-    row_profiles = [p for p in row_profiles if p]
-    if not row_profiles:
-        return None
-    ref_med = float(np.median([float(p['median']) for p in row_profiles]))
-    ref_mean = float(np.median([float(p['mean']) for p in row_profiles]))
-    cache = stroke_cache if stroke_cache is not None else {}
-    target_baseline = float(np.median([g.baseline for g in target_glyphs]))
-    target_height = float(np.median([g.h for g in target_glyphs]))
-    cells = {}
-    for tg in target_glyphs:
-        cell = target_cell_geometry(tg, stats, target_labels)
-        gaps = [abs(float(o.cx)-float(tg.cx)) for o in target_glyphs if o.label != tg.label]
-        if gaps:
-            cell['cell_width'] = min(
-                int(cell['cell_width']), int(math.floor(min(gaps)-2.0)),
-                max(int(o.w) for o in target_glyphs)+1,
-            )
-        if int(cell['cell_width']) < 6:
-            return None
-        cells[int(tg.label)] = cell
-
-    candidates_by_target = []
-    for tg, request in zip(target_glyphs, targets):
-        replacement = str(request['replacement'])
-        candidates = []
-        for donor in inventory:
-            if donor.char != replacement or int(donor.label) in target_labels:
-                continue
-            profile = cached_stroke_profile(labels, donor, cache)
-            if not profile:
-                continue
-            med_error = abs(float(profile['median'])-ref_med)
-            mean_error = abs(float(profile['mean'])-ref_mean)
-            baseline_delta = abs(float(donor.baseline)-float(tg.baseline))
-            same_row = baseline_delta <= 2.2 and abs(int(donor.h)-int(tg.h)) <= 2
-            near_style = baseline_delta <= 35.0 and abs(int(donor.h)-int(tg.h)) <= 2
-            if not same_row and not near_style:
-                if med_error > max(0.45, ref_med*0.16) or mean_error > max(0.30, ref_mean*0.12):
-                    continue
-            donor_colour, donor_colour_report = glyph_core_color_vote(source, labels, donor)
-            try:
-                donor_alpha, donor_origin, alpha_report = recover_native_donor_alpha_from_source_pixels(
-                    source, labels, donor, donor_colour
-                )
-            except RuntimeError:
-                continue
-            alpha_u8 = np.clip(np.rint(np.asarray(donor_alpha, np.float32)*255.0),0,255).astype(np.uint8)
-            core = (alpha_u8 >= 128).astype(np.uint8)
-            count, _, comp_stats, _ = cv2.connectedComponentsWithStats(core, 8)
-            if count != 2:
-                continue
-            cx, cy, cw, ch = map(int, comp_stats[1,:4])
-            # Keep the existing one-pixel native-width allowance. The donor
-            # remains 1:1; the final protected-neighbour audit still rejects
-            # any actual overlap with adjacent glyphs.
-            if ch < 1 or cw < 1 or cw > int(cells[int(tg.label)]['cell_width']) + 1:
-                continue
-            source_mask = component_mask(labels, donor).astype(bool)
-            ax, ay = int(donor.x-donor_origin[0]), int(donor.y-donor_origin[1])
-            alpha_core_patch = core[ay:ay+donor.h, ax:ax+donor.w].astype(bool)
-            if alpha_core_patch.shape != source_mask.shape:
-                continue
-            intersection = int(np.count_nonzero(alpha_core_patch & source_mask))
-            union = int(np.count_nonzero(alpha_core_patch | source_mask))
-            core_iou = intersection/float(max(1,union))
-            if core_iou < 0.88:
-                continue
-            score = ((0 if same_row else 1 if near_style else 2)*100.0
-                     + med_error*2.0 + mean_error
-                     + abs(int(donor.w)-int(tg.w))*0.12 + baseline_delta*0.003)
-            candidates.append({
-                'donor':donor,'alpha':donor_alpha,'alpha_report':alpha_report,
-                'donor_colour_report':donor_colour_report,'core_height':ch,'core_width':cw,
-                'core_bbox':[cx,cy,cw,ch],'core_iou':core_iou,
-                'median_error':med_error,'mean_error':mean_error,
-                'baseline_delta':baseline_delta,'score':score,
-            })
-        candidates.sort(key=lambda c:(float(c['score']),int(c['donor'].label)))
-        if not candidates:
-            return None
-        candidates_by_target.append(candidates)
-
-    common_heights = set(int(c['core_height']) for c in candidates_by_target[0])
-    for candidates in candidates_by_target[1:]:
-        common_heights.intersection_update(int(c['core_height']) for c in candidates)
-    if not common_heights:
-        return None
-    reference_heights = [int(g.h) for g in row_refs] or [int(round(target_height))]
-    reference_height = float(np.median(reference_heights))
-    selected_height = min(
-        common_heights,
-        key=lambda h:(abs(float(h)-reference_height),abs(float(h)-target_height),int(h)),
-    )
-    donors, reserved = {}, set(target_labels)
-    for tg, candidates in zip(target_glyphs,candidates_by_target):
-        chosen = next((c for c in candidates if int(c['core_height'])==selected_height
-                       and int(c['donor'].label) not in reserved),None)
-        if chosen is None:
-            return None
-        reserved.add(int(chosen['donor'].label))
-        donors[int(tg.label)] = chosen
-    baseline_y = float(math.floor(target_baseline+1e-6))
-    return {
-        'method':'common_native_core_height_shared_row_colour_translation_only_v5',
-        'common_cap_height_px':int(selected_height),'baseline_y':baseline_y,
-        'top_y':int(round(baseline_y))-int(selected_height),
-        'row_reference_glyph_count':len(row_refs),
-        'target_height_median_px':round(target_height,4),
-        'row_reference_height_median_px':round(reference_height,4),
-        'cell_geometry':cells,'donors':donors,
-        'strict_requirements':{
-            'unique_exact_character_donor_per_target':True,'common_alpha_core_height':True,
-            'resizing_allowed':False,'sdf_fallback_inside_preserve_mode':False,
-            'alpha_profile_remapping':False,'rotation_or_shear':False,'vertical_translation_only':True,
-        },
-    }
 
 def centerline_consensus_model(replacement: str, target: Glyph, inventory: list[Glyph], labels,
                                row_ref_glyphs: list[Glyph]):
@@ -2138,6 +1896,9 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
               and abs(g.baseline-baseline)<=2.2 and abs(g.h-height)<=2.0]
     if len(row_refs)<3:
         row_refs=list(target_glyphs)
+    alignment_refs=[g for g in row_refs if g.label not in target_labels]
+    if len(alignment_refs)<3:
+        alignment_refs=list(target_glyphs)
     try:
         row_color, color_report = choose_same_row_color(
             source, labels, stats, target_glyphs, inventory,
@@ -2154,31 +1915,18 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             'fallback_reason': message,
             'synthetic_or_averaged_color_used': False,
         }
-    shape_preserving_selection = select_shape_preserving_native_batch(
-        source, labels, stats, target_glyphs, targets, inventory, row_refs, stroke_cache
-    )
-    if shape_preserving_selection is not None and row_color is not None:
-        render_height = int(shape_preserving_selection['common_cap_height_px'])
-        render_baseline = float(shape_preserving_selection['baseline_y'])
-    else:
-        shape_preserving_selection = None
-        render_height = max(1, int(round(np.median([g.h for g in target_glyphs]))))
-        render_baseline = float(np.median([g.baseline for g in target_glyphs]))
+    # Keep the pre-V5 font-outline renderer; use untouched row peers for the
+    # common cap height and baseline rather than imperfect selected OCR boxes.
+    render_height = max(1, int(round(np.median([g.h for g in alignment_refs]))))
+    render_baseline = float(np.median([g.baseline for g in alignment_refs]))
     render_y = int(round(render_baseline-render_height))
     render_width = max(2, int(round(np.median([g.w for g in target_glyphs]))))
-    if shape_preserving_selection is not None:
-        render_glyphs = {
-            g.label: Glyph(g.char, g.x, render_y, g.w, render_height, g.label,
-                           float(g.x+g.w/2.0), float(render_y+render_height/2.0), g.conf)
-            for g in target_glyphs
-        }
-    else:
-        render_glyphs = {
-            g.label: Glyph(g.char, int(round(g.cx-render_width/2.0)), render_y,
-                           render_width, render_height, g.label, float(g.cx),
-                           float(render_y+render_height/2.0), g.conf)
-            for g in target_glyphs
-        }
+    render_glyphs = {
+        g.label: Glyph(g.char, int(round(g.cx-render_width/2.0)), render_y,
+                       render_width, render_height, g.label, float(g.cx),
+                       float(render_y+render_height/2.0), g.conf)
+        for g in target_glyphs
+    }
     replacement_counts = {}
     for item in targets:
         key = str(item['replacement'])
@@ -2291,38 +2039,6 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             'whole_image_class_evidence': class_evidence,
             'allocation_failures': allocation_failures,
         }
-
-    if shape_preserving_selection is not None:
-        native_donor_allocations = {}
-        native_mode_reports = {}
-        for replacement, required_count in replacement_counts.items():
-            group = [tg for tg, item in zip(target_glyphs, targets)
-                     if str(item['replacement']) == str(replacement)]
-            allocation = {}
-            for tg in group:
-                chosen = shape_preserving_selection['donors'][int(tg.label)]
-                donor = chosen['donor']
-                donor_report = {
-                    'method':'shape_preserving_native_alpha_donor_v5',
-                    'donor_box':list(donor.box),'core_height_px':int(chosen['core_height']),
-                    'core_width_px':int(chosen['core_width']),
-                    'core_iou_with_source_component':round(float(chosen['core_iou']),4),
-                    'same_document_character_source':True,'no_glyph_resynthesis':True,
-                    'no_shape_scaling':True,'no_alpha_profile_remapping':True,
-                }
-                allocation[int(tg.label)] = (donor, donor_report)
-            native_donor_allocations[str(replacement)] = allocation
-            native_mode_reports[str(replacement)] = {
-                'strategy':'NATIVE_ALPHA_SHAPE_PRESERVING_V5','replacement':str(replacement),
-                'required_target_count':int(required_count),
-                'available_unique_compatible_samples':len(allocation),
-                'native_sample_allocation_complete':len(allocation)==len(group),
-                'shared_row_geometry':{
-                    'common_cap_height_px':int(shape_preserving_selection['common_cap_height_px']),
-                    'baseline_y':float(shape_preserving_selection['baseline_y']),
-                },
-                'synthesis_reason':None,'shape_preserving':True,
-            }
 
     # Sparse fallback is a row decision, not a per-character font roulette.
     # First fit one licensed font family to the untouched peer glyphs while
@@ -2492,39 +2208,6 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             )
             else target_core_alpha_q
         )
-        if shape_preserving_selection is not None:
-            chosen = shape_preserving_selection['donors'][int(tg.label)]
-            alpha, render_origin, placement_report = place_native_alpha_without_resampling(
-                chosen['alpha'], target_center_x=float(tg.x+tg.w/2.0),
-                row_baseline_y=float(render_baseline),
-                expected_core_height=int(render_height), max_cell_width=int(cell['cell_width']) + 1,
-            )
-            placement_report['shape_selection_method'] = shape_preserving_selection['method']
-            placement_report['uniform_foreground_bgr'] = list(map(int, overlay_color))
-            placement_report['shared_row_top_y'] = int(render_y)
-            placement_report['shared_row_baseline_y'] = float(render_baseline)
-            donor_selection_report['batch_render_strategy'] = 'NATIVE_ALPHA_SHAPE_PRESERVING_V5'
-            donor_selection_report['alpha_resampling_applied'] = False
-            donor_selection_report['shape_transform_applied'] = False
-            plans.append({
-                'mode':'native_alpha_shape_preserved_colour_recoloured_vertical_translation_v5',
-                'glyph':tg,'replacement':replacement,'alpha':alpha,'origin':render_origin,
-                'donor':pixel_donor,'alpha_report':chosen['alpha_report'],
-                'cell_geometry':cell,'max_ocr_bbox_width':float(cell['cell_width']+1),
-                'overlay_color':list(map(int,overlay_color)),
-                'shape_preserving_report':placement_report,
-                'render_report':{
-                    'donor_selection':donor_selection_report,
-                    'native_shape_preservation':placement_report,
-                    'donor_colour':chosen['donor_colour_report'],
-                    'target_colour':target_color_report,
-                    'target_original_alpha':target_alpha_report,
-                    'target_original_core_alpha_median':round(target_core_alpha,4),
-                    'target_original_core_alpha_quantiles':target_core_alpha_q,
-                    'target_overlay_foreground_bgr':list(map(int,overlay_color)),
-                },
-            })
-            continue
         if pixel_donor is not None:
             donor_profile = cached_stroke_profile(labels, pixel_donor, stroke_cache)
             row_profiles = [cached_stroke_profile(labels, g, stroke_cache) for g in row_refs]
@@ -2793,27 +2476,9 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         _, lab, box = nearby[0]
         xx,yy,ww,hh,area=box
         max_component_width=float(plan['cell_geometry']['cell_width']+2)
-        geometry_record = {'target_box':list(g.box),'output_component_box':[xx,yy,ww,hh],
-                           'cell_width':plan['cell_geometry']['cell_width'],
-                           'max_component_width':max_component_width}
-        shape_report = plan.get('shape_preserving_report')
-        if shape_report is not None:
-            destination_core = shape_report['destination_core_bbox_xywh']
-            expected_top, expected_height = int(destination_core[1]), int(destination_core[3])
-            expected_baseline = float(shape_report['common_baseline_y'])
-            vertical_error = abs((expected_top+expected_height)-expected_baseline)
-            if vertical_error > 0.01 or expected_top != int(shape_report['common_top_y']):
-                raise RuntimeError('NATIVE_SHAPE_PRESERVING_FINAL_BASELINE_MISMATCH '
-                                   + json.dumps({'target':list(g.box),'geometry':shape_report},ensure_ascii=False))
-            geometry_record.update({
-                'native_core_bbox_xywh':destination_core,'common_cap_height_px':expected_height,
-                'common_top_y':expected_top,'common_baseline_y':expected_baseline,
-                'top_edge_error_px':0.0,'baseline_error_px':round(float(vertical_error),6),
-                'strict_vertical_tolerance_px':0.01,'vertical_resampling_applied':False,
-                'rotation_or_shear_applied':False,
-                'strict_vertical_alignment_pass':bool(vertical_error<=0.01),
-            })
-        geometry_records.append(geometry_record)
+        geometry_records.append({'target_box':list(g.box),'output_component_box':[xx,yy,ww,hh],
+                                 'cell_width':plan['cell_geometry']['cell_width'],
+                                 'max_component_width':max_component_width})
         if ww>max_component_width or hh>g.h+3:
             raise RuntimeError(f'FINAL_TARGET_COMPONENT_MERGED_OR_DISTORTED {geometry_records[-1]}')
         # Validate the actual alpha composite, not raw output against opaque
@@ -2896,34 +2561,12 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         item['render_origin_xy'] = [int(plan['origin'][0]), int(plan['origin'][1])]
         item['render_mode'] = plan['mode']
         render_report_items.append(item)
-    shape_preserving_used = bool(shape_preserving_selection is not None)
-    final_overlay_colours = {tuple(map(int, plan['overlay_color'])) for plan in plans}
-    uniform_foreground_colour = len(final_overlay_colours)==1
-    if shape_preserving_used and not uniform_foreground_colour:
-        raise RuntimeError('NATIVE_SHAPE_PRESERVING_UNIFORM_FOREGROUND_COLOUR_FAILED '
-                           + json.dumps(sorted([list(v) for v in final_overlay_colours])))
     report={
-        'algorithm':('gpt_native_shape_preserving_row_colour_translation_v5'
-                     if shape_preserving_used else
-                     'gpt_independent_reference_v4_native_glyph_local_core_color_alpha_rowfit_strict'),
+        'algorithm':'gpt_independent_reference_v4_native_glyph_local_core_color_alpha_rowfit_strict',
         'source_file':(source_path.name if source_path is not None else '<android-bitmap>'),'source_sha256':(sha256_file(source_path) if source_path is not None else prepared.get('source_sha256')),'source_size':[source.shape[1],source.shape[0]],
         'component_count':component_count,'scan_count':int(prepared.get('scan_count',1)),
         'target_count':len(target_glyphs),'targets':target_reports,
         'batch_render_strategy': native_mode_reports,
-        'shape_preserving_geometry': (
-            {
-                'method':shape_preserving_selection['method'],
-                'common_cap_height_px':int(shape_preserving_selection['common_cap_height_px']),
-                'baseline_y':float(shape_preserving_selection['baseline_y']),
-                'top_y':int(shape_preserving_selection['top_y']),
-                'no_resampling':True,'no_sdf_fallback':True,
-                'unique_exact_character_donors':True,
-            } if shape_preserving_used else None
-        ),
-        'uniform_foreground_colour':{
-            'pass':bool(uniform_foreground_colour),
-            'colours_bgr':[list(map(int,v)) for v in sorted(final_overlay_colours)],
-        },
         'color_vote':color_report,'render_modes':[p['mode'] for p in plans],
         'render_reports':render_report_items,
         'alpha_reports':[p['alpha_report'] for p in plans],
@@ -3174,10 +2817,7 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
             'baseline': row['baseline'],
             'target_count': len(row_targets),
             'status': 'PASS',
-            'algorithm': row_report.get('algorithm'),
             'batch_render_strategy': row_report.get('batch_render_strategy', {}),
-            'shape_preserving_geometry': row_report.get('shape_preserving_geometry'),
-            'uniform_foreground_colour': row_report.get('uniform_foreground_colour'),
             'pixel_audit': audit,
             'targets': target_records[-len(row_targets):],
         })
@@ -3210,14 +2850,6 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
         'component_scan_count': 1,
         'protected_glyph_collision': collision_records,
         'row_group_merge_conflicts': 0,
-        'final_target_geometry': [
-            item for row_report in row_reports
-            for item in row_report.get('pixel_audit', {}).get('final_target_geometry', [])
-        ],
-        'final_target_color': [
-            item for row_report in row_reports
-            for item in row_report.get('pixel_audit', {}).get('final_target_color', [])
-        ],
     }
     if not final_audit['pass']:
         raise RuntimeError('ANDROID_FINAL_PIXEL_AUDIT_FAILED: ' + json.dumps(final_audit, ensure_ascii=False))
@@ -3225,11 +2857,7 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
     if not ok:
         raise RuntimeError('ANDROID_OUTPUT_PNG_ENCODE_FAILED')
     report = {
-        'algorithm': (
-            'gpt_native_shape_preserving_row_colour_translation_v5'
-            if row_reports and all(r.get('shape_preserving_geometry') is not None for r in row_reports)
-            else 'gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6'
-        ),
+        'algorithm': 'gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6',
         'source_size': [int(source.shape[1]), int(source.shape[0])],
         'source_sha256': prepared['source_sha256'],
         'component_count': int(prepared['component_count']),
@@ -3247,14 +2875,6 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
         'visual_row_count': len(rows),
         'targets': target_records,
         'row_reports': row_reports,
-        'shape_preserving_geometry': (
-            row_reports[0].get('shape_preserving_geometry') if len(row_reports)==1
-            else [r.get('shape_preserving_geometry') for r in row_reports]
-        ),
-        'uniform_foreground_colour': (
-            row_reports[0].get('uniform_foreground_colour') if len(row_reports)==1
-            else [r.get('uniform_foreground_colour') for r in row_reports]
-        ),
         'pixel_audit': final_audit,
         'final_pixel_audit': final_audit,
         'strict_ocr': [{'expected': t['replacement'], 'actual': None, 'pass': None,

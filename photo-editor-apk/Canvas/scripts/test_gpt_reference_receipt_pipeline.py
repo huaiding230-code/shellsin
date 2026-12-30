@@ -20,7 +20,6 @@ from gpt_reference_receipt_pipeline import (
     clip_overlay_alpha_to_protected_glyphs,
     composite_overlay_pixels,
     native_pixel_donor_fit_is_unsafe,
-    place_native_alpha_without_resampling,
     protected_glyph_component_labels,
     prepare_reference_image_from_android,
     resolve_component,
@@ -160,34 +159,6 @@ def main() -> None:
         donor_width=24, donor_height=33, target_height=34,
         render_height=34, cell_width=22,
     ), "DONOR_MUST_NOT_BE_CLIPPED_BY_MORE_THAN_ONE_PIXEL"
-
-    # Native alpha preservation: byte-identical coverage after integer translation.
-    native_alpha = np.zeros((28, 18), dtype=np.float32)
-    native_alpha[3:23, 5:13] = 0.72
-    native_alpha[4:22, 6:12] = 1.0
-    native_alpha[2, 7:11] = 0.18
-    native_alpha[23, 7:11] = 0.18
-    placed_native, native_origin, native_report = place_native_alpha_without_resampling(
-        native_alpha, target_center_x=320.5, row_baseline_y=700.0,
-        expected_core_height=20, max_cell_width=12,
-    )
-    expected_native_u8 = np.clip(np.rint(native_alpha * 255.0), 0, 255).astype(np.uint8)
-    assert np.array_equal(placed_native, expected_native_u8), "NATIVE_ALPHA_MUST_REMAIN_BYTE_IDENTICAL"
-    assert native_report["alpha_values_preserved"] is True
-    assert native_report["alpha_resampling_applied"] is False
-    assert native_report["shape_scaling_applied"] is False
-    assert native_report["rotation_applied"] is False
-    assert native_report["shear_applied"] is False
-    assert native_report["baseline_error_px"] == 0.0
-    try:
-        place_native_alpha_without_resampling(
-            native_alpha, target_center_x=320.5, row_baseline_y=700.0,
-            expected_core_height=21, max_cell_width=12,
-        )
-    except RuntimeError as failure:
-        assert "NATIVE_ALPHA_TRANSLATION_HEIGHT_MISMATCH" in str(failure)
-    else:
-        raise AssertionError("NATIVE_GLYPH_HEIGHT_MISMATCH_MUST_REJECT_WITHOUT_RESIZE")
 
     # The uploaded watermark's failing target had five antialias pixels
     # touching the adjacent hyphen. Clip only that fringe; preserve the solid
@@ -374,9 +345,8 @@ def main() -> None:
         f"REAL_RECEIPT_FIXTURE_HASH_MISMATCH: expected={EXPECTED_SHA256}; actual={actual_sha}"
     )
 
-    # User's reported row: 230000 -> 145678. This must use the native
-    # shape-preserving branch, retain all source alpha values, share one row
-    # colour and pass the final <=0.01px top/baseline geometry gate.
+    # User's real row: 230000 -> 145678. Keep the pre-V5 0.4.4 rendering
+    # path; verify only untouched-peer row colour and shared row geometry.
     USER_230000_REQUESTS = [
         {"name": "230000 digit 1", "source": "2", "target_anchor_xy": [622.27, 1062.24],
          "anchor_radius": 9.0, "replacement": "1", "mode": "native",
@@ -399,15 +369,14 @@ def main() -> None:
     ]
     USER_230000_HINTS = [{**hint, "selected": False} for hint in OCR_HINTS]
     USER_230000_HINTS.extend([
-        # Real unedited peer characters on the same printed row, needed for
-        # exact-shape donor allocation. These are OCR semantic anchors only;
-        # the pixel scan still resolves their component masks and alpha.
+        # Untouched same-row characters provide pixel-derived colour/style
+        # evidence. OCR supplies semantic anchors, not glyph geometry.
         {"text": "1", "anchor_xy": [191.0, 1069.0], "confidence": 0.99, "selected": False},
         {"text": "7", "anchor_xy": [223.5, 1068.5], "confidence": 0.99, "selected": False},
         {"text": "4", "anchor_xy": [735.5, 1063.5], "confidence": 0.99, "selected": False},
         {"text": "6", "anchor_xy": [749.0, 1063.5], "confidence": 0.99, "selected": False},
-        # Additional same-document donor glyphs used by the prior accepted
-        # pixel-preserving local reconstruction. OCR only locates them.
+        # Additional untouched same-document glyphs provide row evidence;
+        # OCR only locates them.
         {"text": "1", "anchor_xy": [631.5, 1294.0], "confidence": 0.99, "selected": False},
         {"text": "5", "anchor_xy": [758.0, 1293.0], "confidence": 0.99, "selected": False},
         {"text": "6", "anchor_xy": [649.0, 1332.0], "confidence": 0.99, "selected": False},
@@ -420,24 +389,28 @@ def main() -> None:
         {"text": "0", "anchor_xy": [698.36, 1061.59], "confidence": 0.99, "selected": True},
     ])
     user_output, user_report, user_archives = run(USER_230000_REQUESTS, USER_230000_HINTS)
-    assert user_report["algorithm"] == "gpt_native_shape_preserving_row_colour_translation_v5", (
-        "USER_230000_BATCH_MUST_USE_NATIVE_SHAPE_PRESERVING_PATH: "
+    assert user_report["algorithm"] == "gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6", (
+        "USER_230000_BATCH_MUST_REMAIN_ON_PRE_V5_RENDERER: "
         + str(user_report.get("algorithm"))
     )
-    assert user_report["shape_preserving_geometry"]["no_resampling"] is True
-    assert user_report["shape_preserving_geometry"]["no_sdf_fallback"] is True
-    assert user_report["uniform_foreground_colour"]["pass"] is True
-    assert len(user_report["uniform_foreground_colour"]["colours_bgr"]) == 1
-    user_modes = [target["render_mode"] for target in user_report["targets"]]
-    assert len(user_modes) == 6 and all(
-        mode == "native_alpha_shape_preserved_colour_recoloured_vertical_translation_v5"
-        for mode in user_modes
-    ), "USER_230000_BATCH_MUST_KEEP_ALL_SIX_SOURCE_SHAPES: " + json.dumps(user_modes)
-    assert all(
-        item.get("strict_vertical_alignment_pass") is True
-        for item in user_report["final_target_geometry"]
-    ), "USER_230000_BATCH_VERTICAL_ALIGNMENT_MUST_PASS_0_01PX"
+    colour = user_report["color_vote"]
+    assert colour["colour_reference_scope"] == "untouched_same_visual_row_peer_centerlines", (
+        "USER_230000_BATCH_MUST_VOTE_FROM_UNTOUCHED_ROW_PEERS: " + json.dumps(colour)
+    )
+    assert colour["candidate_count"] >= 3
+    assert colour["chosen_bgr"] == [21, 19, 17], (
+        "USER_230000_ROW_COLOUR_MUST_MATCH_VERIFIED_SOURCE_PIXELS: "
+        + json.dumps(colour.get("chosen_bgr"))
+    )
+    rendered_boxes = [item["rendered_bbox_xywh"] for item in user_report["targets"]]
+    assert len(rendered_boxes) == 6
+    assert len({int(box[1] + box[3]) for box in rendered_boxes}) == 1, (
+        "USER_230000_OUTPUTS_MUST_SHARE_ROW_BASELINE: " + json.dumps(rendered_boxes)
+    )
     assert len(user_archives) == 6
+    assert user_report["final_pixel_audit"]["pass"] is True
+    assert user_report["final_pixel_audit"]["outside_allowed_pixels"] == 0
+    assert user_report["final_pixel_audit"]["donor_source_changed_pixels"] == 0
 
     forward, report, archives = run(REQUESTS)
     reverse, reverse_report, reverse_archives = run(list(reversed(REQUESTS)))
@@ -564,18 +537,9 @@ def main() -> None:
             "SPARSE_ROW_SYNTHESIS_BASELINE_MUST_BE_SHARED: " + json.dumps(rendered_boxes)
         )
 
-    assert report["algorithm"] in (
-        "gpt_native_shape_preserving_row_colour_translation_v5",
-        "gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6",
-    )
-    if report.get("shape_preserving_geometry") is not None:
-        assert report["shape_preserving_geometry"]["no_resampling"] is True
-        assert report["shape_preserving_geometry"]["no_sdf_fallback"] is True
-        assert report["uniform_foreground_colour"]["pass"] is True
-        assert all(x.get("strict_vertical_alignment_pass") is True
-                   for x in report["final_target_geometry"]), (
-            "NATIVE_ROW_TOP_AND_BASELINE_MUST_PASS_0_01PX"
-        )
+    assert report["algorithm"] == "gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6"
+    if report["target_count"] > 1:
+        assert report["color_vote"]["colour_reference_scope"] == "untouched_same_visual_row_peer_centerlines"
     assert report["segmentation"]["scan_count"] == 1
     assert report["segmentation"]["block_size"] == 25
     assert report["segmentation"]["C"] == 11
