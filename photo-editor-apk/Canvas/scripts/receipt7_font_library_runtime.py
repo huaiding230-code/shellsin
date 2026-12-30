@@ -290,18 +290,20 @@ def build_font_library_model(
                     f"FONT_LIBRARY_PREFERRED_STYLE_FAMILY_MISSING index={preferred_index}"
                 )
 
-        compatible = []
+        same_family_compatible = []
+        fallback_family_compatible = []
         candidate_geometry = []
         for candidate in results:
             candidate_index = int(candidate["font_index"])
-            # A numeral '1' has unique flag/foot geometry. The shared row's
-            # best regular style may fail its strict stroke gate even though
-            # another weight in the SAME family matches. Keep the typeface
-            # family locked, but allow that family to select its correct weight.
-            if preferred_family is not None:
-                candidate_family = str(metadata[candidate_index].get("family", ""))
-                if candidate_family != preferred_family:
-                    continue
+            candidate_family = str(metadata[candidate_index].get("family", ""))
+            is_preferred_family = (
+                preferred_family is None or candidate_family == preferred_family
+            )
+            # First test every style in the preferred family. If none can
+            # reproduce a complete, row-matched numeral 1, retain the same
+            # strict gates but permit a different family from the existing
+            # library. This is a last-resort font-library fallback, not a
+            # relaxation of shape, width, or stroke validation.
             target_mask = _template_transform(
                 template_get(int(candidate["font_index"]), char_index[target_character]),
                 target_reference_height,
@@ -345,6 +347,8 @@ def build_font_library_model(
             mean_error = abs(float(profile["mean"]) - row_mean)
             item_report = {
                 "name": str(candidate["name"]),
+                "font_family": candidate_family,
+                "preferred_family_match": bool(is_preferred_family),
                 "train_iou": round(float(candidate["train_iou"]), 4),
                 "shear_slope": round(float(candidate.get("shear", 0.0)), 4),
                 "slant_angle_degrees": round(float(np.degrees(np.arctan(float(candidate.get("shear", 0.0))))), 3),
@@ -381,8 +385,21 @@ def build_font_library_model(
                 and median_error <= 0.35
                 and mean_error <= 0.45
             ):
-                compatible.append((candidate, target_mask, item_report))
+                if is_preferred_family:
+                    same_family_compatible.append((candidate, target_mask, item_report))
+                else:
+                    fallback_family_compatible.append((candidate, target_mask, item_report))
 
+        family_fallback_applied = bool(
+            preferred_family is not None
+            and not same_family_compatible
+            and fallback_family_compatible
+        )
+        compatible = (
+            same_family_compatible
+            if same_family_compatible
+            else fallback_family_compatible
+        )
         if not compatible:
             raise RuntimeError(
                 "FONT_LIBRARY_NO_STYLE_MATCHED_ONE_GLYPH: "
@@ -415,10 +432,11 @@ def build_font_library_model(
         target_shape_selection["compatible_candidate_count"] = len(compatible)
         target_shape_selection["reference_height_px"] = int(target_reference_height)
         if preferred_family is not None:
-            target_shape_selection["preferred_shared_font_family"] = preferred_family
-            target_shape_selection["selected_font_family"] = str(
+            selected_family = str(
                 metadata[int(selected_candidate["font_index"])].get("family", "")
             )
+            target_shape_selection["preferred_shared_font_family"] = preferred_family
+            target_shape_selection["selected_font_family"] = selected_family
             target_shape_selection["preferred_shared_style_name"] = str(
                 metadata[int(preferred_font_index)].get("name", "")
             )
@@ -426,8 +444,22 @@ def build_font_library_model(
                 metadata[int(selected_candidate["font_index"])].get("name", "")
             )
             target_shape_selection["shared_family_style_fallback_applied"] = (
-                int(selected_candidate["font_index"]) != int(preferred_font_index)
+                selected_family == preferred_family
+                and int(selected_candidate["font_index"]) != int(preferred_font_index)
             )
+            target_shape_selection["shared_font_family_fallback_applied"] = (
+                selected_family != preferred_family
+            )
+        target_shape_selection["strictly_compatible_font_indexes"] = [
+            int(row[0]["font_index"]) for row in compatible
+        ]
+        target_shape_selection["family_fallback_applied"] = family_fallback_applied
+        target_shape_selection["preferred_family_compatible_candidate_count"] = len(
+            same_family_compatible
+        )
+        target_shape_selection["fallback_family_compatible_candidate_count"] = len(
+            fallback_family_compatible
+        )
         target_shape_selection["target_glyph_aspect_ratio"] = round(
             float(selected_mask.shape[1]) / max(float(selected_mask.shape[0]), 1.0), 6
         )
@@ -464,6 +496,11 @@ def build_font_library_model(
         'target_family_style_fallback_applied': bool(
             target_character == "1" and preferred_font_index is not None and chosen
             and int(chosen[0]["font_index"]) != int(preferred_font_index)
+            and str(metadata[int(chosen[0]["font_index"])].get("family", "")) == preferred_family
+        ),
+        'target_font_family_fallback_applied': bool(
+            target_character == "1" and preferred_family is not None and chosen
+            and str(metadata[int(chosen[0]["font_index"])].get("family", "")) != preferred_family
         ),
         'training_char_types':char_types,'training_glyph_samples':len(observed),
         'sparse_peer_fit': len(observed) < (6 if target_class == "digit" else 12),
