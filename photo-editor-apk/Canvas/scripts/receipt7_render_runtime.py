@@ -7,7 +7,7 @@ import numpy as np
 CANONICAL_W=128
 CANONICAL_H=256
 SUPERSAMPLE=32
-STROKE_MEASURE_SCALE=8
+STROKE_MEASURE_SCALE=32
 
 
 def exact_color_medoid(pixels):
@@ -198,24 +198,28 @@ def stroke_stats(mask,measurement_scale=1):
     else:
         solid=(coverage>0).astype(np.uint8)
     if int(solid.sum())<1: return None
-    sk=_morphological_skeleton(solid)
     padded=cv2.copyMakeBorder(
         solid,1,1,1,1,cv2.BORDER_CONSTANT,value=0
     )
-    dt=cv2.distanceTransform(padded,cv2.DIST_L2,cv2.DIST_MASK_PRECISE)
-    if np.any(sk):
-        widths=2.0*dt[1:-1,1:-1][sk]/float(scale)
-        sample_method='supersampled_morphological_skeleton' if scale>1 else 'morphological_skeleton'
-    else:
-        # Very thin or fragmented glyphs can disappear during cross-kernel
-        # skeletonization. Their original foreground distance samples still
-        # provide a measured stroke-width estimate without borrowing a font.
-        widths=2.0*dt[1:-1,1:-1][solid>0]/float(scale)
-        sample_method='supersampled_foreground_fallback' if scale>1 else 'original_foreground_distance_fallback'
+    distance=cv2.distanceTransform(
+        padded,cv2.DIST_L2,cv2.DIST_MASK_PRECISE
+    )[1:-1,1:-1]
+    local_max=cv2.dilate(distance,np.ones((3,3),np.uint8))
+    ridges=(distance>0)&(distance>=local_max-1e-4)
+    widths=2.0*distance[ridges]/float(scale)
+    sample_method='supersampled_distance_transform_local_ridges' if scale>1 else 'distance_transform_local_ridges'
+    if len(widths)<4:
+        widths=2.0*distance[solid>0]/float(scale)
+        sample_method='supersampled_foreground_fallback' if scale>1 else 'foreground_distance_fallback'
     if len(widths)==0: return None
-    return {'median':float(np.median(widths)),'mean':float(np.mean(widths)),
+    low,high=np.percentile(widths,[10.0,90.0])
+    central=widths[(widths>=low)&(widths<=high)]
+    if len(central)<4: central=widths
+    return {'median':float(np.median(widths)),'mean':float(np.mean(central)),
         'p90':float(np.percentile(widths,90)),'samples':int(len(widths)),
-        'measurement_scale':scale,'sample_method':sample_method}
+        'mean_samples':int(len(central)),'measurement_scale':scale,
+        'ridge_mean':'10th_to_90th_percentile_trimmed',
+        'sample_method':sample_method}
 
 
 def measure_target_row_width(labels,stats,target_label,target_box):

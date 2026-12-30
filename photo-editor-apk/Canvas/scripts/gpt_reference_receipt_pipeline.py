@@ -43,7 +43,7 @@ def skeletonize(mask):
 
 
 SKELETON_IMPLEMENTATION = "receipt7_render_runtime_opencv_morphological_skeleton_v1"
-STROKE_MEASURE_SCALE = 8
+STROKE_MEASURE_SCALE = 32
 
 @dataclass
 class Glyph:
@@ -592,28 +592,33 @@ def stroke_profile(mask, measurement_scale: int = 1):
         solid = (coverage > 0).astype(np.uint8)
     if not np.any(solid):
         return None
-    padded = np.pad(solid, 2, mode='constant')
-    skel = skeletonize(padded > 0)
-    distance = cv2.distanceTransform(padded, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-    kernel = np.ones((3, 3), np.uint8)
-    kernel[1, 1] = 0
-    degree = cv2.filter2D(skel.astype(np.uint8), -1, kernel, borderType=cv2.BORDER_CONSTANT)
-    shaft = skel & (degree == 2)
-    values = (distance[shaft] * 2.0 / float(scale)).astype(np.float32)
-    method = 'supersampled_skeleton_degree2_distance_transform' if scale > 1 else 'skeleton_degree2_distance_transform'
+    padded = np.pad(solid, 1, mode='constant')
+    distance = cv2.distanceTransform(
+        padded, cv2.DIST_L2, cv2.DIST_MASK_PRECISE
+    )[1:-1, 1:-1]
+    local_max = cv2.dilate(distance, np.ones((3, 3), np.uint8))
+    ridges = (distance > 0) & (distance >= local_max - 1e-4)
+    values = (distance[ridges] * 2.0 / float(scale)).astype(np.float32)
+    method = 'supersampled_distance_transform_local_ridges' if scale > 1 else 'distance_transform_local_ridges'
     if values.size < 4:
-        values = (distance[skel] * 2.0 / float(scale)).astype(np.float32)
-        method = 'supersampled_skeleton_all_centerline_fallback' if scale > 1 else 'skeleton_all_centerline_fallback'
+        values = (distance[solid > 0] * 2.0 / float(scale)).astype(np.float32)
+        method = 'supersampled_foreground_distance_fallback' if scale > 1 else 'foreground_distance_fallback'
     if values.size == 0:
         return None
+    low, high = np.percentile(values, [10.0, 90.0])
+    central = values[(values >= low) & (values <= high)]
+    if central.size < 4:
+        central = values
     return {
         'median': float(np.median(values)),
-        'mean': float(np.mean(values)),
+        'mean': float(np.mean(central)),
         'p90': float(np.percentile(values, 90)),
         'samples': int(len(values)),
+        'mean_samples': int(len(central)),
         'measurement': method,
         'measurement_scale': scale,
-        'skeleton_implementation': SKELETON_IMPLEMENTATION,
+        'ridge_mean': '10th_to_90th_percentile_trimmed',
+        'skeleton_implementation': 'opencv_distance_transform_ridge_v1',
     }
 
 
@@ -1146,7 +1151,7 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     sdf_hi = cv2.resize(model, (target_w * scale, target_h * scale), interpolation=cv2.INTER_CUBIC)
     cache = stroke_cache if stroke_cache is not None else {}
     ref = [
-        cached_stroke_profile(labels, g, cache, measurement_scale=scale)
+        cached_stroke_profile(labels, g, cache, measurement_scale=STROKE_MEASURE_SCALE)
         for g in row_ref_glyphs
     ]
     ref = [r for r in ref if r]
@@ -1158,7 +1163,7 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     def evaluate(offset):
         alpha_hi = np.clip(0.5 + sdf_hi - float(offset), 0.0, 1.0)
         alpha = cv2.resize(alpha_hi, (target_w, target_h), interpolation=cv2.INTER_AREA)
-        profile = stroke_profile(alpha, measurement_scale=scale)
+        profile = stroke_profile(alpha, measurement_scale=STROKE_MEASURE_SCALE)
         if not profile:
             return None
         median_error = abs(float(profile['median']) - target_med)
@@ -1253,7 +1258,7 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
                 'generated_median_px': round(float(prof['median']), 4),
                 'generated_mean_px': round(float(prof['mean']), 4),
                 'selected_offset_px': round(float(offset), 6),
-                'stroke_measurement_scale': scale,
+                'stroke_measurement_scale': STROKE_MEASURE_SCALE,
                 'final_median_error_px': round(median_error, 4),
                 'final_mean_error_px': round(mean_error, 4),
                 'required_max_error_px': '<0.1',
@@ -1264,7 +1269,7 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
         )
     return (np.clip(alpha*255,0,255).astype(np.uint8)), {
         'supersampling_scale': scale,
-        'stroke_measurement_scale': scale,
+        'stroke_measurement_scale': STROKE_MEASURE_SCALE,
         'stroke_measurement_method': 'linear_coverage_supersampling_then_0_5_contour',
         'row_reference_median': round(target_med, 4),
         'row_reference_mean': round(target_mean, 4),
