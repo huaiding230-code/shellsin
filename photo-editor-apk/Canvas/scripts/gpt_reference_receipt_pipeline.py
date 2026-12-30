@@ -2389,9 +2389,12 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                 + json.dumps(sparse_cell_widths)
             )
         shared_probe_max_width = min(sparse_cell_widths)
+        # Keep the stroke evidence set identical to the glyph set used for fitting.
+        # The selected fallback may be adjacent rows or the whole image; row_refs
+        # can contain only the selected target when no same-row peers are available.
         shared_probe_stroke_masks = [
             component_mask(labels, glyph).astype(np.uint8)
-            for glyph in row_refs
+            for glyph in shared_row_fit_glyphs
         ]
         import receipt7_font_library_runtime as font_runtime
         _, shared_row_font_report = font_runtime.build_font_library_model(
@@ -2469,9 +2472,9 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
 
         allocation_report = native_mode_reports[str(replacement)]
         if allocation_report['strategy'] == 'FONT_LIBRARY_SYNTHESIS':
-            # Every sparse synthetic glyph uses the same row-wide peer style
-            # profile, not a different character-specific subset.
-            style_refs = row_refs
+            # Use the exact peer set selected for the shared row-family fit,
+            # including adjacent-row / whole-image fallback when same-row evidence is sparse.
+            style_refs = shared_row_fit_glyphs
         allocated_target = native_donor_allocations[str(replacement)].get(tg.label)
         if allocated_target is not None:
             pixel_donor, donor_selection_report = allocated_target

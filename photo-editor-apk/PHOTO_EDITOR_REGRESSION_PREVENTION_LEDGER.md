@@ -235,7 +235,7 @@
 | #934 / run `52763940546` | FAIL | Python 回归在读取批量报告 `color_vote` 时触发 `KeyError`；Kotlin 单元测试通过；仿真器与 APK 发布被门禁跳过。 |
 | #935 / run `52764964633` | FAIL | 字段透传修复后，旧颜色断言要求至少 3 个未选中的同行参考字；真实测试记录只满足 2 个严格同行参考字，触发 `USER_230000_BATCH_MUST_VOTE_FROM_UNTOUCHED_ROW_PEERS`。 |
 | #936 / run `52766768621` | FAIL | 颜色回退断言已通过；随后旧基线断言比较可见墨迹框底边，触发 `USER_230000_OUTPUTS_MUST_SHARE_ROW_BASELINE`，框底边为 1052/1051 混合。0–9 矩阵 10/10 达到当前阶段 `<0.1 px`，但只有 1/10 达到最终 `<0.01 px`。Kotlin 单测通过；仿真器和 APK 发布未运行。 |
-| #937 / run `52767800438` | RUNNING（记录时） | 验证 `6139c4b` 的基线元数据和测试修正；尚无最终结果。 |
+| #937 / run `52767800438` | FAIL | Python 单字 1→9 回归在共享字体拟合时触发 FONT_LIBRARY_DIGIT_STROKE_REFERENCES_INSUFFICIENT character='9' count=1；Kotlin 单测通过；Android instrumentation 与 APK 发布被门禁跳过。根因与本地复现见下节。 |
 
 ### 本地/CI 环境边界
 
@@ -253,3 +253,13 @@
 6. 基线必须同时看字形核心 bbox、字顶/光学高度和实际行拟合线；可见墨迹 bbox 底边不能单独冒充基线（R8）。供体到最终 composite 必须做反向完整性审计（R9）。
 7. 当前阶段 `<0.1 px` 与最终目标 `<0.01 px` 分开记录。0–9 的 1/10 最终精度通过不得写成全数字最终达标。
 8. 在 #937 完成前，不得声称 12 月 30 日代码已通过回归；没有 Android instrumentation/真实手机验证，不得称 APK 端到端通过。
+
+
+### #937 本地复现与根因（已定位；修正待固定环境回归）
+
+- CI 失败点：test_gpt_reference_receipt_pipeline.py 的真实小票单字 1→9 请求。异常从 replace_batch() 的共享字体模型调用进入 receipt7_font_library_runtime.build_font_library_model()，不是 Kotlin/Gradle 编译错误。
+- 使用 #937 artifact 中同一张真实小票，SHA-256 2ae727cb9c65a085ade94e1896d34df50a84decef52c5b4f02c00c10f7ffb3fa，本地重现相同的 count=1。目标 OCR 锚点解析为原图像素字形 1，bbox (554,717,9,20)；严格同行 row_refs 只有这 1 个字形。
+- 同一请求按既定回退规则选择 whole_image_last_resort 时，真正用于字体拟合的 shared_row_fit_glyphs 有 32 个字形、32 个有效笔画统计、10 种字符类型。但共享拟合阶段的 stroke_reference_masks 仍错误地从旧 row_refs 生成，因此只有 1 个有效笔画参考；拟合观察集是 32、笔画样本集却是 1，造成数据源错位。后续稀疏字形生成也曾把 style_refs 设回 row_refs，存在同样问题。
+- 最小修正：共享拟合的笔画掩码和后续合成的风格参考统一使用已经选定的 shared_row_fit_glyphs。不改变字符结构算法、颜色、基线、双阈值或 <0.1 px / <0.01 px 门槛；不把字体库 SDF 路径提升为正式总算法。
+- 本地拦截验证：修正后的真实请求把 32 个有效掩码交给共享拟合，并把相同 32 个 glyph refs 交给稀疏字形合成，LOCAL_HANDOFF_REGRESSION_PASS。当前容器仅有 Python 3.13.5 / NumPy 2.3.5 / OpenCV 4.13.0；完整渲染尝试超过 300 秒未完成，故不能声称完整本地渲染通过。完整图像输出与最终验收仍须由 CI 固定环境 Python 3.10.22 / NumPy 1.26.4 / OpenCV 4.10.0.84 验证。
+- 在修正后的 CI 与完整真实图像回归通过前，仍然没有 APK、没有 Android instrumentation 结果，也没有手机端通过结论。
