@@ -406,6 +406,12 @@ def main() -> None:
         {"text": "7", "anchor_xy": [223.5, 1068.5], "confidence": 0.99, "selected": False},
         {"text": "4", "anchor_xy": [735.5, 1063.5], "confidence": 0.99, "selected": False},
         {"text": "6", "anchor_xy": [749.0, 1063.5], "confidence": 0.99, "selected": False},
+        # Additional same-document donor glyphs used by the prior accepted
+        # pixel-preserving local reconstruction. OCR only locates them.
+        {"text": "1", "anchor_xy": [631.5, 1294.0], "confidence": 0.99, "selected": False},
+        {"text": "5", "anchor_xy": [758.0, 1293.0], "confidence": 0.99, "selected": False},
+        {"text": "6", "anchor_xy": [649.0, 1332.0], "confidence": 0.99, "selected": False},
+        {"text": "8", "anchor_xy": [646.0, 1294.0], "confidence": 0.99, "selected": False},
         {"text": "2", "anchor_xy": [622.27, 1062.24], "confidence": 0.99, "selected": True},
         {"text": "3", "anchor_xy": [637.49, 1062.11], "confidence": 0.99, "selected": True},
         {"text": "0", "anchor_xy": [651.98, 1061.98], "confidence": 0.99, "selected": True},
