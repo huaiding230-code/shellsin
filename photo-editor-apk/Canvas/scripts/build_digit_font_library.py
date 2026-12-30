@@ -55,6 +55,32 @@ GOOGLE_FONT_SPECS = [
 ]
 
 
+# Expand coverage for common receipt, terminal, and Android UI numeral families.
+# Google Fonts are hash-pinned; only raster glyph templates are included in the APK.
+GOOGLE_FONT_SPECS.extend([
+    {"family":"Roboto Mono","font_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/robotomono/RobotoMono%5Bwght%5D.ttf","font_blob_sha":"f21d1d716bce3cc756bc618d32be71ce6f733f81","license_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/robotomono/OFL.txt","license_blob_sha":"8e7df338d36eb52c49548ecc58afcb7eb3f73898","filename":"RobotoMono.ttf","axes":("wght",),"styles":(("Regular",(400,)),("Medium",(500,)),("SemiBold",(600,)),("Bold",(700,)))},
+    {"family":"Source Code Pro","font_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/sourcecodepro/SourceCodePro%5Bwght%5D.ttf","font_blob_sha":"4d668281b3b2c6d699b5569e49bd60121152125f","license_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/sourcecodepro/OFL.txt","license_blob_sha":"d154618a7d0ca5a850c562e04f634ab2d218ee92","filename":"SourceCodePro.ttf","axes":("wght",),"styles":(("Regular",(400,)),("Medium",(500,)),("SemiBold",(600,)),("Bold",(700,)))},
+    {"family":"Inconsolata","font_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/inconsolata/Inconsolata%5Bwdth%2Cwght%5D.ttf","font_blob_sha":"94747bd08d6314fa643f0bfbdf2ab70fd02f7aec","license_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/inconsolata/OFL.txt","license_blob_sha":"65f04cae46c0b8c7b0cd143adc6d09952497d28d","filename":"Inconsolata.ttf","axes":("wdth","wght"),"styles":(("Regular",(100,400)),("Medium",(100,500)),("SemiBold",(100,600)),("Bold",(100,700)))},
+    {"family":"JetBrains Mono","font_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf","font_blob_sha":"aa310be8b717fe3774f9444dd89d5f4101cc6d10","license_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/OFL.txt","license_blob_sha":"821a3dac22aff15a1f1c9689a1d79c45bb58ca39","filename":"JetBrainsMono.ttf","axes":("wght",),"styles":(("Regular",(400,)),("Medium",(500,)),("SemiBold",(600,)),("Bold",(700,)))},
+    {"family":"Fira Code","font_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/firacode/FiraCode%5Bwght%5D.ttf","font_blob_sha":"83f2b3875f734f135154f18bb4f13d4075186927","license_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/firacode/OFL.txt","license_blob_sha":"67a0efa49f31cd2e9843a03d49e21fb400a450b3","filename":"FiraCode.ttf","axes":("wght",),"styles":(("Regular",(400,)),("Medium",(500,)),("SemiBold",(600,)),("Bold",(700,)))},
+    {"family":"Noto Sans Mono","font_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/notosansmono/NotoSansMono%5Bwdth%2Cwght%5D.ttf","font_blob_sha":"07ecc66508b893f34f09d20951039ac9c136f3b5","license_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/notosansmono/OFL.txt","license_blob_sha":"6843f31878c9945e1e71e1baa275546b4eefead8","filename":"NotoSansMono.ttf","axes":("wdth","wght"),"styles":(("Regular",(100,400)),("Medium",(100,500)),("SemiBold",(100,600)),("Bold",(100,700)))},
+])
+
+GOOGLE_STATIC_FONT_SPECS = [
+    {"family":"IBM Plex Mono","license_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/OFL.txt","license_blob_sha":"c35c4c618fab33da8695177b3a6cefe0810b7b28","styles":(
+        ("Regular","IBMPlexMono-Regular.ttf","https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/IBMPlexMono-Regular.ttf","0c9770d5183ba60dc4350d3e011b782a320761ae",400),
+        ("Medium","IBMPlexMono-Medium.ttf","https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/IBMPlexMono-Medium.ttf","33c546f68b6007a45a3f10e845523abb2db25399",500),
+        ("SemiBold","IBMPlexMono-SemiBold.ttf","https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/IBMPlexMono-SemiBold.ttf","8f8998a139d8f61d3b96bdd3b512fca501a1f6b9",600),
+        ("Bold","IBMPlexMono-Bold.ttf","https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/IBMPlexMono-Bold.ttf","17b406d221e7f27179344707bd543fb8470728ac",700))},
+    {"family":"Space Mono","license_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/spacemono/OFL.txt","license_blob_sha":"a72b0a7845bec3214559673ffeba60c816a21841","styles":(
+        ("Regular","SpaceMono-Regular.ttf","https://raw.githubusercontent.com/google/fonts/main/ofl/spacemono/SpaceMono-Regular.ttf","1cfa3653dc8ddb7aa9f4ef1c9c581e9516137e6e",400),
+        ("Bold","SpaceMono-Bold.ttf","https://raw.githubusercontent.com/google/fonts/main/ofl/spacemono/SpaceMono-Bold.ttf","2c4f2682f915d988e7314544ff7c9e38c8c733f5",700))},
+    {"family":"DM Mono","license_url":"https://raw.githubusercontent.com/google/fonts/main/ofl/dmmono/OFL.txt","license_blob_sha":"01450afc0769581ef9548569b1214d88ee28cd1a","styles":(
+        ("Light","DMMono-Light.ttf","https://raw.githubusercontent.com/google/fonts/main/ofl/dmmono/DMMono-Light.ttf","19d28f0f709ec8bd33689ebf2b63a56378510f7b",300),
+        ("Regular","DMMono-Regular.ttf","https://raw.githubusercontent.com/google/fonts/main/ofl/dmmono/DMMono-Regular.ttf","1cdda9146d31e5dfb28cf299548b73f502142ccc",400),
+        ("Medium","DMMono-Medium.ttf","https://raw.githubusercontent.com/google/fonts/main/ofl/dmmono/DMMono-Medium.ttf","3e7a7634be5f0c2414f71f459c63c521ce59c5f2",500))},
+]
+
 def git_blob_sha(content: bytes) -> str:
     header = b"blob " + str(len(content)).encode("ascii") + b"\0"
     return hashlib.sha1(header + content).hexdigest()
@@ -314,6 +340,27 @@ def main() -> None:
                     "weight": axis_values[-1],
                 })
 
+        for spec in GOOGLE_STATIC_FONT_SPECS:
+            license_data = download_verified_google_asset(
+                spec["license_url"], spec["license_blob_sha"],
+                f"{spec['family']} OFL license",
+            )
+            google_font_licenses[spec["family"]] = license_data
+            for style, filename, font_url, font_blob_sha, weight in spec["styles"]:
+                font_data = download_verified_google_asset(
+                    font_url, font_blob_sha, f"{spec['family']} {style} font"
+                )
+                font_path = Path(temp_dir) / filename
+                font_path.write_bytes(font_data)
+                fonts.append({
+                    "path": font_path, "family": spec["family"], "style": style,
+                    "license": "SIL Open Font License 1.1",
+                    "sha256": hashlib.sha256(font_data).hexdigest(),
+                    "variation_axes": None,
+                    "source": "Google Fonts official repository",
+                    "source_url": font_url, "weight": weight,
+                })
+
         if len(fonts) < 40:
             raise SystemExit(
                 f"FONT_LIBRARY_INSUFFICIENT_STYLES: actual={len(fonts)} minimum=40; "
@@ -362,9 +409,26 @@ def main() -> None:
                 item for item in decoded_metadata
                 if item["source"] == "Google Fonts official repository"
             ]
-            if len(google_styles) != 6:
+            expected_google_style_count = (
+                sum(len(item["styles"]) for item in GOOGLE_FONT_SPECS)
+                + sum(len(item["styles"]) for item in GOOGLE_STATIC_FONT_SPECS)
+            )
+            if len(google_styles) != expected_google_style_count:
                 raise RuntimeError(
-                    f"GOOGLE_FONT_STYLE_COUNT_MISMATCH: expected=6 actual={len(google_styles)}"
+                    "GOOGLE_FONT_STYLE_COUNT_MISMATCH: "
+                    f"expected={expected_google_style_count} actual={len(google_styles)}"
+                )
+            expected_families = {
+                "Google Sans", "Inter", "Open Sans", "Roboto Mono",
+                "Source Code Pro", "Inconsolata", "JetBrains Mono",
+                "Fira Code", "Noto Sans Mono", "IBM Plex Mono",
+                "Space Mono", "DM Mono",
+            }
+            actual_families = {item["family"] for item in google_styles}
+            if expected_families - actual_families:
+                raise RuntimeError(
+                    "GOOGLE_FONT_FAMILIES_MISSING: "
+                    + ", ".join(sorted(expected_families - actual_families))
                 )
 
         copy_package_notices(output, google_font_licenses)
