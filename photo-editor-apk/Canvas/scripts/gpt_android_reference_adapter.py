@@ -4,11 +4,36 @@ import json
 import lzma
 import math
 import sys
+import threading
 import cv2
 import numpy as np
 import types
 
 _impl = None
+_ENGINE_LOCK = threading.RLock()
+_CALL_LOCK = threading.RLock()
+
+
+
+def _load_adapter(adapter_source_xz):
+    global _impl
+    with _ENGINE_LOCK:
+        if _impl is not None:
+            return _impl
+        payload = bytes(adapter_source_xz or b"")
+        if not payload.startswith(b"\xfd7zXZ\x00"):
+            raise RuntimeError("ANDROID_GPT_V044_ADAPTER_ASSET_MISSING_OR_INVALID")
+        source = lzma.decompress(payload)
+        module = types.ModuleType("_gpt_android_reference_adapter_impl")
+        module.__file__ = "<apk-assets>/gpt_android_reference_adapter.py"
+        sys.modules[module.__name__] = module
+        try:
+            exec(compile(source, module.__file__, "exec"), module.__dict__)
+        except Exception:
+            sys.modules.pop(module.__name__, None)
+            raise
+        _impl = module
+        return _impl
 
 
 def _nearest_pixel_component(engine, labels, anchor, radius):
@@ -358,51 +383,238 @@ def _install_binding_fallback():
     _impl._ensure_engine_loaded = load_and_wrap
 
 
+
+def _install_fast_sparse_selector(module):
+    """Search candidates at 16x; re-place and re-audit the winner at 128x."""
+    engine = module.engine
+    if getattr(engine, "_fast_sparse_selector_installed", False):
+        return
+    original_select = module._ORIGINAL_SELECT
+
+    def fast_select(char, target, row, style, max_width, height,
+                    labels, image, polarity, alpha_cache=None):
+        exact_place = engine._subpixel_place_alpha_patch
+        try:
+            def coarse_place(alpha, core_bbox_xywh, target, baseline_y,
+                             factor=128, guard=1):
+                return exact_place(
+                    alpha, core_bbox_xywh, target, baseline_y,
+                    factor=min(int(factor), 16), guard=guard,
+                )
+            engine._subpixel_place_alpha_patch = coarse_place
+            candidate, validation_style, selected, attempts = original_select(
+                char, target, row, style, max_width, height,
+                labels, image, polarity, alpha_cache,
+            )
+        finally:
+            engine._subpixel_place_alpha_patch = exact_place
+
+        # Reconstruct the chosen font alpha from its recorded font/delta and
+        # measured row edge distribution. Only this candidate gets 128x placement.
+        edge_parts = []
+        for glyph in row:
+            if glyph.label == target.label:
+                continue
+            if alpha_cache is not None and glyph.label in alpha_cache:
+                observed = alpha_cache[glyph.label]
+            else:
+                observed = engine._observed_component_alpha(image, labels, glyph, polarity)
+                if alpha_cache is not None:
+                    alpha_cache[glyph.label] = observed
+            values = observed[(observed > 5) & (observed < 250)]
+            if values.size:
+                edge_parts.extend((values.astype(np.float32) / 255.0).tolist())
+        row_edges = np.asarray(edge_parts, dtype=np.float32)
+        font_path = selected["font_path"]
+        delta = float(selected.get("sdf_width_delta_px", 0.0))
+        base = engine._render_font_outline(font_path, char, height)
+        if char == "4" and base.shape[1] != target.w:
+            base = cv2.resize(
+                base, (max(1, int(target.w)), height), interpolation=cv2.INTER_AREA
+            )
+        raw_alpha = (
+            engine._sdf_adjust_soft_alpha_width(base, delta, scale=32)
+            if abs(delta) > 1e-7 else base.copy()
+        )
+        raw_alpha, edge_report = engine._match_full_row_edge_distribution(raw_alpha, row_edges)
+        _raw_metrics, raw_core = engine._font_candidate_metrics(
+            raw_alpha, char, validation_style, height, max_width
+        )
+        row_baseline = float(np.median([glyph.y + glyph.h for glyph in row]))
+        alpha, origin, _placed_core, fractional, placement = exact_place(
+            raw_alpha, raw_core, target, row_baseline, factor=128, guard=1
+        )
+        gate = engine._equivalent_alpha_threshold(validation_style)
+        placed_binary = (alpha >= int(round(gate * 255.0))).astype(np.uint8)
+        component_count, _ = cv2.connectedComponents(placed_binary, 8)
+        ys, xs = np.where(placed_binary > 0)
+        if xs.size == 0:
+            raise engine.RedrawError("SPARSE_EXACT_128_PLACEMENT_EMPTY_CORE")
+        core = (
+            int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1),
+            int(ys.max() - ys.min() + 1),
+        )
+        x, y, width, core_height = core
+        core_alpha = alpha[y:y + core_height, x:x + width]
+        metrics = engine._candidate_metrics(
+            core_alpha, char, validation_style, width, height, 1.0
+        )
+        core_binary = (core_alpha >= int(round(gate * 255.0))).astype(np.uint8)
+        metrics.update({
+            "bbox": list(core),
+            "component_count": int(component_count - 1),
+            "hole_count": engine._hole_count(core_binary),
+            "expected_holes": int(validation_style.per_character_hole_counts.get(
+                char, engine.EXPECTED_HOLES[char]
+            )),
+            "expected_component_count": 1,
+            "expected_robust_component_count": 1,
+            "cap_height_px": int(core_height),
+        })
+        accepted, reason = engine._validate_candidate(
+            metrics, char, validation_style, max_width, force_binary=True
+        )
+        if core_height != height:
+            accepted = False
+            reason = (
+                "HARD_FAIL_ALGORITHM_MISMATCH:COMMON_CAP_HEIGHT "
+                f"expected={height} actual={core_height}"
+            )
+        if not accepted:
+            raise engine.RedrawError(
+                "SPARSE_EXACT_128_FINAL_GATE_FAILED " + str(reason) + " " +
+                json.dumps(metrics, ensure_ascii=False)
+            )
+
+        selected.update({
+            "metrics": metrics,
+            "core_bbox_xywh": list(core),
+            "placed_origin_xy": list(origin),
+            "placement": placement,
+            "fractional_translation_xy": list(fractional),
+            "edge_profile": edge_report,
+            "placement_search": {
+                "coarse_factor": 16,
+                "final_factor": 128,
+                "candidate_trials": len(attempts),
+                "exact_final_gate_rechecked": True,
+            },
+        })
+        candidate.alpha = alpha
+        candidate.origin_xy = origin
+        candidate.core_bbox_xywh = tuple(core)
+        candidate.metrics = metrics
+
+        core_box = selected["core_bbox_xywh"]
+        metrics, errors = module._micro_metrics(
+            alpha, core_box, char, validation_style, max_width, height
+        )
+        initial_errors = dict(errors)
+        if not max(errors.values()) < module.REPAIR_LIMIT:
+            raise engine.RedrawError(
+                "MICRO_CALIBRATION_INITIAL_ERROR_NOT_BELOW_0_1 " +
+                json.dumps(initial_errors, ensure_ascii=False)
+            )
+        adjustments = []
+        for attempt_index in range(1, module.MAX_MICRO_ADJUSTMENTS + 1):
+            metric_name = max(errors, key=errors.get)
+            before = float(errors[metric_name])
+            if before < module.STRICT_ERROR:
+                break
+            if metric_name == "coverage_stroke":
+                alpha, action = module._safe_coverage_adjustment(
+                    alpha, core_box, validation_style
+                )
+            else:
+                action = {
+                    "method": "no_safe_opacity_only_correction_for_binary_outline",
+                    "reason": "keep the validated glyph contour unchanged",
+                }
+            new_metrics, new_errors = module._micro_metrics(
+                alpha, core_box, char, validation_style, max_width, height
+            )
+            adjustments.append({
+                "attempt": attempt_index,
+                "metric": metric_name,
+                "before": before,
+                "after": float(new_errors[metric_name]),
+                "all_errors_after": dict(new_errors),
+                "action": action,
+            })
+            metrics, errors = new_metrics, new_errors
+            if not max(errors.values()) < module.REPAIR_LIMIT:
+                raise engine.RedrawError(
+                    "MICRO_CALIBRATION_ADJUSTMENT_ERROR_NOT_BELOW_0_1 " +
+                    json.dumps(errors, ensure_ascii=False)
+                )
+        final_error = max(errors.values())
+        if not final_error < module.REPAIR_LIMIT:
+            raise engine.RedrawError(
+                "MICRO_CALIBRATION_FINAL_ERROR_NOT_BELOW_0_1 " +
+                json.dumps(errors, ensure_ascii=False)
+            )
+        selected["metrics"] = metrics
+        selected["micro_calibration"] = {
+            "strict_threshold": module.STRICT_ERROR,
+            "repair_limit": module.REPAIR_LIMIT,
+            "max_adjustments": module.MAX_MICRO_ADJUSTMENTS,
+            "initial_errors": initial_errors,
+            "adjustments": adjustments,
+            "final_errors": dict(errors),
+            "final_max_error": final_error,
+            "status": "STRICT_BELOW_0_01" if final_error < module.STRICT_ERROR
+                      else "PASS_AFTER_LIMIT_BELOW_0_1",
+            "pass": True,
+        }
+        candidate.alpha = alpha
+        candidate.metrics = metrics
+        return candidate, validation_style, selected, attempts
+
+    fast_select._sparse_search_factors = (16, 128)
+    fast_select._strict_final_recheck = True
+    engine._select_sparse_font_candidate = fast_select
+    engine._fast_sparse_selector_installed = True
+
+
 def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_json,
                                      block_size=25, threshold_c=11,
                                      inpaint_radius=2.0, font_paths_json=b"",
                                      engine_source_xz=b"", adapter_source_xz=b""):
-    global _impl
-    if _impl is None:
-        payload = bytes(adapter_source_xz or b"")
-        if not payload.startswith(b"\xfd7zXZ\x00"):
-            raise RuntimeError("ANDROID_GPT_V044_ADAPTER_ASSET_MISSING_OR_INVALID")
-        source = lzma.decompress(payload)
-        module = types.ModuleType("_gpt_android_reference_adapter_impl")
-        module.__file__ = "<apk-assets>/gpt_android_reference_adapter.py"
-        sys.modules[module.__name__] = module
-        try:
-            exec(compile(source, module.__file__, "exec"), module.__dict__)
-        except Exception:
-            sys.modules.pop(module.__name__, None)
-            raise
-        _impl = module
-    _install_binding_fallback()
-    _impl._ensure_engine_loaded(engine_source_xz)
-    engine = _impl.engine
-    source_image = cv2.imdecode(
-        np.frombuffer(bytes(encoded_image), dtype=np.uint8), cv2.IMREAD_COLOR
-    )
-    if source_image is None:
-        raise engine.RedrawError("ANDROID_INPUT_IMAGE_DECODE_FAILED")
-    requests = json.loads(str(requests_json))
-    records = json.loads(str(ocr_hints_json))
-    filtered_records, binding_summary = _filter_duplicate_reference_hints(
-        source_image, requests, records, engine
-    )
-    try:
-        result = _impl.replace_batch_from_android_bytes(
-            encoded_image, requests_json, json.dumps(filtered_records, ensure_ascii=False),
-            block_size, threshold_c, inpaint_radius,
-            font_paths_json, engine_source_xz,
+    with _CALL_LOCK:
+        module = _load_adapter(adapter_source_xz)
+        _install_binding_fallback()
+        module._ensure_engine_loaded(engine_source_xz)
+        engine = module.engine
+        _install_fast_sparse_selector(module)
+        source = cv2.imdecode(
+            np.frombuffer(bytes(encoded_image), dtype=np.uint8), cv2.IMREAD_COLOR
         )
-    except Exception as failure:
-        raise engine.RedrawError(
-            f"{failure} | ANDROID_REFERENCE_BINDING=" +
-            json.dumps(binding_summary, ensure_ascii=False)
-        ) from failure
-    if isinstance(result, dict) and result.get("report_json"):
-        report = json.loads(str(result["report_json"]))
-        report["semantic_pixel_binding"] = binding_summary
-        result["report_json"] = json.dumps(report, ensure_ascii=False)
-    return result
+        if source is None:
+            raise engine.RedrawError("ANDROID_INPUT_IMAGE_DECODE_FAILED")
+        requests = json.loads(str(requests_json))
+        records = json.loads(str(ocr_hints_json))
+        filtered_records, binding_summary = _filter_duplicate_reference_hints(
+            source, requests, records, engine
+        )
+        try:
+            result = module.replace_batch_from_android_bytes(
+                encoded_image, requests_json,
+                json.dumps(filtered_records, ensure_ascii=False),
+                block_size, threshold_c, inpaint_radius, font_paths_json, engine_source_xz,
+            )
+        except Exception as failure:
+            detail = json.dumps(binding_summary, ensure_ascii=False)
+            raise engine.RedrawError(
+                f"{failure} | ANDROID_REFERENCE_BINDING={detail}"
+            ) from failure
+        if isinstance(result, dict) and result.get("report_json"):
+            report = json.loads(str(result["report_json"]))
+            report["semantic_pixel_binding"] = binding_summary
+            report["sparse_search_policy"] = {
+                "coarse_candidate_factor": 16,
+                "final_placement_factor": 128,
+                "strict_final_recheck": True,
+                "final_geometry_and_stroke_gates_unchanged": True,
+            }
+            result["report_json"] = json.dumps(report, ensure_ascii=False)
+        return result

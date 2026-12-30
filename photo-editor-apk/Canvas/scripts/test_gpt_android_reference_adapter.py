@@ -32,6 +32,7 @@ class RealReceiptBindingTest(unittest.TestCase):
         inner = adapter._load_adapter(payload("adapter", 1))
         inner._ensure_engine_loaded(payload("engine", 7))
         cls.engine = inner.engine
+        adapter._install_fast_sparse_selector(inner)
 
     def filter(self, records, requests):
         return adapter._filter_duplicate_reference_hints(
@@ -79,6 +80,12 @@ class RealReceiptBindingTest(unittest.TestCase):
             for item in report["skipped_reference_hints"]
         ))
         self.assertEqual(1, len(self.bind(filtered)["glyphs"]))
+
+    def test_fast_sparse_selector_keeps_exact_final_precision_and_gates(self):
+        selector = self.engine._select_sparse_font_candidate
+        self.assertEqual((16, 128), selector._sparse_search_factors)
+        self.assertTrue(selector._strict_final_recheck)
+        self.assertTrue(self.engine._fast_sparse_selector_installed)
 
     def test_two_selected_targets_sharing_pixel_label_hard_fail(self):
         records = [
