@@ -1115,7 +1115,8 @@ def make_sdf_model(replacement: str, target_glyph: Glyph, inventory: list[Glyph]
     }
 
 
-def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=None):
+def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=None,
+              minimum_stroke_offset: float = -1.50):
     # Models are retained at 4x source resolution. Only one area downsample is
     # performed, so diagonal strokes receive real sub-pixel coverage instead of
     # being rasterized twice at the final 10-11 px glyph size.
@@ -1129,7 +1130,8 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     target_med = float(np.median([r['median'] for r in ref]))
     target_mean = float(np.median([r['mean'] for r in ref]))
     best = None
-    for offset in np.arange(-1.50, 1.101, 0.0125):
+    search_minimum_offset = min(-1.50, float(minimum_stroke_offset))
+    for offset in np.arange(search_minimum_offset, 1.101, 0.0125):
         alpha_hi = np.clip(0.5 + sdf_hi - float(offset), 0.0, 1.0)
         alpha = cv2.resize(alpha_hi, (target_w, target_h), interpolation=cv2.INTER_AREA)
         solid = (alpha >= 0.5).astype(np.uint8)
@@ -2379,7 +2381,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                 )
                 alpha, stroke_report = render_sdf(
                     model, shape_width, render_height, row_refs, labels,
-                    stroke_cache=stroke_cache,
+                    stroke_cache=stroke_cache, minimum_stroke_offset=-2.50,
                 )
                 alpha, edge_profile_report = _match_synthesized_alpha_profile(
                     alpha, target_render_alpha_q, replacement
