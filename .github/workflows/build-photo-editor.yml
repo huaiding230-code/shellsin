@@ -126,7 +126,9 @@ jobs:
       - name: Generate and verify the available multi-style digit font library
         run: |
           set -euo pipefail
-          python -m pip install Pillow==12.3.0 numpy==1.26.4
+          python -m pip install Pillow==12.3.0 numpy==1.26.4 fonttools==4.58.0
+          python photo-editor-apk/Canvas/scripts/build_gpt_style_font_bundle.py \
+            photo-editor-apk/Canvas/app/src/main/assets/gpt_style_fonts_v044_subset.zip
           python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
             --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
           test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
@@ -256,7 +258,9 @@ jobs:
       - name: Generate and verify the available multi-style digit font library
         run: |
           set -euo pipefail
-          python -m pip install Pillow==12.3.0 numpy==1.26.4
+          python -m pip install Pillow==12.3.0 numpy==1.26.4 fonttools==4.58.0
+          python photo-editor-apk/Canvas/scripts/build_gpt_style_font_bundle.py \
+            photo-editor-apk/Canvas/app/src/main/assets/gpt_style_fonts_v044_subset.zip
           python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
             --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
           test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
@@ -392,7 +396,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y fonts-dejavu-core fonts-liberation2 fonts-lato fonts-roboto-unhinted fonts-noto-mono fonts-croscore fonts-noto-core
-          python -m pip install Pillow==12.3.0 numpy==1.26.4
+          python -m pip install Pillow==12.3.0 numpy==1.26.4 fonttools==4.58.0
+          python photo-editor-apk/Canvas/scripts/build_gpt_style_font_bundle.py \
+            photo-editor-apk/Canvas/app/src/main/assets/gpt_style_fonts_v044_subset.zip
           python photo-editor-apk/Canvas/scripts/build_digit_font_library.py \
             --output photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
           test -s photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz
