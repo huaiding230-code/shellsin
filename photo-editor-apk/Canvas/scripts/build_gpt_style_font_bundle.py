@@ -1,73 +1,47 @@
 #!/usr/bin/env python3
-"""Build a compact, licensed ASCII font bundle from fonts installed on the CI runner."""
+"""Build a compact, licensed ASCII font bundle without changing CI font inventory."""
 from __future__ import annotations
-
 import json
 import sys
 import tempfile
 import zipfile
 from pathlib import Path
-
 from fontTools.ttLib import TTFont
 from fontTools.subset import Options, Subsetter
 
 FONT_CANDIDATES = {
-    "liberation_narrow.ttf": (
-        "LiberationSansNarrow-Regular.ttf", "LiberationSans-Regular.ttf",
-    ),
-    "noto_extra_condensed.ttf": (
-        "NotoSans-ExtraCondensedLight.ttf", "NotoSans-Regular.ttf",
-    ),
-    "roboto_condensed.ttf": (
-        "RobotoCondensed-Light.ttf", "Roboto-Regular.ttf",
-    ),
-    "nimbus_narrow.otf": (
-        "NimbusSansNarrow-Regular.otf", "NimbusSans-Regular.otf",
-    ),
-    "noto_semicondensed.ttf": (
-        "NotoSans-SemiCondensedExtraLight.ttf", "NotoSans-Regular.ttf",
-    ),
+    "liberation_sans.ttf": ("LiberationSans-Regular.ttf",),
+    "noto_sans.ttf": ("NotoSans-Regular.ttf",),
+    "roboto_condensed.ttf": ("RobotoCondensed-Light.ttf", "Roboto-Regular.ttf"),
+    "arimo.ttf": ("Arimo-Regular.ttf", "Carlito-Regular.ttf", "Tinos-Regular.ttf"),
+    "dejavu_sans.ttf": ("DejaVuSans.ttf",),
 }
-LICENSE_PACKAGE_HINTS = ("liberation", "noto", "roboto", "urw-base35", "dejavu")
+LICENSE_PACKAGE_HINTS = ("liberation2", "noto-core", "roboto-unhinted", "croscore", "dejavu-core")
 ASCII = "".join(chr(code) for code in range(32, 127))
 SUPPORTED_CHARS = ASCII[1:]
 
-def resolve_fonts() -> dict[str, Path]:
+def resolve_fonts():
     root = Path("/usr/share/fonts")
-    if not root.is_dir():
-        raise SystemExit("GPT_FONT_BUNDLE_SYSTEM_FONT_DIRECTORY_MISSING")
-    available = [path for path in root.rglob("*") if path.is_file()]
-    resolved: dict[str, Path] = {}
+    available = [p for p in root.rglob("*") if p.is_file()]
+    resolved = {}
     for output_name, candidates in FONT_CANDIDATES.items():
-        selected = None
-        for candidate in candidates:
-            selected = next((p for p in available if p.name.lower() == candidate.lower()), None)
-            if selected:
-                break
-        if selected is None:
-            raise SystemExit(
-                "GPT_FONT_BUNDLE_FONT_NOT_INSTALLED: "
-                + output_name + "; candidates=" + ",".join(candidates)
-            )
-        resolved[output_name] = selected
+        source = next((p for name in candidates for p in available if p.name.lower() == name.lower()), None)
+        if source is None:
+            raise SystemExit(f"GPT_FONT_BUNDLE_FONT_NOT_INSTALLED: {output_name}; candidates={candidates}")
+        resolved[output_name] = source
     return resolved
 
-def resolve_licenses() -> dict[str, Path]:
-    doc_root = Path("/usr/share/doc")
-    files = list(doc_root.glob("*/copyright")) if doc_root.is_dir() else []
-    result: dict[str, Path] = {}
-    for hint in LICENSE_PACKAGE_HINTS:
-        selected = next(
-            (p for p in files if hint in p.parent.name.lower()),
-            None,
-        )
-        if selected:
-            result["LICENSE-" + hint.replace("-", "_") + ".txt"] = selected
-    if len(result) < 3:
-        raise SystemExit("GPT_FONT_BUNDLE_LICENSE_FILES_MISSING: " + ",".join(sorted(result)))
+def resolve_licenses():
+    docs = list(Path("/usr/share/doc").glob("*/copyright"))
+    result = {}
+    for package in LICENSE_PACKAGE_HINTS:
+        license_file = next((p for p in docs if package in p.parent.name.lower()), None)
+        if license_file is None:
+            raise SystemExit(f"GPT_FONT_BUNDLE_LICENSE_MISSING: {package}")
+        result[f"LICENSE-{package}.txt"] = license_file
     return result
 
-def subset_font(source: Path, target: Path) -> None:
+def subset_font(source, target):
     font = TTFont(str(source), recalcBBoxes=False, recalcTimestamp=False)
     options = Options()
     options.layout_features = ["*"]
@@ -82,21 +56,18 @@ def subset_font(source: Path, target: Path) -> None:
     subsetter.subset(font)
     font.save(str(target), reorderTables=False)
 
-def main() -> None:
+def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: build_gpt_style_font_bundle.py OUTPUT.zip")
     output = Path(sys.argv[1])
     output.parent.mkdir(parents=True, exist_ok=True)
-    fonts = resolve_fonts()
-    licenses = resolve_licenses()
+    fonts, licenses = resolve_fonts(), resolve_licenses()
     with tempfile.TemporaryDirectory(prefix="gpt-v044-fonts-") as tmp:
         root = Path(tmp)
         for name, source in fonts.items():
             subset_font(source, root / name)
-        path_map = {character: list(fonts.keys()) for character in SUPPORTED_CHARS}
-        (root / "font_paths.json").write_text(
-            json.dumps(path_map, ensure_ascii=False, sort_keys=True), encoding="utf-8"
-        )
+        font_map = {character: list(fonts) for character in SUPPORTED_CHARS}
+        (root / "font_paths.json").write_text(json.dumps(font_map, sort_keys=True), encoding="utf-8")
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
             for name in fonts:
                 bundle.write(root / name, arcname=name)
@@ -109,9 +80,6 @@ def main() -> None:
             raise SystemExit("GPT_FONT_BUNDLE_SELF_CHECK_FAILED")
         if len(json.loads(bundle.read("font_paths.json"))) != len(SUPPORTED_CHARS):
             raise SystemExit("GPT_FONT_BUNDLE_CHARACTER_MAP_SELF_CHECK_FAILED")
-    print("GPT 0.4.4 font bundle: %d bytes; fonts=%s; licenses=%s" % (
-        output.stat().st_size, ",".join(fonts), ",".join(licenses),
-    ))
-
+    print(f"GPT 0.4.4 font bundle: {output.stat().st_size} bytes")
 if __name__ == "__main__":
     main()
