@@ -276,11 +276,32 @@ def build_font_library_model(
         row_median = float(np.median([float(profile["median"]) for profile in row_strokes]))
         row_mean = float(np.median([float(profile["mean"]) for profile in row_strokes]))
 
+        preferred_family = None
+        if preferred_font_index is not None:
+            preferred_index = int(preferred_font_index)
+            if preferred_index < 0 or preferred_index >= len(metadata):
+                raise RuntimeError(
+                    f"FONT_LIBRARY_PREFERRED_STYLE_INDEX_INVALID index={preferred_index} "
+                    f"font_count={len(metadata)}"
+                )
+            preferred_family = str(metadata[preferred_index].get("family", ""))
+            if not preferred_family:
+                raise RuntimeError(
+                    f"FONT_LIBRARY_PREFERRED_STYLE_FAMILY_MISSING index={preferred_index}"
+                )
+
         compatible = []
         candidate_geometry = []
         for candidate in results:
-            if preferred_font_index is not None and int(candidate["font_index"]) != int(preferred_font_index):
-                continue
+            candidate_index = int(candidate["font_index"])
+            # A numeral '1' has unique flag/foot geometry. The shared row's
+            # best regular style may fail its strict stroke gate even though
+            # another weight in the SAME family matches. Keep the typeface
+            # family locked, but allow that family to select its correct weight.
+            if preferred_family is not None:
+                candidate_family = str(metadata[candidate_index].get("family", ""))
+                if candidate_family != preferred_family:
+                    continue
             target_mask = _template_transform(
                 template_get(int(candidate["font_index"]), char_index[target_character]),
                 target_reference_height,
@@ -368,9 +389,13 @@ def build_font_library_model(
                 + json.dumps(candidate_geometry, ensure_ascii=False)
             )
         compatible.sort(
-            key=lambda row: (-float(row[0]["train_iou"]),
-                             abs(float(row[2]["width_ratio_to_peer_digits"]) - 0.86),
-                             str(row[0]["name"]))
+            key=lambda row: (
+                0 if preferred_font_index is not None
+                and int(row[0]["font_index"]) == int(preferred_font_index) else 1,
+                -float(row[0]["train_iou"]),
+                abs(float(row[2]["width_ratio_to_peer_digits"]) - 0.86),
+                str(row[0]["name"]),
+            )
         )
         selected_candidate, selected_mask, target_shape_selection = compatible[0]
         # Preserve one coherent glyph contour. Never median-fuse unrelated 1
@@ -389,6 +414,20 @@ def build_font_library_model(
         target_shape_selection["candidate_count"] = len(candidate_geometry)
         target_shape_selection["compatible_candidate_count"] = len(compatible)
         target_shape_selection["reference_height_px"] = int(target_reference_height)
+        if preferred_family is not None:
+            target_shape_selection["preferred_shared_font_family"] = preferred_family
+            target_shape_selection["selected_font_family"] = str(
+                metadata[int(selected_candidate["font_index"])].get("family", "")
+            )
+            target_shape_selection["preferred_shared_style_name"] = str(
+                metadata[int(preferred_font_index)].get("name", "")
+            )
+            target_shape_selection["selected_style_name"] = str(
+                metadata[int(selected_candidate["font_index"])].get("name", "")
+            )
+            target_shape_selection["shared_family_style_fallback_applied"] = (
+                int(selected_candidate["font_index"]) != int(preferred_font_index)
+            )
         target_shape_selection["target_glyph_aspect_ratio"] = round(
             float(selected_mask.shape[1]) / max(float(selected_mask.shape[0]), 1.0), 6
         )
@@ -422,6 +461,10 @@ def build_font_library_model(
                                                 [target_character, *(excluded_characters or [])]}),
         'preferred_font_index': (int(preferred_font_index) if preferred_font_index is not None else None),
         'target_family_lock_applied': preferred_font_index is not None,
+        'target_family_style_fallback_applied': bool(
+            target_character == "1" and preferred_font_index is not None and chosen
+            and int(chosen[0]["font_index"]) != int(preferred_font_index)
+        ),
         'training_char_types':char_types,'training_glyph_samples':len(observed),
         'sparse_peer_fit': len(observed) < (6 if target_class == "digit" else 12),
         'fit_evidence_level': ('ROBUST' if len(observed) >= (6 if target_class == "digit" else 12)
