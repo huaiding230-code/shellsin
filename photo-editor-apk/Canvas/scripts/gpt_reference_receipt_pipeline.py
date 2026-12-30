@@ -3149,6 +3149,10 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
             'target_count': len(row_targets),
             'status': 'PASS',
             'batch_render_strategy': row_report.get('batch_render_strategy', {}),
+            # Preserve the per-row color decision and render evidence when the
+            # Android adapter assembles its multi-row report. The inner
+            # replace_batch report is the source of truth for this vote.
+            'color_vote': row_report.get('color_vote'),
             'pixel_audit': audit,
             'targets': target_records[-len(row_targets):],
         })
@@ -3206,6 +3210,10 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
         'visual_row_count': len(rows),
         'targets': target_records,
         'row_reports': row_reports,
+        'row_color_votes': [item.get('color_vote') for item in row_reports],
+        # Backward-compatible convenience for a single visual-row batch.
+        # Multi-row batches retain each independent decision in row_color_votes.
+        'color_vote': (row_reports[0].get('color_vote') if len(row_reports) == 1 else None),
         'pixel_audit': final_audit,
         'final_pixel_audit': final_audit,
         'strict_ocr': [{'expected': t['replacement'], 'actual': None, 'pass': None,
