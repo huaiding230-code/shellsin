@@ -251,6 +251,7 @@ internal object PythonReferenceReplacement {
                 put(
                     JSONObject()
                         .put("name", "target_${index + 1}_${target.text}_${target.id}")
+                        .put("hint_id", target.id.toString())
                         .put("source", checkNotNull(singleGrapheme(target.text)))
                         .put("target_anchor_xy", JSONArray().put(anchorX.toDouble()).put(anchorY.toDouble()))
                         .put("anchor_radius", 10.0)
@@ -286,20 +287,26 @@ internal object PythonReferenceReplacement {
         }.toString()
 
         prepareRuntime(context)
-        val module = Python.getInstance().getModule("gpt_reference_receipt_pipeline")
-        // Missing native ASCII digits/letters may use the offline multi-style font atlas.
-        // Read it only during an explicit replacement transaction; no background/cache worker.
-        val fontLibraryBytes = if (replacements.any { value ->
+        val module = Python.getInstance().getModule("gpt_android_reference_adapter")
+        // These compact assets are loaded only during an explicit edit transaction.
+        // The engine source is the exact locally tested 0.4.4 implementation.
+        val fontBundleBytes = if (replacements.any { value ->
             singleGrapheme(value)?.let { it.length == 1 && it[0].code < 128 && it[0].isLetterOrDigit() } == true
         }) {
-            context.applicationContext.assets.open("font_library_v3.npz").use { input ->
+            context.applicationContext.assets.open("gpt_style_fonts_v044_subset.zip").use { input ->
                 input.readBytes().also { bytes ->
-                    check(bytes.isNotEmpty()) { "GPT_REFERENCE_FONT_LIBRARY_EMPTY" }
+                    check(bytes.isNotEmpty()) { "GPT_STYLE_FONT_BUNDLE_EMPTY" }
                 }
             }
         } else {
             ByteArray(0)
         }
+        val engineSourceXz = context.applicationContext.assets
+            .open("gpt_style_redraw_engine.py.xz").use { input ->
+                input.readBytes().also { bytes ->
+                    check(bytes.size > 1000) { "GPT_STYLE_ENGINE_ASSET_EMPTY" }
+                }
+            }
         val result = module.callAttr(
             "replace_batch_from_android_bytes",
             encodePng(source),
@@ -308,7 +315,8 @@ internal object PythonReferenceReplacement {
             25,
             11,
             2.0,
-            fontLibraryBytes,
+            fontBundleBytes,
+            engineSourceXz,
         )
         val outputBytes = result.callAttr("__getitem__", "output_png")
             .toJava(ByteArray::class.java)
@@ -328,11 +336,43 @@ internal object PythonReferenceReplacement {
             "GPT_REFERENCE_MUST_USE_ONE_FULL_IMAGE_SCAN: $reportJson"
         }
         val visualRowCount = report.optInt("visual_row_count", 0)
-        check(visualRowCount > 0 && repair.optInt("repair_pass_count", 0) == visualRowCount) {
-            "GPT_REFERENCE_REPAIR_PASS_COUNT_MUST_MATCH_VISUAL_ROWS: $reportJson"
+        val targetCount = report.optInt("target_count", 0)
+        val repairPassCount = repair.optInt("repair_pass_count", 0)
+        check(visualRowCount > 0 && targetCount == selectedCharacters.size &&
+            repairPassCount == targetCount
+        ) {
+            "GPT_REFERENCE_REPAIR_PASS_COUNT_MUST_MATCH_TARGETS: " +
+                "rows=$visualRowCount; targets=$targetCount; repairs=$repairPassCount; $reportJson"
         }
-        check(report.optInt("target_count", 0) == selectedCharacters.size) {
-            "GPT_REFERENCE_TARGET_COUNT_MISMATCH: $reportJson"
+        val microTargets = report.optJSONArray("targets")
+            ?: error("GPT_REFERENCE_MICRO_CALIBRATION_TARGETS_MISSING")
+        check(microTargets.length() == selectedCharacters.size) {
+            "GPT_REFERENCE_MICRO_CALIBRATION_TARGET_COUNT_MISMATCH: $reportJson"
+        }
+        for (index in 0 until microTargets.length()) {
+            val targetReport = microTargets.getJSONObject(index)
+            val calibration = targetReport.optJSONObject("micro_calibration")
+                ?: error("GPT_REFERENCE_MICRO_CALIBRATION_MISSING: target=$index")
+            val initial = calibration.optJSONObject("initial_errors")
+                ?: error("GPT_REFERENCE_MICRO_INITIAL_ERRORS_MISSING: target=$index")
+            val final = calibration.optJSONObject("final_errors")
+                ?: error("GPT_REFERENCE_MICRO_FINAL_ERRORS_MISSING: target=$index")
+            val initialMax = maxOf(
+                initial.optDouble("binary_stroke", Double.POSITIVE_INFINITY),
+                initial.optDouble("coverage_stroke", Double.POSITIVE_INFINITY),
+            )
+            val finalMax = maxOf(
+                final.optDouble("binary_stroke", Double.POSITIVE_INFINITY),
+                final.optDouble("coverage_stroke", Double.POSITIVE_INFINITY),
+            )
+            val attempts = calibration.optJSONArray("adjustments")
+                ?: error("GPT_REFERENCE_MICRO_ADJUSTMENT_LOG_MISSING: target=$index")
+            check(initialMax < 0.1 && finalMax < 0.1 && attempts.length() <= 3 &&
+                (finalMax < 0.01 || attempts.length() == 3)
+            ) {
+                "GPT_REFERENCE_MICRO_CALIBRATION_THRESHOLD_FAILED: target=$index; " +
+                    "initial=$initialMax; final=$finalMax; attempts=${attempts.length()}; $reportJson"
+            }
         }
 
         val output = BitmapFactory.decodeByteArray(outputBytes, 0, outputBytes.size)
