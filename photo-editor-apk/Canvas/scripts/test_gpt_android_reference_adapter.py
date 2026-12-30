@@ -135,6 +135,13 @@ class RealReceiptBindingTest(unittest.TestCase):
         self.assertAlmostEqual(17.4, engine.last_radius, places=4)
         self.assertAlmostEqual(17.4, report["anchor_search_radii_px"]["0"], places=4)
 
+        # The packed inner adapter reconstructs OCRHint and calls the resolver
+        # again with its legacy 9.36px default. The same per-anchor override
+        # must still apply to that second binding pass.
+        labels = np.zeros((40, 60), dtype=np.int32)
+        engine._nearest_component(labels, (20.0, 20.0), 9.36)
+        self.assertAlmostEqual(17.4, engine.last_radius, places=4)
+
     def test_anchor_search_radius_uses_ocr_cell_but_stays_bounded(self):
         self.assertAlmostEqual(
             17.4,

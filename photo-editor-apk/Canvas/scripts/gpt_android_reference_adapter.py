@@ -66,6 +66,33 @@ def _anchor_search_radius(ocr_box_xywh=None, requested_radius=None):
     return min(24.0, max(8.0, *candidates))
 
 
+def _anchor_key(anchor_xy):
+    try:
+        return tuple(round(float(value), 3) for value in anchor_xy)
+    except (TypeError, ValueError):
+        return None
+
+
+def _install_anchor_search_radius_override(engine):
+    """Apply each OCR character's bounded search radius to the inner binder too."""
+    if getattr(engine, "_android_anchor_radius_override_installed", False):
+        return
+    original_nearest = engine._nearest_component
+
+    def nearest_with_ocr_search_radius(labels, anchor_xy, radius=9.0):
+        key = _anchor_key(anchor_xy)
+        overrides = getattr(engine, "_android_anchor_search_radius_by_anchor", {})
+        override = overrides.get(key) if key is not None else None
+        try:
+            effective_radius = max(float(radius), float(override or 0.0))
+        except (TypeError, ValueError):
+            effective_radius = float(radius)
+        return original_nearest(labels, anchor_xy, effective_radius)
+
+    engine._nearest_component = nearest_with_ocr_search_radius
+    engine._android_anchor_radius_override_installed = True
+
+
 def _nearest_pixel_component(engine, labels, anchor, radius):
     """Bind only to measured foreground pixels; never to a component's bbox.
 
@@ -314,6 +341,14 @@ def _filter_duplicate_reference_hints(source_image, requests, records, engine):
     # OCRHint objects without retaining optional JSON fields.
     engine._android_ocr_box_by_hint_id = boxes_by_id
     engine._android_anchor_search_by_hint_id = radii_by_id
+    anchor_radii = {}
+    for hint in hints:
+        key = _anchor_key(hint.anchor_xy)
+        if key is not None:
+            hint_id = str(hint.hint_id)
+            anchor_radii[key] = max(anchor_radii.get(key, 0.0), radii_by_id[hint_id])
+    engine._android_anchor_search_radius_by_anchor = anchor_radii
+    _install_anchor_search_radius_override(engine)
 
     missing = set(selected) - set(records_by_id)
     if missing:
@@ -667,6 +702,11 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
             raise engine.RedrawError(
                 f"{failure} | ANDROID_REFERENCE_BINDING={detail}"
             ) from failure
+        finally:
+            # Do not retain user-image coordinates after this edit transaction.
+            engine._android_anchor_search_radius_by_anchor = {}
+            engine._android_ocr_box_by_hint_id = {}
+            engine._android_anchor_search_by_hint_id = {}
         if isinstance(result, dict) and result.get("report_json"):
             report = json.loads(str(result["report_json"]))
             report["semantic_pixel_binding"] = binding_summary
