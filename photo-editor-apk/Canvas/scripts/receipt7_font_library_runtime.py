@@ -268,7 +268,11 @@ def build_font_library_model(
         # row's true ink even though their cap height is shorter.
         row_masks = [glyph for _, glyph in observed]
         row_strokes = [
-            profile for profile in (render_runtime.stroke_stats(glyph) for glyph in row_masks)
+            profile for profile in (
+                render_runtime.stroke_stats(
+                    glyph, measurement_scale=render_runtime.STROKE_MEASURE_SCALE
+                ) for glyph in row_masks
+            )
             if profile is not None
         ]
         if len(row_strokes) < 3:
@@ -339,7 +343,9 @@ def build_font_library_model(
                 and top_peak_width >= max(4, int(round(target_mask.shape[1] * 0.50)))
                 and top_peak_width - top_lead_width >= 2
             )
-            profile = render_runtime.stroke_stats(target_mask)
+            profile = render_runtime.stroke_stats(
+                target_mask, measurement_scale=render_runtime.STROKE_MEASURE_SCALE
+            )
             if profile is None:
                 continue
             width_ratio = float(target_mask.shape[1]) / max(peer_digit_width, 1.0)
@@ -404,8 +410,18 @@ def build_font_library_model(
                 "FONT_LIBRARY_NO_STYLE_MATCHED_ONE_GLYPH: "
                 + json.dumps(candidate_geometry, ensure_ascii=False)
             )
+        # Rank candidates with the exact same 32x distance-ridge measurement
+        # used by the final renderer. Family identity remains the first hard
+        # preference; within the family, measured stroke fidelity outranks the
+        # old single-font-index preference and binary peer IoU.
         compatible.sort(
             key=lambda row: (
+                max(
+                    float(row[2]["stroke_errors"]["median"]),
+                    float(row[2]["stroke_errors"]["mean"]),
+                ),
+                float(row[2]["stroke_errors"]["median"])
+                + float(row[2]["stroke_errors"]["mean"]),
                 0 if preferred_font_index is not None
                 and int(row[0]["font_index"]) == int(preferred_font_index) else 1,
                 -float(row[0]["train_iou"]),
