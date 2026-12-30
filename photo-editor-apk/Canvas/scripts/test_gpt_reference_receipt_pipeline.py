@@ -429,6 +429,11 @@ def main() -> None:
     digit_selector_audit = {}
     digit_render_failures = {}
     for digit in "0123456789":
+        digit_fit = None
+        digit_model = None
+        digit_aspect = None
+        digit_alpha = None
+        digit_stroke = None
         try:
             digit_model, digit_aspect, digit_fit = _font_fitted_glyph_model(
                 digit,
@@ -474,10 +479,27 @@ def main() -> None:
                 "result": "PASS",
             }
         except Exception as failure:
+            selection = (
+                (digit_fit or {}).get("target_shape_selection") or {}
+                if isinstance(digit_fit, dict) else {}
+            )
             digit_render_failures[digit] = str(failure)
             digit_selector_audit[digit] = {
                 "result": "FAIL",
                 "reason": str(failure),
+                "target_shape_selection": selection,
+                "selected_candidates": (
+                    (digit_fit or {}).get("selected_candidates", [])
+                    if isinstance(digit_fit, dict) else []
+                ),
+                "render_height_px": digit_render_height,
+                "natural_width_px": (
+                    max(5, int(round(digit_render_height * digit_aspect)))
+                    if digit_aspect is not None else None
+                ),
+                "final_render_audit": (
+                    digit_stroke if isinstance(digit_stroke, dict) else None
+                ),
             }
     print(json.dumps({
         "all_digit_render_matrix": digit_selector_audit,
