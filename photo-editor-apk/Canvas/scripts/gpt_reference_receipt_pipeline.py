@@ -1752,7 +1752,19 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
     best_score = max((float(item.get('train_iou', 0.0)) for item in font_report.get('candidate_scores', [])), default=0.0)
     if best_score < 0.55:
         raise RuntimeError(f'FONT_LIBRARY_STYLE_FIT_TOO_LOW character={replacement!r} score={best_score:.4f} required=0.55')
-    aspect, candidate_aspects = _font_library_target_aspect_ratio(font_library_bytes, replacement, font_report)
+    if target_class == 'digit':
+        target_shape_selection = font_report.get('target_shape_selection', {}) or {}
+        aspect = float(target_shape_selection.get('target_glyph_aspect_ratio', 0.0))
+        if not 0.0 < aspect <= 1.5:
+            raise RuntimeError(
+                f'FONT_LIBRARY_FINAL_RENDER_ASPECT_INVALID character={replacement!r} '
+                f'selection={json.dumps(target_shape_selection, ensure_ascii=False)}'
+            )
+        candidate_aspects = [round(aspect, 6)]
+    else:
+        aspect, candidate_aspects = _font_library_target_aspect_ratio(
+            font_library_bytes, replacement, font_report
+        )
     unconstrained_width = max(5, int(round(render_height * aspect)))
     width_selection_report = None
     if max_cell_width is not None and unconstrained_width > int(max_cell_width):
