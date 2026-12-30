@@ -395,12 +395,25 @@ def main() -> None:
     digit_prepared = prepare_reference_image_from_android(
         original, USER_230000_HINTS, actual_sha, 25, 11
     )
+    selected_digit_targets = [
+        glyph for glyph in digit_prepared["inventory"]
+        if glyph.char == "2" and getattr(glyph, "_selected", False)
+    ]
+    if not selected_digit_targets:
+        selected_digit_targets = [
+            glyph for glyph in digit_prepared["inventory"] if glyph.char == "2"
+        ]
+    if not selected_digit_targets:
+        raise RuntimeError(
+            "ALL_DIGIT_MATRIX_REFERENCE_TARGET_2_NOT_FOUND: " +
+            json.dumps([
+                {"char":glyph.char,"box":list(glyph.box),"center":[glyph.cx,glyph.cy]}
+                for glyph in digit_prepared["inventory"]
+            ], ensure_ascii=False)
+        )
     digit_reference_target = min(
-        (
-            glyph for glyph in digit_prepared["inventory"]
-            if glyph.char in "230" and abs(glyph.baseline - 1062.0) <= 3.0
-        ),
-        key=lambda glyph: abs(glyph.x - 622.27),
+        selected_digit_targets,
+        key=lambda glyph: abs(glyph.cx - 629.0) + abs(glyph.cy - 1062.0),
     )
     digit_style_refs = [
         glyph for glyph in digit_prepared["inventory"]
