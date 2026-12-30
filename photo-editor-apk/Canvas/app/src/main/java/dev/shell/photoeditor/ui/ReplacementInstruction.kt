@@ -191,6 +191,8 @@ internal data class VisualCharacterHint(
     val confidence: Float,
     val context: String,
     val regionId: Int = -1,
+    /** True when OCR reported a digit tightly between two Latin letters in one word. */
+    val suspectedLetterMisread: Boolean = false,
 )
 
 private const val VISUAL_ROW_CENTER_TOLERANCE = 0.014f
@@ -253,18 +255,33 @@ internal fun resolveReplacementInstruction(
     val validHints = hints.filter {
         it.normalizedCenterX in 0f..1f && it.normalizedCenterY in 0f..1f
     }
+    // OCR occasionally reads a lowercase Latin "i" as digit "1". A candidate
+    // tightly enclosed by Latin letters has already been marked at pixel-box level.
+    // Keep it out of both the target search and the reference hints passed to Python.
+    val safeReferences = hints.filterNot { it.suspectedLetterMisread }
+    val suspectTargetHints = validHints.filter {
+        it.suspectedLetterMisread && it.text in sourceGraphemes
+    }
+    val suspectTargetInContext = instruction.contextText?.let { context ->
+        val expected = normalize(context)
+        suspectTargetHints.filter { normalize(it.context).contains(expected) }
+    } ?: suspectTargetHints
+    val candidateHints = validHints.filterNot { it.suspectedLetterMisread }
     val contextual = instruction.contextText?.let { context ->
         val expected = normalize(context)
-        validHints.filter { normalize(it.context).contains(expected) }
-    } ?: validHints
+        candidateHints.filter { normalize(it.context).contains(expected) }
+    } ?: candidateHints
 
     if (contextual.isEmpty()) {
+        val warning = suspectTargetInContext.firstOrNull()?.let {
+            "候选字符“${it.text}”被左右紧邻的英文字母夹住，疑似 OCR 字母误识，已排除以避免误改英文单词。"
+        }
         return ReplacementSearchResult(
             instruction = instruction,
             candidates = emptyList(),
-            references = hints,
+            references = safeReferences,
             initialSelectionIds = emptySet(),
-            error = "没有找到位于“${instruction.contextText}”对应区域的目标文字。",
+            error = warning ?: "没有找到位于“${instruction.contextText}”对应区域的目标文字。",
             matchCount = 0,
         )
     }
@@ -309,7 +326,10 @@ internal fun resolveReplacementInstruction(
 
     if (matchedGroups.isEmpty()) {
         val target = instruction.sourceText
-        val message = if (sourceGraphemes.size == 1) {
+        val warning = suspectTargetInContext.firstOrNull()?.let {
+            "候选字符“${it.text}”被左右紧邻的英文字母夹住，疑似 OCR 字母误识，已排除以避免误改英文单词。"
+        }
+        val message = warning ?: if (sourceGraphemes.size == 1) {
             "图片中没有识别到字符“$target”。"
         } else {
             "没有找到完整、连续的“$target”字符序列；请核对原图文字或补充位置。"
@@ -317,7 +337,7 @@ internal fun resolveReplacementInstruction(
         return ReplacementSearchResult(
             instruction = instruction,
             candidates = emptyList(),
-            references = hints,
+            references = safeReferences,
             initialSelectionIds = emptySet(),
             error = message,
             matchCount = 0,
@@ -337,7 +357,7 @@ internal fun resolveReplacementInstruction(
         return ReplacementSearchResult(
             instruction = instruction,
             candidates = emptyList(),
-            references = hints,
+            references = safeReferences,
             initialSelectionIds = emptySet(),
             error = "符合条件的字符序列不足，无法定位指定序号。",
             matchCount = 0,
@@ -353,7 +373,7 @@ internal fun resolveReplacementInstruction(
     return ReplacementSearchResult(
         instruction = instruction,
         candidates = selectedCandidates,
-        references = hints,
+        references = safeReferences,
         initialSelectionIds = initial,
         matchCount = selectedGroups.size,
         candidateGroups = selectedGroups,
@@ -405,6 +425,69 @@ internal fun mapChangedGlyphsToReplacement(
     }
 }
 
+private data class OcrCharacterGeometry(
+    val character: OcrCharacterRegion,
+    val left: Float,
+    val right: Float,
+    val top: Float,
+    val bottom: Float,
+) {
+    val height: Float get() = (bottom - top).coerceAtLeast(1f)
+}
+
+private fun isAsciiLatinLetter(text: String): Boolean =
+    text.length == 1 && (text[0] in 'a'..'z' || text[0] in 'A'..'Z')
+
+/**
+ * Mark only a digit that sits inside a tightly spaced Latin-letter run in the same
+ * OCR region. A quantity such as "1 kg" is kept because its whitespace becomes
+ * a large gap between the digit and the neighboring letters.
+ */
+private fun suspectedLatinLetterDigitConfusions(region: OcrTextRegion): Set<Int> {
+    val glyphs = region.characters.mapNotNull { character ->
+        if (character.isVertical || character.quadrilateral.size != 4) {
+            null
+        } else {
+            val xs = character.quadrilateral.map { it.x }
+            val ys = character.quadrilateral.map { it.y }
+            OcrCharacterGeometry(
+                character = character,
+                left = xs.minOrNull() ?: return@mapNotNull null,
+                right = xs.maxOrNull() ?: return@mapNotNull null,
+                top = ys.minOrNull() ?: return@mapNotNull null,
+                bottom = ys.maxOrNull() ?: return@mapNotNull null,
+            )
+        }
+    }.sortedBy { (it.left + it.right) / 2f }
+
+    return glyphs.mapIndexedNotNull { index, current ->
+        val text = current.character.text
+        if (text.length != 1 || text[0] !in '0'..'9' || index == 0 || index == glyphs.lastIndex) {
+            return@mapIndexedNotNull null
+        }
+        val previous = glyphs[index - 1]
+        val next = glyphs[index + 1]
+        if (!isAsciiLatinLetter(previous.character.text) ||
+            !isAsciiLatinLetter(next.character.text)
+        ) return@mapIndexedNotNull null
+
+        val minimumHeight = minOf(previous.height, current.height, next.height)
+        val maximumGap = maxOf(1.5f, minimumHeight * 0.35f)
+        val baselineTolerance = maxOf(2f, minimumHeight * 0.35f)
+        val leftGap = (current.left - previous.right).coerceAtLeast(0f)
+        val rightGap = (next.left - current.right).coerceAtLeast(0f)
+        val alignedBaseline =
+            kotlin.math.abs(previous.bottom - current.bottom) <= baselineTolerance &&
+                kotlin.math.abs(next.bottom - current.bottom) <= baselineTolerance
+
+        if (leftGap <= maximumGap && rightGap <= maximumGap && alignedBaseline) {
+            current.character.id
+        } else {
+            null
+        }
+    }.toSet()
+}
+
 internal fun buildVisualCharacterHints(
     regions: List<OcrTextRegion>,
     imageWidth: Int,
@@ -419,6 +502,7 @@ internal fun buildVisualCharacterHints(
         line.regions.map { it.id to lineContext }
     }.toMap()
     return regions.flatMap { region ->
+        val suspectedLetterMisreads = suspectedLatinLetterDigitConfusions(region)
         region.characters.mapNotNull { character ->
             if (character.quadrilateral.size != 4 || character.text.isBlank()) return@mapNotNull null
             val centerX = character.quadrilateral.map { it.x }.average().toFloat() / imageWidth
@@ -434,6 +518,7 @@ internal fun buildVisualCharacterHints(
                 confidence = character.confidence,
                 context = contextByRegionId[region.id]?.takeIf(String::isNotBlank) ?: region.text,
                 regionId = region.id,
+                suspectedLetterMisread = character.id in suspectedLetterMisreads,
             )
         }
     }.distinctBy { it.id }
