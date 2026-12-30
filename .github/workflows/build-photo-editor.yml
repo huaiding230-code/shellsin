@@ -135,6 +135,26 @@ jobs:
           test "$(stat -c '%s' photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz)" -lt 1500000
           test "$(find photo-editor-apk/Canvas/app/src/main/assets/licenses/font-library -type f | wc -l)" -eq 7
 
+      - name: Export exact local regression reproduction context
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/photo-editor-local-repro"
+          mkdir -p "$OUT/Canvas/scripts" "$OUT/Canvas/testdata/regression" "$OUT/Canvas/app/src/main/assets"
+          cp -a photo-editor-apk/Canvas/scripts/. "$OUT/Canvas/scripts/"
+          cp -a photo-editor-apk/Canvas/testdata/regression/. "$OUT/Canvas/testdata/regression/"
+          cp photo-editor-apk/Canvas/app/src/main/assets/font_library_v3.npz "$OUT/Canvas/app/src/main/assets/"
+          printf '%s\\n' "$GITHUB_SHA" > "$OUT/COMMIT_SHA"
+          printf '%s\\n' "Python 3.10.22; numpy 1.26.4; opencv-python-headless 4.10.0.84" > "$OUT/ENVIRONMENT.txt"
+          (cd "$OUT" && zip -qr "$RUNNER_TEMP/photo-editor-local-repro.zip" .)
+
+      - name: Upload exact local regression reproduction context
+        uses: actions/upload-artifact@v7
+        with:
+          name: photo-editor-local-repro-context
+          path: ${{ runner.temp }}/photo-editor-local-repro.zip
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
