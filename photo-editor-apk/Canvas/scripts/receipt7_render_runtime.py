@@ -7,6 +7,7 @@ import numpy as np
 CANONICAL_W=128
 CANONICAL_H=256
 SUPERSAMPLE=32
+STROKE_MEASURE_SCALE=8
 
 
 def exact_color_medoid(pixels):
@@ -183,8 +184,19 @@ def _morphological_skeleton(mask):
     return skeleton[1:-1,1:-1]>0
 
 
-def stroke_stats(mask):
-    solid=(mask>0).astype(np.uint8)
+def stroke_stats(mask,measurement_scale=1):
+    scale=max(1,int(measurement_scale))
+    coverage=np.asarray(mask,dtype=np.float32)
+    if coverage.ndim!=2 or coverage.size==0: return None
+    if float(np.max(coverage))>1.0:
+        coverage=coverage/255.0
+    if scale>1:
+        high=cv2.resize(
+            coverage,(coverage.shape[1]*scale,coverage.shape[0]*scale),
+            interpolation=cv2.INTER_LINEAR)
+        solid=(high>=0.5).astype(np.uint8)
+    else:
+        solid=(coverage>0).astype(np.uint8)
     if int(solid.sum())<1: return None
     sk=_morphological_skeleton(solid)
     padded=cv2.copyMakeBorder(
@@ -192,18 +204,18 @@ def stroke_stats(mask):
     )
     dt=cv2.distanceTransform(padded,cv2.DIST_L2,cv2.DIST_MASK_PRECISE)
     if np.any(sk):
-        widths=2.0*dt[1:-1,1:-1][sk]
-        sample_method='morphological_skeleton'
+        widths=2.0*dt[1:-1,1:-1][sk]/float(scale)
+        sample_method='supersampled_morphological_skeleton' if scale>1 else 'morphological_skeleton'
     else:
         # Very thin or fragmented glyphs can disappear during cross-kernel
         # skeletonization. Their original foreground distance samples still
         # provide a measured stroke-width estimate without borrowing a font.
-        widths=2.0*dt[1:-1,1:-1][solid>0]
-        sample_method='original_foreground_distance_fallback'
+        widths=2.0*dt[1:-1,1:-1][solid>0]/float(scale)
+        sample_method='supersampled_foreground_fallback' if scale>1 else 'original_foreground_distance_fallback'
     if len(widths)==0: return None
     return {'median':float(np.median(widths)),'mean':float(np.mean(widths)),
         'p90':float(np.percentile(widths,90)),'samples':int(len(widths)),
-        'sample_method':sample_method}
+        'measurement_scale':scale,'sample_method':sample_method}
 
 
 def measure_target_row_width(labels,stats,target_label,target_box):
@@ -215,12 +227,13 @@ def measure_target_row_width(labels,stats,target_label,target_box):
         if area<15 or min(w,h)<3 or max(w,h)<8: continue
         if abs(y-ty)>2 or abs(h-th)>3: continue
         if not (tx-12*th<=x<tx+12*th): continue
-        st=stroke_stats(labels[y:y+h,x:x+w]==label)
+        st=stroke_stats(labels[y:y+h,x:x+w]==label,measurement_scale=STROKE_MEASURE_SCALE)
         if st:
             samples.append(st['median'])
             reports.append({'bbox_xywh':[x,y,w,h],'stroke':st})
     if len(samples)<3:
-        target_stroke=stroke_stats(labels[ty:ty+th,tx:tx+tw]==target_label)
+        target_stroke=stroke_stats(labels[ty:ty+th,tx:tx+tw]==target_label,
+            measurement_scale=STROKE_MEASURE_SCALE)
         if target_stroke is None:
             raise RuntimeError('TARGET_GLYPH_STROKE_REFERENCE_UNAVAILABLE')
         samples.append(target_stroke['median'])
@@ -338,7 +351,7 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         alpha = raw_alpha.copy()
         alpha[neighbour_protection] = 0.0
         solid = (alpha >= 0.5).astype(np.uint8)
-        stroke = stroke_stats(solid)
+        stroke = stroke_stats(alpha,measurement_scale=STROKE_MEASURE_SCALE)
         if not stroke:
             return None
         geometry_report = None

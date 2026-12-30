@@ -43,6 +43,7 @@ def skeletonize(mask):
 
 
 SKELETON_IMPLEMENTATION = "receipt7_render_runtime_opencv_morphological_skeleton_v1"
+STROKE_MEASURE_SCALE = 8
 
 @dataclass
 class Glyph:
@@ -567,16 +568,28 @@ def match_donor_alpha_to_target(alpha: np.ndarray, donor: Glyph, target: Glyph,
 
 
 
-def stroke_profile(mask):
-    """Measure stroke thickness on the interior medial skeleton, excluding endpoints and junctions.
+def stroke_profile(mask, measurement_scale: int = 1):
+    """Measure medial-shaft width, optionally at subpixel edge precision.
 
-    The old local-distance-maxima metric over-weighted junction plateaus and made
-    a glyph such as ``4`` appear much heavier than its actual straight strokes.
-    A one-pixel skeleton samples the centerline once; only degree-two centerline
-    pixels contribute to the primary width distribution. Endpoints and branch
-    junctions are kept out of the estimate because they are not stroke shafts.
+    At scale > 1, the input coverage is linearly supersampled before its
+    0.5 contour is measured. Source glyphs and rendered alpha therefore use
+    the same edge convention, while the returned widths remain in image pixels.
     """
-    solid = (np.asarray(mask) > 0).astype(np.uint8)
+    scale = max(1, int(measurement_scale))
+    coverage = np.asarray(mask, dtype=np.float32)
+    if coverage.ndim != 2 or coverage.size == 0:
+        return None
+    if float(np.max(coverage)) > 1.0:
+        coverage = coverage / 255.0
+    if scale > 1:
+        high = cv2.resize(
+            coverage,
+            (coverage.shape[1] * scale, coverage.shape[0] * scale),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        solid = (high >= 0.5).astype(np.uint8)
+    else:
+        solid = (coverage > 0).astype(np.uint8)
     if not np.any(solid):
         return None
     padded = np.pad(solid, 2, mode='constant')
@@ -586,11 +599,11 @@ def stroke_profile(mask):
     kernel[1, 1] = 0
     degree = cv2.filter2D(skel.astype(np.uint8), -1, kernel, borderType=cv2.BORDER_CONSTANT)
     shaft = skel & (degree == 2)
-    values = (distance[shaft] * 2.0).astype(np.float32)
-    method = 'skeleton_degree2_distance_transform'
+    values = (distance[shaft] * 2.0 / float(scale)).astype(np.float32)
+    method = 'supersampled_skeleton_degree2_distance_transform' if scale > 1 else 'skeleton_degree2_distance_transform'
     if values.size < 4:
-        values = (distance[skel] * 2.0).astype(np.float32)
-        method = 'skeleton_all_centerline_fallback'
+        values = (distance[skel] * 2.0 / float(scale)).astype(np.float32)
+        method = 'supersampled_skeleton_all_centerline_fallback' if scale > 1 else 'skeleton_all_centerline_fallback'
     if values.size == 0:
         return None
     return {
@@ -599,19 +612,26 @@ def stroke_profile(mask):
         'p90': float(np.percentile(values, 90)),
         'samples': int(len(values)),
         'measurement': method,
+        'measurement_scale': scale,
         'skeleton_implementation': SKELETON_IMPLEMENTATION,
     }
 
 
-def cached_stroke_profile(labels, glyph: Glyph, cache: dict | None = None):
-    """Compute an immutable source glyph's stroke profile on first actual use."""
+def cached_stroke_profile(
+    labels, glyph: Glyph, cache: dict | None = None, measurement_scale: int = 1
+):
+    """Compute an immutable source glyph profile at a consistent measurement scale."""
     if cache is None:
         cache = {}
-    profile = cache.get(glyph.label)
+    scale = max(1, int(measurement_scale))
+    key = (int(glyph.label), scale)
+    profile = cache.get(key)
     if profile is None:
-        profile = stroke_profile(component_mask(labels, glyph))
+        profile = stroke_profile(
+            component_mask(labels, glyph), measurement_scale=scale
+        )
         if profile is not None:
-            cache[glyph.label] = profile
+            cache[key] = profile
     return profile
 
 
@@ -1036,7 +1056,10 @@ def make_sdf_model(replacement: str, target_glyph: Glyph, inventory: list[Glyph]
     # Target-row references include the untouched selected source glyphs too;
     # their shape-independent shaft measurements describe this line's actual ink.
     style_refs = list(row_ref_glyphs or [])
-    style_profiles = [stroke_profile(component_mask(labels, g)) for g in style_refs]
+    style_profiles = [
+        stroke_profile(component_mask(labels, g), measurement_scale=STROKE_MEASURE_SCALE)
+        for g in style_refs
+    ]
     style_profiles = [r for r in style_profiles if r]
     if not style_profiles:
         raise RuntimeError('SDF_ROW_STYLE_REFERENCE_MISSING')
@@ -1063,7 +1086,7 @@ def make_sdf_model(replacement: str, target_glyph: Glyph, inventory: list[Glyph]
     source_stats = []
     for g in candidates:
         mask = component_mask(labels, g)
-        stroke = stroke_profile(mask)
+        stroke = stroke_profile(mask, measurement_scale=STROKE_MEASURE_SCALE)
         if stroke is None:
             continue
         sdf = signed_distance(mask)
@@ -1122,7 +1145,10 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     scale = 8
     sdf_hi = cv2.resize(model, (target_w * scale, target_h * scale), interpolation=cv2.INTER_CUBIC)
     cache = stroke_cache if stroke_cache is not None else {}
-    ref = [cached_stroke_profile(labels, g, cache) for g in row_ref_glyphs]
+    ref = [
+        cached_stroke_profile(labels, g, cache, measurement_scale=scale)
+        for g in row_ref_glyphs
+    ]
     ref = [r for r in ref if r]
     if not ref:
         raise RuntimeError('ROW_STROKE_REFERENCE_MISSING')
@@ -1132,8 +1158,7 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     def evaluate(offset):
         alpha_hi = np.clip(0.5 + sdf_hi - float(offset), 0.0, 1.0)
         alpha = cv2.resize(alpha_hi, (target_w, target_h), interpolation=cv2.INTER_AREA)
-        solid = (alpha >= 0.5).astype(np.uint8)
-        profile = stroke_profile(solid)
+        profile = stroke_profile(alpha, measurement_scale=scale)
         if not profile:
             return None
         median_error = abs(float(profile['median']) - target_med)
@@ -1223,6 +1248,12 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
         raise RuntimeError(
             'SDF_STROKE_STYLE_MISMATCH: ' + json.dumps({
                 'initial_errors_px': initial_errors,
+                'row_reference_median_px': round(target_med, 4),
+                'row_reference_mean_px': round(target_mean, 4),
+                'generated_median_px': round(float(prof['median']), 4),
+                'generated_mean_px': round(float(prof['mean']), 4),
+                'selected_offset_px': round(float(offset), 6),
+                'stroke_measurement_scale': scale,
                 'final_median_error_px': round(median_error, 4),
                 'final_mean_error_px': round(mean_error, 4),
                 'required_max_error_px': '<0.1',
@@ -1233,6 +1264,8 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
         )
     return (np.clip(alpha*255,0,255).astype(np.uint8)), {
         'supersampling_scale': scale,
+        'stroke_measurement_scale': scale,
+        'stroke_measurement_method': 'linear_coverage_supersampling_then_0_5_contour',
         'row_reference_median': round(target_med, 4),
         'row_reference_mean': round(target_mean, 4),
         'output_stroke': {
