@@ -184,6 +184,79 @@ class ReplacementInstructionTest {
         assertTrue(failure is IllegalArgumentException)
     }
 
+    @Test
+    fun excludesDigitTightlyEnclosedByLatinLettersAsPossibleLetterMisread() {
+        val region = OcrTextRegion(
+            id = 8,
+            text = "w1th",
+            left = 10f,
+            top = 10f,
+            right = 52f,
+            bottom = 24f,
+            characters = listOf(
+                ocrCharacter(80, "w", 10f, 12f, 24f, 24f),
+                ocrCharacter(81, "1", 26f, 12f, 30f, 24f),
+                ocrCharacter(82, "t", 32f, 10f, 40f, 24f),
+                ocrCharacter(83, "h", 42f, 10f, 52f, 24f),
+            ),
+        )
+        val hints = buildVisualCharacterHints(listOf(region), imageWidth = 100, imageHeight = 50)
+        val suspected = hints.single { it.id == 81 }
+        assertTrue(suspected.suspectedLetterMisread)
+
+        val result = resolveReplacementInstruction(successful("把1改成8"), hints)
+        assertTrue(result.candidates.isEmpty())
+        assertTrue(result.error.orEmpty().contains("英文字母"))
+        assertFalse(result.references.any { it.id == 81 })
+    }
+
+    @Test
+    fun keepsSeparatedQuantityDigitBesideLatinText() {
+        val region = OcrTextRegion(
+            id = 9,
+            text = "Qty 1kg",
+            left = 10f,
+            top = 10f,
+            right = 73f,
+            bottom = 24f,
+            characters = listOf(
+                ocrCharacter(90, "Q", 10f, 10f, 18f, 24f),
+                ocrCharacter(91, "t", 19f, 12f, 24f, 24f),
+                ocrCharacter(92, "y", 25f, 12f, 33f, 24f),
+                ocrCharacter(93, "1", 44f, 12f, 48f, 24f),
+                ocrCharacter(94, "k", 58f, 10f, 65f, 24f),
+                ocrCharacter(95, "g", 66f, 12f, 73f, 24f),
+            ),
+        )
+        val hints = buildVisualCharacterHints(listOf(region), imageWidth = 100, imageHeight = 50)
+        val quantity = hints.single { it.id == 93 }
+        assertFalse(quantity.suspectedLetterMisread)
+
+        val result = resolveReplacementInstruction(successful("把1改成8"), hints)
+        assertEquals(listOf(93), result.candidates.map { it.id })
+    }
+
+    private fun ocrCharacter(
+        id: Int,
+        text: String,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+    ) = OcrCharacterRegion(
+        id = id,
+        text = text,
+        quadrilateral = listOf(
+            androidx.compose.ui.geometry.Offset(left, top),
+            androidx.compose.ui.geometry.Offset(right, top),
+            androidx.compose.ui.geometry.Offset(right, bottom),
+            androidx.compose.ui.geometry.Offset(left, bottom),
+        ),
+        confidence = 0.99f,
+        isVertical = false,
+        regionId = 8,
+    )
+
     private fun successful(command: String): ReplacementInstruction =
         (ReplacementInstructionParser.parse(command) as InstructionParseResult.Success).instruction
 
