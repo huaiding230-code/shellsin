@@ -180,7 +180,7 @@ chaquopy {
         pip {
             install("numpy")
             install("opencv-python-headless==4.5.1.48")
-            install("Pillow==10.4.0")
+            install("Pillow==11.0.0")
         }
     }
     sourceSets {
