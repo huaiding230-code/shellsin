@@ -1,160 +1,98 @@
 #!/usr/bin/env python3
-"""Real-pixel regression tests for the APK's Chaquopy binding recovery."""
+"""Real-image regression tests for the Chaquopy semantic-to-pixel binding."""
 from __future__ import annotations
 
-import sys
-import unittest
+import base64
 from pathlib import Path
-from types import SimpleNamespace
+import unittest
 
 import cv2
-import numpy as np
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gpt_android_reference_adapter as adapter
-import gpt_reference_receipt_pipeline as pixels
 
 
-class PixelEngineHarness:
-    """Small adapter around the repository pixel resolver and real OpenCV scan."""
-
-    RedrawError = RuntimeError
-
-    def __init__(self, ambiguous_anchors=()):
-        self.fragment_seed_labels = []
-        self.ambiguous_anchors = tuple(ambiguous_anchors)
-
-    def _gray(self, image):
-        return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-
-    def _infer_polarity(self, _gray, _hints):
-        return "dark_on_light", {"method": "real_receipt_fixture_known_polarity"}
-
-    def _threshold_and_components(self, image, polarity):
-        binary, labels, stats, centers, count = pixels.scan_components(
-            image, block_size=25, c=11, polarity=polarity
-        )
-        self._stats, self._centers = stats, centers
-        return binary, labels, stats, centers, 11, count
-
-    def _nearest_component(self, labels, anchor, radius):
-        if any(np.hypot(anchor[0] - x, anchor[1] - y) < 0.01
-               for x, y in self.ambiguous_anchors):
-            raise RuntimeError(
-                f"PIXEL_COMPONENT_AMBIGUOUS anchor={anchor} labels=[148, 155]"
-            )
-        distance, label, _box, _center = pixels.resolve_component(
-            labels, self._stats, self._centers, anchor, radius=radius
-        )
-        return label, distance
-
-    def _glyph_from_label(self, char, label, stats, centers):
-        x, y, width, height, _area = map(int, stats[label])
-        cx, cy = map(float, centers[label])
-        return pixels.Glyph(char, x, y, width, height, int(label), cx, cy)
-
-    def _merge_visual_fragment_components(self, _labels, _stats, _centers, glyphs):
-        # Binding tests stop at the real pixel-label inventory. Fragment grouping
-        # is downstream and is deliberately not simulated as an image operation.
-        self.fragment_seed_labels = [glyph.label for glyph in glyphs]
-        return {"merged_component_count": 0, "groups": []}
+ROOT = Path(__file__).resolve().parents[1]
+PARTS = ROOT / "app" / "src" / "main" / "assets" / "gpt_reference_parts"
+RECEIPT = ROOT / "testdata" / "regression" / "images" / "user_receipt_5618.png"
 
 
-def make_hint(hint_id, text, anchor, *, selected=False, confidence=0.99):
-    return SimpleNamespace(
-        hint_id=hint_id,
-        text=text,
-        anchor_xy=anchor,
-        ocr_box_xywh=(int(anchor[0]) - 8, int(anchor[1]) - 13, 16, 26),
-        confidence=confidence,
-        selected=selected,
+def payload(prefix, count):
+    encoded = "".join(
+        (PARTS / f"{prefix}_{index:02d}.b64").read_text("ascii").strip()
+        for index in range(count)
     )
+    return base64.b64decode(encoded)
 
 
-class GptAndroidReferenceAdapterTest(unittest.TestCase):
+class RealReceiptBindingTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        receipt_path = (
-            Path(__file__).resolve().parent.parent
-            / "testdata" / "regression" / "images" / "user_receipt_5618.png"
-        )
-        if not receipt_path.is_file():
-            raise AssertionError(f"missing real receipt fixture: {receipt_path}")
-        cls.receipt = cv2.imread(str(receipt_path), cv2.IMREAD_COLOR)
-        if cls.receipt is None:
-            raise AssertionError("could not decode real receipt fixture")
-        if cls.receipt.shape[:2] != (1615, 974):
-            raise AssertionError(f"unexpected receipt dimensions: {cls.receipt.shape}")
-        cls.reference_i_anchor = (354.558837890625, 161.8235321044922)
-        cls.total_paid_five_anchor = (721.0, 1537.5)
+        cls.image = cv2.imread(str(RECEIPT), cv2.IMREAD_COLOR)
+        if cls.image is None or cls.image.shape[:2] != (1615, 974):
+            raise AssertionError("immutable 974x1615 receipt fixture missing")
+        inner = adapter._load_adapter(payload("adapter", 1))
+        inner._ensure_engine_loaded(payload("engine", 7))
+        cls.engine = inner.engine
 
-    def _trigger_recorded_ambiguous_batch_error(self, _image, _hints, _polarity=None):
-        # This is the exact failure signature captured from the user's phone.
-        # Recovery mapping after this injected entry failure uses actual connected
-        # component labels and foreground pixels from user_receipt_5618.png.
-        raise RuntimeError(
-            "PIXEL_COMPONENT_AMBIGUOUS "
-            "anchor=(354.5588, 161.8235) labels=[148, 155]"
+    def filter(self, records, requests):
+        return adapter._filter_duplicate_reference_hints(
+            self.image, requests, records, self.engine
         )
 
-    def test_real_receipt_reference_ambiguity_does_not_block_selected_digit(self):
-        engine = PixelEngineHarness(ambiguous_anchors=[self.reference_i_anchor])
-        reference_i = make_hint(901, "i", self.reference_i_anchor)
-        selected_five = make_hint(
-            902, "5", self.total_paid_five_anchor, selected=True
-        )
-        result = adapter._bind_with_pixel_only_recovery(
-            engine,
-            self._trigger_recorded_ambiguous_batch_error,
-            self.receipt,
-            [reference_i, selected_five],
-        )
-        selected_binding = result["anchor_binding_methods"]["902"]
-        self.assertEqual("ambiguous_nearest", result["binding_fallback_reason"])
-        self.assertEqual("nearest_foreground_pixels_only", result["binding_fallback_policy"])
-        self.assertEqual([1434], engine.fragment_seed_labels)
-        self.assertEqual([1434], [glyph.label for glyph in result["glyphs"] if glyph.char == "5"])
-        self.assertEqual([715, 1525, 12, 26], selected_binding["pixel_bbox_xywh"])
-        self.assertEqual(1, len(result["skipped_reference_hints"]))
-        self.assertIn("PIXEL_COMPONENT_AMBIGUOUS", result["skipped_reference_hints"][0])
-        self.assertTrue(
-            715 <= result["glyphs"][0].x <= 727
-            and 1525 <= result["glyphs"][0].y <= 1551
-        )
+    def bind(self, records):
+        hints = [
+            self.engine.OCRHint(
+                item["text"], tuple(item["anchor_xy"]), None, str(item["id"])
+            )
+            for item in records
+        ]
+        return self.engine.bind_hints_to_pixels(self.image, hints)
 
-    def test_duplicate_reference_claims_are_removed_not_assigned_by_bbox(self):
-        engine = PixelEngineHarness()
-        selected_five = make_hint(910, "5", self.total_paid_five_anchor, selected=True)
-        # Two different reference labels claim the same real source pixels.
-        shared_reference_anchor = (350.95, 166.0)
-        reference_r = make_hint(911, "r", shared_reference_anchor)
-        reference_y = make_hint(912, "y", shared_reference_anchor)
-        result = adapter._bind_with_pixel_only_recovery(
-            engine,
-            self._trigger_recorded_ambiguous_batch_error,
-            self.receipt,
-            [reference_r, reference_y, selected_five],
+    def test_phone_failure_l_and_d_references_are_skipped_not_digit_target(self):
+        records = [
+            {"id": "target", "text": "5", "anchor_xy": [721.0, 1537.5]},
+            {"id": "l", "text": "l", "anchor_xy": [354.558837890625, 161.8235321044922]},
+            {"id": "d", "text": "d", "anchor_xy": [354.558837890625, 161.8235321044922]},
+            {"id": "six", "text": "6", "anchor_xy": [737.0, 1537.5]},
+            {"id": "two", "text": "2", "anchor_xy": [752.0, 1537.5]},
+        ]
+        requests = [{"hint_id": "target", "source": "5", "replacement": "6"}]
+        filtered, report = self.filter(records, requests)
+        self.assertEqual({"target", "six", "two"}, {item["id"] for item in filtered})
+        self.assertEqual(2, report["skipped_reference_count"])
+        prepared = self.bind(filtered)
+        self.assertEqual(len(filtered), len(prepared["glyphs"]))
+        target = next(glyph for glyph in prepared["glyphs"] if glyph.char == "5")
+        self.assertEqual((715, 1525, 12, 25), target.box)
+
+    def test_two_reference_hints_claiming_same_component_are_both_removed(self):
+        records = [
+            {"id": "target", "text": "5", "anchor_xy": [721.0, 1537.5]},
+            {"id": "l", "text": "l", "anchor_xy": [737.0, 1537.5]},
+            {"id": "d", "text": "d", "anchor_xy": [737.0, 1537.5]},
+        ]
+        filtered, report = self.filter(
+            records, [{"hint_id": "target", "source": "5", "replacement": "6"}]
         )
-        self.assertEqual([1434], engine.fragment_seed_labels)
-        self.assertEqual([1434], [glyph.label for glyph in result["glyphs"]])
+        self.assertEqual(["target"], [item["id"] for item in filtered])
         self.assertTrue(any(
             "REFERENCE_PIXEL_LABEL_COLLISION" in item
-            for item in result["skipped_reference_hints"]
+            for item in report["skipped_reference_hints"]
         ))
-        self.assertNotIn("911", result["anchor_binding_methods"])
-        self.assertNotIn("912", result["anchor_binding_methods"])
+        self.assertEqual(1, len(self.bind(filtered)["glyphs"]))
 
-    def test_two_selected_targets_cannot_share_one_real_pixel_component(self):
-        engine = PixelEngineHarness()
-        selected_first = make_hint(920, "5", self.total_paid_five_anchor, selected=True)
-        selected_second = make_hint(921, "5", self.total_paid_five_anchor, selected=True)
-        with self.assertRaisesRegex(RuntimeError, "SELECTED_TARGET_PIXEL_LABEL_DUPLICATE"):
-            adapter._bind_with_pixel_only_recovery(
-                engine,
-                self._trigger_recorded_ambiguous_batch_error,
-                self.receipt,
-                [selected_first, selected_second],
-            )
+    def test_two_selected_targets_sharing_pixel_label_hard_fail(self):
+        records = [
+            {"id": "first", "text": "5", "anchor_xy": [721.0, 1537.5]},
+            {"id": "second", "text": "5", "anchor_xy": [721.0, 1537.5]},
+        ]
+        requests = [
+            {"hint_id": "first", "source": "5", "replacement": "6"},
+            {"hint_id": "second", "source": "5", "replacement": "7"},
+        ]
+        with self.assertRaisesRegex(
+            self.engine.RedrawError, "SELECTED_TARGET_PIXEL_LABEL_DUPLICATE"
+        ):
+            self.filter(records, requests)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,11 @@
 """Chaquopy entry point loading the GPT 0.4.4 adapter and applying a safe pixel-only binding fallback."""
 from __future__ import annotations
+import json
 import lzma
 import math
 import sys
+import cv2
+import numpy as np
 import types
 
 _impl = None
@@ -186,6 +189,153 @@ def _bind_with_pixel_only_recovery(engine, original_bind, image, hints, polarity
     }
 
 
+
+
+def _filter_duplicate_reference_hints(source_image, requests, records, engine):
+    """Bind selected OCR targets first; discard ambiguous/colliding style hints."""
+    if not isinstance(requests, list) or not requests:
+        raise engine.RedrawError("ANDROID_BATCH_REQUESTS_EMPTY")
+    if not isinstance(records, list) or not records:
+        raise engine.RedrawError("ANDROID_OCR_HINTS_EMPTY")
+
+    selected = {}
+    for index, request in enumerate(requests):
+        hint_id = str(request.get("hint_id", ""))
+        source_char = str(request.get("source", ""))
+        replacement = str(request.get("replacement", ""))
+        if (not hint_id or len(source_char) != 1 or len(replacement) != 1
+                or not source_char.isascii() or not source_char.isalnum()
+                or not replacement.isascii() or not replacement.isalnum()):
+            raise engine.RedrawError(f"ANDROID_BATCH_REQUEST_INVALID index={index}")
+        if hint_id in selected:
+            raise engine.RedrawError(f"ANDROID_DUPLICATE_SELECTED_HINT id={hint_id}")
+        selected[hint_id] = source_char
+
+    hints, records_by_id = [], {}
+    for index, item in enumerate(records):
+        hint_id = str(item.get("id", index))
+        text = str(item.get("text", ""))
+        anchor = item.get("anchor_xy")
+        if len(text) != 1 or not text.isascii() or not text.isalnum():
+            continue
+        if not isinstance(anchor, (list, tuple)) or len(anchor) != 2:
+            if hint_id in selected:
+                raise engine.RedrawError(f"ANDROID_SELECTED_ANCHOR_INVALID id={hint_id}")
+            continue
+        if hint_id in records_by_id:
+            raise engine.RedrawError(f"ANDROID_OCR_HINT_DUPLICATE_ID id={hint_id}")
+        if hint_id in selected and text != selected[hint_id]:
+            raise engine.RedrawError(
+                f"ANDROID_SELECTED_SOURCE_MISMATCH id={hint_id} expected={selected[hint_id]} actual={text}"
+            )
+        records_by_id[hint_id] = item
+        hints.append(engine.OCRHint(text, (float(anchor[0]), float(anchor[1])), None, hint_id))
+
+    missing = set(selected) - set(records_by_id)
+    if missing:
+        raise engine.RedrawError("ANDROID_SELECTED_HINT_MISSING ids=" + ",".join(sorted(missing)))
+    if not hints:
+        raise engine.RedrawError("ANDROID_OCR_HINTS_NO_ASCII_GLYPHS")
+
+    # Determine polarity from the selected targets first. Unselected reference
+    # labels must not vote a different polarity and corrupt target segmentation.
+    target_hints = [hint for hint in hints if hint.hint_id in selected]
+    gray = engine._gray(source_image)
+    polarity, polarity_report = engine._infer_polarity(gray, target_hints or hints)
+    _binary, labels, _stats, _centers, threshold, component_count = (
+        engine._threshold_and_components(source_image, polarity)
+    )
+
+    used_label_to_id = {}
+    blocked_reference_labels = set()
+    retained = set()
+    skipped = []
+    selected_failures = []
+    distances = {}
+    for hint in sorted(hints, key=lambda item: (item.hint_id not in selected, item.hint_id)):
+        hint_id = str(hint.hint_id)
+        is_selected = hint_id in selected
+        radius = max(8.0, 0.36 * (
+            hint.ocr_box_xywh[3] if hint.ocr_box_xywh else 26.0
+        ))
+        try:
+            label, distance = engine._nearest_component(labels, hint.anchor_xy, radius)
+        except engine.RedrawError as exc:
+            detail = f"id={hint_id} text={hint.text!r} anchor={hint.anchor_xy} reason={exc}"
+            if is_selected:
+                selected_failures.append(detail)
+            else:
+                skipped.append(detail)
+            continue
+
+        if label in blocked_reference_labels:
+            skipped.append(f"id={hint_id} reason=REFERENCE_LABEL_BLOCKED label={label}")
+            continue
+
+        previous_id = used_label_to_id.get(int(label))
+        if previous_id is not None:
+            previous_selected = previous_id in selected
+            detail = (
+                f"label={label} first={previous_id}:{records_by_id[previous_id]['text']} "
+                f"second={hint_id}:{hint.text}"
+            )
+            if is_selected and previous_selected:
+                selected_failures.append("SELECTED_TARGET_PIXEL_LABEL_DUPLICATE " + detail)
+                continue
+            if previous_selected:
+                skipped.append("REFERENCE_LABEL_RESERVED_BY_SELECTED_TARGET " + detail)
+                continue
+            if is_selected:
+                retained.discard(previous_id)
+                distances.pop(previous_id, None)
+                used_label_to_id[int(label)] = hint_id
+            else:
+                retained.discard(previous_id)
+                distances.pop(previous_id, None)
+                used_label_to_id.pop(int(label), None)
+                blocked_reference_labels.add(int(label))
+                skipped.append("REFERENCE_PIXEL_LABEL_COLLISION " + detail)
+                continue
+        else:
+            used_label_to_id[int(label)] = hint_id
+
+        retained.add(hint_id)
+        distances[hint_id] = round(float(distance), 3)
+
+    missing_selected = set(selected) - retained
+    if missing_selected:
+        selected_failures.append(
+            "SELECTED_TARGETS_NOT_UNIQUELY_BOUND ids=" + ",".join(sorted(missing_selected))
+        )
+    if selected_failures:
+        raise engine.RedrawError(
+            "ANDROID_SELECTED_PIXEL_BINDING_FAILED: " + " | ".join(selected_failures)
+        )
+
+    filtered = [
+        item for index, item in enumerate(records)
+        if str(item.get("id", index)) in retained
+        and len(str(item.get("text", ""))) == 1
+        and str(item.get("text", "")).isascii()
+        and str(item.get("text", "")).isalnum()
+    ]
+    summary = {
+        "method": "selected_first_real_foreground_pixels",
+        "selected_count": len(selected),
+        "input_hint_count": len(hints),
+        "retained_hint_count": len(filtered),
+        "skipped_reference_count": len(skipped),
+        "skipped_reference_hints": skipped[:80],
+        "polarity": polarity,
+        "polarity_method": polarity_report.get("method"),
+        "components": int(component_count),
+        "threshold": float(threshold),
+        "anchor_distances_px": distances,
+    }
+    return filtered, summary
+
+
+
 def _install_binding_fallback():
     if getattr(_impl, "_bbox_fallback_installed", False):
         return
@@ -228,8 +378,31 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
             raise
         _impl = module
     _install_binding_fallback()
-    return _impl.replace_batch_from_android_bytes(
-        encoded_image, requests_json, ocr_hints_json,
-        block_size, threshold_c, inpaint_radius,
-        font_paths_json, engine_source_xz,
+    _impl._ensure_engine_loaded(engine_source_xz)
+    engine = _impl.engine
+    source_image = cv2.imdecode(
+        np.frombuffer(bytes(encoded_image), dtype=np.uint8), cv2.IMREAD_COLOR
     )
+    if source_image is None:
+        raise engine.RedrawError("ANDROID_INPUT_IMAGE_DECODE_FAILED")
+    requests = json.loads(str(requests_json))
+    records = json.loads(str(ocr_hints_json))
+    filtered_records, binding_summary = _filter_duplicate_reference_hints(
+        source_image, requests, records, engine
+    )
+    try:
+        result = _impl.replace_batch_from_android_bytes(
+            encoded_image, requests_json, json.dumps(filtered_records, ensure_ascii=False),
+            block_size, threshold_c, inpaint_radius,
+            font_paths_json, engine_source_xz,
+        )
+    except Exception as failure:
+        raise engine.RedrawError(
+            f"{failure} | ANDROID_REFERENCE_BINDING=" +
+            json.dumps(binding_summary, ensure_ascii=False)
+        ) from failure
+    if isinstance(result, dict) and result.get("report_json"):
+        report = json.loads(str(result["report_json"]))
+        report["semantic_pixel_binding"] = binding_summary
+        result["report_json"] = json.dumps(report, ensure_ascii=False)
+    return result
