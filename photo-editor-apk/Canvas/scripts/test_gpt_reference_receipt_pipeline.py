@@ -589,6 +589,51 @@ def main() -> None:
     assert user_report["final_pixel_audit"]["outside_allowed_pixels"] == 0
     assert user_report["final_pixel_audit"]["donor_source_changed_pixels"] == 0
 
+    # Sparse generated digits in this real receipt row must use the same
+    # dynamically selected font style, weight transform, and slant.
+    synthesized_user_targets = [
+        item for item in user_report["targets"]
+        if item.get("render_mode") == "fitted_font_library_sdf_row_style_v5"
+    ]
+    assert {str(item.get("replacement")) for item in synthesized_user_targets} == {"1", "5", "8"}, (
+        "USER_230000_SPARSE_SYNTHESIS_TARGET_SET_CHANGED: "
+        + json.dumps([item.get("replacement") for item in synthesized_user_targets])
+    )
+    shared_style_signatures = set()
+    for item in synthesized_user_targets:
+        shape_source = item.get("render_report", {}).get("shape_source", {})
+        style_lock = shape_source.get("shared_row_font_family_fit", {}).get("shared_font_style_lock")
+        fit = shape_source.get("font_fit", {})
+        chosen = (fit.get("selected_candidates") or [None])[0]
+        assert isinstance(style_lock, dict) and chosen is not None, (
+            "USER_230000_SHARED_FONT_STYLE_LOCK_MISSING: "
+            + json.dumps({"replacement": item.get("replacement"), "shape_source": shape_source}, ensure_ascii=False)
+        )
+        signature = (
+            int(chosen.get("font_index", -1)),
+            int(chosen.get("weight", 999)),
+            round(float(chosen.get("shear", 999.0)), 9),
+        )
+        expected_signature = (
+            int(style_lock.get("font_index", -2)),
+            int(style_lock.get("weight", 998)),
+            round(float(style_lock.get("shear", 998.0)), 9),
+        )
+        assert signature == expected_signature, (
+            "USER_230000_FONT_STYLE_LOCK_MISMATCH: "
+            + json.dumps({"replacement": item.get("replacement"), "expected": expected_signature, "actual": signature})
+        )
+        stroke = shape_source.get("row_style_reconstruction", {}).get("stroke_width", {})
+        assert stroke.get("current_phase_pass") is True, (
+            "USER_230000_SHARED_STYLE_GLYPH_STROKE_FAILED: "
+            + json.dumps({"replacement": item.get("replacement"), "stroke": stroke})
+        )
+        shared_style_signatures.add(signature)
+    assert len(shared_style_signatures) == 1, (
+        "USER_230000_SYNTHESIZED_DIGITS_MUST_SHARE_EXACT_STYLE_WEIGHT_AND_SLANT: "
+        + json.dumps(sorted(shared_style_signatures))
+    )
+
     forward, report, archives = run(REQUESTS)
     reverse, reverse_report, reverse_archives = run(list(reversed(REQUESTS)))
     original = cv2.imdecode(np.frombuffer(source_bytes, np.uint8), cv2.IMREAD_COLOR)

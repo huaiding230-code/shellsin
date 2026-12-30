@@ -165,6 +165,7 @@ def build_font_library_model(
     max_target_width=None,
     target_render_height=None,
     stroke_reference_masks=None,
+    shared_font_style_lock=None,
 ):
     """Fit candidate typefaces to untouched peers and optionally lock a row family."""
     library = np.load(io.BytesIO(bytes(font_library_bytes)), allow_pickle=False)
@@ -187,13 +188,33 @@ def build_font_library_model(
             raise RuntimeError(
                 f"FONT_LIBRARY_PREFERRED_STYLE_FAMILY_MISSING index={preferred_index}"
             )
-    font_indexes = (
-        [
-            index for index, item in enumerate(metadata)
-            if str(item.get("family", "")) == preferred_family
-        ]
-        if preferred_family is not None else range(font_count)
-    )
+    locked_font_index = None
+    locked_weight = None
+    locked_shear = None
+    if shared_font_style_lock is not None:
+        locked_font_index = int(shared_font_style_lock["font_index"])
+        locked_weight = int(shared_font_style_lock["weight"])
+        locked_shear = float(shared_font_style_lock["shear"])
+        if locked_font_index < 0 or locked_font_index >= font_count:
+            raise RuntimeError(
+                f"FONT_LIBRARY_SHARED_STYLE_INDEX_INVALID index={locked_font_index} "
+                f"font_count={font_count}"
+            )
+        locked_family = str(metadata[locked_font_index].get("family", ""))
+        if preferred_family is not None and locked_family != preferred_family:
+            raise RuntimeError(
+                "FONT_LIBRARY_SHARED_STYLE_FAMILY_CONFLICT "
+                f"locked={locked_family!r} preferred={preferred_family!r}"
+            )
+        font_indexes = [locked_font_index]
+    else:
+        font_indexes = (
+            [
+                index for index, item in enumerate(metadata)
+                if str(item.get("family", "")) == preferred_family
+            ]
+            if preferred_family is not None else range(font_count)
+        )
     if preferred_family is not None and not font_indexes:
         raise RuntimeError(
             f"FONT_LIBRARY_SHARED_ROW_FAMILY_HAS_NO_STYLES family={preferred_family!r}"
@@ -241,14 +262,16 @@ def build_font_library_model(
         # variant in every font style. A single max-IoU transform per font can
         # discard the only weight that matches an unseen target digit.
         weight_trials = (
-            [(int(weight),) for weight in WEIGHTS]
-            if target_class == "digit" else [tuple(int(v) for v in WEIGHTS)]
+            [(locked_weight,)] if locked_weight is not None else
+            ([(int(weight),) for weight in WEIGHTS]
+             if target_class == "digit" else [tuple(int(v) for v in WEIGHTS)])
         )
+        shear_trials = (locked_shear,) if locked_shear is not None else SHEAR_SCALES
         for weight_trial in weight_trials:
             fitted=[]
             for xs in X_SCALES:
                 for weight in weight_trial:
-                    for shear in SHEAR_SCALES:
+                    for shear in shear_trials:
                         grouped=defaultdict(list)
                         cache={}
                         for character, actual in observed:
@@ -366,7 +389,13 @@ def build_font_library_model(
         same_family_compatible = []
         fallback_family_compatible = []
         candidate_geometry = []
-        for candidate in results:
+        # Silhouette fit is a hard eligibility condition; stroke width only
+        # ranks candidates after the existing 0.55 minimum has been met.
+        strict_fit_candidates = [
+            candidate for candidate in results
+            if float(candidate.get("train_iou", 0.0)) >= 0.55
+        ]
+        for candidate in strict_fit_candidates:
             candidate_index = int(candidate["font_index"])
             candidate_family = str(metadata[candidate_index].get("family", ""))
             is_preferred_family = (
@@ -711,6 +740,15 @@ def build_font_library_model(
                                                 [target_character, *(excluded_characters or [])]}),
         'preferred_font_index': (int(preferred_font_index) if preferred_font_index is not None else None),
         'target_family_lock_applied': preferred_font_index is not None,
+        'shared_font_style_lock': (
+            {
+                'font_index': locked_font_index,
+                'name': str(metadata[locked_font_index].get('name', '')),
+                'family': str(metadata[locked_font_index].get('family', '')),
+                'weight': locked_weight,
+                'shear': locked_shear,
+            } if locked_font_index is not None else None
+        ),
         'target_family_style_fallback_applied': bool(
             target_class == "digit" and preferred_font_index is not None and chosen
             and int(chosen[0]["font_index"]) != int(preferred_font_index)

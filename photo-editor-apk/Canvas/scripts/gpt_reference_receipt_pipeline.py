@@ -1697,7 +1697,8 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
                              shared_font_index: int | None = None,
                              shared_sparse_characters: list[str] | None = None,
                              stroke_reference_glyphs: list | None = None,
-                             target_render_height: int | None = None):
+                             target_render_height: int | None = None,
+                             shared_font_style_lock: dict | None = None):
     """Fit bundled licensed typefaces to untouched glyphs, then model the missing glyph."""
     if not font_library_bytes:
         raise RuntimeError(f'FONT_LIBRARY_UNAVAILABLE_FOR_SYNTHESIS character={replacement!r}')
@@ -1748,6 +1749,7 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         max_target_width=max_cell_width,
         target_render_height=render_height,
         stroke_reference_masks=stroke_reference_masks,
+        shared_font_style_lock=shared_font_style_lock,
     )
     best_score = max((float(item.get('train_iou', 0.0)) for item in font_report.get('candidate_scores', [])), default=0.0)
     if best_score < 0.55:
@@ -2313,6 +2315,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
         if item['strategy'] == 'FONT_LIBRARY_SYNTHESIS'
     )
     shared_row_font_index = None
+    shared_row_font_style_lock = None
     shared_row_font_report = None
     shared_row_fit_glyphs = []
     if sparse_row_characters:
@@ -2360,6 +2363,36 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             'text': glyph.char, 'x': int(glyph.x), 'y': int(glyph.y),
             'w': int(glyph.w), 'h': int(glyph.h), 'pixel_label': int(glyph.label),
         } for glyph in shared_row_fit_glyphs]
+        # Fit the shared style against the actual replacement cells, not an
+        # unconstrained probe. This prevents a family from winning style fit
+        # while its real digit cannot fit the target's available advance.
+        max_original_width = max(int(glyph.w) for glyph in target_glyphs)
+        sparse_cell_widths = []
+        for target_index, (target_glyph, target_item) in enumerate(zip(target_glyphs, targets)):
+            if str(target_item['replacement']) not in sparse_row_characters:
+                continue
+            target_cell = target_cell_geometry(target_glyph, stats, target_labels)
+            target_other_centers = [
+                abs(float(other.cx) - float(target_glyph.cx))
+                for other in target_glyphs if other.label != target_glyph.label
+            ]
+            if target_other_centers:
+                target_advance_cap = int(math.floor(min(target_other_centers) - 2.0))
+                target_cell['cell_width'] = min(
+                    int(target_cell['cell_width']), target_advance_cap,
+                    max_original_width + 1,
+                )
+            sparse_cell_widths.append(int(target_cell['cell_width']))
+        if not sparse_cell_widths or min(sparse_cell_widths) < 6:
+            raise RuntimeError(
+                'SPARSE_ROW_SHARED_FONT_CELL_WIDTHS_UNSAFE: '
+                + json.dumps(sparse_cell_widths)
+            )
+        shared_probe_max_width = min(sparse_cell_widths)
+        shared_probe_stroke_masks = [
+            component_mask(labels, glyph).astype(np.uint8)
+            for glyph in row_refs
+        ]
         import receipt7_font_library_runtime as font_runtime
         _, shared_row_font_report = font_runtime.build_font_library_model(
             bytes(font_library_bytes),
@@ -2370,7 +2403,12 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             target_character=probe_character,
             labels=labels,
             excluded_characters=sparse_row_characters,
+            max_target_width=shared_probe_max_width,
+            target_render_height=render_height,
+            stroke_reference_masks=shared_probe_stroke_masks,
         )
+        shared_row_font_report['shared_sparse_target_cell_widths'] = sparse_cell_widths
+        shared_row_font_report['shared_probe_max_width'] = shared_probe_max_width
         shared_candidates = shared_row_font_report.get('candidate_scores', [])
         shared_rendered_candidates = shared_row_font_report.get('selected_candidates', [])
         if not shared_candidates or not shared_rendered_candidates:
@@ -2387,6 +2425,13 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                 json.dumps(shared_best, ensure_ascii=False)
             )
         shared_row_font_index = int(shared_best['font_index'])
+        shared_row_font_style_lock = {
+            'font_index': int(shared_best['font_index']),
+            'weight': int(shared_best['weight']),
+            'shear': float(shared_best.get('shear', 0.0)),
+            'name': str(shared_best.get('name', '')),
+        }
+        shared_row_font_report['shared_font_style_lock'] = shared_row_font_style_lock
         shared_row_font_report['row_font_fit_scope'] = shared_row_fit_scope
         shared_row_font_report['sparse_output_characters'] = sparse_row_characters
         shared_row_font_report['source_peer_glyph_boxes'] = [
@@ -2593,6 +2638,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             font_cache_key = (
                 str(replacement), int(render_height), int(cell['cell_width']),
                 shared_row_font_index,
+                tuple(sorted(shared_row_font_style_lock.items())) if shared_row_font_style_lock else None,
                 tuple(sparse_row_characters),
                 tuple((int(g.label), str(g.char), int(g.h), int(g.w)) for g in style_refs),
             )
@@ -2605,6 +2651,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                     shared_sparse_characters=sparse_row_characters,
                     stroke_reference_glyphs=style_refs,
                     target_render_height=int(render_height),
+                    shared_font_style_lock=shared_row_font_style_lock,
                 )
                 font_synthesis_cache[font_cache_key] = cached_font_model
             model, aspect, font_report = cached_font_model
