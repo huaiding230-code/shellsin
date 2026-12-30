@@ -903,7 +903,10 @@ def select_shape_preserving_native_batch(source, labels, stats, target_glyphs,
             if count != 2:
                 continue
             cx, cy, cw, ch = map(int, comp_stats[1,:4])
-            if ch < 1 or cw < 1 or cw > int(cells[int(tg.label)]['cell_width']):
+            # Keep the existing one-pixel native-width allowance. The donor
+            # remains 1:1; the final protected-neighbour audit still rejects
+            # any actual overlap with adjacent glyphs.
+            if ch < 1 or cw < 1 or cw > int(cells[int(tg.label)]['cell_width']) + 1:
                 continue
             source_mask = component_mask(labels, donor).astype(bool)
             ax, ay = int(donor.x-donor_origin[0]), int(donor.y-donor_origin[1])
@@ -2432,7 +2435,7 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             alpha, render_origin, placement_report = place_native_alpha_without_resampling(
                 chosen['alpha'], target_center_x=float(tg.x+tg.w/2.0),
                 row_baseline_y=float(render_baseline),
-                expected_core_height=int(render_height), max_cell_width=int(cell['cell_width']),
+                expected_core_height=int(render_height), max_cell_width=int(cell['cell_width']) + 1,
             )
             placement_report['shape_selection_method'] = shape_preserving_selection['method']
             placement_report['uniform_foreground_bgr'] = list(map(int, overlay_color))

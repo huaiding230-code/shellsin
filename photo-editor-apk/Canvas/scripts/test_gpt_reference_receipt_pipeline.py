@@ -124,12 +124,12 @@ USER_FAILURE_REPRODUCTION_REQUESTS = [
 ]
 
 
-def run(requests: list[dict]) -> tuple[np.ndarray, dict, list[dict]]:
+def run(requests: list[dict], ocr_hints: list[dict] | None = None) -> tuple[np.ndarray, dict, list[dict]]:
     encoded = IMAGE.read_bytes()
     result = replace_batch_from_android_bytes(
         encoded,
         json.dumps(requests),
-        json.dumps(OCR_HINTS),
+        json.dumps(OCR_HINTS if ocr_hints is None else ocr_hints),
         25,
         11,
         2.0,
@@ -374,6 +374,58 @@ def main() -> None:
         f"REAL_RECEIPT_FIXTURE_HASH_MISMATCH: expected={EXPECTED_SHA256}; actual={actual_sha}"
     )
 
+    # User's reported row: 230000 -> 145678. This must use the native
+    # shape-preserving branch, retain all source alpha values, share one row
+    # colour and pass the final <=0.01px top/baseline geometry gate.
+    USER_230000_REQUESTS = [
+        {"name": "230000 digit 1", "source": "2", "target_anchor_xy": [622.27, 1062.24],
+         "anchor_radius": 9.0, "replacement": "1", "mode": "native",
+         "draw_fallback": True, "allow_cross_row_donor": True},
+        {"name": "230000 digit 2", "source": "3", "target_anchor_xy": [637.49, 1062.11],
+         "anchor_radius": 9.0, "replacement": "4", "mode": "native",
+         "draw_fallback": True, "allow_cross_row_donor": True},
+        {"name": "230000 digit 3", "source": "0", "target_anchor_xy": [651.98, 1061.98],
+         "anchor_radius": 9.0, "replacement": "5", "mode": "native",
+         "draw_fallback": True, "allow_cross_row_donor": True},
+        {"name": "230000 digit 4", "source": "0", "target_anchor_xy": [666.47, 1061.86],
+         "anchor_radius": 9.0, "replacement": "6", "mode": "native",
+         "draw_fallback": True, "allow_cross_row_donor": True},
+        {"name": "230000 digit 5", "source": "0", "target_anchor_xy": [680.97, 1061.73],
+         "anchor_radius": 9.0, "replacement": "7", "mode": "native",
+         "draw_fallback": True, "allow_cross_row_donor": True},
+        {"name": "230000 digit 6", "source": "0", "target_anchor_xy": [698.36, 1061.59],
+         "anchor_radius": 9.0, "replacement": "8", "mode": "native",
+         "draw_fallback": True, "allow_cross_row_donor": True},
+    ]
+    USER_230000_HINTS = [{**hint, "selected": False} for hint in OCR_HINTS]
+    USER_230000_HINTS.extend([
+        {"text": "2", "anchor_xy": [622.27, 1062.24], "confidence": 0.99, "selected": True},
+        {"text": "3", "anchor_xy": [637.49, 1062.11], "confidence": 0.99, "selected": True},
+        {"text": "0", "anchor_xy": [651.98, 1061.98], "confidence": 0.99, "selected": True},
+        {"text": "0", "anchor_xy": [666.47, 1061.86], "confidence": 0.99, "selected": True},
+        {"text": "0", "anchor_xy": [680.97, 1061.73], "confidence": 0.99, "selected": True},
+        {"text": "0", "anchor_xy": [698.36, 1061.59], "confidence": 0.99, "selected": True},
+    ])
+    user_output, user_report, user_archives = run(USER_230000_REQUESTS, USER_230000_HINTS)
+    assert user_report["algorithm"] == "gpt_native_shape_preserving_row_colour_translation_v5", (
+        "USER_230000_BATCH_MUST_USE_NATIVE_SHAPE_PRESERVING_PATH: "
+        + str(user_report.get("algorithm"))
+    )
+    assert user_report["shape_preserving_geometry"]["no_resampling"] is True
+    assert user_report["shape_preserving_geometry"]["no_sdf_fallback"] is True
+    assert user_report["uniform_foreground_colour"]["pass"] is True
+    assert len(user_report["uniform_foreground_colour"]["colours_bgr"]) == 1
+    user_modes = [target["render_mode"] for target in user_report["targets"]]
+    assert len(user_modes) == 6 and all(
+        mode == "native_alpha_shape_preserved_colour_recoloured_vertical_translation_v5"
+        for mode in user_modes
+    ), "USER_230000_BATCH_MUST_KEEP_ALL_SIX_SOURCE_SHAPES: " + json.dumps(user_modes)
+    assert all(
+        item.get("strict_vertical_alignment_pass") is True
+        for item in user_report["final_target_geometry"]
+    ), "USER_230000_BATCH_VERTICAL_ALIGNMENT_MUST_PASS_0_01PX"
+    assert len(user_archives) == 6
+
     forward, report, archives = run(REQUESTS)
     reverse, reverse_report, reverse_archives = run(list(reversed(REQUESTS)))
     original = cv2.imdecode(np.frombuffer(source_bytes, np.uint8), cv2.IMREAD_COLOR)
@@ -508,7 +560,7 @@ def main() -> None:
         assert report["shape_preserving_geometry"]["no_sdf_fallback"] is True
         assert report["uniform_foreground_colour"]["pass"] is True
         assert all(x.get("strict_vertical_alignment_pass") is True
-                   for x in report["final_pixel_audit"]["final_target_geometry"]), (
+                   for x in report["final_target_geometry"]), (
             "NATIVE_ROW_TOP_AND_BASELINE_MUST_PASS_0_01PX"
         )
     assert report["segmentation"]["scan_count"] == 1
