@@ -5,6 +5,7 @@ import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.TaskAction
+import java.util.Base64
 
 
 /*
@@ -16,6 +17,40 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     id("com.chaquo.python")
+}
+
+abstract class AssembleGptReferencePayloadsTask : DefaultTask() {
+    @get:InputDirectory
+    abstract val partsDir: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun assemble() {
+        val parts = partsDir.get().asFile
+        val output = outputDir.get().asFile
+        output.deleteRecursively()
+        check(output.mkdirs() || output.isDirectory)
+
+        fun assembleAsset(prefix: String, count: Int, fileName: String) {
+            val encoded = buildString {
+                repeat(count) { index ->
+                    val part = parts.resolve("${prefix}${index.toString().padStart(2, '0')}.b64")
+                    check(part.isFile && part.length() > 0L) {
+                        "GPT reference payload part is missing: $part"
+                    }
+                    append(part.readText(Charsets.US_ASCII).trim())
+                }
+            }
+            val bytes = Base64.getDecoder().decode(encoded)
+            check(bytes.isNotEmpty()) { "GPT reference payload is empty: $fileName" }
+            output.resolve(fileName).writeBytes(bytes)
+        }
+
+        assembleAsset("engine_", 7, "gpt_style_redraw_engine.py.xz")
+        assembleAsset("fonts_", 6, "gpt_style_fonts_v044_subset.zip")
+    }
 }
 
 abstract class PrepareChaquopyLibcxxTask : DefaultTask() {
@@ -126,6 +161,17 @@ android {
     }
 }
 
+android.sourceSets.getByName("main").assets.srcDir(
+    layout.buildDirectory.dir("generated/gpt-reference-assets"),
+)
+
+val assembleGptReferencePayloads = tasks.register<AssembleGptReferencePayloadsTask>(
+    "assembleGptReferencePayloads",
+) {
+    partsDir.set(layout.projectDirectory.dir("src/main/assets/gpt_reference_parts"))
+    outputDir.set(layout.buildDirectory.dir("generated/gpt-reference-assets"))
+}
+
 
 chaquopy {
     defaultConfig {
@@ -217,5 +263,5 @@ val downloadLaMaLicense = tasks.register("downloadLaMaLicense") {
 }
 
 tasks.named("preBuild").configure {
-    dependsOn(downloadLaMaLicense)
+    dependsOn(downloadLaMaLicense, assembleGptReferencePayloads)
 }
