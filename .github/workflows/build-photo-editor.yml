@@ -6,7 +6,6 @@ on:
     branches:
       - photo-editor-apk
       - photo-editor-apk-cleanup-fix
-      - photo-editor-fix-semantic-ocr-and-release-gate
     paths:
       - "photo-editor-apk/Canvas/**"
       - ".github/workflows/build-photo-editor.yml"
