@@ -437,55 +437,92 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         if initial_option is not None else None
     )
     best_option = initial_option
-    repair_history = []
-    for attempt_index in range(1, 4):
-        if attempt_index == 1:
-            offsets = np.arange(-0.10, 0.8101, 0.025)
-        elif attempt_index == 2 and best_option is not None:
-            offsets = np.arange(
-                max(-0.10, best_option[1] - 0.025),
-                min(0.80, best_option[1] + 0.025) + 0.00125,
-                0.0025,
-            )
-        elif attempt_index == 3 and best_option is not None:
-            offsets = np.arange(
-                max(-0.10, best_option[1] - 0.0025),
-                min(0.80, best_option[1] + 0.0025) + 0.000125,
-                0.00025,
-            )
-        else:
-            offsets = np.arange(-0.10, 0.8101, 0.025)
+    coarse_repair_history = []
+    precision_repair_history = []
+
+    def record_runtime_attempt(phase, attempt_index, offsets, history):
+        nonlocal best_option
         round_options = [
-            option for option in (evaluate_offset(value) for value in offsets)
+            option for option in (evaluate_offset(float(value)) for value in offsets)
             if option is not None
         ]
         if not round_options:
-            repair_history.append({
-                "attempt": attempt_index,
-                "status": "NO_VALID_GEOMETRY_OR_SAFE_RENDER",
+            history.append({
+                "phase":phase,
+                "attempt":attempt_index,
+                "status":"NO_VALID_GEOMETRY_OR_SAFE_RENDER",
             })
-            continue
+            return
         round_best = min(round_options, key=option_rank)
         if best_option is None or option_rank(round_best) < option_rank(best_option):
             best_option = round_best
-        repair_history.append({
-            "attempt": attempt_index,
-            "selected_offset": round(best_option[1], 6),
-            "median_error_px": round(best_option[6], 4),
-            "mean_error_px": round(best_option[7], 4),
-            "max_error_px": round(max(best_option[6], best_option[7]), 4),
-            "status": (
-                "PRECISION_TARGET_REACHED"
-                if max(best_option[6], best_option[7]) < 0.01
-                else "WITHIN_0_1"
-                if max(best_option[6], best_option[7]) < 0.1
+        error = max(best_option[6],best_option[7])
+        history.append({
+            "phase":phase,
+            "attempt":attempt_index,
+            "selected_offset":round(best_option[1],7),
+            "median_error_px":round(best_option[6],5),
+            "mean_error_px":round(best_option[7],5),
+            "max_error_px":round(error,5),
+            "status":(
+                "FINAL_PRECISION_REACHED" if error < 0.01
+                else "CURRENT_PHASE_REACHED" if error < 0.1
                 else "REPAIR_REQUIRED"
             ),
         })
-        # Three attempts maximum. Stop as soon as the current <0.1px phase
-        # requirement is met; <0.01px remains the separate final target.
-        if max(best_option[6], best_option[7]) < 0.1:
-            break
+
+    # Stage 1: no more than three coarse-to-fine attempts to reach <0.1px.
+    if best_option is not None and max(best_option[6],best_option[7]) >= 0.1:
+        for attempt_index in range(1,4):
+            if attempt_index == 1:
+                offsets=np.arange(-0.10,0.8101,0.025)
+            elif attempt_index == 2:
+                offsets=np.arange(
+                    max(-0.10,best_option[1]-0.025),
+                    min(0.80,best_option[1]+0.025)+0.00125,
+                    0.0025,
+                )
+            else:
+                offsets=np.arange(
+                    max(-0.10,best_option[1]-0.0025),
+                    min(0.80,best_option[1]+0.0025)+0.000125,
+                    0.00025,
+                )
+            record_runtime_attempt(
+                "coarse_0_1",attempt_index,offsets,coarse_repair_history
+            )
+            if best_option is not None and max(best_option[6],best_option[7]) < 0.1:
+                break
+
+    coarse_phase_pass = (
+        best_option is not None and max(best_option[6],best_option[7]) < 0.1
+    )
+    precision_reached = (
+        best_option is not None and max(best_option[6],best_option[7]) < 0.01
+    )
+
+    # Stage 2: once inside <0.1px, try up to three micro-refinements toward
+    # <0.01px. Exhaustion never loses the already achieved current-phase pass.
+    if coarse_phase_pass and not precision_reached:
+        for attempt_index in range(1,4):
+            if attempt_index == 1:
+                radius,step=0.00025,0.000025
+            elif attempt_index == 2:
+                radius,step=0.000025,0.0000025
+            else:
+                radius,step=0.0000025,0.00000025
+            offsets=np.arange(
+                max(-0.10,best_option[1]-radius),
+                min(0.80,best_option[1]+radius)+step*0.5,
+                step,
+            )
+            record_runtime_attempt(
+                "precision_0_01",attempt_index,offsets,precision_repair_history
+            )
+            if max(best_option[6],best_option[7]) < 0.01:
+                break
+
+    repair_history = coarse_repair_history + precision_repair_history
 
     if best_option is None:
         reason = (
@@ -518,14 +555,24 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         'current_phase_pass': max_stroke_error < 0.1,
         'final_precision_pass': max_stroke_error < 0.01,
         'initial_stroke_errors_px': initial_errors,
+        'coarse_repair_attempts': coarse_repair_history,
+        'precision_repair_attempts': precision_repair_history,
+        'coarse_phase_pass': coarse_phase_pass,
+        'precision_phase_status': (
+            'FINAL_PRECISION_REACHED'
+            if max_stroke_error < 0.01
+            else 'THREE_ATTEMPTS_EXHAUSTED_BEST_EFFORT'
+        ),
+        'coarse_attempt_limit': 3,
+        'precision_attempt_limit': 3,
         'repair_attempt_count': len(repair_history),
         'repair_attempts': repair_history,
         'repair_status': (
-            'PRECISION_TARGET_REACHED'
+            'FINAL_PRECISION_REACHED'
             if max_stroke_error < 0.01
-            else 'WITHIN_0_1_AFTER_THREE_ATTEMPTS'
+            else 'CURRENT_PHASE_PASSED_PRECISION_BEST_EFFORT'
             if stroke_style_pass
-            else 'FAILED_AFTER_THREE_ATTEMPTS'
+            else 'FAILED_COARSE_PHASE_AFTER_THREE_ATTEMPTS'
         ),
         'measurement': '32x_supersampled_distance_transform_ridges',
     }

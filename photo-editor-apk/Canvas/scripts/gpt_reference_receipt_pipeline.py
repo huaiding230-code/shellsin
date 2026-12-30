@@ -1195,54 +1195,86 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
         'median': round(initial['median_error'], 4),
         'mean': round(initial['mean_error'], 4),
     }
-    attempts = []
-    search_grids = [
-        np.arange(-1.50, 1.1001, 0.0125),
-    ]
-    for attempt_index in range(1, 4):
-        if attempt_index == 1:
-            offsets = search_grids[0]
-        elif attempt_index == 2:
-            offsets = np.arange(
-                max(-1.50, best['offset'] - 0.025),
-                min(1.10, best['offset'] + 0.025) + 0.00125,
-                0.0025,
-            )
-        else:
-            offsets = np.arange(
-                max(-1.50, best['offset'] - 0.0025),
-                min(1.10, best['offset'] + 0.0025) + 0.000125,
-                0.00025,
-            )
+    coarse_attempts = []
+    precision_attempts = []
+
+    def record_attempt(phase, attempt_index, offsets, history):
+        nonlocal best
         round_candidates = [
             candidate for candidate in (evaluate(float(value)) for value in offsets)
             if candidate is not None
         ]
         if not round_candidates:
-            attempts.append({'attempt': attempt_index, 'status': 'NO_VALID_RENDER'})
-            continue
+            history.append({
+                'phase': phase,
+                'attempt': attempt_index,
+                'status': 'NO_VALID_RENDER',
+            })
+            return
         round_best = min(round_candidates, key=rank)
         if rank(round_best) < rank(best):
             best = round_best
-        attempts.append({
+        error = max(best['median_error'], best['mean_error'])
+        history.append({
+            'phase': phase,
             'attempt': attempt_index,
-            'selected_offset': round(best['offset'], 6),
-            'median_error_px': round(best['median_error'], 4),
-            'mean_error_px': round(best['mean_error'], 4),
-            'max_error_px': round(max(best['median_error'], best['mean_error']), 4),
+            'selected_offset': round(best['offset'], 7),
+            'median_error_px': round(best['median_error'], 5),
+            'mean_error_px': round(best['mean_error'], 5),
+            'max_error_px': round(error, 5),
             'status': (
-                'PRECISION_TARGET_REACHED'
-                if max(best['median_error'], best['mean_error']) < 0.01
-                else 'WITHIN_0_1'
-                if max(best['median_error'], best['mean_error']) < 0.1
+                'FINAL_PRECISION_REACHED' if error < 0.01
+                else 'CURRENT_PHASE_REACHED' if error < 0.1
                 else 'REPAIR_REQUIRED'
             ),
         })
-        # Three attempts maximum. The current phase accepts <0.1px; stop
-        # immediately once that gate is reached. The <0.01px final target is
-        # reported separately and should not prolong this phase's search.
-        if max(best['median_error'], best['mean_error']) < 0.1:
-            break
+
+    # Phase 1: up to three progressively narrower searches to enter <0.1px.
+    # Skip it when the original render already meets that requirement.
+    if max(best['median_error'], best['mean_error']) >= 0.1:
+        for attempt_index in range(1, 4):
+            if attempt_index == 1:
+                offsets = np.arange(-1.50, 1.1001, 0.0125)
+            elif attempt_index == 2:
+                offsets = np.arange(
+                    max(-1.50, best['offset'] - 0.025),
+                    min(1.10, best['offset'] + 0.025) + 0.00125,
+                    0.0025,
+                )
+            else:
+                offsets = np.arange(
+                    max(-1.50, best['offset'] - 0.0025),
+                    min(1.10, best['offset'] + 0.0025) + 0.000125,
+                    0.00025,
+                )
+            record_attempt('coarse_0_1', attempt_index, offsets, coarse_attempts)
+            if max(best['median_error'], best['mean_error']) < 0.1:
+                break
+
+    coarse_pass = max(best['median_error'], best['mean_error']) < 0.1
+    precision_reached = max(best['median_error'], best['mean_error']) < 0.01
+
+    # Phase 2: at most three finer local searches toward <0.01px. If all three
+    # are exhausted without reaching it, keep the best <0.1px result and
+    # report final precision as outstanding rather than failing this phase.
+    if coarse_pass and not precision_reached:
+        for attempt_index in range(1, 4):
+            if attempt_index == 1:
+                radius, step = 0.00025, 0.000025
+            elif attempt_index == 2:
+                radius, step = 0.000025, 0.0000025
+            else:
+                radius, step = 0.0000025, 0.00000025
+            offsets = np.arange(
+                max(-1.50, best['offset'] - radius),
+                min(1.10, best['offset'] + radius) + step * 0.5,
+                step,
+            )
+            record_attempt('precision_0_01', attempt_index, offsets, precision_attempts)
+            if max(best['median_error'], best['mean_error']) < 0.01:
+                break
+
+    attempts = coarse_attempts + precision_attempts
 
     loss = best['loss']
     offset = best['offset']
@@ -1269,7 +1301,10 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
                 'required_max_error_px': '<0.1',
                 'precision_target_px': '<0.01',
                 'repair_attempts': attempts,
-                'attempt_limit': 3,
+                'coarse_attempts': coarse_attempts,
+                'precision_attempts': precision_attempts,
+                'coarse_attempt_limit': 3,
+                'precision_attempt_limit': 3,
             }, ensure_ascii=False)
         )
     return (np.clip(alpha*255,0,255).astype(np.uint8)), {
@@ -1288,7 +1323,19 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
         'loss': round(float(loss), 5),
         'strict_tolerance': {'median': 0.1, 'mean': 0.1},
         'precision_target': 0.01,
+        'coarse_attempt_limit': 3,
+        'precision_attempt_limit': 3,
         'initial_stroke_errors_px': initial_errors,
+        'coarse_phase_attempts': coarse_attempts,
+        'precision_phase_attempts': precision_attempts,
+        'coarse_phase_pass': max_error < 0.1,
+        'precision_phase_status': (
+            'FINAL_PRECISION_REACHED' if max_error < 0.01
+            else 'THREE_ATTEMPTS_EXHAUSTED_BEST_EFFORT'
+        ),
+        'repair_attempt_count': len(attempts),
+        'coarse_attempt_limit': 3,
+        'precision_attempt_limit': 3,
         'final_stroke_errors_px': {
             'median': round(median_error, 4),
             'mean': round(mean_error, 4),

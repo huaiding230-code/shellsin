@@ -211,39 +211,51 @@ def build_font_library_model(
     for fi in range(font_count):
         if target_character not in char_index:
             continue
-        best=None
-        for xs in X_SCALES:
-            for weight in WEIGHTS:
-                for shear in SHEAR_SCALES:
-                    grouped=defaultdict(list)
-                    cache={}
-                    for character, actual in observed:
-                        ci=char_index.get(character)
-                        if ci is None:
+        # For digits, retain the best fitted transform for EACH pen-weight
+        # variant in every font style. A single max-IoU transform per font can
+        # discard the only weight that matches an unseen target digit.
+        weight_trials = (
+            [(int(weight),) for weight in WEIGHTS]
+            if target_class == "digit" else [tuple(int(v) for v in WEIGHTS)]
+        )
+        for weight_trial in weight_trials:
+            best=None
+            for xs in X_SCALES:
+                for weight in weight_trial:
+                    for shear in SHEAR_SCALES:
+                        grouped=defaultdict(list)
+                        cache={}
+                        for character, actual in observed:
+                            ci=char_index.get(character)
+                            if ci is None:
+                                continue
+                            key=(character,actual.shape[0])
+                            if key not in cache:
+                                cache[key]=_template_transform(
+                                    template_get(fi,ci), actual.shape[0], xs, weight, shear
+                                )
+                            grouped[character].append(_centered_iou(actual,cache[key]))
+                        if len(grouped)<min_types:
                             continue
-                        key=(character,actual.shape[0])
-                        if key not in cache:
-                            cache[key]=_template_transform(
-                                template_get(fi,ci), actual.shape[0], xs, weight, shear
-                            )
-                        grouped[character].append(_centered_iou(actual,cache[key]))
-                    if len(grouped)<min_types:
-                        continue
-                    score=float(np.mean([np.median(values) for values in grouped.values()]))
-                    if best is None or score>best['train_iou']:
-                        best={
-                            'font_index':int(fi),
-                            'name':metadata[fi]['name'],
-                            'train_iou':score,
-                            'xscale':float(xs),
-                            'weight':int(weight),
-                            'shear':float(shear),
-                            'matched_char_types':len(grouped),
-                        }
-        if best is not None:
-            results.append(best)
-    if len(results)<min(3,top_count):
-        raise RuntimeError(f'FONT_FIT_CANDIDATES_INSUFFICIENT count={len(results)}')
+                        score=float(np.mean([np.median(values) for values in grouped.values()]))
+                        if best is None or score>best['train_iou']:
+                            best={
+                                'font_index':int(fi),
+                                'name':metadata[fi]['name'],
+                                'train_iou':score,
+                                'xscale':float(xs),
+                                'weight':int(weight),
+                                'shear':float(shear),
+                                'matched_char_types':len(grouped),
+                            }
+            if best is not None:
+                results.append(best)
+    minimum_candidates = 3 if target_class == "digit" else min(3,top_count)
+    if len(results)<minimum_candidates:
+        raise RuntimeError(
+            f'FONT_FIT_CANDIDATES_INSUFFICIENT count={len(results)} '
+            f'required={minimum_candidates}'
+        )
     results.sort(key=lambda item:item['train_iou'],reverse=True)
 
     target_shape_selection = None
