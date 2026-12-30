@@ -928,6 +928,16 @@ def choose_document_pixel_donor(replacement: str, target: Glyph, inventory: list
         max_width_delta = max(2, int(round(target.h * 0.40)))
         if abs(g.h - target.h) > 2 or abs(g.w - target.w) > max_width_delta:
             continue
+        # A native donor is eligible only when its pixel geometry can be moved
+        # to the target cell without a fractional horizontal shift. This keeps
+        # the copied antialias mask 1:1; parity-mismatched donors are rejected.
+        target_box_center = float(target.x) + float(target.w) / 2.0
+        donor_center_error = abs(
+            (target_box_center - float(g.w) / 2.0)
+            - round(target_box_center - float(g.w) / 2.0)
+        )
+        if donor_center_error > 0.01:
+            continue
         profile = cached_stroke_profile(labels, g, cache)
         if not profile:
             continue
@@ -935,13 +945,25 @@ def choose_document_pixel_donor(replacement: str, target: Glyph, inventory: list
         mean_err = abs(float(profile['mean']) - ref_mean)
         baseline_delta = abs(g.baseline-target.baseline)
         same_row = (baseline_delta <= 1.0 and abs(g.h-target.h) <= 1.0)
+        # Preserve the original glyph pixels when the exact requested character
+        # exists in this document at the same cap-height and its width can be
+        # centred on the destination without resampling. The row-wide stroke
+        # median is not a valid rejection test for a different digit's natural
+        # shaft shape (for example, a 5 can be heavier than a 0).
+        same_character_cap_height_native = (
+            abs(g.h-target.h) <= 1.0
+            and abs(g.w-target.w) <= 2
+            and abs(g.angle_deg-target.angle_deg) <= 0.25
+            and donor_center_error <= 0.01
+        )
         # In a monospaced receipt, the immediately adjacent printed row often
         # contains the only native 5/7. A one-pixel size match and <= one row
         # pitch are accepted as a real glyph donor, with baseline normalized.
         near_same_style_row = (baseline_delta <= 35.0 and abs(g.h-target.h) <= 1.0
                                and abs(g.w-target.w) <= 1.0)
         exact_geometry_native = (g.h == target.h and g.w == target.w)
-        if not same_row and not near_same_style_row and not exact_geometry_native:
+        if (not same_row and not near_same_style_row and not exact_geometry_native
+                and not same_character_cap_height_native):
             if med_err > max(0.45, ref_med * 0.16):
                 continue
             if mean_err > max(0.30, ref_mean * 0.12):
@@ -951,14 +973,19 @@ def choose_document_pixel_donor(replacement: str, target: Glyph, inventory: list
             + 1.2 * med_err + 0.9 * mean_err
             + 0.0030 * baseline_delta
         )
-        priority = 0 if same_row else (1 if near_same_style_row else (2 if exact_geometry_native else 3))
-        candidates.append((priority, score, g, profile, med_err, mean_err, same_row, near_same_style_row, baseline_delta))
+        priority = 0 if same_row else (
+            1 if near_same_style_row else (
+                2 if (exact_geometry_native or same_character_cap_height_native) else 3
+            )
+        )
+        candidates.append((priority, score, g, profile, med_err, mean_err, same_row,
+                           near_same_style_row, baseline_delta, same_character_cap_height_native))
     if not candidates:
         return None, {'reason':'NO_STYLE_COMPATIBLE_DOCUMENT_PIXEL_DONOR',
                       'replacement':replacement,'target_box':list(target.box),
                       'row_reference':{'median':ref_med,'mean':ref_mean}}
     candidates.sort(key=lambda x:(x[0],x[1],x[2].label))
-    _, _, donor, profile, med_err, mean_err, same_row, near_same_style_row, baseline_delta = candidates[0]
+    _, _, donor, profile, med_err, mean_err, same_row, near_same_style_row, baseline_delta, same_character_cap_height_native = candidates[0]
     return donor, {
         'method':'same_document_native_antialiased_pixel_donor',
         'donor_box':list(donor.box),
@@ -969,6 +996,8 @@ def choose_document_pixel_donor(replacement: str, target: Glyph, inventory: list
         'same_visual_row_donor':bool(same_row),
         'near_same_style_row_donor':bool(near_same_style_row),
         'exact_geometry_native_donor':bool(donor.w == target.w and donor.h == target.h),
+        'same_character_cap_height_native_donor':bool(same_character_cap_height_native),
+        'donor_center_alignment_error_px':0.0,
         'baseline_delta_px':round(float(baseline_delta),2),
         'no_glyph_style_resynthesis':True,
     }
@@ -2297,8 +2326,11 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             row_mean = float(np.median([v['mean'] for v in row_profiles])) if row_profiles else 0.0
             # 5/7 are sensitive to low-resolution diagonal aliasing. Normalize
             # them and any donor with a visibly different stroke distribution.
-            donor_is_same_row_style_source = (donor_selection_report.get('same_visual_row_donor') or
-                                               donor_selection_report.get('near_same_style_row_donor'))
+            donor_is_same_row_style_source = (
+                donor_selection_report.get('same_visual_row_donor')
+                or donor_selection_report.get('near_same_style_row_donor')
+                or donor_selection_report.get('same_character_cap_height_native_donor')
+            )
             exact_native_geometry = (pixel_donor.w == tg.w and pixel_donor.h == tg.h)
             native_fit_unsafe = native_pixel_donor_fit_is_unsafe(
                 pixel_donor.w, pixel_donor.h, tg.h,
@@ -2358,14 +2390,49 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                 alpha, donor_origin, alpha_report = local_background_and_alpha(
                     source, labels, pixel_donor, donor_color
                 )
-                alpha, coverage_report = match_donor_alpha_to_target(
-                    alpha, pixel_donor, tg, donor_origin, labels, target_core_alpha,
-                    target_core_q10=target_core_alpha_q[0],
-                    target_core_quantiles=target_core_alpha_q,
-                )
+                if donor_selection_report.get('same_character_cap_height_native_donor'):
+                    # Exact-character, same-cap-height source pixels are the
+                    # reference glyph. Do not reshape their antialias coverage
+                    # to imitate a different digit's q10 profile.
+                    donor_median, donor_quantiles = centerline_alpha_median(
+                        alpha, donor_origin, labels, pixel_donor
+                    )
+                    coverage_report = {
+                        'method': 'preserve_exact_same_character_native_antialias_1_to_1',
+                        'donor_centerline_alpha_median': round(float(donor_median), 4),
+                        'donor_centerline_alpha_quantiles': donor_quantiles,
+                        'gamma_remap_applied': False,
+                        'edge_smoothing_applied': False,
+                        'alpha_resampling_applied': False,
+                        'reason': 'same_character_same_cap_height_pixel_donor',
+                    }
+                    # A donor may be one source pixel narrower than the OCR
+                    # component box while its antialiased support reaches the
+                    # original target width. The target's unedited source width
+                    # is therefore the native copy ceiling; never compress it.
+                    cell['cell_width_before_native_allowance'] = int(cell['cell_width'])
+                    native_width_allowance = max(
+                        int(cell['cell_width']), int(tg.w), int(pixel_donor.w)
+                    )
+                    cell['cell_width'] = native_width_allowance
+                    alpha = np.clip(np.rint(np.asarray(alpha, np.float32) * 255.0),
+                                    0, 255).astype(np.uint8)
+                else:
+                    alpha, coverage_report = match_donor_alpha_to_target(
+                        alpha, pixel_donor, tg, donor_origin, labels, target_core_alpha,
+                        target_core_q10=target_core_alpha_q[0],
+                        target_core_quantiles=target_core_alpha_q,
+                    )
                 alpha, render_origin, fit_report = fit_native_alpha_to_cell(
                     alpha, pixel_donor, render_tg, cell['cell_width']
                 )
+                if (donor_selection_report.get('same_character_cap_height_native_donor')
+                        and fit_report.get('interpolation') != 'none'):
+                    raise RuntimeError(
+                        'NATIVE_SAME_CHARACTER_ALPHA_RESAMPLING_FORBIDDEN ' +
+                        json.dumps({'donor': list(pixel_donor.box), 'target': list(tg.box),
+                                    'fit': fit_report}, ensure_ascii=False)
+                    )
             except RuntimeError as failure:
                 message = str(failure)
                 if not message.startswith((
