@@ -1149,7 +1149,10 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     if abs(prof['median']-target_med) > med_tol or abs(prof['mean']-target_mean) > mean_tol:
         raise RuntimeError(
             f'SDF_STROKE_STYLE_MISMATCH median={prof["median"]:.3f}/{target_med:.3f} '
-            f'mean={prof["mean"]:.3f}/{target_mean:.3f} strict_tolerance=({med_tol:.3f},{mean_tol:.3f})'
+            f'mean={prof["mean"]:.3f}/{target_mean:.3f} strict_tolerance=({med_tol:.3f},{mean_tol:.3f}) '
+            f'best_offset={offset:.4f} search_minimum_offset={search_minimum_offset:.4f} '
+            f'output_profile={json.dumps(prof, ensure_ascii=False)} '
+            f'target_shape={(int(target_w), int(target_h))} model_shape={tuple(model.shape)}'
         )
     return (np.clip(alpha*255,0,255).astype(np.uint8)), {
         'supersampling_scale': scale,
