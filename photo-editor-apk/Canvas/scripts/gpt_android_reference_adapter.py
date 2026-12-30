@@ -13,7 +13,12 @@ def _nearest_with_bbox_fallback(engine, labels, stats, anchor, radius):
         label, distance = engine._nearest_component(labels, anchor, radius)
         return int(label), float(distance), "nearest_foreground_pixel"
     except engine.RedrawError as exc:
-        if not str(exc).startswith("PIXEL_COMPONENT_NOT_FOUND"):
+        message = str(exc)
+        if message.startswith("PIXEL_COMPONENT_NOT_FOUND"):
+            fallback_reason = "not_found"
+        elif message.startswith("PIXEL_COMPONENT_AMBIGUOUS"):
+            fallback_reason = "ambiguous_nearest"
+        else:
             raise
 
     ax, ay = map(float, anchor)
@@ -54,14 +59,24 @@ def _nearest_with_bbox_fallback(engine, labels, stats, anchor, radius):
             f"labels={[item[1] for item in near[:8]]} "
             f"distances={[round(item[0], 3) for item in near[:4]]}"
         )
-    return int(best_label), float(best_distance), "pixel_component_bbox_fallback"
+    return (
+        int(best_label),
+        float(best_distance),
+        f"pixel_component_bbox_fallback_after_{fallback_reason}",
+    )
 
 
 def _bind_with_bbox_fallback(engine, original_bind, image, hints, polarity=None):
+    fallback_error = None
     try:
         return original_bind(image, hints, polarity)
     except engine.RedrawError as exc:
-        if not str(exc).startswith("PIXEL_COMPONENT_NOT_FOUND"):
+        message = str(exc)
+        if message.startswith("PIXEL_COMPONENT_NOT_FOUND"):
+            fallback_error = "not_found"
+        elif message.startswith("PIXEL_COMPONENT_AMBIGUOUS"):
+            fallback_error = "ambiguous_nearest"
+        else:
             raise
     if not hints:
         raise engine.RedrawError("OCR_SEMANTIC_HINTS_REQUIRED")
@@ -73,7 +88,7 @@ def _bind_with_bbox_fallback(engine, original_bind, image, hints, polarity=None)
     binary, labels, stats, centers, threshold, component_count = (
         engine._threshold_and_components(image, chosen)
     )
-    used, glyphs, binding_methods = {}, [], {}
+    used, glyphs, binding_methods, anchor_distances = {}, [], {}, {}
     for hint in hints:
         radius = max(8.0, 0.36 * (
             hint.ocr_box_xywh[3] if hint.ocr_box_xywh else 26.0
@@ -95,6 +110,10 @@ def _bind_with_bbox_fallback(engine, original_bind, image, hints, polarity=None)
             "distance": round(float(distance), 3),
             "pixel_bbox_xywh": list(glyph.box),
         }
+        # Keep the measured semantic-anchor distance. Re-querying a broad
+        # neighborhood around the component centroid can reintroduce the same
+        # multi-component ambiguity before fragment grouping has been audited.
+        anchor_distances[str(glyph.label)] = round(float(distance), 2)
 
     fragment_report = engine._merge_visual_fragment_components(
         labels, stats, centers, glyphs
@@ -102,12 +121,6 @@ def _bind_with_bbox_fallback(engine, original_bind, image, hints, polarity=None)
     component_count = max(
         0, component_count - int(fragment_report.get("merged_component_count", 0))
     )
-    anchor_distances = {
-        str(glyph.label): round(
-            engine._nearest_component(labels, (glyph.cx, glyph.cy), 50)[1], 2
-        )
-        for glyph in glyphs
-    }
     return {
         "polarity": chosen,
         "polarity_report": polarity_report,
@@ -121,6 +134,7 @@ def _bind_with_bbox_fallback(engine, original_bind, image, hints, polarity=None)
         "visual_fragment_groups": fragment_report,
         "anchor_distances": anchor_distances,
         "anchor_binding_methods": binding_methods,
+        "binding_fallback_reason": fallback_error,
     }
 
 
