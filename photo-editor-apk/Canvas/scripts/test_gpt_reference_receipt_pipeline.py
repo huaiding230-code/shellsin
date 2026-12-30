@@ -427,10 +427,12 @@ def main() -> None:
     digit_max_width = 24
     digit_sparse_outputs = ["1", "4", "5", "6", "7", "8"]
     font_bytes = FONT_LIBRARY.read_bytes()
-    # Pick one row-wide family from an actual final-render-validated digit-4
-    # candidate, matching replace_batch's sparse-row probe rule.
+    # Select the shared row family using digit 1 when it is among the
+    # requested outputs; it is the most topology-sensitive digit and must pass
+    # before the remaining digits are locked to that same family.
+    shared_probe_digit = "1" if "1" in digit_sparse_outputs else digit_sparse_outputs[0]
     shared_probe_model, shared_probe_aspect, shared_probe_fit = _font_fitted_glyph_model(
-        "4",
+        shared_probe_digit,
         digit_reference_target,
         digit_prepared["inventory"],
         digit_prepared["binary"],
@@ -467,7 +469,7 @@ def main() -> None:
         digit_alpha = None
         digit_stroke = None
         try:
-            if digit == "4":
+            if digit == shared_probe_digit:
                 digit_model, digit_aspect, digit_fit = (
                     shared_probe_model, shared_probe_aspect, shared_probe_fit
                 )

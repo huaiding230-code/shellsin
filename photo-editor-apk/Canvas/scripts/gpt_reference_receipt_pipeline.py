@@ -2316,9 +2316,15 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
     shared_row_font_report = None
     shared_row_fit_glyphs = []
     if sparse_row_characters:
+        # The numeral 1 is the most topology-sensitive output. When the
+        # batch contains it, use that actual requested character to choose the
+        # single row-wide family; otherwise use the first requested output.
+        probe_character = (
+            '1' if '1' in sparse_row_characters else sparse_row_characters[0]
+        )
         probe_target_index = next(
             index for index, item in enumerate(targets)
-            if str(item['replacement']) in sparse_row_characters
+            if str(item['replacement']) == probe_character
         )
         probe_target = target_glyphs[probe_target_index]
         same_row_peers = [
@@ -2355,10 +2361,6 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             'w': int(glyph.w), 'h': int(glyph.h), 'pixel_label': int(glyph.label),
         } for glyph in shared_row_fit_glyphs]
         import receipt7_font_library_runtime as font_runtime
-        probe_character = next(
-            (value for value in sparse_row_characters if value != '1'),
-            sparse_row_characters[0],
-        )
         _, shared_row_font_report = font_runtime.build_font_library_model(
             bytes(font_library_bytes),
             binary,
