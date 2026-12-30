@@ -162,10 +162,6 @@ android {
     }
 }
 
-android.sourceSets.getByName("main").assets.srcDir(
-    layout.buildDirectory.dir("generated/gpt-reference-assets"),
-)
-
 val assembleGptReferencePayloads = tasks.register<AssembleGptReferencePayloadsTask>(
     "assembleGptReferencePayloads",
 ) {
@@ -206,6 +202,10 @@ androidComponents.onVariants { variant ->
     variant.sources.jniLibs?.addGeneratedSourceDirectory(
         copyChaquopyLibcxx,
         PrepareChaquopyLibcxxTask::outputDir,
+    )
+    variant.sources.assets?.addGeneratedSourceDirectory(
+        assembleGptReferencePayloads,
+        AssembleGptReferencePayloadsTask::outputDir,
     )
 }
 
