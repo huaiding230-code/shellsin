@@ -399,6 +399,13 @@ def main() -> None:
     ]
     USER_230000_HINTS = [{**hint, "selected": False} for hint in OCR_HINTS]
     USER_230000_HINTS.extend([
+        # Real unedited peer characters on the same printed row, needed for
+        # exact-shape donor allocation. These are OCR semantic anchors only;
+        # the pixel scan still resolves their component masks and alpha.
+        {"text": "1", "anchor_xy": [191.0, 1069.0], "confidence": 0.99, "selected": False},
+        {"text": "7", "anchor_xy": [223.5, 1068.5], "confidence": 0.99, "selected": False},
+        {"text": "4", "anchor_xy": [735.5, 1063.5], "confidence": 0.99, "selected": False},
+        {"text": "6", "anchor_xy": [749.0, 1063.5], "confidence": 0.99, "selected": False},
         {"text": "2", "anchor_xy": [622.27, 1062.24], "confidence": 0.99, "selected": True},
         {"text": "3", "anchor_xy": [637.49, 1062.11], "confidence": 0.99, "selected": True},
         {"text": "0", "anchor_xy": [651.98, 1061.98], "confidence": 0.99, "selected": True},
