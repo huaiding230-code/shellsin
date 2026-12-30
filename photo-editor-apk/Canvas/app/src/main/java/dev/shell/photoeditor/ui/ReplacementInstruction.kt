@@ -462,7 +462,9 @@ private fun suspectedLatinLetterDigitConfusions(region: OcrTextRegion): Set<Int>
 
     return glyphs.mapIndexedNotNull { index, current ->
         val text = current.character.text
-        if (text.length != 1 || text[0] !in '0'..'9' || index == 0 || index == glyphs.lastIndex) {
+        // This guard addresses the specific lowercase Latin "i" -> "1" confusion.
+        // Do not suppress other digits in letter-containing identifiers.
+        if (text != "1" || index == 0 || index == glyphs.lastIndex) {
             return@mapIndexedNotNull null
         }
         val previous = glyphs[index - 1]
