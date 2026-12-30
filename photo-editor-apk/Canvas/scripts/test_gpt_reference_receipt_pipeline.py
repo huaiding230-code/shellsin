@@ -571,13 +571,46 @@ def main() -> None:
         + str(user_report.get("algorithm"))
     )
     colour = user_report["color_vote"]
-    assert colour["colour_reference_scope"] == "untouched_same_visual_row_peer_centerlines", (
-        "USER_230000_BATCH_MUST_VOTE_FROM_UNTOUCHED_ROW_PEERS: " + json.dumps(colour)
+    # All six glyphs in 230000 are selected. Only two other same-baseline
+    # glyphs remain in this row; the 1997 text is baseline-shifted, and the
+    # right-side 460000 amount has different local illumination. In this
+    # fixture, using those as the row color would shift the edited 230000 row.
+    # The correct fallback is the six selected glyphs' ORIGINAL centerline
+    # pixels, measured before any edits are composited.
+    assert colour["colour_reference_scope"] == "selected_target_centerlines_fallback", (
+        "USER_230000_COLOR_SCOPE_MUST_REFLECT_AVAILABLE_UNTOUCHED_PIXELS: "
+        + json.dumps(colour)
     )
-    assert colour["candidate_count"] >= 3
-    assert colour["chosen_bgr"] == [21, 19, 17], (
-        "USER_230000_ROW_COLOUR_MUST_MATCH_VERIFIED_SOURCE_PIXELS: "
-        + json.dumps(colour.get("chosen_bgr"))
+    assert colour["candidate_count"] == 6
+    assert colour["all_candidates_are_original_source_colors"] is True
+    target_source_boxes = {tuple(item["target_bbox_xywh"]) for item in user_archives}
+    sampled_source_boxes = {
+        tuple(item["bbox_xywh"]) for item in colour["per_glyph_evidence"]
+    }
+    assert sampled_source_boxes == target_source_boxes, (
+        "USER_230000_COLOR_FALLBACK_MUST_USE_ALL_AND_ONLY_ORIGINAL_TARGET_GLYPHS: "
+        + json.dumps({
+            "expected": sorted(target_source_boxes),
+            "actual": sorted(sampled_source_boxes),
+        })
+    )
+    chosen_bgr = tuple(map(int, colour["chosen_bgr"]))
+    source_glyph_medoids = {
+        tuple(map(int, item["centerline_medoid_bgr"]))
+        for item in colour["per_glyph_evidence"]
+    }
+    assert chosen_bgr in source_glyph_medoids, (
+        "USER_230000_COLOR_MUST_BE_AN_EXACT_SOURCE_GLYPH_PIXEL_COLOR: "
+        + json.dumps(colour)
+    )
+    pooled_median = np.asarray(
+        colour["pooled_centerline_median_bgr"], dtype=np.float32
+    )
+    assert float(np.linalg.norm(
+        np.asarray(chosen_bgr, dtype=np.float32) - pooled_median
+    )) <= 2.0, (
+        "USER_230000_COLOR_MEDOID_TOO_FAR_FROM_ORIGINAL_ROW_MEDIAN: "
+        + json.dumps(colour)
     )
     rendered_boxes = [item["rendered_bbox_xywh"] for item in user_report["targets"]]
     assert len(rendered_boxes) == 6
