@@ -262,11 +262,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   build-release-apk:
-    # APK delivery is gated only by model preparation and the non-emulator build/regression job.
+    # Build and release APK run independently after the shared model-preparation job.
     # Device instrumentation is intentionally excluded from this default workflow.
     needs:
       - prepare-garnet-model
-      - build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
