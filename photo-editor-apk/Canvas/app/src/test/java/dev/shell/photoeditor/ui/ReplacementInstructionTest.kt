@@ -211,6 +211,38 @@ class ReplacementInstructionTest {
     }
 
     @Test
+    fun receiptWordIReportedAsOneIsExcludedButQuantityOneRemainsSelectable() {
+        // Pixel-derived character boxes from the 974x1615 receipt at the failing row:
+        // "Black Fungus with Carrot" followed by the separate Qty value "1".
+        val region = OcrTextRegion(
+            id = 10,
+            text = "Black Fungus with Carrot 1 298 298.00",
+            left = 180f,
+            top = 145f,
+            right = 780f,
+            bottom = 185f,
+            characters = listOf(
+                ocrCharacter(100, "w", 335f, 159f, 346f, 171f),
+                ocrCharacter(101, "1", 349f, 155f, 355f, 172f),
+                ocrCharacter(102, "t", 358f, 157f, 366f, 172f),
+                ocrCharacter(103, "h", 369f, 156f, 377f, 173f),
+                ocrCharacter(104, "1", 534f, 163f, 542f, 180f),
+            ),
+        )
+        val hints = buildVisualCharacterHints(
+            regions = listOf(region),
+            imageWidth = 974,
+            imageHeight = 1615,
+        )
+        assertTrue(hints.single { it.id == 101 }.suspectedLetterMisread)
+        assertFalse(hints.single { it.id == 104 }.suspectedLetterMisread)
+
+        val result = resolveReplacementInstruction(successful("把1改成8"), hints)
+        assertEquals(listOf(104), result.candidates.map { it.id })
+        assertFalse(result.references.any { it.id == 101 })
+    }
+
+    @Test
     fun keepsSeparatedQuantityDigitBesideLatinText() {
         val region = OcrTextRegion(
             id = 9,
