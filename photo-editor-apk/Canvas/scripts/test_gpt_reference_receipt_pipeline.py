@@ -20,6 +20,7 @@ from gpt_reference_receipt_pipeline import (
     clip_overlay_alpha_to_protected_glyphs,
     composite_overlay_pixels,
     native_pixel_donor_fit_is_unsafe,
+    place_native_alpha_without_resampling,
     protected_glyph_component_labels,
     prepare_reference_image_from_android,
     resolve_component,
@@ -159,6 +160,34 @@ def main() -> None:
         donor_width=24, donor_height=33, target_height=34,
         render_height=34, cell_width=22,
     ), "DONOR_MUST_NOT_BE_CLIPPED_BY_MORE_THAN_ONE_PIXEL"
+
+    # Native alpha preservation: byte-identical coverage after integer translation.
+    native_alpha = np.zeros((28, 18), dtype=np.float32)
+    native_alpha[3:23, 5:13] = 0.72
+    native_alpha[4:22, 6:12] = 1.0
+    native_alpha[2, 7:11] = 0.18
+    native_alpha[23, 7:11] = 0.18
+    placed_native, native_origin, native_report = place_native_alpha_without_resampling(
+        native_alpha, target_center_x=320.5, row_baseline_y=700.0,
+        expected_core_height=20, max_cell_width=12,
+    )
+    expected_native_u8 = np.clip(np.rint(native_alpha * 255.0), 0, 255).astype(np.uint8)
+    assert np.array_equal(placed_native, expected_native_u8), "NATIVE_ALPHA_MUST_REMAIN_BYTE_IDENTICAL"
+    assert native_report["alpha_values_preserved"] is True
+    assert native_report["alpha_resampling_applied"] is False
+    assert native_report["shape_scaling_applied"] is False
+    assert native_report["rotation_applied"] is False
+    assert native_report["shear_applied"] is False
+    assert native_report["baseline_error_px"] == 0.0
+    try:
+        place_native_alpha_without_resampling(
+            native_alpha, target_center_x=320.5, row_baseline_y=700.0,
+            expected_core_height=21, max_cell_width=12,
+        )
+    except RuntimeError as failure:
+        assert "NATIVE_ALPHA_TRANSLATION_HEIGHT_MISMATCH" in str(failure)
+    else:
+        raise AssertionError("NATIVE_GLYPH_HEIGHT_MISMATCH_MUST_REJECT_WITHOUT_RESIZE")
 
     # The uploaded watermark's failing target had five antialias pixels
     # touching the adjacent hyphen. Clip only that fringe; preserve the solid
@@ -470,7 +499,18 @@ def main() -> None:
             "SPARSE_ROW_SYNTHESIS_BASELINE_MUST_BE_SHARED: " + json.dumps(rendered_boxes)
         )
 
-    assert report["algorithm"] == "gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6"
+    assert report["algorithm"] in (
+        "gpt_native_shape_preserving_row_colour_translation_v5",
+        "gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6",
+    )
+    if report.get("shape_preserving_geometry") is not None:
+        assert report["shape_preserving_geometry"]["no_resampling"] is True
+        assert report["shape_preserving_geometry"]["no_sdf_fallback"] is True
+        assert report["uniform_foreground_colour"]["pass"] is True
+        assert all(x.get("strict_vertical_alignment_pass") is True
+                   for x in report["final_pixel_audit"]["final_target_geometry"]), (
+            "NATIVE_ROW_TOP_AND_BASELINE_MUST_PASS_0_01PX"
+        )
     assert report["segmentation"]["scan_count"] == 1
     assert report["segmentation"]["block_size"] == 25
     assert report["segmentation"]["C"] == 11
