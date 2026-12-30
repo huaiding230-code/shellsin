@@ -965,7 +965,7 @@ def select_shape_preserving_native_batch(source, labels, stats, target_glyphs,
         },
     }
 
-def centerline_consensus_model(def centerline_consensus_model(replacement: str, target: Glyph, inventory: list[Glyph], labels,
+def centerline_consensus_model(replacement: str, target: Glyph, inventory: list[Glyph], labels,
                                row_ref_glyphs: list[Glyph]):
     """Rebuild simple printed 5/7 glyphs from normalized source skeleton paths.
 
