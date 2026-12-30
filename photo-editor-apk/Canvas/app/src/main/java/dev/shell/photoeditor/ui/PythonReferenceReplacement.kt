@@ -307,6 +307,12 @@ internal object PythonReferenceReplacement {
                     check(bytes.size > 1000) { "GPT_STYLE_ENGINE_ASSET_EMPTY" }
                 }
             }
+        val adapterSourceXz = context.applicationContext.assets
+            .open("gpt_android_reference_adapter.py.xz").use { input ->
+                input.readBytes().also { bytes ->
+                    check(bytes.size > 1000) { "GPT_STYLE_ADAPTER_ASSET_EMPTY" }
+                }
+            }
         val result = module.callAttr(
             "replace_batch_from_android_bytes",
             encodePng(source),
@@ -317,6 +323,7 @@ internal object PythonReferenceReplacement {
             2.0,
             fontBundleBytes,
             engineSourceXz,
+            adapterSourceXz,
         )
         val outputBytes = result.callAttr("__getitem__", "output_png")
             .toJava(ByteArray::class.java)
