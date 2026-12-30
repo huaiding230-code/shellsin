@@ -493,8 +493,8 @@ def build_font_library_model(
                 (rendered_width * 8, output_height * 8),
                 interpolation=cv2.INTER_CUBIC,
             )
-            best_render_rank = None
-            for candidate_offset in np.arange(-1.50, 1.1001, 0.025):
+            def evaluate_render_offset(candidate_offset):
+                """Exact final-scale measurement for one candidate edge offset."""
                 alpha_hi = np.clip(0.5 + candidate_sdf_hi - float(candidate_offset), 0.0, 1.0)
                 candidate_alpha = cv2.resize(
                     alpha_hi,
@@ -506,17 +506,17 @@ def build_font_library_model(
                     measurement_scale=render_runtime.STROKE_MEASURE_SCALE,
                 )
                 if candidate_profile is None:
-                    continue
+                    return None
                 output_solid = (candidate_alpha >= 0.5).astype(np.uint8)
                 output_components, _, output_stats, _ = cv2.connectedComponentsWithStats(
                     output_solid, 8
                 )
                 if output_components != 2:
-                    continue
+                    return None
                 output_rows = np.count_nonzero(output_solid, axis=1)
                 output_coverage = float(np.count_nonzero(output_rows)) / max(output_height, 1)
                 if output_coverage < 0.80:
-                    continue
+                    return None
                 if target_character == "1":
                     output_top = output_rows[:max(2, int(round(output_height * 0.28)))]
                     output_bottom = output_rows[int(round(output_height * 0.78)):]
@@ -546,7 +546,7 @@ def build_font_library_model(
                         or output_stem > 3.0
                         or int(output_middle.max(initial=0)) > 4
                     ):
-                        continue
+                        return None
                 render_median_error = abs(
                     float(candidate_profile["median"]) - row_median
                 )
@@ -563,15 +563,73 @@ def build_font_library_model(
                     abs(float(candidate_offset)),
                     float(candidate_offset),
                 )
-                if best_render_rank is None or render_rank < best_render_rank:
-                    best_render_rank = render_rank
-                    rendered_stroke = candidate_profile
-                    rendered_stroke_errors = {
-                        "median": render_median_error,
-                        "mean": render_mean_error,
-                        "p90": render_p90_error,
-                    }
-                    rendered_best_offset = float(candidate_offset)
+                errors = {
+                    "median": render_median_error,
+                    "mean": render_mean_error,
+                    "p90": render_p90_error,
+                }
+                return render_rank, candidate_profile, errors
+
+            # Coarse-to-fine search keeps the exact 32x stroke measurement and
+            # every topology gate. Coarse steps locate the best offset basin;
+            # the original 0.025px grid is then evaluated locally. If no coarse
+            # point is valid, the complete 105-point sweep remains the fallback.
+            offset_min = -1.50
+            offset_max = 1.10
+            offset_coarse_step = 0.25
+            offset_fine_step = 0.025
+            offset_fine_radius_steps = 6
+            coarse_results = {}
+            for candidate_offset in np.arange(
+                offset_min, offset_max + 0.0001, offset_coarse_step
+            ):
+                candidate_offset = round(float(candidate_offset), 6)
+                evaluated = evaluate_render_offset(candidate_offset)
+                if evaluated is not None:
+                    coarse_results[candidate_offset] = evaluated
+            if coarse_results:
+                coarse_best_offset = min(
+                    coarse_results,
+                    key=lambda value: coarse_results[value][0],
+                )
+                nearest_grid_index = int(round(
+                    (coarse_best_offset - offset_min) / offset_fine_step
+                ))
+                fine_grid_count = int(round(
+                    (offset_max - offset_min) / offset_fine_step
+                ))
+                fine_start = max(0, nearest_grid_index - offset_fine_radius_steps)
+                fine_end = min(
+                    fine_grid_count,
+                    nearest_grid_index + offset_fine_radius_steps,
+                )
+                for grid_index in range(fine_start, fine_end + 1):
+                    candidate_offset = round(
+                        offset_min + grid_index * offset_fine_step, 6
+                    )
+                    if candidate_offset in coarse_results:
+                        continue
+                    evaluated = evaluate_render_offset(candidate_offset)
+                    if evaluated is not None:
+                        coarse_results[candidate_offset] = evaluated
+            else:
+                for candidate_offset in np.arange(
+                    offset_min, offset_max + 0.0001, offset_fine_step
+                ):
+                    candidate_offset = round(float(candidate_offset), 6)
+                    evaluated = evaluate_render_offset(candidate_offset)
+                    if evaluated is not None:
+                        coarse_results[candidate_offset] = evaluated
+
+            if coarse_results:
+                rendered_best_offset = min(
+                    coarse_results,
+                    key=lambda value: coarse_results[value][0],
+                )
+                best_render_rank, rendered_stroke, rendered_stroke_errors = (
+                    coarse_results[rendered_best_offset]
+                )
+                rendered_best_offset = float(rendered_best_offset)
             if rendered_stroke is None or rendered_stroke_errors is None:
                 continue
 
