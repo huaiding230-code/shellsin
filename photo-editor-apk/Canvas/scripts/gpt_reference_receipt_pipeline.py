@@ -1260,11 +1260,11 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
     if coarse_pass and not precision_reached:
         for attempt_index in range(1, 4):
             if attempt_index == 1:
-                radius, step = 0.00025, 0.000025
+                radius, step = 0.025, 0.0025
             elif attempt_index == 2:
-                radius, step = 0.000025, 0.0000025
+                radius, step = 0.0025, 0.00025
             else:
-                radius, step = 0.0000025, 0.00000025
+                radius, step = 0.00025, 0.000025
             offsets = np.arange(
                 max(-1.50, best['offset'] - radius),
                 min(1.10, best['offset'] + radius) + step * 0.5,
