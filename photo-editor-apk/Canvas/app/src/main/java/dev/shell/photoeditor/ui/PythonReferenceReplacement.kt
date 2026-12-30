@@ -15,9 +15,12 @@ import dev.shell.photoeditor.models.GptSourceGlyphArchive
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.zip.ZipInputStream
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -34,6 +37,57 @@ internal data class PythonReferencePatch(
 )
 
 internal object PythonReferenceReplacement {
+    private data class ExtractedFontBundle(val directory: File?, val pathsJson: String)
+
+    private fun extractFontBundle(context: Context, bytes: ByteArray): ExtractedFontBundle {
+        if (bytes.isEmpty()) return ExtractedFontBundle(null, "{}")
+        val root = File(context.cacheDir, "gpt-style-fonts-${System.nanoTime()}")
+        check(root.mkdirs() || root.isDirectory) { "GPT_STYLE_FONT_CACHE_CREATE_FAILED" }
+        try {
+            ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+                var entry = zip.nextEntry
+                while (entry != null) {
+                    val target = File(root, entry.name)
+                    val rootPath = root.canonicalPath + File.separator
+                    check(target.canonicalPath.startsWith(rootPath) || target.canonicalPath == root.canonicalPath) {
+                        "GPT_STYLE_FONT_BUNDLE_PATH_TRAVERSAL"
+                    }
+                    if (entry.isDirectory) {
+                        check(target.mkdirs() || target.isDirectory) { "GPT_STYLE_FONT_DIRECTORY_CREATE_FAILED" }
+                    } else {
+                        check(target.parentFile?.mkdirs() == true || target.parentFile?.isDirectory == true) {
+                            "GPT_STYLE_FONT_PARENT_CREATE_FAILED"
+                        }
+                        target.outputStream().buffered().use { output -> zip.copyTo(output) }
+                    }
+                    zip.closeEntry()
+                    entry = zip.nextEntry
+                }
+            }
+            val sourceMap = JSONObject(File(root, "font_paths.json").readText(Charsets.UTF_8))
+            val absoluteMap = JSONObject()
+            val keys = sourceMap.keys()
+            while (keys.hasNext()) {
+                val character = keys.next()
+                val relativePaths = sourceMap.getJSONArray(character)
+                val absolutePaths = JSONArray()
+                for (index in 0 until relativePaths.length()) {
+                    val fontFile = File(root, relativePaths.getString(index))
+                    check(fontFile.isFile && fontFile.length() > 0L) {
+                        "GPT_STYLE_FONT_FILE_MISSING: ${relativePaths.getString(index)}"
+                    }
+                    absolutePaths.put(fontFile.absolutePath)
+                }
+                check(absolutePaths.length() > 0) { "GPT_STYLE_FONT_OPTIONS_EMPTY: $character" }
+                absoluteMap.put(character, absolutePaths)
+            }
+            return ExtractedFontBundle(root, absoluteMap.toString())
+        } catch (failure: Throwable) {
+            root.deleteRecursively()
+            throw failure
+        }
+    }
+
     private data class Candidate(
         val region: ReplacementPixelCharacter,
         val alongDistance: Float,
@@ -301,6 +355,7 @@ internal object PythonReferenceReplacement {
         } else {
             ByteArray(0)
         }
+        val extractedFontBundle = extractFontBundle(context, fontBundleBytes)
         val engineSourceXz = context.applicationContext.assets
             .open("gpt_style_redraw_engine.py.xz").use { input ->
                 input.readBytes().also { bytes ->
@@ -313,18 +368,22 @@ internal object PythonReferenceReplacement {
                     check(bytes.size > 1000) { "GPT_STYLE_ADAPTER_ASSET_EMPTY" }
                 }
             }
-        val result = module.callAttr(
-            "replace_batch_from_android_bytes",
-            encodePng(source),
-            requests.toString(),
-            ocrHintsJson,
-            25,
-            11,
-            2.0,
-            fontBundleBytes,
-            engineSourceXz,
-            adapterSourceXz,
-        )
+        val result = try {
+            module.callAttr(
+                "replace_batch_from_android_bytes",
+                encodePng(source),
+                requests.toString(),
+                ocrHintsJson,
+                25,
+                11,
+                2.0,
+                extractedFontBundle.pathsJson,
+                engineSourceXz,
+                adapterSourceXz,
+            )
+        } finally {
+            extractedFontBundle.directory?.deleteRecursively()
+        }
         val outputBytes = result.callAttr("__getitem__", "output_png")
             .toJava(ByteArray::class.java)
         val reportJson = result.callAttr("__getitem__", "report_json").toString()
