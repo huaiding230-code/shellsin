@@ -174,6 +174,30 @@ def build_font_library_model(
     packed_data, offsets, shapes = library['data'], library['offsets'], library['shapes']
     chars_per_font = len(charset)
     font_count = len(metadata)
+    preferred_family = None
+    if target_class == "digit" and preferred_font_index is not None:
+        preferred_index = int(preferred_font_index)
+        if preferred_index < 0 or preferred_index >= len(metadata):
+            raise RuntimeError(
+                f"FONT_LIBRARY_PREFERRED_STYLE_INDEX_INVALID index={preferred_index} "
+                f"font_count={len(metadata)}"
+            )
+        preferred_family = str(metadata[preferred_index].get("family", ""))
+        if not preferred_family:
+            raise RuntimeError(
+                f"FONT_LIBRARY_PREFERRED_STYLE_FAMILY_MISSING index={preferred_index}"
+            )
+    font_indexes = (
+        [
+            index for index, item in enumerate(metadata)
+            if str(item.get("family", "")) == preferred_family
+        ]
+        if preferred_family is not None else range(font_count)
+    )
+    if preferred_family is not None and not font_indexes:
+        raise RuntimeError(
+            f"FONT_LIBRARY_SHARED_ROW_FAMILY_HAS_NO_STYLES family={preferred_family!r}"
+        )
     decoded_cache = {}
     def template_get(fi, ci):
         key=(fi,ci)
@@ -210,7 +234,7 @@ def build_font_library_model(
             'font synthesis has no source pixels from which to infer local style'
         )
     results=[]
-    for fi in range(font_count):
+    for fi in font_indexes:
         if target_character not in char_index:
             continue
         # For digits, retain the best fitted transform for EACH pen-weight
@@ -339,20 +363,6 @@ def build_font_library_model(
                 f"FONT_LIBRARY_DIGIT_RENDER_HEIGHT_INVALID value={output_height}"
             )
 
-        preferred_family = None
-        if preferred_font_index is not None:
-            preferred_index = int(preferred_font_index)
-            if preferred_index < 0 or preferred_index >= len(metadata):
-                raise RuntimeError(
-                    f"FONT_LIBRARY_PREFERRED_STYLE_INDEX_INVALID index={preferred_index} "
-                    f"font_count={len(metadata)}"
-                )
-            preferred_family = str(metadata[preferred_index].get("family", ""))
-            if not preferred_family:
-                raise RuntimeError(
-                    f"FONT_LIBRARY_PREFERRED_STYLE_FAMILY_MISSING index={preferred_index}"
-                )
-
         same_family_compatible = []
         fallback_family_compatible = []
         candidate_geometry = []
@@ -412,8 +422,7 @@ def build_font_library_model(
                     and top_peak_width - top_lead_width >= 2
                 )
                 one_flag_ok = (
-                    width_ratio <= 0.93
-                    and top_span >= 3
+                    top_span >= 3
                     and bottom_span >= 3
                     and tapered_flag
                 )
@@ -589,11 +598,22 @@ def build_font_library_model(
             else:
                 fallback_family_compatible.append(entry)
 
-        # Compare all structurally valid candidates. The preferred family is
-        # a tie-breaker after actual row-stroke fidelity, not a hard lock that
-        # can force a visibly wrong weight when a better licensed family exists.
-        compatible = same_family_compatible + fallback_family_compatible
+        # A preferred family is selected once from the untouched row and is
+        # shared by every synthesized digit in that row. Do not switch fonts
+        # per character; fail explicitly if this family lacks a safe complete
+        # target glyph.
+        compatible = (
+            same_family_compatible
+            if preferred_family is not None
+            else same_family_compatible + fallback_family_compatible
+        )
         if not compatible:
+            if preferred_family is not None:
+                raise RuntimeError(
+                    f"FONT_LIBRARY_SHARED_ROW_FAMILY_DIGIT_UNAVAILABLE "
+                    f"character={target_character!r} family={preferred_family!r}: "
+                    + json.dumps(candidate_geometry, ensure_ascii=False)
+                )
             raise RuntimeError(
                 f"FONT_LIBRARY_NO_COMPLETE_STYLE_MATCHED_DIGIT character={target_character!r}: "
                 + json.dumps(candidate_geometry, ensure_ascii=False)
@@ -610,7 +630,6 @@ def build_font_library_model(
                 float(row[2]["rendered_stroke_errors"]["p90"]),
                 0 if row[2]["preferred_family_match"] else 1,
                 -float(row[0]["train_iou"]),
-                abs(float(row[2]["width_ratio_to_peer_digits"]) - 1.0),
                 str(row[0]["name"]),
             )
         )
@@ -637,7 +656,8 @@ def build_font_library_model(
             ),
             "preferred_shared_font_family": preferred_family,
             "family_fallback_applied": family_fallback_applied,
-            "family_preference_used_as_tie_breaker": True,
+            "family_lock_applied": preferred_family is not None,
+            "family_preference_used_as_tie_breaker": preferred_family is None,
             "preferred_family_compatible_candidate_count": len(same_family_compatible),
             "fallback_family_compatible_candidate_count": len(fallback_family_compatible),
             "strictly_compatible_font_indexes": [

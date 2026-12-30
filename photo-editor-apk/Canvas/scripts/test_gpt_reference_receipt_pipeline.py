@@ -425,7 +425,39 @@ def main() -> None:
         digit_style_refs = [digit_reference_target]
     digit_render_height = int(round(np.median([g.h for g in digit_style_refs])))
     digit_max_width = 24
+    digit_sparse_outputs = ["1", "4", "5", "6", "7", "8"]
     font_bytes = FONT_LIBRARY.read_bytes()
+    # Pick one row-wide family from an actual final-render-validated digit-4
+    # candidate, matching replace_batch's sparse-row probe rule.
+    shared_probe_model, shared_probe_aspect, shared_probe_fit = _font_fitted_glyph_model(
+        "4",
+        digit_reference_target,
+        digit_prepared["inventory"],
+        digit_prepared["binary"],
+        digit_prepared["labels"],
+        font_bytes,
+        max_cell_width=digit_max_width,
+        shared_sparse_characters=digit_sparse_outputs,
+        stroke_reference_glyphs=digit_style_refs,
+        target_render_height=digit_render_height,
+    )
+    shared_probe_candidate = (shared_probe_fit.get("selected_candidates") or [None])[0]
+    if not shared_probe_candidate:
+        raise RuntimeError(
+            "ALL_DIGIT_MATRIX_SHARED_FAMILY_PROBE_FAILED: " +
+            json.dumps(shared_probe_fit, ensure_ascii=False)
+        )
+    shared_font_index = int(shared_probe_candidate["font_index"])
+    shared_font_family = str(
+        (shared_probe_fit.get("target_shape_selection") or {}).get(
+            "selected_font_family", ""
+        )
+    )
+    if not shared_font_family:
+        raise RuntimeError(
+            "ALL_DIGIT_MATRIX_SHARED_FAMILY_NAME_MISSING: " +
+            json.dumps(shared_probe_fit, ensure_ascii=False)
+        )
     digit_selector_audit = {}
     digit_render_failures = {}
     for digit in "0123456789":
@@ -435,17 +467,24 @@ def main() -> None:
         digit_alpha = None
         digit_stroke = None
         try:
-            digit_model, digit_aspect, digit_fit = _font_fitted_glyph_model(
-                digit,
-                digit_reference_target,
-                digit_prepared["inventory"],
-                digit_prepared["binary"],
-                digit_prepared["labels"],
-                font_bytes,
-                max_cell_width=digit_max_width,
-                stroke_reference_glyphs=digit_style_refs,
-                target_render_height=digit_render_height,
-            )
+            if digit == "4":
+                digit_model, digit_aspect, digit_fit = (
+                    shared_probe_model, shared_probe_aspect, shared_probe_fit
+                )
+            else:
+                digit_model, digit_aspect, digit_fit = _font_fitted_glyph_model(
+                    digit,
+                    digit_reference_target,
+                    digit_prepared["inventory"],
+                    digit_prepared["binary"],
+                    digit_prepared["labels"],
+                    font_bytes,
+                    max_cell_width=digit_max_width,
+                    shared_font_index=shared_font_index,
+                    shared_sparse_characters=digit_sparse_outputs,
+                    stroke_reference_glyphs=digit_style_refs,
+                    target_render_height=digit_render_height,
+                )
             natural_width = max(5, int(round(digit_render_height * digit_aspect)))
             digit_alpha, digit_stroke = render_sdf(
                 digit_model,
@@ -461,6 +500,10 @@ def main() -> None:
                 f"DIGIT_SELECTOR_NOT_SHARED_FOR_{digit}: " + json.dumps(selection)
             )
             assert selection.get("character") == digit
+            assert selection.get("selected_font_family") == shared_font_family, (
+                f"DIGIT_FAMILY_MISMATCH_FOR_{digit}: expected={shared_font_family!r} "
+                + json.dumps(selection, ensure_ascii=False)
+            )
             assert selection.get("connected_components") == 1, (
                 f"DIGIT_GLYPH_TOPOLOGY_INVALID_{digit}: " + json.dumps(selection)
             )
@@ -504,15 +547,11 @@ def main() -> None:
     print(json.dumps({
         "all_digit_render_matrix": digit_selector_audit,
         "failed_digits": digit_render_failures,
+        "shared_row_font_family": shared_font_family,
+        "shared_row_font_index": shared_font_index,
         "current_phase_required_px": "<0.1",
         "final_precision_target_px": "<0.01",
     }, ensure_ascii=False, indent=2))
-    if digit_render_failures:
-        raise RuntimeError(
-            "ALL_DIGIT_RENDER_MATRIX_FAILED: " +
-            json.dumps(digit_render_failures, ensure_ascii=False)
-        )
-
     user_output, user_report, user_archives = run(USER_230000_REQUESTS, USER_230000_HINTS)
     assert user_report["algorithm"] == "gpt_independent_reference_v4_android_port_plus_01_exact_native_5_6", (
         "USER_230000_BATCH_MUST_REMAIN_ON_PRE_V5_RENDERER: "
@@ -710,6 +749,16 @@ def main() -> None:
         },
         "result": "PASS",
     }, ensure_ascii=False, indent=2))
+
+    if digit_render_failures:
+        raise RuntimeError(
+            "ALL_DIGIT_RENDER_MATRIX_FAILED_AFTER_PRODUCTION_BATCH: " +
+            json.dumps({
+                "shared_row_font_family": shared_font_family,
+                "failed_digits": digit_render_failures,
+                "production_batch": "COMPLETED",
+            }, ensure_ascii=False)
+        )
 
 
 if __name__ == "__main__":

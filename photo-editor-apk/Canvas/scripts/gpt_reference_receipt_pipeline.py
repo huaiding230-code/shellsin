@@ -2370,12 +2370,15 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
             excluded_characters=sparse_row_characters,
         )
         shared_candidates = shared_row_font_report.get('candidate_scores', [])
-        if not shared_candidates:
+        shared_rendered_candidates = shared_row_font_report.get('selected_candidates', [])
+        if not shared_candidates or not shared_rendered_candidates:
             raise RuntimeError(
-                'SPARSE_ROW_FONT_FAMILY_FIT_HAS_NO_CANDIDATES: ' +
+                'SPARSE_ROW_FONT_FAMILY_FIT_HAS_NO_RENDERED_CANDIDATES: ' +
                 json.dumps(shared_row_font_report, ensure_ascii=False)
             )
-        shared_best = shared_candidates[0]
+        # The row family is anchored by a candidate that already passed the
+        # same final-raster stroke measurement used for target rendering.
+        shared_best = shared_rendered_candidates[0]
         if float(shared_best.get('train_iou', 0.0)) < 0.55:
             raise RuntimeError(
                 'SPARSE_ROW_FONT_FAMILY_FIT_BELOW_STRICT_MINIMUM: ' +
