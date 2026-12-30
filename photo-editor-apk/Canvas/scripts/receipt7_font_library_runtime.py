@@ -162,6 +162,7 @@ def build_font_library_model(
     labels=None,
     excluded_characters=None,
     preferred_font_index=None,
+    max_target_width=None,
 ):
     """Fit candidate typefaces to untouched peers and optionally lock a row family."""
     library = np.load(io.BytesIO(bytes(font_library_bytes)), allow_pickle=False)
@@ -247,38 +248,47 @@ def build_font_library_model(
 
     target_shape_selection = None
     model_reference_height = MODEL_HEIGHT
-    if target_character == "1":
-        # The number 1 must be generated as a complete printed glyph, not as a
-        # bare stem. Rank font candidates using only peer glyphs from the same
-        # line: their measured shaft width, typical digit advance, and the
-        # candidate font's own 1 template structure.
+    if target_class == "digit":
         import receipt7_render_runtime as render_runtime
 
-        digit_masks = [glyph for character, glyph in observed
-                       if character.isdigit() and character != target_character]
+        digit_masks = [
+            glyph for character, glyph in observed
+            if character.isdigit() and character != target_character
+        ]
         if len(digit_masks) < 2:
-            raise RuntimeError("FONT_LIBRARY_ONE_STYLE_NEEDS_TWO_PEER_DIGITS")
-        target_reference_height = int(round(np.median([glyph.shape[0] for glyph in digit_masks])))
+            raise RuntimeError(
+                f"FONT_LIBRARY_DIGIT_STYLE_NEEDS_TWO_PEER_DIGITS "
+                f"character={target_character!r} peers={len(digit_masks)}"
+            )
+        target_reference_height = int(round(np.median([
+            glyph.shape[0] for glyph in digit_masks
+        ])))
         peer_digit_width = float(np.median([
             glyph.shape[1] * target_reference_height / max(glyph.shape[0], 1)
             for glyph in digit_masks
         ]))
-        # The font fitter already receives only same-visual-row peers.
-        # Use every peer's shaft geometry; lowercase glyphs still measure this
-        # row's true ink even though their cap height is shorter.
-        row_masks = [glyph for _, glyph in observed]
         row_strokes = [
             profile for profile in (
                 render_runtime.stroke_stats(
                     glyph, measurement_scale=render_runtime.STROKE_MEASURE_SCALE
-                ) for glyph in row_masks
+                ) for _, glyph in observed
             )
             if profile is not None
         ]
-        if len(row_strokes) < 3:
-            raise RuntimeError("FONT_LIBRARY_ONE_STYLE_NEEDS_THREE_ROW_STROKE_REFERENCES")
-        row_median = float(np.median([float(profile["median"]) for profile in row_strokes]))
-        row_mean = float(np.median([float(profile["mean"]) for profile in row_strokes]))
+        if len(row_strokes) < 2:
+            raise RuntimeError(
+                f"FONT_LIBRARY_DIGIT_STROKE_REFERENCES_INSUFFICIENT "
+                f"character={target_character!r} count={len(row_strokes)}"
+            )
+        row_median = float(np.median([
+            float(profile["median"]) for profile in row_strokes
+        ]))
+        row_mean = float(np.median([
+            float(profile["mean"]) for profile in row_strokes
+        ]))
+        row_p90 = float(np.median([
+            float(profile["p90"]) for profile in row_strokes
+        ]))
 
         preferred_family = None
         if preferred_font_index is not None:
@@ -303,13 +313,8 @@ def build_font_library_model(
             is_preferred_family = (
                 preferred_family is None or candidate_family == preferred_family
             )
-            # First test every style in the preferred family. If none can
-            # reproduce a complete, row-matched numeral 1, retain the same
-            # strict gates but permit a different family from the existing
-            # library. This is a last-resort font-library fallback, not a
-            # relaxation of shape, width, or stroke validation.
             target_mask = _template_transform(
-                template_get(int(candidate["font_index"]), char_index[target_character]),
+                template_get(candidate_index, char_index[target_character]),
                 target_reference_height,
                 float(candidate["xscale"]),
                 int(candidate["weight"]),
@@ -318,82 +323,105 @@ def build_font_library_model(
             yy, xx = np.where(target_mask > 0)
             if len(xx) < 8:
                 continue
-            top_band = target_mask[:max(2, int(round(target_reference_height * 0.28)))]
-            bottom_band = target_mask[int(round(target_reference_height * 0.78)):]
-            top_span = max(
-                (int(row.max() - row.min() + 1) for row in
-                 [np.flatnonzero(line) for line in top_band] if len(row)),
-                default=0,
+
+            component_count, component_labels, component_stats, _ = (
+                cv2.connectedComponentsWithStats(
+                    (target_mask > 0).astype(np.uint8), 8
+                )
             )
-            bottom_span = max(
-                (int(row.max() - row.min() + 1) for row in
-                 [np.flatnonzero(line) for line in bottom_band] if len(row)),
-                default=0,
-            )
-            # Prefer a real tapered numeral-one flag: its first ink row is
-            # narrow, then expands into the upper bowl/shaft connection. This
-            # rejects fonts whose "1" begins as a blunt horizontal slab.
+            if component_count != 2:
+                continue
+            ink_area = int(component_stats[1, cv2.CC_STAT_AREA])
+            occupied_rows = int(np.count_nonzero(np.count_nonzero(target_mask, axis=1)))
+            vertical_coverage = occupied_rows / max(target_reference_height, 1)
+            if vertical_coverage < 0.80:
+                continue
+
             row_widths = np.count_nonzero(target_mask, axis=1)
-            top_profile = row_widths[:max(3, int(round(target_reference_height * 0.28)))]
-            nonzero_top = top_profile[top_profile > 0]
-            top_lead_width = int(nonzero_top[0]) if len(nonzero_top) else 0
-            top_peak_width = int(nonzero_top.max(initial=0))
-            tapered_flag = (
-                top_lead_width <= max(2, int(round(target_mask.shape[1] * 0.30)))
-                and top_peak_width >= max(4, int(round(target_mask.shape[1] * 0.50)))
-                and top_peak_width - top_lead_width >= 2
-            )
+            top_band = row_widths[:max(2, int(round(target_reference_height * 0.28)))]
+            bottom_band = row_widths[int(round(target_reference_height * 0.78)):]
+            top_span = int(top_band.max(initial=0))
+            bottom_span = int(bottom_band.max(initial=0))
+            width_ratio = float(target_mask.shape[1]) / max(peer_digit_width, 1.0)
+
+            # The printed numeral 1 has a stricter flag/foot topology requirement.
+            # It shares all other selection, width, and stroke rules with 0-9.
+            one_flag_ok = True
+            top_lead_width = None
+            top_peak_width = None
+            tapered_flag = None
+            if target_character == "1":
+                top_profile = row_widths[:max(
+                    3, int(round(target_reference_height * 0.28))
+                )]
+                nonzero_top = top_profile[top_profile > 0]
+                top_lead_width = int(nonzero_top[0]) if len(nonzero_top) else 0
+                top_peak_width = int(nonzero_top.max(initial=0))
+                tapered_flag = (
+                    top_lead_width <= max(2, int(round(target_mask.shape[1] * 0.30)))
+                    and top_peak_width >= max(4, int(round(target_mask.shape[1] * 0.50)))
+                    and top_peak_width - top_lead_width >= 2
+                )
+                one_flag_ok = (
+                    width_ratio <= 0.93
+                    and top_span >= 3
+                    and bottom_span >= 3
+                    and tapered_flag
+                )
+            if not one_flag_ok:
+                continue
+
+            natural_width = int(target_mask.shape[1])
+            if max_target_width is not None and natural_width > int(max_target_width):
+                continue
             profile = render_runtime.stroke_stats(
-                target_mask, measurement_scale=render_runtime.STROKE_MEASURE_SCALE
+                target_mask,
+                measurement_scale=render_runtime.STROKE_MEASURE_SCALE,
             )
             if profile is None:
                 continue
-            width_ratio = float(target_mask.shape[1]) / max(peer_digit_width, 1.0)
             median_error = abs(float(profile["median"]) - row_median)
             mean_error = abs(float(profile["mean"]) - row_mean)
+            p90_error = abs(float(profile["p90"]) - row_p90)
             item_report = {
+                "character": target_character,
                 "name": str(candidate["name"]),
                 "font_family": candidate_family,
                 "preferred_family_match": bool(is_preferred_family),
                 "train_iou": round(float(candidate["train_iou"]), 4),
-                "shear_slope": round(float(candidate.get("shear", 0.0)), 4),
-                "slant_angle_degrees": round(float(np.degrees(np.arctan(float(candidate.get("shear", 0.0))))), 3),
-                "natural_width_px": int(target_mask.shape[1]),
+                "natural_width_px": natural_width,
                 "peer_digit_median_width_px": round(peer_digit_width, 3),
                 "width_ratio_to_peer_digits": round(width_ratio, 4),
-                "top_flag_span_px": top_span,
+                "connected_components": component_count - 1,
+                "vertical_coverage": round(vertical_coverage, 4),
+                "ink_pixels": ink_area,
+                "top_span_px": top_span,
+                "bottom_span_px": bottom_span,
                 "top_lead_width_px": top_lead_width,
                 "top_peak_width_px": top_peak_width,
                 "tapered_top_flag": tapered_flag,
-                "bottom_foot_span_px": bottom_span,
                 "target_stroke": {
                     "median": round(float(profile["median"]), 4),
                     "mean": round(float(profile["mean"]), 4),
+                    "p90": round(float(profile["p90"]), 4),
                 },
                 "row_stroke_reference": {
                     "median": round(row_median, 4),
                     "mean": round(row_mean, 4),
+                    "p90": round(row_p90, 4),
                 },
                 "stroke_errors": {
                     "median": round(median_error, 4),
                     "mean": round(mean_error, 4),
+                    "p90": round(p90_error, 4),
                 },
             }
             candidate_geometry.append(item_report)
-            # Geometry/topology are hard eligibility gates. Stroke errors
-            # are intentionally NOT rejected here: they are the input to the
-            # final three-attempt stroke calibration, which must bring both
-            # median and mean below 0.1px (ideally below 0.01px).
-            if (
-                width_ratio <= 0.93
-                and top_span >= 3
-                and bottom_span >= 3
-                and tapered_flag
-            ):
-                if is_preferred_family:
-                    same_family_compatible.append((candidate, target_mask, item_report))
-                else:
-                    fallback_family_compatible.append((candidate, target_mask, item_report))
+            entry = (candidate, target_mask, item_report)
+            if is_preferred_family:
+                same_family_compatible.append(entry)
+            else:
+                fallback_family_compatible.append(entry)
 
         family_fallback_applied = bool(
             preferred_family is not None
@@ -407,13 +435,10 @@ def build_font_library_model(
         )
         if not compatible:
             raise RuntimeError(
-                "FONT_LIBRARY_NO_STYLE_MATCHED_ONE_GLYPH: "
+                f"FONT_LIBRARY_NO_COMPLETE_STYLE_MATCHED_DIGIT character={target_character!r}: "
                 + json.dumps(candidate_geometry, ensure_ascii=False)
             )
-        # Rank candidates with the exact same 32x distance-ridge measurement
-        # used by the final renderer. Family identity remains the first hard
-        # preference; within the family, measured stroke fidelity outranks the
-        # old single-font-index preference and binary peer IoU.
+
         compatible.sort(
             key=lambda row: (
                 max(
@@ -422,62 +447,48 @@ def build_font_library_model(
                 ),
                 float(row[2]["stroke_errors"]["median"])
                 + float(row[2]["stroke_errors"]["mean"]),
-                0 if preferred_font_index is not None
-                and int(row[0]["font_index"]) == int(preferred_font_index) else 1,
+                float(row[2]["stroke_errors"]["p90"]),
                 -float(row[0]["train_iou"]),
-                abs(float(row[2]["width_ratio_to_peer_digits"]) - 0.86),
+                abs(float(row[2]["width_ratio_to_peer_digits"]) - 1.0),
                 str(row[0]["name"]),
             )
         )
-        selected_candidate, selected_mask, target_shape_selection = compatible[0]
-        # Preserve one coherent glyph contour. Never median-fuse unrelated 1
-        # designs: a top flag or bottom foot can disappear in the consensus.
-        selected_template = template_get(
-            int(selected_candidate["font_index"]), char_index[target_character]
-        )
-        # Build the SDF at the actual target row height. A fixed 24px
-        # intermediate followed by a second resize destroys 1-2px flag detail
-        # in small receipts even when the font template itself is correct.
+        selected_candidate, selected_mask, selected_report = compatible[0]
         model_reference_height = int(target_reference_height)
-        selected_render = selected_mask
-        model = _normalize_sdf(selected_render)
+        model = _normalize_sdf(selected_mask)
         chosen = [dict(selected_candidate)]
-        target_shape_selection["method"] = "peer_fitted_font_with_flag_foot_and_row_stroke_constraints"
-        target_shape_selection["candidate_count"] = len(candidate_geometry)
-        target_shape_selection["compatible_candidate_count"] = len(compatible)
-        target_shape_selection["reference_height_px"] = int(target_reference_height)
-        if preferred_family is not None:
-            selected_family = str(
+        target_shape_selection = dict(selected_report)
+        target_shape_selection.update({
+            "method": "one_shared_digit_selector_0_to_9",
+            "candidate_count": len(candidate_geometry),
+            "compatible_candidate_count": len(compatible),
+            "reference_height_px": int(target_reference_height),
+            "selected_font_index": int(selected_candidate["font_index"]),
+            "selected_style_name": str(selected_candidate["name"]),
+            "selected_font_family": str(
                 metadata[int(selected_candidate["font_index"])].get("family", "")
-            )
-            target_shape_selection["preferred_shared_font_family"] = preferred_family
-            target_shape_selection["selected_font_family"] = selected_family
-            target_shape_selection["preferred_shared_style_name"] = str(
-                metadata[int(preferred_font_index)].get("name", "")
-            )
-            target_shape_selection["selected_style_name"] = str(
-                metadata[int(selected_candidate["font_index"])].get("name", "")
-            )
-            target_shape_selection["shared_family_style_fallback_applied"] = (
-                selected_family == preferred_family
-                and int(selected_candidate["font_index"]) != int(preferred_font_index)
-            )
-            target_shape_selection["shared_font_family_fallback_applied"] = (
-                selected_family != preferred_family
-            )
-        target_shape_selection["strictly_compatible_font_indexes"] = [
-            int(row[0]["font_index"]) for row in compatible
-        ]
-        target_shape_selection["family_fallback_applied"] = family_fallback_applied
-        target_shape_selection["preferred_family_compatible_candidate_count"] = len(
-            same_family_compatible
-        )
-        target_shape_selection["fallback_family_compatible_candidate_count"] = len(
-            fallback_family_compatible
-        )
-        target_shape_selection["target_glyph_aspect_ratio"] = round(
-            float(selected_mask.shape[1]) / max(float(selected_mask.shape[0]), 1.0), 6
-        )
+            ),
+            "preferred_shared_font_family": preferred_family,
+            "family_fallback_applied": family_fallback_applied,
+            "preferred_family_compatible_candidate_count": len(same_family_compatible),
+            "fallback_family_compatible_candidate_count": len(fallback_family_compatible),
+            "strictly_compatible_font_indexes": [
+                int(row[0]["font_index"]) for row in compatible
+            ],
+            "target_glyph_aspect_ratio": round(
+                float(selected_mask.shape[1]) / max(float(selected_mask.shape[0]), 1.0),
+                6,
+            ),
+            "candidate_audit_top8": sorted(
+                candidate_geometry,
+                key=lambda item: (
+                    max(item["stroke_errors"]["median"], item["stroke_errors"]["mean"]),
+                    item["stroke_errors"]["median"] + item["stroke_errors"]["mean"],
+                    item["stroke_errors"]["p90"],
+                    -item["train_iou"],
+                ),
+            )[:8],
+        })
     else:
         if preferred_font_index is None:
             chosen = results[:min(top_count, len(results))]
@@ -493,14 +504,14 @@ def build_font_library_model(
                 )
             chosen = [preferred[0]]
 
-    models=[]
-    for candidate in chosen:
-        glyph7=template_get(candidate['font_index'],char_index[target_character])
-        rendered=_template_transform(glyph7,MODEL_HEIGHT,candidate['xscale'],candidate['weight'],candidate.get('shear',0.0))
-        models.append(_normalize_sdf(rendered))
-    if target_character != "1":
+    if target_class != "digit":
+        models=[]
+        for candidate in chosen:
+            glyph7=template_get(candidate['font_index'],char_index[target_character])
+            rendered=_template_transform(glyph7,MODEL_HEIGHT,candidate['xscale'],candidate['weight'],candidate.get('shear',0.0))
+            models.append(_normalize_sdf(rendered))
         model=np.median(np.stack(models,axis=0),axis=0).astype(np.float32)
-    report={'method':('single_peer_fitted_font_with_native_one_topology' if target_character == "1"
+    report={'method':('one_shared_digit_selector_0_to_9' if target_class == "digit"
                       else 'same_class_ocr_glyphs_fit_top_font_library_sdf_consensus'),
         'font_library_version':f'v3_{font_count}_styles_ascii_alphanumeric','font_library_bytes':len(font_library_bytes),
         'target_character_class':target_class,'target_character':target_character,
@@ -509,12 +520,12 @@ def build_font_library_model(
         'preferred_font_index': (int(preferred_font_index) if preferred_font_index is not None else None),
         'target_family_lock_applied': preferred_font_index is not None,
         'target_family_style_fallback_applied': bool(
-            target_character == "1" and preferred_font_index is not None and chosen
+            target_class == "digit" and preferred_font_index is not None and chosen
             and int(chosen[0]["font_index"]) != int(preferred_font_index)
             and str(metadata[int(chosen[0]["font_index"])].get("family", "")) == preferred_family
         ),
         'target_font_family_fallback_applied': bool(
-            target_character == "1" and preferred_family is not None and chosen
+            target_class == "digit" and preferred_family is not None and chosen
             and str(metadata[int(chosen[0]["font_index"])].get("family", "")) != preferred_family
         ),
         'training_char_types':char_types,'training_glyph_samples':len(observed),

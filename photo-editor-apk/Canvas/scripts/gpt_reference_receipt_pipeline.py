@@ -1238,7 +1238,10 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
                 else 'REPAIR_REQUIRED'
             ),
         })
-        if max(best['median_error'], best['mean_error']) < 0.01:
+        # Three attempts maximum. The current phase accepts <0.1px; stop
+        # immediately once that gate is reached. The <0.01px final target is
+        # reported separately and should not prolong this phase's search.
+        if max(best['median_error'], best['mean_error']) < 0.1:
             break
 
     loss = best['loss']
@@ -1259,6 +1262,8 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
                 'generated_mean_px': round(float(prof['mean']), 4),
                 'selected_offset_px': round(float(offset), 6),
                 'stroke_measurement_scale': STROKE_MEASURE_SCALE,
+                'current_phase_pass': False,
+                'final_precision_pass': False,
                 'final_median_error_px': round(median_error, 4),
                 'final_mean_error_px': round(mean_error, 4),
                 'required_max_error_px': '<0.1',
@@ -1271,6 +1276,8 @@ def render_sdf(model, target_w, target_h, row_ref_glyphs, labels, stroke_cache=N
         'supersampling_scale': scale,
         'stroke_measurement_scale': STROKE_MEASURE_SCALE,
         'stroke_measurement_method': 'linear_coverage_supersampling_then_0_5_contour',
+        'current_phase_pass': max_error < 0.1,
+        'final_precision_pass': max_error < 0.01,
         'row_reference_median': round(target_med, 4),
         'row_reference_mean': round(target_mean, 4),
         'output_stroke': {
@@ -1721,6 +1728,7 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
         labels=labels,
         excluded_characters=shared_sparse_characters,
         preferred_font_index=shared_font_index,
+        max_target_width=max_cell_width,
     )
     best_score = max((float(item.get('train_iou', 0.0)) for item in font_report.get('candidate_scores', [])), default=0.0)
     if best_score < 0.55:
@@ -1775,7 +1783,7 @@ def _font_fitted_glyph_model(replacement, target, inventory, binary, labels, fon
             # decisions made by the main selector; stroke errors are calibrated
             # later by the three-attempt <0.1px renderer audit.
             if (
-                replacement == '1'
+                is_digit_target
                 and strictly_compatible_font_indexes
                 and candidate_index not in strictly_compatible_font_indexes
             ):
@@ -2549,9 +2557,24 @@ def replace_batch(source_path: Path | None, targets: list[dict], output_path: Pa
                     f'natural_width={natural_width} cell_width={max_cell_width}'
                 )
             tw = natural_width
-            alpha, stroke_report = render_sdf(
-                model, tw, th, style_refs, labels, stroke_cache=stroke_cache
-            )
+            try:
+                alpha, stroke_report = render_sdf(
+                    model, tw, th, style_refs, labels, stroke_cache=stroke_cache
+                )
+            except RuntimeError as failure:
+                if str(replacement).isdigit() and str(failure).startswith(
+                    "SDF_STROKE_STYLE_MISMATCH"
+                ):
+                    diagnostic = {
+                        "replacement": replacement,
+                        "font_selection": font_report.get("target_shape_selection", {}),
+                        "selected_candidates": font_report.get("selected_candidates", []),
+                    }
+                    raise RuntimeError(
+                        str(failure) + " DIGIT_FONT_SELECTION=" +
+                        json.dumps(diagnostic, ensure_ascii=False)
+                    ) from failure
+                raise
             alpha, edge_profile_report = _match_synthesized_alpha_profile(
                 alpha, target_render_alpha_q, replacement
             )

@@ -28,6 +28,7 @@ from gpt_reference_receipt_pipeline import (
     signed_distance,
     single_document_shape_donor_is_reliable,
     target_cell_geometry,
+    _font_fitted_glyph_model,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -412,6 +413,50 @@ def main() -> None:
     assert user_report["final_pixel_audit"]["outside_allowed_pixels"] == 0
     assert user_report["final_pixel_audit"]["donor_source_changed_pixels"] == 0
 
+    # Exercise the same selector for all ten digits on the immutable receipt.
+    original = cv2.imdecode(np.frombuffer(source_bytes, np.uint8), cv2.IMREAD_COLOR)
+    digit_prepared = prepare_reference_image_from_android(
+        original, USER_230000_HINTS, actual_sha, 25, 11
+    )
+    digit_reference_target = min(
+        (
+            glyph for glyph in digit_prepared["inventory"]
+            if glyph.char in "230" and abs(glyph.baseline - 1062.0) <= 3.0
+        ),
+        key=lambda glyph: abs(glyph.x - 622.27),
+    )
+    font_bytes = FONT_LIBRARY.read_bytes()
+    digit_selector_audit = {}
+    for digit in "0123456789":
+        digit_model, digit_aspect, digit_fit = _font_fitted_glyph_model(
+            digit,
+            digit_reference_target,
+            digit_prepared["inventory"],
+            digit_prepared["binary"],
+            digit_prepared["labels"],
+            font_bytes,
+            max_cell_width=24,
+        )
+        selection = digit_fit.get("target_shape_selection") or {}
+        assert digit_model.ndim == 2 and digit_model.size > 0
+        assert 0.0 < digit_aspect <= 1.5
+        assert selection.get("method") == "one_shared_digit_selector_0_to_9", (
+            f"DIGIT_SELECTOR_NOT_SHARED_FOR_{digit}: " + json.dumps(selection)
+        )
+        assert selection.get("character") == digit
+        assert selection.get("connected_components") == 1, (
+            f"DIGIT_GLYPH_TOPOLOGY_INVALID_{digit}: " + json.dumps(selection)
+        )
+        assert selection.get("natural_width_px", 0) <= 24
+        assert selection.get("stroke_errors", {}).get("median") is not None
+        assert selection.get("stroke_errors", {}).get("mean") is not None
+        digit_selector_audit[digit] = {
+            "font": selection.get("selected_style_name"),
+            "family": selection.get("selected_font_family"),
+            "stroke_errors": selection.get("stroke_errors"),
+            "natural_width_px": selection.get("natural_width_px"),
+        }
+
     forward, report, archives = run(REQUESTS)
     reverse, reverse_report, reverse_archives = run(list(reversed(REQUESTS)))
     original = cv2.imdecode(np.frombuffer(source_bytes, np.uint8), cv2.IMREAD_COLOR)
@@ -573,6 +618,7 @@ def main() -> None:
         "pixel_audit": report["final_pixel_audit"],
         "forward_reverse_pixel_identical": True,
         "source_archives": len(archives),
+        "all_digit_font_selector_matrix": digit_selector_audit,
         "user_failure_reproduction": {
             "operation": "1032 -> 7789",
             "source_anchors": [request["target_anchor_xy"] for request in USER_FAILURE_REPRODUCTION_REQUESTS],

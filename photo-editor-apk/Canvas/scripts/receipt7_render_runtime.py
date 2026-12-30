@@ -482,7 +482,9 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
                 else "REPAIR_REQUIRED"
             ),
         })
-        if max(best_option[6], best_option[7]) < 0.01:
+        # Three attempts maximum. Stop as soon as the current <0.1px phase
+        # requirement is met; <0.01px remains the separate final target.
+        if max(best_option[6], best_option[7]) < 0.1:
             break
 
     if best_option is None:
@@ -512,6 +514,9 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
         'median_tolerance_px': 0.1,
         'mean_tolerance_px': 0.1,
         'precision_target_px': 0.01,
+        'current_phase_tolerance_px': 0.1,
+        'current_phase_pass': max_stroke_error < 0.1,
+        'final_precision_pass': max_stroke_error < 0.01,
         'initial_stroke_errors_px': initial_errors,
         'repair_attempt_count': len(repair_history),
         'repair_attempts': repair_history,
@@ -522,7 +527,7 @@ def render_sdf_replacement(source,labels,stats,centers,target_label,target_box,t
             if stroke_style_pass
             else 'FAILED_AFTER_THREE_ATTEMPTS'
         ),
-        'measurement': 'padded_morphological_skeleton_distance_transform',
+        'measurement': '32x_supersampled_distance_transform_ridges',
     }
     if not stroke_style_pass:
         raise RuntimeError(
