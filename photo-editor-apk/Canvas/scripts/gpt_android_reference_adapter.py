@@ -688,6 +688,38 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
             raise engine.RedrawError("ANDROID_INPUT_IMAGE_DECODE_FAILED")
         requests = json.loads(str(requests_json))
         records = json.loads(str(ocr_hints_json))
+        try:
+            import gpt_android_watermark_pipeline as watermark_pipeline
+        except Exception as failure:
+            raise engine.RedrawError(
+                f"ANDROID_WATERMARK_PIPELINE_IMPORT_FAILED: {failure}"
+            ) from failure
+        try:
+            watermark_result = watermark_pipeline.replace_batch_from_android_bytes(
+                engine, encoded_image, requests_json,
+                json.dumps(records, ensure_ascii=False), font_paths_json
+            )
+        except watermark_pipeline.WatermarkNotApplicable as not_applicable:
+            watermark_not_applicable = str(not_applicable)
+        except Exception as failure:
+            engine._android_anchor_search_radius_by_anchor = {}
+            engine._android_ocr_box_by_hint_id = {}
+            engine._android_anchor_search_by_hint_id = {}
+            raise engine.RedrawError(
+                f"ANDROID_WATERMARK_ROUTE_FAILED: {failure}"
+            ) from failure
+        else:
+            engine._android_anchor_search_radius_by_anchor = {}
+            engine._android_ocr_box_by_hint_id = {}
+            engine._android_anchor_search_by_hint_id = {}
+            report = json.loads(str(watermark_result["report_json"]))
+            report["adapter_route"] = {
+                "selected": True,
+                "route": report.get("route"),
+                "legacy_fallback_allowed": False,
+            }
+            watermark_result["report_json"] = json.dumps(report, ensure_ascii=False)
+            return watermark_result
         filtered_records, binding_summary = _filter_duplicate_reference_hints(
             source, requests, records, engine
         )
@@ -710,6 +742,11 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
         if isinstance(result, dict) and result.get("report_json"):
             report = json.loads(str(result["report_json"]))
             report["semantic_pixel_binding"] = binding_summary
+            report["watermark_route"] = {
+                "selected": False,
+                "reason": watermark_not_applicable,
+                "legacy_fallback_allowed": True,
+            }
             report["sparse_search_policy"] = {
                 "coarse_candidate_factor": 16,
                 "final_placement_factor": 128,

@@ -12,6 +12,7 @@ from fontTools.subset import Options, Subsetter
 FONT_CANDIDATES = {
     "liberation_sans.ttf": ("LiberationSans-Regular.ttf",),
     "noto_sans.ttf": ("NotoSans-Regular.ttf",),
+    "roboto_light.ttf": ("Roboto-Light.ttf",),
     "roboto_condensed.ttf": ("RobotoCondensed-Light.ttf", "Roboto-Regular.ttf"),
     "arimo.ttf": ("Arimo-Regular.ttf", "Carlito-Regular.ttf", "Tinos-Regular.ttf"),
     "dejavu_sans.ttf": ("DejaVuSans.ttf",),

@@ -1,0 +1,74 @@
+{
+  "date": "2026-12-31",
+  "scope": "camera watermark route local verification before Android packaging",
+  "environment": {
+    "python": "3.13.5",
+    "numpy": "2.3.5",
+    "opencv": "4.13.0",
+    "tesseract": "available",
+    "font": "Roboto-Light.ttf"
+  },
+  "sources": {
+    "light_fixture": {
+      "file": "101087.jpg",
+      "dimensions": [
+        1540,
+        2048
+      ],
+      "sha256": "001dccb477eefd3647e9ed32ba3171e77aa458785b7b0f4db367a35959f344cb"
+    },
+    "dark_fixture": {
+      "file": "1982.png",
+      "dimensions": [
+        530,
+        284
+      ],
+      "sha256": "c36e10bcf7a2b4b819f9c111b1c4261d513ea8951e2c67aebc41c5fead7757dd"
+    },
+    "q7_engine_sha256": "f823b9babe51b2e3346a2bb0742b4dbd790829ad7de16f0902c8964a888dd436",
+    "route_source_sha256": "f2973d3141e72dbc69e8c181a81607e34e3605920cfb3012eb56a117379a2d13",
+    "route_loader_sha256": "c2a8780994d3ec545e4d1aad32b46abbdad50bfc3b6ca0442e9aca7214ab22b7"
+  },
+  "results": {
+    "light_photo_9_to_7": {
+      "status": "FINAL_PRECISION_PASS",
+      "binary_stroke_error_px": 0,
+      "edge_profile_mae": 0.000543,
+      "baseline_error_px": 0,
+      "center_error_px": 0,
+      "coverage_stroke_diagnostic_px": 0.39847517013549805,
+      "coverage_stroke_comparable": false,
+      "local_final_composite_readback": "7",
+      "independent_local_tesseract_readback": "7",
+      "outside_allowed_pixels": 0,
+      "protected_neighbor_changed_pixels": 0,
+      "output_sha256": "39f3cb12b08fc5f7e843c957be84c7c9ca5d87f47a4b5a0bd31082ebbe912f0e",
+      "caveat": "Whole-row OCR mismatch from prior test remains documented."
+    },
+    "dark_photo_two_targets_to_7": {
+      "status": "PASS",
+      "exact_readbacks": 2,
+      "outside_allowed_pixels": 0,
+      "protected_neighbor_changed_pixels": 0,
+      "claimed_neighbor_overlap_pixels": 0,
+      "output_sha256": "5ba4996373992598ba3456974442e4c27c2c1cb724534c2cd0e44b889dd971a4"
+    },
+    "dark_photo_12_targets_to_7": {
+      "status": "PASS",
+      "exact_readbacks": 12,
+      "forward_reverse_pixel_difference": 0,
+      "outside_allowed_pixels": 0,
+      "protected_neighbor_changed_pixels": 0,
+      "claimed_neighbor_overlap_pixels": 0,
+      "output_sha256": "c8750ba0a86a65d74a62b2775359e814af1d97da643f4f5459a9f6bdf274f694"
+    }
+  },
+  "limitations": [
+    "Q7 local engine tested; APK compressed XZ engine has not yet been exercised locally.",
+    "No emulator or phone runtime test.",
+    "Only white watermark text verified.",
+    "Dark textured route requires exact same-row donor; no-donor font fallback is not verified.",
+    "Coverage stroke width in light photo is diagnostic-only because the source measurement ROI contains gray shadow.",
+    "Whole-row OCR mismatch from earlier light-photo test remains recorded."
+  ]
+}

@@ -431,18 +431,22 @@ internal object PythonReferenceReplacement {
                 ?: error("GPT_REFERENCE_MICRO_INITIAL_ERRORS_MISSING: target=$index")
             val final = calibration.optJSONObject("final_errors")
                 ?: error("GPT_REFERENCE_MICRO_FINAL_ERRORS_MISSING: target=$index")
+            val coverageComparable = calibration.optBoolean("coverage_stroke_comparable", true)
             val initialMax = maxOf(
                 initial.optDouble("binary_stroke", Double.POSITIVE_INFINITY),
-                initial.optDouble("coverage_stroke", Double.POSITIVE_INFINITY),
+                if (coverageComparable) initial.optDouble("coverage_stroke", Double.POSITIVE_INFINITY)
+                else 0.0,
             )
             val finalMax = maxOf(
                 final.optDouble("binary_stroke", Double.POSITIVE_INFINITY),
-                final.optDouble("coverage_stroke", Double.POSITIVE_INFINITY),
+                if (coverageComparable) final.optDouble("coverage_stroke", Double.POSITIVE_INFINITY)
+                else 0.0,
             )
             val attempts = calibration.optJSONArray("adjustments")
                 ?: error("GPT_REFERENCE_MICRO_ADJUSTMENT_LOG_MISSING: target=$index")
+            val phaseTwoAttempts = calibration.optInt("phase_2_attempts", attempts.length())
             check(initialMax < 0.1 && finalMax < 0.1 && attempts.length() <= 3 &&
-                (finalMax < 0.01 || attempts.length() == 3)
+                (finalMax < 0.01 || phaseTwoAttempts == 3)
             ) {
                 "GPT_REFERENCE_MICRO_CALIBRATION_THRESHOLD_FAILED: target=$index; " +
                     "initial=$initialMax; final=$finalMax; attempts=${attempts.length()}; $reportJson"

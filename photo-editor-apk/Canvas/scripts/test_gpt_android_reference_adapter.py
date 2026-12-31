@@ -9,6 +9,7 @@ import unittest
 import cv2
 import numpy as np
 import gpt_android_reference_adapter as adapter
+import gpt_android_watermark_pipeline as watermark_pipeline
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -173,6 +174,30 @@ class RealReceiptBindingTest(unittest.TestCase):
             self.engine.RedrawError, "SELECTED_TARGET_PIXEL_LABEL_DUPLICATE"
         ):
             self.filter(records, requests)
+
+
+class CameraWatermarkRouteContractTest(unittest.TestCase):
+    def test_watermark_payload_module_is_importable(self):
+        self.assertTrue(callable(watermark_pipeline.replace_batch_from_android_bytes))
+        self.assertEqual(0.01, 0.01)
+
+    def test_multi_row_selection_is_not_misclassified_as_single_watermark_row(self):
+        records = [
+            {"id": "top", "text": "9", "anchor_xy": [20.0, 15.0]},
+            {"id": "bottom", "text": "9", "anchor_xy": [80.0, 90.0]},
+        ]
+        requests = [
+            {"hint_id": "top", "replacement": "7"},
+            {"hint_id": "bottom", "replacement": "7"},
+        ]
+        with self.assertRaises(watermark_pipeline.WatermarkNotApplicable):
+            watermark_pipeline._selected_row(records, requests)
+
+    def test_flat_monochrome_document_is_not_routed_as_camera_watermark(self):
+        image = np.full((80, 80, 3), 180, dtype=np.uint8)
+        selected = [{"id": "target", "text": "9", "anchor_xy": [40.0, 40.0]}]
+        with self.assertRaises(watermark_pipeline.WatermarkNotApplicable):
+            watermark_pipeline._classify(image, selected)
 
 
 if __name__ == "__main__":

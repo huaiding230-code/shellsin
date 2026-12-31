@@ -14,7 +14,7 @@ These are two separate phases of up to three attempts each. If the second phase 
 
 | Photo / watermark | Case | Result |
 |---|---|---|
-| `101087.jpg`, light/varied background, white core + gray shadow | single `9 -> 7` | **Final precision PASS**: core binary stroke-width error 0.000 px; final edge-distribution MAE 0.000783 px (7 quantiles); baseline error 0.000 px; center error 0.000 px; final-composite local pixel readback is `7`; outside-allowed changes 0; protected-neighbor changes 0; no generated-stroke/protection overlap. |
+| `101087.jpg`, light/varied background, white core + gray shadow | single `9 -> 7` | **Final precision PASS**: core binary stroke-width error 0.000 px; final edge-distribution MAE 0.000783 (7 quantiles; dimensionless normalized MAE); baseline error 0.000 px; center error 0.000 px; final-composite local pixel readback is `7`; outside-allowed changes 0; protected-neighbor changes 0; no generated-stroke/protection overlap. |
 | `1982.png`, dark textured background, white watermark | single `9 -> 7` | PASS, same-row real-pixel donor, no scaling. |
 | same | two `9 -> 7` in a batch | PASS; both targets read back as `7`; forward/reverse order output pixel diff 0. |
 | same | 12 targets to `7` | PASS; all target readbacks pass; forward/reverse order output pixel diff 0. |
@@ -37,7 +37,27 @@ The light-photo `9 -> 0` donor experiment is retained as a failure diagnostic, n
 - Only white watermark text has passed so far. No colored-text watermark case is claimed passed.
 - The exact full-resolution fixtures and full PNG outputs remain in the local test bundle and are identified above by SHA-256. They are not duplicated in this Git text record.
 
-## APK integration boundary
+## Android adapter integration (source-wired; device verification pending)
 
-The current APK production chain remains `PythonReferenceReplacement.kt -> gpt_android_reference_adapter.py -> gpt_reference_receipt_pipeline.py`. The Q7 watermark harness is currently an isolated research path and has **not** been wired into that production chain. Adding this record under `Canvas/scripts/` triggers the existing APK workflow, but the APK rebuild still contains the current production algorithm. Do not call this research path APK-integrated until the entry point is connected and Android/phone verification is complete.
+The camera-watermark route is now connected to the actual APK call chain:
+
+`PythonReferenceReplacement.kt -> gpt_android_reference_adapter.py -> gpt_android_watermark_pipeline.py`
+
+The adapter first classifies the selected pixels. Only `WatermarkNotApplicable` returns to the legacy reference path. Once a watermark style is positively classified, any render, geometry, threshold, readback, or pixel-audit failure is returned as a hard failure; it is not silently retried through the old algorithm. The helper is packaged as a hash-checked compressed Python module so Chaquopy imports it through the existing `Canvas/scripts` source set.
+
+The font bundle builder now includes the licensed Roboto Light face used by the verified white-core/gray-shadow route. Kotlin now excludes `coverage_stroke` from the threshold maximum only when the report explicitly sets `coverage_stroke_comparable=false`; that value remains visible as a diagnostic and is not silently erased.
+
+### Route-level local results
+
+The locally exercised APK-adapter route contract used the Q7 research engine snapshot with the same helper module and Android request/hint JSON shape:
+
+- Light photo `9 -> 7`: final target readback `7`; binary stroke error 0.000 px; edge-profile MAE 0.000543; baseline and center errors 0.000 px; outside-allowed changes 0; protected-neighbor changes 0. Coverage delta 0.398475 px is explicitly diagnostic-only because the source ROI includes gray shadow.
+- Dark textured photo, two `9 -> 7`: both target readbacks exact; outside, protected-neighbor, and claimed/protected overlap counts all 0.
+- Dark textured photo, 12 targets to `7`: 12/12 exact readbacks; forward and reverse order output images were pixel-identical (difference 0); outside, protected-neighbor, and claimed/protected overlap counts all 0.
+
+Full output hashes and environment details are in `android_route_test_results.json`. The fixture images remain in the separately preserved watermark research bundle and are identified by SHA-256 above.
+
+### Verification limits
+
+These are local Python route tests against the Q7 research-engine snapshot, not a local run against the APK's compressed XZ engine asset. The newly wired adapter, Kotlin threshold gate, and Roboto Light build asset still require the triggered CI build to validate packaging/compilation. No emulator or phone test has been run. The previous light-photo whole-row OCR mismatch remains documented; only local target readback is exact. Only white watermark text is verified. The dark textured path currently requires an exact same-row donor; missing-donor font fallback and colored watermark cases are not yet verified.
 

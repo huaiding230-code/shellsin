@@ -29,7 +29,9 @@
   "engine": {
     "name": "gpt_style_redraw_engine_q7.py",
     "sha256": "f823b9babe51b2e3346a2bb0742b4dbd790829ad7de16f0902c8964a888dd436",
-    "version": "style-redraw-0.4.4-sparse-independent-font-outline-common-cap-height-0.01px"
+    "version": "style-redraw-0.4.4-sparse-independent-font-outline-common-cap-height-0.01px",
+    "android_route_source_sha256": "f2973d3141e72dbc69e8c181a81607e34e3605920cfb3012eb56a117379a2d13",
+    "android_route_loader_sha256": "c2a8780994d3ec545e4d1aad32b46abbdad50bfc3b6ca0442e9aca7214ab22b7"
   },
   "fixtures": [
     {
@@ -83,6 +85,40 @@
       "status": "pass",
       "reverse_order_pixel_diff": 0,
       "output_sha256": "6085f080ef4447030162fdfc3e019b5b57fd6be3ea8c316d49a8b0433c813be8"
+    },
+    {
+      "case": "Android-route light photo 9->7",
+      "status": "final_precision_pass_local_q7_engine",
+      "binary_stroke_error_px": 0,
+      "edge_profile_mae": 0.000543,
+      "baseline_error_px": 0,
+      "center_error_px": 0,
+      "coverage_stroke_diagnostic_px": 0.39847517013549805,
+      "coverage_stroke_comparable": false,
+      "final_composite_local_readback": "7",
+      "independent_local_tesseract_readback": "7",
+      "outside_allowed_pixels": 0,
+      "protected_neighbor_changes": 0,
+      "output_sha256": "39f3cb12b08fc5f7e843c957be84c7c9ca5d87f47a4b5a0bd31082ebbe912f0e"
+    },
+    {
+      "case": "Android-route dark texture two 9s->7",
+      "status": "pass_local_q7_engine",
+      "exact_target_readbacks": 2,
+      "outside_allowed_pixels": 0,
+      "protected_neighbor_changes": 0,
+      "claimed_neighbor_overlap_pixels": 0,
+      "output_sha256": "5ba4996373992598ba3456974442e4c27c2c1cb724534c2cd0e44b889dd971a4"
+    },
+    {
+      "case": "Android-route dark texture 12 targets->7, forward/reverse order",
+      "status": "pass_local_q7_engine",
+      "exact_target_readbacks": 12,
+      "reverse_order_pixel_difference": 0,
+      "outside_allowed_pixels": 0,
+      "protected_neighbor_changes": 0,
+      "claimed_neighbor_overlap_pixels": 0,
+      "output_sha256": "c8750ba0a86a65d74a62b2775359e814af1d97da643f4f5459a9f6bdf274f694"
     }
   ],
   "failures": [
@@ -93,9 +129,24 @@
     }
   ],
   "limitations": [
-    "Whole-row OCR mismatch remains in the light-photo 9->7 result; only local target final-pixel readback is exact.",
-    "Coverage-width delta is diagnostic-only because the source ROI includes gray shadow; comparable binary white-core stroke width and edge distribution are strict metrics.",
+    "The light-photo whole-row OCR mismatch from the earlier test remains recorded; the current route test proves local target readback only.",
+    "Coverage-width delta is diagnostic-only in the light-photo case because the measured source ROI includes gray shadow; comparable binary white-core stroke width, edge profile, baseline and center are strict metrics.",
     "Only white watermark text is verified; no colored watermark sample has passed.",
-    "The Q7 research harness is not integrated into APK production; this commit triggers the current production APK build only."
-  ]
+    "The dark textured route currently requires an exact same-row donor; no-donor font fallback is not yet verified.",
+    "Local route tests used the Q7 research-engine source; the APK's compressed XZ engine asset still requires CI validation.",
+    "No Android emulator or phone runtime test has been completed."
+  ],
+  "android_integration": {
+    "status": "source_wired_ci_build_pending_device_verification",
+    "entry_chain": [
+      "PythonReferenceReplacement.kt",
+      "gpt_android_reference_adapter.py",
+      "gpt_android_watermark_pipeline.py"
+    ],
+    "routing_policy": "Only WatermarkNotApplicable may use legacy fallback; classified watermark failures are hard failures.",
+    "kotlin_coverage_policy": "coverage_stroke participates in threshold maximum unless coverage_stroke_comparable=false is explicitly reported.",
+    "local_runtime": "Q7 research engine snapshot; not the APK compressed XZ engine asset",
+    "emulator_tested": false,
+    "phone_tested": false
+  }
 }

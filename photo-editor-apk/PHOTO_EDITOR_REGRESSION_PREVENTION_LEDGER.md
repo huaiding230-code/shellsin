@@ -331,3 +331,27 @@
 - Q7 水印专项脚本目前是独立研究验证路径，尚未连接到上述 APK 生产入口，也没有移植为 APK 运行代码。
 - 本节的研究材料索引保存到 `photo-editor-apk/Canvas/scripts/watermark_research/`，让本次提交触发 `photo-editor-apk` 的现有 APK 工作流；这次构建会重建当前正式生产算法，**不能声称新水印研究算法已经进入 APK**。
 - 当前阶段应继续：让用户看已通过的浅色照片输出；继续补非白色水印和更多真实照片背景；随后再将经过验证的水印分支接入 APK 生产调用链，并单独完成 Android/真机验证。
+
+
+## 9. 2026-12-31：相机水印 APK 路由整合（源码已接线，设备验收待完成）
+
+### 正式入口变更
+
+- 正式 Kotlin 调用仍由 `PythonReferenceReplacement.kt` 进入 `gpt_android_reference_adapter.py`；adapter 现在会先尝试加载 `gpt_android_watermark_pipeline.py`。
+- 路由只有在像素证据不符合水印分类时才抛出 `WatermarkNotApplicable` 并允许旧路径接手。水印分类一旦成立，任何渲染、阈值、最终回读或像素审计失败都会硬失败，禁止静默落回旧算法。
+- 浅色照片采用白色字芯与灰色阴影分层；几何取自全图像素分组，OCR 只作为语义标签和锚点。暗纹理底图使用同行、同字符真实供体，不缩放，保留像素残差。
+- Roboto Light 已加入压缩字体包的候选字体；Kotlin 只在 `coverage_stroke_comparable=false` 被显式声明时排除 coverage 诊断值的阈值参与，仍保留报告值。
+
+### 本地真实图片结果（Q7 本地引擎，不等同 APK XZ 引擎验证）
+
+- `101087.jpg`：单个 `9→7`，最终字芯回读 7；binary stroke error 0.000 px；edge-profile MAE 0.000543；baseline/center 误差均为 0.000 px；图外变化 0、受保护邻字变化 0。coverage 0.398475 px 因源 ROI 混入灰色阴影而标记为不可比诊断项。
+- `1982.png`：两个 `9→7` 同批次回读均正确，图外/邻字/重叠均为 0。
+- `1982.png`：12 个目标全部替换为 7，12/12 回读正确；正序/逆序结果逐像素一致，差异 0；图外/邻字/重叠均为 0。
+- 输出 SHA-256、源图 SHA-256、Q7 引擎 SHA、路由源码 SHA 和运行环境保存在 `Canvas/scripts/watermark_research/android_route_test_results.json`。
+
+### 尚未声称通过的范围
+
+- 本地测试运行的是 Q7 实验引擎源码，不是 APK 内压缩的 XZ 引擎；本次 CI 构建必须验证 Python 模块、字体资源和 Kotlin 接口能否在实际生产工程打包。
+- 尚未进行模拟器或手机测试；本次构建成功也不能替代手机端视觉验收。
+- 浅色照片此前整行 OCR 不匹配的问题仍然保留记录，本轮证明的是目标局部最终像素回读。
+- 目前仅白色水印通过；暗纹理水印路径需要精确同行供体，无供体绘制回退和彩色水印尚未验收。
