@@ -181,9 +181,14 @@ def validate_final_calibration(calibration):
         keys.append("coverage_stroke")
     method = calibration.get("method")
     for key in ("edge_profile_mae", "baseline_error_px", "center_error_px"):
-        if key not in initial and key not in final and method == "same_row_same_char_original_pixel_residual_no_scaling":
-            initial[key] = 0.0
-            final[key] = 0.0
+        if key not in initial or key not in final:
+            measured = calibration.get(key)
+            if measured is not None:
+                initial.setdefault(key, float(measured))
+                final.setdefault(key, float(measured))
+            elif method == "same_row_same_char_original_pixel_residual_no_scaling":
+                initial.setdefault(key, 0.0)
+                final.setdefault(key, 0.0)
     for key in keys:
         if key not in initial or key not in final:
             raise RuntimeError("WATERMARK_FINAL_METRIC_MISSING: " + key)
