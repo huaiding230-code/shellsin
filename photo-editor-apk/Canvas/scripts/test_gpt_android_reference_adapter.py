@@ -475,6 +475,37 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         self.assertTrue(report["exclusive_after_partition"])
         self.assertEqual(0, int(np.count_nonzero(np.sum(np.stack(owned), axis=0) > 1)))
 
+    def test_camera_watermark_core_overlap_17_pixel_fringe_is_assigned_to_nearest_seed(self):
+        # This is the exact geometry reported by the phone failure:
+        # target core [1789,3772,64,110], protected collision [1851,3789,2,9],
+        # with one pixel absent from that 2x9 fringe (17 pixels total).
+        labels = np.zeros((4000, 3008), dtype=np.int32)
+        labels[3780:3784, 1790:1794] = 1
+        labels[3792:3796, 1852:1853] = 2
+
+        target = np.ones((110, 64), dtype=np.uint8)
+        target[17, 62] = 0
+        neighbor = np.ones((9, 2), dtype=np.uint8)
+        neighbor[0, 0] = 0
+        cores, boxes, locals_, report = watermark_pipeline._partition_overlapping_core_masks_by_nearest_shadow_seed(
+            [target, neighbor],
+            [(1789, 3772), (1851, 3789)],
+            [(0, 0, 64, 110), (0, 0, 2, 9)],
+            [
+                {"x": 1789, "y": 3772, "w": 64, "h": 110, "labels": [1]},
+                {"x": 1852, "y": 3792, "w": 1, "h": 4, "labels": [2]},
+            ],
+            labels,
+        )
+        self.assertEqual(17, report["overlap_pixels_before"])
+        self.assertEqual(0, report["overlap_pixels_after"])
+        self.assertTrue(report["exclusive_after_partition"])
+        self.assertEqual(17, int(cores[1].sum()))
+        self.assertEqual(0, int(cores[0][17:26, 62:64].sum()))
+        self.assertEqual((1789, 3772, 64, 110), boxes[0])
+        self.assertEqual((1851, 3789, 2, 9), boxes[1])
+        self.assertEqual(17, report["reassigned_pixels"])
+
     def test_shadow_ring_model_recovers_radius_blur_and_opacity(self):
         height = width = 100
         full_core = np.zeros((height, width), np.uint8)
