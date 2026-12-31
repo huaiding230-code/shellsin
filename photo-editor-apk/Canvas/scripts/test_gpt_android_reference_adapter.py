@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import json
+import zipfile
 from pathlib import Path
 import unittest
 
@@ -218,18 +220,22 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         y1 = max(item[3] for item in boxes)
         segment = {"x": x0, "y": y0, "w": x1-x0, "h": y1-y0,
                    "labels": selected}
-        shadow, core, _core_box, _local_box = watermark_pipeline._bright_core(
-            gray, labels, segment
+        background_est = cv2.medianBlur(gray, 41).astype(np.float32)
+        shadow, core, _core_box, _local_box, origin = watermark_pipeline._bright_core(
+            gray, labels, segment, background_est
         )
-        source_white = gray[y0:y1, x0:x1] >= 245
-        recovered = int(np.count_nonzero((core > 0) & source_white))
-        total = int(np.count_nonzero(source_white))
+        ex, ey = origin
+        core_h, core_w = core.shape
+        source_white_expanded = gray[ey:ey+core_h, ex:ex+core_w] >= 245
+        recovered = int(np.count_nonzero((core > 0) & source_white_expanded))
+        total = int(np.count_nonzero(source_white_expanded))
+        source_white_legacy = gray[y0:y1, x0:x1] >= 245
         legacy_support = cv2.dilate(
             shadow, np.ones((7, 7), np.uint8)
         ) > 0
-        legacy_core = (gray[y0:y1, x0:x1] >= 245) & legacy_support
-        legacy_recovered = int(np.count_nonzero(legacy_core & source_white))
-        legacy_coverage = legacy_recovered / max(1, total)
+        legacy_core = source_white_legacy & legacy_support
+        legacy_recovered = int(np.count_nonzero(legacy_core & source_white_legacy))
+        legacy_coverage = legacy_recovered / max(1, int(np.count_nonzero(source_white_legacy)))
         new_coverage = recovered / max(1, total)
         self.assertLess(legacy_coverage, 0.90)
         self.assertGreaterEqual(new_coverage, 0.98)
@@ -265,7 +271,9 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
             ProbeEngine(), "5", placed, 0, 5.0, target_width, 0.0, 0.0
         )
         self.assertEqual(3, result["attempts"])
-        self.assertEqual([-0.25, 0.0, 0.25], result["offsets"])
+        self.assertEqual(3, len(result["offsets"]))
+        expected_correction = 5.0 - watermark_pipeline._subpixel_alpha_x_center(placed)
+        self.assertAlmostEqual(expected_correction, result["offsets"][1], places=5)
         self.assertLess(result["center_error"], 0.01)
         self.assertLess(result["binary_stroke_error"], 0.01)
 
@@ -433,6 +441,95 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         result = watermark_pipeline.validate_final_calibration(report)
         self.assertEqual(3, result["phase_two_attempts"])
         self.assertAlmostEqual(0.02, result["final_max"])
+
+    def test_detached_baseline_shadow_fragment_is_assigned_to_the_unique_glyph(self):
+        stats = np.asarray([
+            [0, 0, 0, 0, 0],
+            [918, 1988, 26, 2, 41],
+            [990, 1988, 26, 2, 36],
+            [900, 1998, 3, 2, 6],
+        ], dtype=np.int32)
+        segments = [{"labels": [10]}, {"labels": [11]}]
+        core_boxes = [(916, 1941, 33, 46), (988, 1941, 33, 46)]
+        assigned = watermark_pipeline._assign_baseline_fragments_to_glyphs(
+            stats, segments, core_boxes, (900, 1900, 1040, 2020)
+        )
+        self.assertEqual([1], [x["label"] for x in assigned[0]])
+        self.assertEqual([2], [x["label"] for x in assigned[1]])
+        self.assertEqual([], assigned.get(2, []))
+
+    def test_overlapping_soft_shadow_halos_are_partitioned_by_nearest_core(self):
+        core_a = np.zeros((30, 30), np.uint8)
+        core_b = np.zeros((30, 30), np.uint8)
+        core_a[10:20, 5:15] = 1
+        core_b[10:20, 5:15] = 1
+        owned, roi, report = watermark_pipeline._partition_shadow_halos_by_nearest_core(
+            [core_a, core_b], [(20, 20), (35, 20)],
+            [(5, 10, 15, 20), (5, 10, 15, 20)],
+            [np.ones((30, 30), np.uint8), np.ones((30, 30), np.uint8)],
+            [(20, 20, 30, 30), (35, 20, 30, 30)],
+        )
+        self.assertEqual((20, 20, 45, 30), roi)
+        self.assertEqual(1, int(owned[0][15, 16]))
+        self.assertEqual(1, int(owned[1][15, 18]))
+        self.assertTrue(report["exclusive_after_partition"])
+        self.assertEqual(0, int(np.count_nonzero(np.sum(np.stack(owned), axis=0) > 1)))
+
+    def test_shadow_ring_model_recovers_radius_blur_and_opacity(self):
+        height = width = 100
+        full_core = np.zeros((height, width), np.uint8)
+        full_core[25:71, 35:65] = 1
+        radius, sigma, opacity = 3, 0.75, 0.66
+        ring = np.clip(
+            cv2.dilate(full_core, np.ones((2*radius+1, 2*radius+1), np.uint8)).astype(np.float32)
+            - full_core.astype(np.float32), 0.0, 1.0
+        )
+        ring = cv2.GaussianBlur(ring, (0, 0), sigma) * opacity
+        background = np.full((height, width, 3), 215, np.uint8)
+        shadow_color = np.asarray([164, 165, 165], np.float32)
+        source = background.astype(np.float32) * (1-ring[:, :, None])
+        source += shadow_color[None, None, :] * ring[:, :, None]
+        source[full_core > 0] = 255
+        source = np.clip(source, 0, 255).astype(np.uint8)
+        owned = ((ring > 0.02) | (full_core > 0)).astype(np.uint8)
+        core_roi = full_core[25:71, 35:65].copy()
+        model = watermark_pipeline._fit_row_shadow_ring_parameters(
+            source, background, shadow_color, [core_roi], [(35, 25)],
+            [(0, 0, 30, 46)], [owned], (0, 0, width, height),
+            [(35, 25, 30, 46)]
+        )
+        self.assertEqual(3, model["radius_px"])
+        self.assertIn(model["sigma_px"], (0.5, 0.75, 1.0))
+        self.assertAlmostEqual(0.66, model["opacity"], delta=0.12)
+
+    def test_camera_watermark_font_bundle_includes_inter_display_medium(self):
+        bundle = ROOT / "app" / "src" / "main" / "assets" / "gpt_style_fonts_v044_subset.zip"
+        with zipfile.ZipFile(bundle) as archive:
+            names = set(archive.namelist())
+            self.assertIn("inter_display_medium.otf", names)
+            self.assertIn("LICENSE-fonts-inter.txt", names)
+            font_map = json.loads(archive.read("font_paths.json"))
+            self.assertIn("inter_display_medium.otf", font_map["5"])
+
+    def test_final_visual_readback_rejects_mask_iou_below_095(self):
+        class ProbeEngine:
+            EXPECTED_HOLES = {"5": 0}
+            @staticmethod
+            def _hole_count(_mask):
+                return 0
+        background = np.full((48, 48, 3), 215, np.uint8)
+        output = background.copy()
+        expected_core = np.zeros((48, 48), np.float32)
+        expected_core[15:25, 15:25] = 1.0
+        output[15:25, 15:24] = 255
+        shadow_alpha = np.zeros((48, 48), np.float32)
+        result = watermark_pipeline._composite_white_core_readback(
+            output, background, np.asarray([255,255,255],np.float32),
+            np.asarray([164,165,165],np.float32), shadow_alpha,
+            expected_core, (15,15,10,10), "5", ProbeEngine(), run_ocr=False
+        )
+        self.assertLess(result["mask_iou"], 0.95)
+        self.assertFalse(result["exact"])
 
 
 if __name__ == "__main__":
