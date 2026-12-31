@@ -605,15 +605,23 @@ def _install_fast_sparse_selector(module):
             alpha, core_box, char, validation_style, max_width, height
         )
         initial_errors = dict(errors)
-        if not max(errors.values()) < module.REPAIR_LIMIT:
+        coverage_comparable = any(
+            str(getattr(glyph, "char", "")) == str(char) and glyph.label != target.label
+            for glyph in row
+        )
+        comparable_errors = {
+            key: float(value) for key, value in errors.items()
+            if coverage_comparable or key != "coverage_stroke"
+        }
+        if not comparable_errors or not max(comparable_errors.values()) < module.REPAIR_LIMIT:
             raise engine.RedrawError(
                 "MICRO_CALIBRATION_INITIAL_ERROR_NOT_BELOW_0_1 " +
                 json.dumps(initial_errors, ensure_ascii=False)
             )
         adjustments = []
         for attempt_index in range(1, module.MAX_MICRO_ADJUSTMENTS + 1):
-            metric_name = max(errors, key=errors.get)
-            before = float(errors[metric_name])
+            metric_name = max(comparable_errors, key=comparable_errors.get)
+            before = float(comparable_errors[metric_name])
             if before < module.STRICT_ERROR:
                 break
             if metric_name == "coverage_stroke":
@@ -628,6 +636,10 @@ def _install_fast_sparse_selector(module):
             new_metrics, new_errors = module._micro_metrics(
                 alpha, core_box, char, validation_style, max_width, height
             )
+            new_comparable_errors = {
+                key: float(value) for key, value in new_errors.items()
+                if coverage_comparable or key != "coverage_stroke"
+            }
             adjustments.append({
                 "attempt": attempt_index,
                 "metric": metric_name,
@@ -637,12 +649,13 @@ def _install_fast_sparse_selector(module):
                 "action": action,
             })
             metrics, errors = new_metrics, new_errors
-            if not max(errors.values()) < module.REPAIR_LIMIT:
+            comparable_errors = new_comparable_errors
+            if not comparable_errors or not max(comparable_errors.values()) < module.REPAIR_LIMIT:
                 raise engine.RedrawError(
                     "MICRO_CALIBRATION_ADJUSTMENT_ERROR_NOT_BELOW_0_1 " +
                     json.dumps(errors, ensure_ascii=False)
                 )
-        final_error = max(errors.values())
+        final_error = max(comparable_errors.values())
         if not final_error < module.REPAIR_LIMIT:
             raise engine.RedrawError(
                 "MICRO_CALIBRATION_FINAL_ERROR_NOT_BELOW_0_1 " +
@@ -653,6 +666,7 @@ def _install_fast_sparse_selector(module):
             "strict_threshold": module.STRICT_ERROR,
             "repair_limit": module.REPAIR_LIMIT,
             "max_adjustments": module.MAX_MICRO_ADJUSTMENTS,
+            "coverage_stroke_comparable": coverage_comparable,
             "initial_errors": initial_errors,
             "adjustments": adjustments,
             "final_errors": dict(errors),

@@ -16,8 +16,9 @@ FONT_CANDIDATES = {
     "roboto_condensed.ttf": ("RobotoCondensed-Light.ttf", "Roboto-Regular.ttf"),
     "arimo.ttf": ("Arimo-Regular.ttf", "Carlito-Regular.ttf", "Tinos-Regular.ttf"),
     "dejavu_sans.ttf": ("DejaVuSans.ttf",),
+    "nanum_square.ttf": ("NanumSquareR.ttf",),
 }
-LICENSE_PACKAGE_HINTS = ("liberation2", "noto-core", "roboto-unhinted", "croscore", "dejavu-core")
+LICENSE_PACKAGE_HINTS = ("liberation2", "noto-core", "roboto-unhinted", "croscore", "dejavu-core", "fonts-nanum")
 ASCII = "".join(chr(code) for code in range(32, 127))
 SUPPORTED_CHARS = ASCII[1:]
 

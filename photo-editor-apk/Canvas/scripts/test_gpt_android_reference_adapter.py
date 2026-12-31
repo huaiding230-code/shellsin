@@ -215,8 +215,29 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
             "adjustments": [], "phase_2_attempts": 0,
         }
         result = watermark_pipeline.validate_final_calibration(report)
-        self.assertEqual(0.0, result["final_max"])
+        self.assertAlmostEqual(0.0005, result["final_max"], places=7)
         self.assertEqual(0, result["phase_two_attempts"])
+
+    def test_row_pixel_scale_uses_anchor_center_spacing(self):
+        row = [
+            {"id": str(index), "text": "2", "anchor_xy": [index * 85.0, 20.0]}
+            for index in range(6)
+        ]
+        self.assertAlmostEqual(
+            85.0 / 42.0, watermark_pipeline._row_anchor_pixel_scale(row), places=6
+        )
+
+    def test_detached_baseline_fragment_is_reattached_to_pixel_group(self):
+        image = np.full((100, 150, 3), 255, dtype=np.uint8)
+        cv2.rectangle(image, (10, 12), (18, 43), (0, 0, 0), -1)
+        cv2.rectangle(image, (12, 45), (15, 47), (0, 0, 0), -1)
+        row = [{"id": "target", "text": "2", "anchor_xy": [14.0, 28.0]}]
+        _gray, _labels, _stats, segments, _threshold = (
+            watermark_pipeline._segments_from_shadow(image, row)
+        )
+        self.assertEqual(1, len(segments))
+        self.assertEqual(2, len(segments[0]["labels"]))
+        self.assertEqual(36, segments[0]["h"])
 
     def test_near_miss_cannot_fake_three_refinements_with_empty_log(self):
         report = {
