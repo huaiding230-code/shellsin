@@ -1,0 +1,101 @@
+{
+  "date": "2026-12-31",
+  "scope": "camera/photo watermarks only",
+  "threshold_policy": {
+    "phase_1": {
+      "condition": "error >= 0.1 px",
+      "status": "not passed",
+      "max_repair_attempts": 3,
+      "retry_source": "immutable original"
+    },
+    "phase_2": {
+      "condition": "0.01 px <= error < 0.1 px",
+      "status": "current-stage pass; visual review allowed",
+      "max_refinement_attempts": 3,
+      "goal": "error < 0.01 px"
+    },
+    "final": {
+      "condition": "error < 0.01 px",
+      "status": "final precision pass; stop"
+    }
+  },
+  "environment": {
+    "python": "3.13.5",
+    "numpy": "2.3.5",
+    "opencv": "4.13.0",
+    "tesseract": "available",
+    "font": "Roboto Light"
+  },
+  "engine": {
+    "name": "gpt_style_redraw_engine_q7.py",
+    "sha256": "f823b9babe51b2e3346a2bb0742b4dbd790829ad7de16f0902c8964a888dd436",
+    "version": "style-redraw-0.4.4-sparse-independent-font-outline-common-cap-height-0.01px"
+  },
+  "fixtures": [
+    {
+      "file": "101087.jpg",
+      "dimensions": [
+        1540,
+        2048
+      ],
+      "sha256": "001dccb477eefd3647e9ed32ba3171e77aa458785b7b0f4db367a35959f344cb",
+      "description": "light photo background, white watermark core, gray shadow"
+    },
+    {
+      "file": "1982.png",
+      "dimensions": [
+        530,
+        284
+      ],
+      "sha256": "c36e10bcf7a2b4b819f9c111b1c4261d513ea8951e2c67aebc41c5fead7757dd",
+      "description": "dark textured photo background, white watermark"
+    }
+  ],
+  "passes": [
+    {
+      "case": "101087 light photo 9->7",
+      "status": "final_precision_pass",
+      "stroke_width_error_px": 0,
+      "edge_distribution_mae_px": 0.000783,
+      "edge_quantiles": 7,
+      "baseline_error_px": 0,
+      "center_error_px": 0,
+      "local_final_pixel_readback": "7",
+      "outside_allowed_pixels": 0,
+      "protected_neighbor_changes": 0,
+      "whole_row_ocr_match": false,
+      "output_sha256": "ea97a0a224d61e04ad56f686a1656ae81f2a410bf6742bd12f1ba631b927f50a"
+    },
+    {
+      "case": "1982 dark texture single 9->7",
+      "status": "pass",
+      "same_row_real_pixel_donor": true,
+      "no_scaling": true
+    },
+    {
+      "case": "1982 dark texture two 9s->7",
+      "status": "pass",
+      "reverse_order_pixel_diff": 0,
+      "output_sha256": "7dc1490c36a465423b6388ef130d368e9809d6e79f6d025120af33d02ff69c8f"
+    },
+    {
+      "case": "1982 dark texture 12 targets->7",
+      "status": "pass",
+      "reverse_order_pixel_diff": 0,
+      "output_sha256": "6085f080ef4447030162fdfc3e019b5b57fd6be3ea8c316d49a8b0433c813be8"
+    }
+  ],
+  "failures": [
+    {
+      "case": "101087 light photo 9->0",
+      "status": "failed_diagnostic_only",
+      "reason": "local readback was 0 but whole-row OCR did not match"
+    }
+  ],
+  "limitations": [
+    "Whole-row OCR mismatch remains in the light-photo 9->7 result; only local target final-pixel readback is exact.",
+    "Coverage-width delta is diagnostic-only because the source ROI includes gray shadow; comparable binary white-core stroke width and edge distribution are strict metrics.",
+    "Only white watermark text is verified; no colored watermark sample has passed.",
+    "The Q7 research harness is not integrated into APK production; this commit triggers the current production APK build only."
+  ]
+}
