@@ -183,9 +183,9 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
 
     def test_white_core_scan_recovers_full_stroke_inside_gray_shadow(self):
         # The white core is deliberately much wider than the dark shadow ring.
-        # A 7x7 dilation only catches edge pixels and leaves the old glyph
+        # A 7x7 dilation only catches the edge pixels and leaves the old glyph
         # center outside the repair mask; the pixel-height-scaled support must
-        # recover the complete bright stroke.
+        # recover the full bright stroke.
         image = np.full((140, 190, 3), 220, dtype=np.uint8)
         font = cv2.FONT_HERSHEY_SIMPLEX
         cv2.putText(image, "2", (35, 105), font, 2.2,
@@ -218,13 +218,50 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         source_white = gray[y0:y1, x0:x1] >= 245
         recovered = int(np.count_nonzero((core > 0) & source_white))
         total = int(np.count_nonzero(source_white))
-        legacy_support = cv2.dilate(shadow, np.ones((7, 7), np.uint8)) > 0
+        legacy_support = cv2.dilate(
+            shadow, np.ones((7, 7), np.uint8)
+        ) > 0
         legacy_core = (gray[y0:y1, x0:x1] >= 245) & legacy_support
         legacy_recovered = int(np.count_nonzero(legacy_core & source_white))
         legacy_coverage = legacy_recovered / max(1, total)
         new_coverage = recovered / max(1, total)
         self.assertLess(legacy_coverage, 0.90)
         self.assertGreaterEqual(new_coverage, 0.98)
+
+    def test_subpixel_center_removes_half_pixel_bbox_parity_error(self):
+        # The >=50% binary bbox has five columns and its midpoint is 5.5px,
+        # while the two interpolated 50% alpha edges are centered at 5.0px.
+        # The old integer bbox metric incorrectly rejected this valid center.
+        profile = np.asarray([0.0, 0.0, 0.499, 1.0, 1.0, 1.0, 1.0, 0.5, 0.0],
+                             dtype=np.float32)
+        alpha = np.tile(profile[None, :], (12, 1))
+        binary = alpha >= 0.5
+        yy, xx = np.where(binary)
+        bbox_center = (float(xx.min()) + float(xx.max()) + 1.0) / 2.0
+        measured_center = watermark_pipeline._subpixel_alpha_x_center(alpha)
+        self.assertAlmostEqual(5.5, bbox_center, places=6)
+        self.assertAlmostEqual(5.001, measured_center, places=3)
+        self.assertGreaterEqual(abs(bbox_center-5.0), 0.49)
+        self.assertLess(abs(measured_center-5.0), 0.01)
+
+    def test_phase1_center_refinement_executes_three_safe_trials(self):
+        profile = np.asarray([0.0, 0.0, 0.499, 1.0, 1.0, 1.0, 1.0, 0.5, 0.0],
+                             dtype=np.float32)
+        placed = np.tile(profile[None, :], (12, 1)) * 255.0
+        binary = (placed >= 128).astype(np.uint8)
+        class ProbeEngine:
+            EXPECTED_HOLES = {"5": 0}
+            _stroke_width = staticmethod(watermark_pipeline._stroke_width)
+            _hole_count = staticmethod(lambda _mask: 0)
+
+        target_width = float(ProbeEngine._stroke_width(binary))
+        result = watermark_pipeline._phase1_refine_horizontal(
+            ProbeEngine(), "5", placed, 0, 5.0, target_width, 0.0, 0.0
+        )
+        self.assertEqual(3, result["attempts"])
+        self.assertEqual([-0.25, 0.0, 0.25], result["offsets"])
+        self.assertLess(result["center_error"], 0.01)
+        self.assertLess(result["binary_stroke_error"], 0.01)
 
     def test_multi_row_selection_is_not_misclassified_as_single_watermark_row(self):
         records = [
