@@ -181,6 +181,51 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         self.assertTrue(callable(watermark_pipeline.replace_batch_from_android_bytes))
         self.assertEqual(0.01, 0.01)
 
+    def test_white_core_scan_recovers_full_stroke_inside_gray_shadow(self):
+        # The white core is deliberately much wider than the dark shadow ring.
+        # A 7x7 dilation only catches edge pixels and leaves the old glyph
+        # center outside the repair mask; the pixel-height-scaled support must
+        # recover the complete bright stroke.
+        image = np.full((140, 190, 3), 220, dtype=np.uint8)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        cv2.putText(image, "2", (35, 105), font, 2.2,
+                    (164, 164, 164), 16, cv2.LINE_AA)
+        cv2.putText(image, "2", (35, 105), font, 2.2,
+                    (255, 255, 255), 7, cv2.LINE_AA)
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        _threshold, binary = cv2.threshold(
+            gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU
+        )
+        count, labels, stats, _centers = cv2.connectedComponentsWithStats(
+            (binary > 0).astype(np.uint8), 8
+        )
+        selected = []
+        boxes = []
+        for label in range(1, count):
+            x, y, w, h, area = map(int, stats[label])
+            if x < 150 and y < 130 and h > 3 and area >= 4:
+                selected.append(label)
+                boxes.append((x, y, x + w, y + h))
+        x0 = min(item[0] for item in boxes)
+        y0 = min(item[1] for item in boxes)
+        x1 = max(item[2] for item in boxes)
+        y1 = max(item[3] for item in boxes)
+        segment = {"x": x0, "y": y0, "w": x1-x0, "h": y1-y0,
+                   "labels": selected}
+        shadow, core, _core_box, _local_box = watermark_pipeline._bright_core(
+            gray, labels, segment
+        )
+        source_white = gray[y0:y1, x0:x1] >= 245
+        recovered = int(np.count_nonzero((core > 0) & source_white))
+        total = int(np.count_nonzero(source_white))
+        legacy_support = cv2.dilate(shadow, np.ones((7, 7), np.uint8)) > 0
+        legacy_core = (gray[y0:y1, x0:x1] >= 245) & legacy_support
+        legacy_recovered = int(np.count_nonzero(legacy_core & source_white))
+        legacy_coverage = legacy_recovered / max(1, total)
+        new_coverage = recovered / max(1, total)
+        self.assertLess(legacy_coverage, 0.90)
+        self.assertGreaterEqual(new_coverage, 0.98)
+
     def test_multi_row_selection_is_not_misclassified_as_single_watermark_row(self):
         records = [
             {"id": "top", "text": "9", "anchor_xy": [20.0, 15.0]},
