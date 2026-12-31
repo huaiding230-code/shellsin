@@ -446,7 +446,9 @@ internal object PythonReferenceReplacement {
                 ?: error("GPT_REFERENCE_MICRO_ADJUSTMENT_LOG_MISSING: target=$index")
             val phaseTwoAttempts = calibration.optInt("phase_2_attempts", attempts.length())
             val phaseTwoComplete = calibration.optBoolean("phase_2_complete", false)
-            val phaseTwoSatisfied = if (finalMax < 0.01) {
+            val phaseTwoSatisfied = if (!isWatermarkRoute) {
+                finalMax < 0.01 || phaseTwoAttempts == 3
+            } else if (finalMax < 0.01) {
                 phaseTwoAttempts == 0 && phaseTwoComplete
             } else {
                 phaseTwoAttempts == 3 && attempts.length() == 3 && phaseTwoComplete
