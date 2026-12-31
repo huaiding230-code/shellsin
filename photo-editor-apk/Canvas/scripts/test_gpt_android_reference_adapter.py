@@ -227,6 +227,32 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
             85.0 / 42.0, watermark_pipeline._row_anchor_pixel_scale(row), places=6
         )
 
+    def test_scaled_watermark_row_keeps_all_fourteen_full_height_digit_groups(self):
+        # Regression for Android's 3008x4000 camera-watermark scale. The
+        # 14 OCR anchors are ~70px apart and source glyph components are
+        # 84..101px high; a fixed 70px cap incorrectly retained only 8.
+        image = np.full((500, 3000, 3), 255, dtype=np.uint8)
+        centers = [1800, 1868, 1938, 2008, 2108, 2180, 2252,
+                   2324, 2424, 2496, 2598, 2670, 2772, 2844]
+        heights = [85, 99, 84, 96, 88, 85, 98, 98, 87, 99, 98, 96, 98, 99]
+        widths =  [62, 65, 61, 67, 36, 61, 62, 64, 36, 65, 60, 64, 65, 66]
+        row_text = "20261230103908"
+        row = []
+        for index, (cx, height, width, char) in enumerate(
+            zip(centers, heights, widths, row_text)
+        ):
+            x0, y0 = int(cx - width // 2), 180
+            cv2.rectangle(image, (x0, y0),
+                          (x0 + width - 1, y0 + height - 1), (0, 0, 0), -1)
+            row.append({"id": str(index), "text": char,
+                        "anchor_xy": [float(cx), float(y0 + height / 2.0)]})
+        _gray, _labels, _stats, segments, _threshold = (
+            watermark_pipeline._segments_from_shadow(image, row)
+        )
+        self.assertEqual(14, len(segments))
+        self.assertEqual(14, len({label for item in segments for label in item["labels"]}))
+        self.assertTrue(all(80 <= item["h"] <= 105 for item in segments))
+
     def test_detached_baseline_fragment_is_reattached_to_pixel_group(self):
         image = np.full((100, 150, 3), 255, dtype=np.uint8)
         cv2.rectangle(image, (10, 12), (18, 43), (0, 0, 0), -1)

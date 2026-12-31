@@ -187,6 +187,13 @@ def _row_anchor_pixel_scale(row):
 _original_segments_from_shadow = _segments_from_shadow
 
 def _segments_from_shadow(source, row):
+    """Recover watermark glyph groups at the image's measured pixel scale.
+
+    OCR is used only for anchor centers. Component bounds, grouping, and
+    detached-fragment geometry are measured exclusively from source pixels.
+    The original fixed 18..70px limits silently discarded full-height glyphs
+    after Android supplied a larger bitmap (e.g. 3008x4000).
+    """
     gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
     threshold, binary = cv2.threshold(
         gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU
@@ -198,26 +205,35 @@ def _segments_from_shadow(source, row):
     ys = [float(item["anchor_xy"][1]) for item in row]
     row_y = float(np.median(ys))
     scale = min(2.5, max(0.65, _row_anchor_pixel_scale(row)))
+
+    # Scale every pixel-domain gate together. Keeping just the search margin
+    # scale (as in #956) left the 70px height cap and 45px row tolerance fixed.
     margin = 42.0 * scale
+    row_y_tolerance = 45.0 * scale
+    min_height = max(8, int(round(18.0 * scale)))
+    max_height = int(round(70.0 * scale))
+    max_width = int(round(90.0 * scale))
+    min_component_area = max(8, int(round(8.0 * scale * scale)))
     x_min, x_max = min(xs) - margin, max(xs) + margin
 
     primary, fragments = [], []
     for label in range(1, count):
         x, y, w, h, area = map(int, stats[label])
         cx, cy = float(centers[label][0]), float(centers[label][1])
-        if not (x_min <= cx <= x_max) or abs(cy - row_y) > 45.0:
+        if not (x_min <= cx <= x_max) or abs(cy - row_y) > row_y_tolerance:
             continue
-        # Retain tall thin digits (especially "1") which were discarded by the
-        # previous fixed 28px / 25-pixel-area cutoff.
-        if 18 <= h <= 70 and w <= 90 and area >= max(8, int(h * 0.30)):
+        if (min_height <= h <= max_height and w <= max_width
+                and area >= max(min_component_area, int(h * 0.30))):
             primary.append({"label": label, "x": x, "y": y, "w": w,
                             "h": h, "area": area, "labels": [label]})
-        elif 2 <= area <= 180 and h <= 12 and w <= 24:
+        elif (2 <= area <= int(round(180.0 * scale * scale))
+              and h <= int(round(12.0 * scale))
+              and w <= int(round(24.0 * scale))):
             fragments.append({"label": label, "x": x, "y": y, "w": w,
                               "h": h, "area": area})
 
-    # Reattach small disconnected pixels only when their ink overlaps/aligned
-    # horizontally and nearly touches a tall glyph's top/bottom edge.
+    # Attach tiny detached stroke/shadow pieces only when their measured ink
+    # overlaps horizontally and is nearly contiguous vertically with a glyph.
     for frag in fragments:
         best, best_cost = None, None
         for item in primary:
@@ -229,7 +245,8 @@ def _segments_from_shadow(source, row):
             center_delta = abs(item_cx - frag_cx)
             gap_y = max(0, max(item["y"], frag["y"])
                         - min(item["y"] + item["h"], frag["y"] + frag["h"]))
-            aligned = overlap_ratio >= 0.50 or center_delta <= max(3.0, item["w"] * 0.32)
+            aligned = (overlap_ratio >= 0.50 or
+                       center_delta <= max(3.0, item["w"] * 0.32))
             vertical_touch = gap_y <= max(4.0, item["h"] * 0.12 * scale)
             if not (aligned and vertical_touch):
                 continue
@@ -245,6 +262,7 @@ def _segments_from_shadow(source, row):
             best.update({"x": x0, "y": y0, "w": x1-x0, "h": y1-y0,
                          "area": best["area"] + frag["area"]})
 
+    # Retain the prior thin-component joining rule, scaled to the same row.
     parent = list(range(len(primary)))
     def find(index):
         while parent[index] != index:
@@ -267,9 +285,9 @@ def _segments_from_shadow(source, row):
                        iy / max(1, min(a["h"], b["h"])) >= 0.60)
             gap = max(0, max(a["x"], b["x"])
                       - min(a["x"] + a["w"], b["x"] + b["w"]))
-            narrow = (min(a["w"], b["w"]) <= 3 and
-                      gap <= min(7.0, max(2.0, 3.5 * scale)) and
-                      iy / max(1, min(a["h"], b["h"])) >= 0.65)
+            narrow = (min(a["w"], b["w"]) <= max(3.0, 2.6 * scale)
+                      and gap <= max(7.0, 3.5 * scale)
+                      and iy / max(1, min(a["h"], b["h"])) >= 0.65)
             if overlap or narrow:
                 union(i, j)
 
@@ -295,7 +313,9 @@ def _segments_from_shadow(source, row):
             f"WATERMARK_PIXEL_GROUP_COUNT_MISMATCH pixel_groups={len(segments)} "
             f"ocr_semantic_hints={len(row)} row_text={''.join(str(item['text']) for item in row)}; "
             f"anchor_scale={scale:.4f}; tall_components={len(primary)}; "
-            f"reattached_fragments={attached}"
+            f"reattached_fragments={attached}; "
+            f"height_range={min_height}..{max_height}; "
+            f"row_y_tolerance={row_y_tolerance:.1f}"
         )
     return gray, labels, stats, segments, float(threshold)
 
