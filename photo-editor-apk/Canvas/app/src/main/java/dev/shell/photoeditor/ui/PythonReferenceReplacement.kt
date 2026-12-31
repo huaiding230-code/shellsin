@@ -36,6 +36,24 @@ internal data class PythonReferencePatch(
     val sourceArchives: List<GptSourceGlyphArchive> = emptyList(),
 )
 
+internal fun isMicroCalibrationPhaseTwoSatisfied(
+    isWatermarkRoute: Boolean,
+    finalMax: Double,
+    phaseTwoAttempts: Int,
+    adjustmentCount: Int,
+    phaseTwoComplete: Boolean,
+): Boolean {
+    if (!isWatermarkRoute) {
+        return finalMax < 0.01 || phaseTwoAttempts == 3
+    }
+
+    val strictPassWithoutRefinement = finalMax < 0.01 &&
+        phaseTwoAttempts == 0 && adjustmentCount == 0 && phaseTwoComplete
+    val strictPassAfterThreeTrials = phaseTwoAttempts == 3 &&
+        adjustmentCount == 3 && phaseTwoComplete
+    return strictPassWithoutRefinement || strictPassAfterThreeTrials
+}
+
 internal object PythonReferenceReplacement {
     private data class ExtractedFontBundle(val directory: File?, val pathsJson: String)
 
@@ -446,13 +464,13 @@ internal object PythonReferenceReplacement {
                 ?: error("GPT_REFERENCE_MICRO_ADJUSTMENT_LOG_MISSING: target=$index")
             val phaseTwoAttempts = calibration.optInt("phase_2_attempts", attempts.length())
             val phaseTwoComplete = calibration.optBoolean("phase_2_complete", false)
-            val phaseTwoSatisfied = if (!isWatermarkRoute) {
-                finalMax < 0.01 || phaseTwoAttempts == 3
-            } else if (finalMax < 0.01) {
-                phaseTwoAttempts == 0 && phaseTwoComplete
-            } else {
-                phaseTwoAttempts == 3 && attempts.length() == 3 && phaseTwoComplete
-            }
+            val phaseTwoSatisfied = isMicroCalibrationPhaseTwoSatisfied(
+                isWatermarkRoute = isWatermarkRoute,
+                finalMax = finalMax,
+                phaseTwoAttempts = phaseTwoAttempts,
+                adjustmentCount = attempts.length(),
+                phaseTwoComplete = phaseTwoComplete,
+            )
             check(initialMax < 0.1 && finalMax < 0.1 && attempts.length() <= 3 &&
                 phaseTwoSatisfied
             ) {
