@@ -432,21 +432,27 @@ internal object PythonReferenceReplacement {
             val final = calibration.optJSONObject("final_errors")
                 ?: error("GPT_REFERENCE_MICRO_FINAL_ERRORS_MISSING: target=$index")
             val coverageComparable = calibration.optBoolean("coverage_stroke_comparable", true)
-            val initialMax = maxOf(
-                initial.optDouble("binary_stroke", Double.POSITIVE_INFINITY),
-                if (coverageComparable) initial.optDouble("coverage_stroke", Double.POSITIVE_INFINITY)
-                else 0.0,
-            )
-            val finalMax = maxOf(
-                final.optDouble("binary_stroke", Double.POSITIVE_INFINITY),
-                if (coverageComparable) final.optDouble("coverage_stroke", Double.POSITIVE_INFINITY)
-                else 0.0,
-            )
+            val isWatermarkRoute = report.optJSONObject("adapter_route")
+                ?.optBoolean("selected", false) == true
+            val metricKeys = if (isWatermarkRoute) {
+                mutableListOf("binary_stroke", "edge_profile_mae", "baseline_error_px", "center_error_px")
+            } else {
+                mutableListOf("binary_stroke")
+            }
+            if (coverageComparable) metricKeys += "coverage_stroke"
+            val initialMax = metricKeys.maxOf { initial.optDouble(it, Double.POSITIVE_INFINITY) }
+            val finalMax = metricKeys.maxOf { final.optDouble(it, Double.POSITIVE_INFINITY) }
             val attempts = calibration.optJSONArray("adjustments")
                 ?: error("GPT_REFERENCE_MICRO_ADJUSTMENT_LOG_MISSING: target=$index")
             val phaseTwoAttempts = calibration.optInt("phase_2_attempts", attempts.length())
+            val phaseTwoComplete = calibration.optBoolean("phase_2_complete", false)
+            val phaseTwoSatisfied = if (finalMax < 0.01) {
+                phaseTwoAttempts == 0 && phaseTwoComplete
+            } else {
+                phaseTwoAttempts == 3 && attempts.length() == 3 && phaseTwoComplete
+            }
             check(initialMax < 0.1 && finalMax < 0.1 && attempts.length() <= 3 &&
-                (finalMax < 0.01 || phaseTwoAttempts == 3)
+                phaseTwoSatisfied
             ) {
                 "GPT_REFERENCE_MICRO_CALIBRATION_THRESHOLD_FAILED: target=$index; " +
                     "initial=$initialMax; final=$finalMax; attempts=${attempts.length()}; $reportJson"

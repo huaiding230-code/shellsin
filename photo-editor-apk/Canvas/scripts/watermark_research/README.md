@@ -61,3 +61,8 @@ Full output hashes and environment details are in `android_route_test_results.js
 
 These are local Python route tests against the Q7 research-engine snapshot, not a local run against the APK's compressed XZ engine asset. The newly wired adapter, Kotlin threshold gate, and Roboto Light build asset still require the triggered CI build to validate packaging/compilation. No emulator or phone test has been run. The previous light-photo whole-row OCR mismatch remains documented; only local target readback is exact. Only white watermark text is verified. The dark textured path currently requires an exact same-row donor; missing-donor font fallback and colored watermark cases are not yet verified.
 
+
+
+## 双阈值近失配处理补充
+
+本轮三个实际水印样本中所有可比指标均低于 0.01 px，因此按规则不执行额外修复。为了避免将“计划三次”误报为“已执行三次”，Android 模块现在校验每次修复记录的实际数组长度。若未来出现 0.01–0.1 px 近失配，目前这条水印路由尚无经过验证的最终合成精细优化器，会明确硬失败并报告实际执行次数为 0，不会返回当前阶段 PASS 或伪造三次记录。误差达到 0.1 px 也会硬失败且明确记录没有执行安全重试。三次近失配精细优化和三次较大误差修复仍是待实现能力，不在本次已验证范围内。

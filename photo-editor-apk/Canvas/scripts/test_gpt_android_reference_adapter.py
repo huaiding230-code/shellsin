@@ -199,6 +199,60 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         with self.assertRaises(watermark_pipeline.WatermarkNotApplicable):
             watermark_pipeline._classify(image, selected)
 
+    def test_strict_final_precision_does_not_run_extra_attempts(self):
+        report = {
+            "initial_errors": {
+                "binary_stroke": 0.0, "edge_profile_mae": 0.0005,
+                "baseline_error_px": 0.0, "center_error_px": 0.0,
+                "coverage_stroke": 0.4,
+            },
+            "final_errors": {
+                "binary_stroke": 0.0, "edge_profile_mae": 0.0005,
+                "baseline_error_px": 0.0, "center_error_px": 0.0,
+                "coverage_stroke": 0.4,
+            },
+            "coverage_stroke_comparable": False,
+            "adjustments": [], "phase_2_attempts": 0,
+        }
+        result = watermark_pipeline.validate_final_calibration(report)
+        self.assertEqual(0.0, result["final_max"])
+        self.assertEqual(0, result["phase_two_attempts"])
+
+    def test_near_miss_cannot_fake_three_refinements_with_empty_log(self):
+        report = {
+            "initial_errors": {
+                "binary_stroke": 0.0, "edge_profile_mae": 0.02,
+                "baseline_error_px": 0.0, "center_error_px": 0.0,
+            },
+            "final_errors": {
+                "binary_stroke": 0.0, "edge_profile_mae": 0.02,
+                "baseline_error_px": 0.0, "center_error_px": 0.0,
+            },
+            "coverage_stroke_comparable": False,
+            "adjustments": [], "phase_2_attempts": 3,
+            "phase_2_complete": True,
+        }
+        with self.assertRaisesRegex(RuntimeError, "PHASE_2_REFINEMENT_NOT_COMPLETED"):
+            watermark_pipeline.validate_final_calibration(report)
+
+    def test_near_miss_requires_three_logged_refinements(self):
+        report = {
+            "initial_errors": {
+                "binary_stroke": 0.0, "edge_profile_mae": 0.02,
+                "baseline_error_px": 0.0, "center_error_px": 0.0,
+            },
+            "final_errors": {
+                "binary_stroke": 0.0, "edge_profile_mae": 0.02,
+                "baseline_error_px": 0.0, "center_error_px": 0.0,
+            },
+            "coverage_stroke_comparable": False,
+            "adjustments": [{}, {}, {}], "phase_2_attempts": 3,
+            "phase_2_complete": True,
+        }
+        result = watermark_pipeline.validate_final_calibration(report)
+        self.assertEqual(3, result["phase_two_attempts"])
+        self.assertAlmostEqual(0.02, result["final_max"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

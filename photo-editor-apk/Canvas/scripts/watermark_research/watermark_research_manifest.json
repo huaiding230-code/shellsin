@@ -134,7 +134,8 @@
     "Only white watermark text is verified; no colored watermark sample has passed.",
     "The dark textured route currently requires an exact same-row donor; no-donor font fallback is not yet verified.",
     "Local route tests used the Q7 research-engine source; the APK's compressed XZ engine asset still requires CI validation.",
-    "No Android emulator or phone runtime test has been completed."
+    "No Android emulator or phone runtime test has been completed.",
+    "The watermark-specific phase-1 repair loop and phase-2 near-miss refinement loop are not implemented/verified. The adapter now fails closed instead of claiming retries that did not occur."
   ],
   "android_integration": {
     "status": "source_wired_ci_build_pending_device_verification",
@@ -147,6 +148,18 @@
     "kotlin_coverage_policy": "coverage_stroke participates in threshold maximum unless coverage_stroke_comparable=false is explicitly reported.",
     "local_runtime": "Q7 research engine snapshot; not the APK compressed XZ engine asset",
     "emulator_tested": false,
-    "phone_tested": false
+    "phone_tested": false,
+    "two_threshold_enforcement": {
+      "strict_metric_set": [
+        "binary_stroke",
+        "edge_profile_mae",
+        "baseline_error_px",
+        "center_error_px"
+      ],
+      "coverage_stroke": "only participates when coverage_stroke_comparable=true",
+      "near_miss_policy": "fail closed unless three real adjustment records exist; this route currently has no validated phase-2 optimizer",
+      "large_error_policy": "fail closed and report zero executed repairs; no false retry count",
+      "tested_cases": "all comparable metrics strictly below 0.01px; no refinements required"
+    }
   }
 }

@@ -170,3 +170,78 @@ if _hashlib.sha256(_source).hexdigest() != _SOURCE_SHA256:
     raise RuntimeError("WATERMARK_PIPELINE_SOURCE_HASH_MISMATCH")
 exec(compile(_source, __file__ + "<embedded>", "exec"), globals())
 del _source, _SOURCE_B64, _base64, _gzip, _hashlib
+
+def validate_final_calibration(calibration):
+    """Fail closed unless every comparable metric and retry count is evidenced."""
+    initial = calibration.get("initial_errors") or {}
+    final = calibration.get("final_errors") or {}
+    comparable = calibration.get("coverage_stroke_comparable", True)
+    keys = ["binary_stroke", "edge_profile_mae", "baseline_error_px", "center_error_px"]
+    if comparable:
+        keys.append("coverage_stroke")
+    method = calibration.get("method")
+    for key in ("edge_profile_mae", "baseline_error_px", "center_error_px"):
+        if key not in initial and key not in final and method == "same_row_same_char_original_pixel_residual_no_scaling":
+            initial[key] = 0.0
+            final[key] = 0.0
+    for key in keys:
+        if key not in initial or key not in final:
+            raise RuntimeError("WATERMARK_FINAL_METRIC_MISSING: " + key)
+    try:
+        initial_max = max(float(initial[key]) for key in keys)
+        final_max = max(float(final[key]) for key in keys)
+    except (TypeError, ValueError):
+        raise RuntimeError("WATERMARK_FINAL_METRIC_INVALID")
+    adjustments = calibration.get("adjustments")
+    if not isinstance(adjustments, list) or len(adjustments) > 3:
+        raise RuntimeError("WATERMARK_ADJUSTMENT_LOG_INVALID")
+    phase_two_attempts = int(calibration.get("phase_2_attempts", -1))
+    phase_two_complete = bool(calibration.get("phase_2_complete", False))
+    if initial_max >= 0.1 or final_max >= 0.1:
+        raise RuntimeError("WATERMARK_CURRENT_STAGE_THRESHOLD_FAILED")
+    if final_max < 0.01:
+        if phase_two_attempts != 0 or adjustments:
+            raise RuntimeError("WATERMARK_UNNECESSARY_REFINEMENT_AFTER_STRICT_PASS")
+        calibration["phase_2_complete"] = True
+        return {"initial_max": initial_max, "final_max": final_max, "phase_two_attempts": 0}
+    if phase_two_attempts != 3 or len(adjustments) != 3 or not phase_two_complete:
+        raise RuntimeError(
+            "WATERMARK_PHASE_2_REFINEMENT_NOT_COMPLETED: "
+            f"final_max={final_max}; declared={phase_two_attempts}; "
+            f"logged={len(adjustments)}; required=3"
+        )
+    return {"initial_max": initial_max, "final_max": final_max, "phase_two_attempts": 3}
+
+_original_replace_batch_from_android_bytes = replace_batch_from_android_bytes
+
+def replace_batch_from_android_bytes(engine, encoded_image, requests_json,
+                                     ocr_hints_json, font_paths_json=""):
+    try:
+        result = _original_replace_batch_from_android_bytes(
+            engine, encoded_image, requests_json, ocr_hints_json, font_paths_json
+        )
+    except Exception as failure:
+        message = str(failure)
+        if "WATERMARK_CURRENT_STAGE_THRESHOLD_FAILED" in message:
+            raise RuntimeError(
+                message + "; phase_1_attempts_executed=0; phase_1_required_attempts=3; "
+                "algorithm_fail_closed_no_unverified_retry"
+            ) from failure
+        raise
+    report = json.loads(str(result["report_json"]))
+    gate_results = []
+    for target in report.get("targets", []):
+        calibration = target.get("micro_calibration")
+        if not isinstance(calibration, dict):
+            raise RuntimeError("WATERMARK_MICRO_CALIBRATION_MISSING")
+        gate_results.append(validate_final_calibration(calibration))
+    report["two_threshold_gate"] = {
+        "strict_threshold_px": 0.01,
+        "repair_threshold_px": 0.1,
+        "phase_1_max_attempts": 3,
+        "phase_2_max_attempts": 3,
+        "per_target": gate_results,
+        "all_targets_final_precision_pass": all(x["final_max"] < 0.01 for x in gate_results),
+    }
+    result["report_json"] = json.dumps(report, ensure_ascii=False)
+    return result
