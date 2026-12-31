@@ -177,6 +177,12 @@ class RealReceiptBindingTest(unittest.TestCase):
 
 
 class CameraWatermarkRouteContractTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        inner = adapter._load_adapter(payload("adapter", 1))
+        inner._ensure_engine_loaded(payload("engine", 7))
+        cls.engine = inner.engine
+
     def test_watermark_payload_module_is_importable(self):
         self.assertTrue(callable(watermark_pipeline.replace_batch_from_android_bytes))
         self.assertEqual(0.01, 0.01)
@@ -363,6 +369,52 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         }
         with self.assertRaisesRegex(RuntimeError, "PHASE_2_REFINEMENT_NOT_COMPLETED"):
             watermark_pipeline.validate_final_calibration(report)
+
+    def test_phase2_executes_three_safe_trials_and_corrects_050373px_center_error(self):
+        alpha = np.zeros((40, 32), dtype=np.uint8)
+        cv2.putText(alpha, "5", (2, 31), cv2.FONT_HERSHEY_SIMPLEX,
+                    1.0, 255, 3, cv2.LINE_AA)
+        binary = (alpha >= 128).astype(np.uint8)
+        self.assertEqual(1, cv2.connectedComponents(binary, 8)[0] - 1)
+        self.assertEqual(0, self.engine._hole_count(binary))
+        target_width = float(self.engine._stroke_width(binary))
+        left = 40
+        phase1_center = left + watermark_pipeline._subpixel_alpha_x_center(alpha)
+        target_center = phase1_center - 0.0503731267101557
+
+        result = watermark_pipeline._phase2_refine_horizontal(
+            self.engine, "5", alpha, left, target_center, target_width,
+            0.001193, 0.0
+        )
+
+        self.assertEqual(3, result["attempts"])
+        self.assertEqual(3, len(result["candidate_log"]))
+        self.assertLess(result["center_error"], 0.01)
+        self.assertLess(result["binary_stroke_error"], 0.01)
+        self.assertTrue(all(item.get("valid") for item in result["candidate_log"]))
+
+    def test_final_precision_validator_accepts_three_successful_phase2_trials(self):
+        adjustments = [
+            {"attempt": index, "valid": True, "center_error_px": 0.0017}
+            for index in range(1, 4)
+        ]
+        report = {
+            "initial_errors": {
+                "binary_stroke": 0.0, "edge_profile_mae": 0.001193,
+                "baseline_error_px": 0.0, "center_error_px": 0.050373,
+            },
+            "final_errors": {
+                "binary_stroke": 0.0, "edge_profile_mae": 0.001193,
+                "baseline_error_px": 0.0, "center_error_px": 0.0017,
+            },
+            "coverage_stroke_comparable": False,
+            "adjustments": adjustments,
+            "phase_2_attempts": 3,
+            "phase_2_complete": True,
+        }
+        result = watermark_pipeline.validate_final_calibration(report)
+        self.assertEqual(3, result["phase_two_attempts"])
+        self.assertLess(result["final_max"], 0.01)
 
     def test_near_miss_requires_three_logged_refinements(self):
         report = {
