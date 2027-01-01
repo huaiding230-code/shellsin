@@ -606,6 +606,81 @@ def _segments_from_shadow(source, row):
     return gray, labels, stats, segments, float(threshold)
 
 
+
+# Keep the compressed source payload out of runtime memory, but enforce the
+# requested cap height on the actual antialiased ink mask. The renderer's
+# rounded raster scale can otherwise produce N-1 opaque rows for an N-pixel
+# request even though the logical font metric is correct.
+_original_load_watermark_glyph_outline_exact_cap = _load_watermark_glyph_outline
+
+def _load_watermark_glyph_outline(*args, **kwargs):
+    alpha = _original_load_watermark_glyph_outline_exact_cap(*args, **kwargs)
+    requested_height = None
+    if len(args) >= 4:
+        requested_height = args[3]
+    else:
+        for key in ("cap_height", "target_height", "height"):
+            if key in kwargs:
+                requested_height = kwargs[key]
+                break
+    try:
+        target = int(requested_height)
+    except (TypeError, ValueError):
+        return alpha
+    if target <= 0:
+        return alpha
+
+    source = np.asarray(alpha)
+    if source.ndim != 2:
+        raise RuntimeError(
+            "WATERMARK_GLYPH_ALPHA_INVALID_DIMS: "
+            + str(tuple(source.shape))
+        )
+    ys, _ = np.where(source >= 128)
+    if ys.size == 0:
+        raise RuntimeError("WATERMARK_GLYPH_ALPHA_EMPTY")
+    measured_height = int(ys.max() - ys.min() + 1)
+    if measured_height == target:
+        return alpha
+
+    # Search around the exact metric ratio. Rescale both axes together to
+    # preserve the glyph's proportions and use cubic interpolation to retain
+    # the sub-pixel antialias profile.
+    ratio = float(target) / float(measured_height)
+    low = ratio * 0.97
+    high = ratio * 1.03
+    interpolation_up = cv2.INTER_CUBIC
+    best_height = measured_height
+    for _ in range(48):
+        scale = (low + high) * 0.5
+        new_width = max(1, int(round(source.shape[1] * scale)))
+        new_height = max(1, int(round(source.shape[0] * scale)))
+        candidate = cv2.resize(
+            source,
+            (new_width, new_height),
+            interpolation=(
+                interpolation_up if scale >= 1.0 else cv2.INTER_AREA
+            ),
+        )
+        candidate_ys, _ = np.where(candidate >= 128)
+        if candidate_ys.size == 0:
+            best_height = 0
+        else:
+            best_height = int(candidate_ys.max() - candidate_ys.min() + 1)
+        if best_height == target:
+            return candidate
+        if best_height < target:
+            low = scale
+        else:
+            high = scale
+
+    raise RuntimeError(
+        "WATERMARK_GLYPH_CAP_HEIGHT_UNRESOLVED: "
+        f"requested={target}; measured_before={measured_height}; "
+        f"best_measured={best_height}"
+    )
+
+
 del _source, _SOURCE_B64, _base64, _gzip, _hashlib
 
 def validate_final_calibration(calibration):
