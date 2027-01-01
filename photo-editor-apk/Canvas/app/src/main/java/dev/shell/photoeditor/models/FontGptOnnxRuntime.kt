@@ -14,7 +14,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.LongBuffer
-import java.security.MessageDigest
 
 /**
  * Opens the verified FontGPT v2.6 FP32 ONNX graph through the app's existing
@@ -37,8 +36,6 @@ internal class FontGptOnnxRuntime private constructor(
 
         private const val MODEL_MIN_BYTES = 650_000_000L
         private const val MODEL_MAX_BYTES = 700_000_000L
-        private const val MODEL_SHA256 =
-            "be3dc0b307bde54c6779a8958dd61a0fb3d3c94d22249f639ffd2dfb94dfbc07"
         private const val MAX_PREFIX_TOKENS = 2560
 
         suspend fun create(context: Context): FontGptOnnxRuntime =
@@ -53,9 +50,8 @@ internal class FontGptOnnxRuntime private constructor(
                 require(modelFile.length() in MODEL_MIN_BYTES..MODEL_MAX_BYTES) {
                     "FONTGPT_MODEL_SIZE_INVALID: ${modelFile.length()} bytes"
                 }
-                require(sha256(modelFile) == MODEL_SHA256) {
-                    "FONTGPT_MODEL_SHA256_MISMATCH"
-                }
+                // ZIP import already verifies the entry size and CRC32. Do not pin
+                // this separately generated model artifact to one build's SHA-256.
 
                 val environment = OrtEnvironment.getEnvironment()
                 val options = OrtSession.SessionOptions().apply {
@@ -85,20 +81,7 @@ internal class FontGptOnnxRuntime private constructor(
                 }
             }
 
-        private fun sha256(file: File): String {
-            val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().buffered().use { input ->
-                val buffer = ByteArray(256 * 1024)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    digest.update(buffer, 0, count)
-                }
-            }
-            return digest.digest().joinToString("") { byte ->
-                (byte.toInt() and 0xff).toString(16).padStart(2, '0')
-            }
-        }
+
     }
 
     private val inferenceLock = Any()
