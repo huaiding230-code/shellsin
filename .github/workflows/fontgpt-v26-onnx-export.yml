@@ -51,6 +51,7 @@ jobs:
                   "config.json",
                   "requirements.txt",
                   "code/**",
+                  "generate.py",
                   "fontgpt_v2.6_rlsoupx_ckpt1.pt",
               ],
           )
@@ -59,6 +60,7 @@ jobs:
           test -s "$MODEL_DIR/fontgpt_v2.6_rlsoupx_ckpt1.pt"
           test -s "$MODEL_DIR/code/pengpt.py"
           test -s "$MODEL_DIR/code/strokes.py"
+          test -s "$MODEL_DIR/generate.py"
           sha256sum "$MODEL_DIR/fontgpt_v2.6_rlsoupx_ckpt1.pt"
 
       - name: Export FP32 and INT8 ONNX and verify numerical parity
