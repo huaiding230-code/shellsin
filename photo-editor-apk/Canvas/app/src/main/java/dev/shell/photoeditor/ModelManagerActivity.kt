@@ -79,6 +79,7 @@ private fun ModelManagerScreen(
             "ocr_rec.yml",
             "lama_fp16w.onnx",
             "garnet_512.onnx",
+            "fontgpt_v2.6_fp32.onnx",
         )
     }
     var statuses by remember { mutableStateOf(emptyList<String>()) }
@@ -162,7 +163,7 @@ private fun ModelManagerScreen(
         ) {
             Text("模型管理", style = MaterialTheme.typography.headlineMedium)
             Text(
-                "选择从 GitHub 下载的 OCR、LaMa、GaRNet 模型 ZIP 压缩包。应用会自动校验并解压到自己的模型目录，不需要手动进入 Android/data，也不需要 Root 或额外存储权限。",
+                "选择从 GitHub 下载的模型 ZIP 压缩包。应用会校验 SHA-256 并解压到自己的模型目录；FontGPT v2.6 FP32 约 658 MB，需预留足够空间。",
                 style = MaterialTheme.typography.bodyMedium,
             )
             Button(
