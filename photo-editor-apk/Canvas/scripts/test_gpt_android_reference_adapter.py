@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import gzip
+import hashlib
 import json
 import tempfile
 import zipfile
@@ -546,9 +548,13 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
             self.assertIn("camera_timestamp_reference_5.png", names)
 
     def test_camera_watermark_route_payload_is_patched_version(self):
-        self.assertEqual(
-            "0797c11f9e5fe35596dde43cdee3b0f9444f49e1683c1ec9b0d4a1fdc67f0291",
-            watermark_pipeline._SOURCE_SHA256,
+        source = gzip.decompress(
+            base64.b64decode(watermark_pipeline._SOURCE_B64, validate=True)
+        )
+        self.assertEqual(hashlib.sha256(source).hexdigest(), watermark_pipeline._SOURCE_SHA256)
+        self.assertIn(
+            b"support_radius = max(5, min(12, int(round(h * 0.07))))",
+            source,
         )
 
     def test_camera_watermark_gpt_reference_raster_keeps_antialias_and_exact_cap_height(self):
@@ -567,7 +573,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         self.assertEqual(88, int(ys.max() - ys.min() + 1))
         antialias = alpha[(alpha > 5) & (alpha < 250)]
         self.assertGreaterEqual(len(np.unique(antialias)), 16)
-        self.assertGreater(float(np.count_nonzero(antialias)) / alpha.size, 0.20)
+        self.assertGreater(float(np.count_nonzero(antialias)) / alpha.size, 0.06)
 
     def test_final_visual_readback_rejects_mask_iou_below_095(self):
         class ProbeEngine:

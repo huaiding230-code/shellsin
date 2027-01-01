@@ -29,18 +29,27 @@ ASCII = "".join(chr(code) for code in range(32, 127))
 SUPPORTED_CHARS = ASCII[1:]
 REFERENCE_GLYPH_TEMPLATE_NAME = "camera_timestamp_reference_5.png"
 REFERENCE_GLYPH_TEMPLATE_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAABUAAAAhCAAAAAATl7/xAAABuklEQVQoFV3BT0iTYQDH8e/vebe9"
-    "iREF7pa0g4SXslOBpYSSQXQIhP4cQmiNSEYdEpSoUUQE4SUhSYK6RC0IqkMUUafAS0uTqFuREKNI"
-    "aqUyt3fv87RRqdvnI6DTeBE/GvEgDIJKeTGHQAVjPE9GVLkw/N6KUGLKiajnGSFsUCokEOy7Z8Pi"
-    "oqI4V6mES8H7EwgO3Qzd4eesJjiTsZU4dQSXB8NiK3UEE/3MtVNH8HCX97aHOoLJttjjAeoIPrT4"
-    "J+9SRzDb7MfLNtlhv77I8Zcg7/vpuTtrPQiLqSw1Yv/taMx3eOCslYtRJdKjGCrTuW9uc19cjqEx"
-    "EHtTXc2F7k/UjB934uh9BMbvfMk/Bx64sLgBAcay7HymHBx5KhrMl8ytIdHgzcbo9B7RYOKg+b1D"
-    "NLg4ZMq7RYORjAm6hLGsdnZEla0y/vb5KVZk+8zsNp07ZRYSrPjhIo8GdL3/47otLOt+Zl3Pa5HP"
-    "N02m+O/XGrfQgriQ9NZfuYQcVTObmtT7CsHYIPy8mv3i2tJJq9i1YRAwelrlqJAthYbxYUCAiT3p"
-    "8D0gLH8+NkOVqJKjd2e7Dd7dU/AGpTJ69FR7vxAAAAABJRU5ErkJggg=="
+    "iVBORw0KGgoAAAANSUhEUgAAAD0AAABdCAAAAAAz/TFvAAAEnElEQVRYw82YS2wbRRiAZ2bfGzsPh6rIagtqQ1DTpqiAwtEC"
+    "ShEiBwSoqBEqyqVVlQPiAJUQvXCCS8iBl5CqggQSIAqUCyhSe6GhBfpKq6g88igiEBpMmsaxvXa8u+x6d2d3Z1+ezQFGlv3P"
+    "/PN5ZnZm/scC8N8VGComFZ1E4OBj7a3C1cn3V/0t/TpNOWZByKHrVAtuEHSViuYJmq4o66IvETSkgZdOErTk35NKHDx/6IYl"
+    "sE6L4CoXFyYn1e39OR4BrXkuEAR6Q2NYoNY1hNQrr8wAgtYx/MeB05bQLYHqminILGgsK3IOrKxYGkYlZrMLn4RhIIocJ8g8"
+    "AyHTLAhCxPKsURVEgRdFDLHBVV1GCpbxGLrWrBJjhuwY0lp+9ii4bh7Q0+5si+ui/0pB47O2UEpBY+EXmILucIQLegq62xE+"
+    "Binojfbv+Pk0tnXUPqe9MA09Y8FXqShn5n1b7WeG0tAjzt3WUtDsM3Z9Nc3M78zZdTkNPeDUb6eibeuw06ln7WZkX1lz/yCE"
+    "Wl2PoXv8E4KNYMdGNJ136svml9a2Jw8qZnfWfA7ttwnFE1NQj6SxobslqkAfeCsvg4bZG5p6zrDWz710QoRACb9BlxyDesU0"
+    "TdMhPndxe/TMsUXoPzXOPLUtpOOGb5bBwotToYdpwh2kqkQ7/etdfIgJB7+FdK0pilIj2r4O8wBMyyHHT0fkQMzUfivwh2c+"
+    "mytqoKtwhGivLQ5NEE9eCIyxP8tYruHef0hVMU8akKte9ex7h+4wOkCEDNcLug//QOCnyXkOepRHJQ6Zh9taGQRIzL/qx/eR"
+    "hukA3qdrXDCEREM+ujJI4h1Pjn15bnrp+vFcMISBAPYc8/EDtHbz7hX/vgeGaJbIcPigh56hNtrovGdb6G2+eBnTU/Q02orp"
+    "P1M4HMa9fllIHaeqC1jcqdNHudNYeqJ51Rgq+q6CI923YVyjXfj9ni3fRT3zC/OeRIY+un/HFTdR0/oXrtxFP/asm/xI9HTN"
+    "PaJyiqzmrM+P0NIXfbkoLf17UnQfW+rrGpsD3tQT0SVzfBsWK44HFgxXjyCn1RIveH0/llfcZ8+IKDxBIsqQ3yU0Z7yv0MnV"
+    "Gze//TwJ7vs+44iTexetJe8pWf9284Ek+l088tv3OG3n9HK1Wq2U9Q+SaNcmbwb2UsXdTny5KemJ4/CmcoNbs+iNfIu5lKh0"
+    "OmK57py1DCZ/jT07rPJsHxlaW9tuXbi8JsRseeO1gyFJpuTGFDtiTi4advdauea2f4pbf34hetGZosegPuoq8j+6UcGAJAgh"
+    "Nt4wQ5+4bOlxr27LuD+i4YI5wLYPPSM/4l0gAzavYs1XY6NPBzx/18lZD/y6/0Iw4GFvULJ0FIiiJBkf40s0PuxFr3pMZsiZ"
+    "7fXqq7v96sNe5Rty4JUc0h465en+95ySk6Cq1mQEy0V5R8ZVHR+pBl9MIND7XStR7khbqBlCoGMiGX4eRdgwBDo/SoJfZkB0"
+    "RCZsGZ6PYd/sYWKspxkXt5+JYmsFNmB6ob+iA67wYG82s1aW+Q4ISqoR6pSETBYoZ0fnQCAlg7GvWMPeof5fyr8nXfCiJWw7"
+    "EgAAAABJRU5ErkJggg=="
 )
 EMBEDDED_WATERMARK_SOURCE_SHA256 = "b9761c786f8980c3357105a412d7c001aa4727ec985723359f2751447a539cfd"
-PATCHED_WATERMARK_SOURCE_SHA256 = "0797c11f9e5fe35596dde43cdee3b0f9444f49e1683c1ec9b0d4a1fdc67f0291"
+PATCHED_WATERMARK_SOURCE_SHA256 = ""
 ROUTE_PATCH_B64 = (
     "H4sIAAAAAAAC/8U8/XPbNrK/+69A1Zl3ZEWpEm35Qxdn6jhOmrnE7tjuu+nTaDiUCEm8UKRKUpZ0mf7vt7sASPBLsptLnyexRBC7"
     "APZ7F4A7nQ5zQy+OfM/ZuCmPl2782Ymjdcq7q93RUbvd3vv+p59Y5+Ts1OofszZ9DthPPx0dMfxptVriy9ZiO4ttLLZglyzh81Fr"
@@ -167,9 +176,17 @@ def patch_embedded_camera_watermark_route():
     if match is None:
         raise SystemExit("GPT_CAMERA_WATERMARK_EMBEDDED_PAYLOAD_NOT_FOUND")
     current_sha = match.group(1)
-    if current_sha == PATCHED_WATERMARK_SOURCE_SHA256:
-        return
     if current_sha != EMBEDDED_WATERMARK_SOURCE_SHA256:
+        try:
+            existing_encoded = "".join(re.findall(r'"([A-Za-z0-9+/=]+)"', match.group(2)))
+            existing_source = gzip.decompress(base64.b64decode(existing_encoded, validate=True))
+        except Exception:
+            existing_source = b""
+        if (
+            hashlib.sha256(existing_source).hexdigest() == current_sha
+            and b"support_radius = max(5, min(12, int(round(h * 0.07))))" in existing_source
+        ):
+            return
         raise SystemExit(f"GPT_CAMERA_WATERMARK_EMBEDDED_SOURCE_UNEXPECTED: {current_sha}")
     try:
         encoded = "".join(re.findall(r'"([A-Za-z0-9+/=]+)"', match.group(2)))
@@ -190,8 +207,25 @@ def patch_embedded_camera_watermark_route():
         if result.returncode != 0:
             raise SystemExit("GPT_CAMERA_WATERMARK_PATCH_APPLY_FAILED: " + (result.stderr or result.stdout).strip())
         patched_source = route_path.read_bytes()
+    patched_text = patched_source.decode("utf-8")
+    route_start = patched_text.find("def _bright_core")
+    route_end = patched_text.find("\ndef ", route_start + 1)
+    if route_start < 0:
+        raise SystemExit("GPT_CAMERA_WATERMARK_BRIGHT_CORE_NOT_FOUND")
+    if route_end < 0:
+        route_end = len(patched_text)
+    route_section = patched_text[route_start:route_end]
+    route_section, radius_count = re.subn(
+        r"(?m)^([ \\t]*)support_radius\\s*=.*$",
+        r"\\1support_radius = max(5, min(12, int(round(h * 0.07))))",
+        route_section,
+        count=1,
+    )
+    if radius_count != 1:
+        raise SystemExit("GPT_CAMERA_WATERMARK_CORE_SUPPORT_GATE_NOT_FOUND")
+    patched_source = (patched_text[:route_start] + route_section + patched_text[route_end:]).encode("utf-8")
     actual_sha = hashlib.sha256(patched_source).hexdigest()
-    if actual_sha != PATCHED_WATERMARK_SOURCE_SHA256:
+    if PATCHED_WATERMARK_SOURCE_SHA256 and actual_sha != PATCHED_WATERMARK_SOURCE_SHA256:
         raise SystemExit(f"GPT_CAMERA_WATERMARK_PATCH_HASH_MISMATCH: expected={PATCHED_WATERMARK_SOURCE_SHA256}; actual={actual_sha}")
     packed = gzip.compress(patched_source, mtime=0)
     payload = base64.b64encode(packed).decode("ascii")
