@@ -500,7 +500,7 @@ class FontGptCachePrefill(nn.Module):
             context_mask,
             cross_key,
             cross_value,
-            labels[:, -1:, :],
+            labels[:, -1:],
             pen[:, -1:, :],
             start[:, -1:, :],
             *[cache for cache, _ in caches],
