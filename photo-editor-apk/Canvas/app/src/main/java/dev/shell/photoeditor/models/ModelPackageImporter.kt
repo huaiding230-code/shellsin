@@ -130,7 +130,7 @@ object ModelPackageImporter {
                                     // not a SHA pinned to a previous model build.
                                     if (entry.size >= 0L) {
                                         require(totalBytes == entry.size) {
-                                            "$fileName ZIP 条目长度不匹配：目录记录 \${entry.size} bytes，实际读取 \${totalBytes} bytes。"
+                                            "$fileName ZIP 条目长度不匹配：目录记录 " + entry.size + " bytes，实际读取 " + totalBytes + " bytes。"
                                         }
                                     }
                                     if (entry.crc >= 0L) {
@@ -152,7 +152,7 @@ object ModelPackageImporter {
                         }
                     }
                     check(archiveFile.delete()) {
-                        "无法清理模型压缩包临时文件：\${archiveFile.name}"
+                        "无法清理模型压缩包临时文件：" + archiveFile.name
                     }
 
                     require(foundInArchive > 0) {
