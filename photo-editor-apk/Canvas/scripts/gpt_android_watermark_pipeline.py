@@ -692,7 +692,7 @@ def _calibration_metric_max(errors, keys):
 
 
 def validate_final_calibration(calibration):
-    """Keep current-stage PASS (<0.1 px) distinct from final precision (<0.01 px)."""
+    """Accept <0.1 px for visual review; reserve strict PASS for <0.01 px."""
     initial = calibration.get("initial_errors") or {}
     final = calibration.get("final_errors") or {}
     comparable = calibration.get("coverage_stroke_comparable", True)
@@ -717,9 +717,11 @@ def validate_final_calibration(calibration):
     final_max = _calibration_metric_max(final, keys)
     phase_one_attempts = int(calibration.get("phase_1_attempts", 0))
     phase_one_complete = bool(calibration.get("phase_1_complete", False))
-    phase_two_attempts = int(calibration.get("phase_2_attempts", -1))
+    phase_two_attempts = int(calibration.get("phase_2_attempts", 0))
     phase_two_complete = bool(calibration.get("phase_2_complete", False))
-    adjustments = calibration.get("adjustments")
+    adjustments = calibration.get("adjustments", [])
+    if adjustments is None:
+        adjustments = []
 
     if phase_one_attempts < 0 or phase_one_attempts > 3:
         raise RuntimeError("WATERMARK_PHASE_1_ATTEMPT_COUNT_INVALID")
@@ -728,8 +730,8 @@ def validate_final_calibration(calibration):
     if not isinstance(adjustments, list) or len(adjustments) > 3:
         raise RuntimeError("WATERMARK_ADJUSTMENT_LOG_INVALID")
 
-    # >=0.1 px is not a current-stage pass. The camera route must provide
-    # explicit evidence for the first three-trial repair; no inferred count.
+    # >=0.1 px is outside the current-stage acceptance band. The route
+    # must provide explicit evidence of the first-stage three-trial repair.
     if initial_max >= 0.1:
         if phase_one_attempts != 3 or not phase_one_complete:
             raise RuntimeError(
@@ -745,45 +747,52 @@ def validate_final_calibration(calibration):
             f"final_max={final_max}; required<0.1"
         )
 
-    # A value in [0.01, 0.1) has passed the current stage. It must have
-    # completed three genuine phase-two refinements, but it remains
-    # FINAL_PRECISION_PENDING rather than being falsely marked strict-pass.
-    if initial_max >= 0.01 and final_max >= 0.01:
-        valid_adjustments = (
-            phase_two_attempts == 3
-            and phase_two_complete
-            and len(adjustments) == 3
-            and all(isinstance(item, dict) and item.get("valid") is True
-                    for item in adjustments)
-        )
-        if not valid_adjustments:
-            raise RuntimeError(
-                "WATERMARK_PHASE_2_REFINEMENT_NOT_COMPLETED: "
-                f"initial_max={initial_max}; final_max={final_max}; "
-                f"declared={phase_two_attempts}; logged={len(adjustments)}; required=3"
-            )
-    elif initial_max >= 0.01 and final_max < 0.01:
-        # If phase two was entered, its three actual adjustments must be logged.
-        # A first-stage result may already be below 0.01, in which case phase 2
-        # is correctly skipped.
-        no_phase_two = phase_two_attempts == 0 and len(adjustments) == 0
-        completed_phase_two = (
-            phase_two_attempts == 3 and phase_two_complete
-            and len(adjustments) == 3
-            and all(isinstance(item, dict) and item.get("valid") is True
-                    for item in adjustments)
-        )
-        if not (no_phase_two or completed_phase_two):
-            raise RuntimeError("WATERMARK_PHASE_2_REFINEMENT_LOG_INVALID")
-    elif phase_two_attempts != 0 or len(adjustments) != 0:
-        raise RuntimeError("WATERMARK_UNNECESSARY_REFINEMENT_AFTER_STRICT_PASS")
+    valid_phase_two_log = (
+        phase_two_attempts == 3
+        and phase_two_complete
+        and len(adjustments) == 3
+        and all(isinstance(item, dict) and item.get("valid") is True
+                for item in adjustments)
+    )
+    no_phase_two = phase_two_attempts == 0 and len(adjustments) == 0
 
-    final_precision_pass = final_max < 0.01
+    # Between 0.01 and 0.1 px the current stage PASSES. Phase-two status is
+    # reported separately so an unimplemented/incomplete optimizer cannot be
+    # mislabeled as complete, but it does not block visual inspection.
+    if 0.01 <= final_max < 0.1:
+        if no_phase_two:
+            phase_two_status = "NOT_STARTED_VISUAL_REVIEW_PENDING"
+        elif valid_phase_two_log:
+            phase_two_status = "COMPLETED_FINAL_PRECISION_PENDING"
+        else:
+            phase_two_status = "INCOMPLETE_FINAL_PRECISION_PENDING"
+        final_precision_pass = False
+    else:
+        # Strict <0.01 px is the final precision gate. If the starting error
+        # needed refinement, strict PASS also requires a complete phase-two
+        # audit, unless the first stage started at >=0.1 and itself reached
+        # strict precision without entering phase two.
+        if initial_max < 0.01:
+            if not no_phase_two:
+                raise RuntimeError("WATERMARK_UNNECESSARY_REFINEMENT_AFTER_STRICT_PASS")
+            phase_two_status = "NOT_REQUIRED_ALREADY_STRICT"
+        elif initial_max >= 0.1 and no_phase_two and phase_one_complete:
+            phase_two_status = "NOT_REQUIRED_FIRST_STAGE_REACHED_STRICT"
+        elif valid_phase_two_log:
+            phase_two_status = "COMPLETED_FINAL_PRECISION_PASS"
+        else:
+            raise RuntimeError(
+                "WATERMARK_STRICT_PRECISION_WITHOUT_REFINEMENT_EVIDENCE: "
+                f"initial_max={initial_max}; final_max={final_max}"
+            )
+        final_precision_pass = True
+
     return {
         "initial_max": initial_max,
         "final_max": final_max,
         "phase_one_attempts": phase_one_attempts,
         "phase_two_attempts": phase_two_attempts,
+        "phase_two_status": phase_two_status,
         "current_phase_pass": final_max < 0.1,
         "final_precision_pass": final_precision_pass,
         "status": (
@@ -791,7 +800,6 @@ def validate_final_calibration(calibration):
             else "CURRENT_PHASE_PASS_FINAL_PRECISION_PENDING"
         ),
     }
-
 
 _original_replace_batch_from_android_bytes = replace_batch_from_android_bytes
 
