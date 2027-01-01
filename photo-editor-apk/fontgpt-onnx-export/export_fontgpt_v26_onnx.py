@@ -445,6 +445,98 @@ def verify_onnx(model_path: Path, wrapper, dataset, tokens, context, torch_out):
     }
 
 
+def export_runtime_source_contract(dataset, output_dir: Path):
+    """Capture the exact official tokenizer and text encoder used by this checkpoint."""
+    import inspect
+    import importlib
+
+    tokenizer = dataset.stroke_tok
+    tokenizer_type = type(tokenizer)
+    tokenizer_module = importlib.import_module(tokenizer_type.__module__)
+    dataset_type = type(dataset)
+
+    def source_of(value):
+        try:
+            return inspect.getsource(value)
+        except (OSError, TypeError):
+            return None
+
+    methods = {}
+    for name, member in inspect.getmembers(tokenizer_type):
+        if name.startswith("_"):
+            continue
+        if inspect.isfunction(member) or inspect.ismethod(member):
+            code = source_of(member)
+            if code:
+                methods[name] = code
+
+    related_functions = {}
+    for name, member in inspect.getmembers(tokenizer_module, inspect.isfunction):
+        lowered = name.lower()
+        if any(part in lowered for part in (
+            "encode", "decode", "hop", "point", "stroke", "glyph", "walk", "merge"
+        )):
+            code = source_of(member)
+            if code:
+                related_functions[name] = code
+
+    encode_text = getattr(dataset_type, "encode_text", None)
+    encode_text_source = source_of(encode_text) if encode_text is not None else None
+
+    constants = {}
+    for name in dir(tokenizer):
+        if name.isupper():
+            value = getattr(tokenizer, name)
+            if isinstance(value, (str, int, float, bool)):
+                constants[name] = value
+
+    text_vectors = {}
+    for text in ("H o a g 5", "A b c d e", "0 1 2 3 4"):
+        encoded = np.asarray(dataset.encode_text(text), dtype=np.int64)
+        if encoded.ndim != 1 or encoded.size != 65:
+            raise RuntimeError(
+                f"Unexpected official text context for {text!r}: shape={encoded.shape}"
+            )
+        text_vectors[text] = encoded.tolist()
+
+    contract = {
+        "model": "FontGPT v2.6",
+        "source_revision": "a2017c3",
+        "tokenizer_module": tokenizer_type.__module__,
+        "tokenizer_class": tokenizer_type.__name__,
+        "dataset_module": dataset_type.__module__,
+        "dataset_class": dataset_type.__name__,
+        "tokenizer_constants": constants,
+        "tokenizer_methods": methods,
+        "related_tokenizer_functions": related_functions,
+        "dataset_encode_text_source": encode_text_source,
+        "text_context_test_vectors": text_vectors,
+    }
+    destination = output_dir / "fontgpt_v2.6_runtime_source_contract.json"
+    destination.write_text(
+        json.dumps(contract, ensure_ascii=False, indent=2, default=json_safe),
+        encoding="utf-8",
+    )
+    print(
+        "FONTGPT_RUNTIME_SOURCE_CONTRACT "
+        + json.dumps({
+            "file": destination.name,
+            "bytes": destination.stat().st_size,
+            "tokenizer_module": contract["tokenizer_module"],
+            "tokenizer_class": contract["tokenizer_class"],
+            "dataset_class": contract["dataset_class"],
+            "methods": sorted(methods),
+            "related_functions": sorted(related_functions),
+            "text_context_length": 65,
+        }, ensure_ascii=False),
+        flush=True,
+    )
+    print("FONTGPT_RUNTIME_SOURCE_CONTRACT_BEGIN", flush=True)
+    print(json.dumps(contract, ensure_ascii=False, indent=2, default=json_safe), flush=True)
+    print("FONTGPT_RUNTIME_SOURCE_CONTRACT_END", flush=True)
+    return contract
+
+
 def json_safe(value):
     if isinstance(value, (np.integer,)):
         return int(value)
@@ -478,6 +570,7 @@ def main():
     device = torch.device("cpu")
     started = time.time()
     model, dataset, _data_cfg, ckpt = pg.load_for_sampling(str(checkpoint), device=device)
+    export_runtime_source_contract(dataset, args.output_dir)
     model.eval()
     if int(model.cfg.vocab_size) <= 0 or int(model.cfg.block_size) <= 0:
         raise RuntimeError("Loaded checkpoint has invalid vocabulary or context-window dimensions")
