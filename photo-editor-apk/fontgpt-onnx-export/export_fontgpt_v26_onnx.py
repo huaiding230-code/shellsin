@@ -778,6 +778,7 @@ def main():
             "n_hop_y": int(tokenizer_module.N_HOP_Y),
             "pen_hop": dataset.stroke_tok.HOP0 is not None,
             "text_context_length": int(np.asarray(dataset.encode_text("H o a g 5")).size),
+            "point_quantization_unit": float(UNIT),
             "text_max_bytes": 64,
             "text_end_token": 257,
             "maximum_new_tokens": 900,
