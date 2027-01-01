@@ -683,8 +683,37 @@ def _load_watermark_glyph_outline(*args, **kwargs):
 
 del _source, _SOURCE_B64, _base64, _gzip, _hashlib
 
+
+_PHASE1_REFINE_AUDIT = []
+_original_phase1_refine_horizontal = _phase1_refine_horizontal
+
+
+def _phase1_refine_horizontal(*args, **kwargs):
+    """Record the real first-stage refinement trials without changing rendering."""
+    result = _original_phase1_refine_horizontal(*args, **kwargs)
+    if not isinstance(result, dict):
+        raise RuntimeError("WATERMARK_PHASE_1_RESULT_INVALID")
+    offsets = result.get("offsets")
+    attempts = int(result.get("attempts", len(offsets) if isinstance(offsets, list) else 0))
+    logged_trials = len(offsets) if isinstance(offsets, list) else 0
+    _PHASE1_REFINE_AUDIT.append({
+        "attempts": attempts,
+        "logged_trials": logged_trials,
+        "complete": attempts == 3 and logged_trials == 3,
+    })
+    return result
+
+
+def _calibration_metric_max(errors, keys):
+    try:
+        values = [float(errors[key]) for key in keys]
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WATERMARK_FINAL_METRIC_INVALID")
+    return max(values)
+
+
 def validate_final_calibration(calibration):
-    """Fail closed unless every comparable metric and retry count is evidenced."""
+    """Enforce both repair stages and the strict final <0.01 px acceptance gate."""
     initial = calibration.get("initial_errors") or {}
     final = calibration.get("final_errors") or {}
     comparable = calibration.get("coverage_stroke_comparable", True)
@@ -704,39 +733,101 @@ def validate_final_calibration(calibration):
     for key in keys:
         if key not in initial or key not in final:
             raise RuntimeError("WATERMARK_FINAL_METRIC_MISSING: " + key)
-    try:
-        initial_max = max(float(initial[key]) for key in keys)
-        final_max = max(float(final[key]) for key in keys)
-    except (TypeError, ValueError):
-        raise RuntimeError("WATERMARK_FINAL_METRIC_INVALID")
-    adjustments = calibration.get("adjustments")
-    if not isinstance(adjustments, list) or len(adjustments) > 3:
-        raise RuntimeError("WATERMARK_ADJUSTMENT_LOG_INVALID")
+    initial_max = _calibration_metric_max(initial, keys)
+    final_max = _calibration_metric_max(final, keys)
+
+    phase_one_attempts = int(calibration.get("phase_1_attempts", 0))
+    phase_one_complete = bool(calibration.get("phase_1_complete", False))
     phase_two_attempts = int(calibration.get("phase_2_attempts", -1))
     phase_two_complete = bool(calibration.get("phase_2_complete", False))
-    if initial_max >= 0.1 or final_max >= 0.1:
-        raise RuntimeError("WATERMARK_CURRENT_STAGE_THRESHOLD_FAILED")
-    if final_max < 0.01:
+    adjustments = calibration.get("adjustments")
+
+    if phase_one_attempts < 0 or phase_one_attempts > 3:
+        raise RuntimeError("WATERMARK_PHASE_1_ATTEMPT_COUNT_INVALID")
+    if phase_two_attempts < 0 or phase_two_attempts > 3:
+        raise RuntimeError("WATERMARK_PHASE_2_ATTEMPT_COUNT_INVALID")
+    if not isinstance(adjustments, list) or len(adjustments) > 3:
+        raise RuntimeError("WATERMARK_ADJUSTMENT_LOG_INVALID")
+
+    # Stage 1: an initial error at or above 0.1 px must produce three
+    # measured first-stage trials before any result can pass.
+    if initial_max >= 0.1:
+        if phase_one_attempts != 3 or not phase_one_complete:
+            raise RuntimeError(
+                "WATERMARK_PHASE_1_REPAIR_NOT_COMPLETED: "
+                f"initial_max={initial_max}; attempts={phase_one_attempts}; "
+                "required=3"
+            )
+    elif phase_one_attempts not in (0, 3):
+        raise RuntimeError("WATERMARK_PHASE_1_REPAIR_LOG_INVALID")
+    elif phase_one_attempts == 3 and not phase_one_complete:
+        raise RuntimeError("WATERMARK_PHASE_1_REPAIR_LOG_INVALID")
+
+    if final_max >= 0.1:
+        raise RuntimeError(
+            "WATERMARK_CURRENT_STAGE_THRESHOLD_FAILED: "
+            f"final_max={final_max}; required<0.1"
+        )
+
+    # Stage 2: any initial error at or above 0.01 px must execute exactly
+    # three logged refinements. A completed retry is not itself a PASS:
+    # the measured final error must also be strictly below 0.01 px.
+    if initial_max >= 0.01:
+        valid_adjustments = (
+            len(adjustments) == 3
+            and all(isinstance(item, dict) and item.get("valid") is True
+                    for item in adjustments)
+        )
+        if phase_two_attempts != 3 or not phase_two_complete or not valid_adjustments:
+            raise RuntimeError(
+                "WATERMARK_PHASE_2_REFINEMENT_NOT_COMPLETED: "
+                f"initial_max={initial_max}; final_max={final_max}; "
+                f"declared={phase_two_attempts}; logged={len(adjustments)}; required=3"
+            )
+    else:
         no_retry = phase_two_attempts == 0 and len(adjustments) == 0
-        completed_retry = (phase_two_attempts == 3 and len(adjustments) == 3
-                           and phase_two_complete)
+        completed_retry = (
+            phase_two_attempts == 3 and phase_two_complete
+            and len(adjustments) == 3
+            and all(isinstance(item, dict) and item.get("valid") is True
+                    for item in adjustments)
+        )
         if not (no_retry or completed_retry):
             raise RuntimeError("WATERMARK_PHASE_2_REFINEMENT_LOG_INVALID")
-        calibration["phase_2_complete"] = True
-        return {"initial_max": initial_max, "final_max": final_max,
-                "phase_two_attempts": phase_two_attempts}
-    if phase_two_attempts != 3 or len(adjustments) != 3 or not phase_two_complete:
+
+    if final_max >= 0.01:
         raise RuntimeError(
-            "WATERMARK_PHASE_2_REFINEMENT_NOT_COMPLETED: "
-            f"final_max={final_max}; declared={phase_two_attempts}; "
-            f"logged={len(adjustments)}; required=3"
+            "WATERMARK_FINAL_PRECISION_FAILED: "
+            f"final_max={final_max}; required<0.01"
         )
-    return {"initial_max": initial_max, "final_max": final_max, "phase_two_attempts": 3}
+
+    return {
+        "initial_max": initial_max,
+        "final_max": final_max,
+        "phase_one_attempts": phase_one_attempts,
+        "phase_two_attempts": phase_two_attempts,
+        "final_precision_pass": True,
+    }
+
 
 _original_replace_batch_from_android_bytes = replace_batch_from_android_bytes
 
+
+def _initial_calibration_max(calibration):
+    initial = calibration.get("initial_errors") or {}
+    comparable = calibration.get("coverage_stroke_comparable", True)
+    keys = ["binary_stroke", "edge_profile_mae", "baseline_error_px", "center_error_px"]
+    if comparable:
+        keys.append("coverage_stroke")
+    try:
+        return max(float(initial[key]) for key in keys)
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WATERMARK_FINAL_METRIC_MISSING: initial_errors")
+
+
 def replace_batch_from_android_bytes(engine, encoded_image, requests_json,
                                      ocr_hints_json, font_paths_json=""):
+    phase_one_audit_start = len(_PHASE1_REFINE_AUDIT)
     try:
         result = _original_replace_batch_from_android_bytes(
             engine, encoded_image, requests_json, ocr_hints_json, font_paths_json
@@ -744,27 +835,48 @@ def replace_batch_from_android_bytes(engine, encoded_image, requests_json,
     except Exception as failure:
         message = str(failure)
         if "WATERMARK_CURRENT_STAGE_THRESHOLD_FAILED" in message:
-            # The route records its real phase-1 trial count in the JSON payload.
-            # Only add a zero-attempt marker when the failure happened before
-            # the calibration stage was entered; never overwrite a real count.
-            if "phase_1_attempts_executed" not in message:
-                message += "; phase_1_attempts_executed=0; phase_1_required_attempts=3"
-            raise RuntimeError(message + "; algorithm_fail_closed_no_unverified_retry") from failure
-        raise
+            message += "; algorithm_fail_closed_no_unverified_retry"
+        raise RuntimeError(message) from failure
+
     report = json.loads(str(result["report_json"]))
-    gate_results = []
-    for target in report.get("targets", []):
+    targets = report.get("targets", [])
+    high_error_targets = []
+    for target in targets:
         calibration = target.get("micro_calibration")
         if not isinstance(calibration, dict):
             raise RuntimeError("WATERMARK_MICRO_CALIBRATION_MISSING")
+        if _initial_calibration_max(calibration) >= 0.1:
+            high_error_targets.append(calibration)
+
+    # The first-stage helper records its actual three offsets at call time.
+    # Do not invent attempts from a status flag or from the final error alone.
+    phase_one_trials = _PHASE1_REFINE_AUDIT[phase_one_audit_start:]
+    complete_trials = [item for item in phase_one_trials if item.get("complete") is True]
+    if len(complete_trials) < len(high_error_targets):
+        raise RuntimeError(
+            "WATERMARK_PHASE_1_REPAIR_NOT_EXECUTED: "
+            f"high_error_targets={len(high_error_targets)}; "
+            f"completed_first_stage_trials={len(complete_trials)}; "
+            "required_one_three-trial-pass_per_target"
+        )
+    for calibration, evidence in zip(high_error_targets, complete_trials):
+        calibration["phase_1_attempts"] = evidence["attempts"]
+        calibration["phase_1_complete"] = evidence["complete"]
+
+    gate_results = []
+    for target in targets:
+        calibration = target["micro_calibration"]
         gate_results.append(validate_final_calibration(calibration))
     report["two_threshold_gate"] = {
         "strict_threshold_px": 0.01,
         "repair_threshold_px": 0.1,
         "phase_1_max_attempts": 3,
         "phase_2_max_attempts": 3,
+        "phase_1_observed_trials": phase_one_trials,
         "per_target": gate_results,
-        "all_targets_final_precision_pass": all(x["final_max"] < 0.01 for x in gate_results),
+        "all_targets_final_precision_pass": all(
+            x["final_precision_pass"] and x["final_max"] < 0.01 for x in gate_results
+        ),
     }
     result["report_json"] = json.dumps(report, ensure_ascii=False)
     return result
