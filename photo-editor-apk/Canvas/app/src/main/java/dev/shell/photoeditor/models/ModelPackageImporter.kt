@@ -18,7 +18,7 @@ import java.util.zip.ZipInputStream
 
 /**
  * Installs verified model files from the separately downloaded GitHub ZIP artifacts.
- * Only the five expected filenames are extracted; archive paths are never written directly.
+ * Only explicitly pinned model filenames are extracted; archive paths are never written directly.
  */
 object ModelPackageImporter {
     private data class ModelSpec(
@@ -48,6 +48,11 @@ object ModelPackageImporter {
         "garnet_512.onnx" to ModelSpec(
             sha256 = "1718dcacb8c3f406c57f617a531f0cbaeeccd7083b7dfabc7df4fd6d077601d0",
             minimumBytes = 20_000_000L,
+        ),
+        "fontgpt_v2.6_fp32.onnx" to ModelSpec(
+            sha256 = "be3dc0b307bde54c6779a8958dd61a0fb3d3c94d22249f639ffd2dfb94dfbc07",
+            minimumBytes = 650_000_000L,
+            maximumBytes = 700_000_000L,
         ),
     )
 
