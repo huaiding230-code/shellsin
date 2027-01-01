@@ -31,33 +31,24 @@ internal class FontGptOnnxRuntime private constructor(
 
     companion object {
         const val MODEL_FILE_NAME = "fontgpt_v2.6_fp32.onnx"
-        const val QUANTIZED_MODEL_FILE_NAME = "fontgpt_v2.6_int8.onnx"
         const val TEXT_CONTEXT_LENGTH = 65
         const val VOCABULARY_SIZE = 1710
 
-        private const val FP32_MODEL_MIN_BYTES = 650_000_000L
-        private const val INT8_MODEL_MIN_BYTES = 250_000_000L
+        private const val MODEL_MIN_BYTES = 650_000_000L
         private const val MODEL_MAX_BYTES = 700_000_000L
         private const val MAX_PREFIX_TOKENS = 2560
 
         suspend fun create(context: Context): FontGptOnnxRuntime =
             withContext(Dispatchers.IO) {
-                val modelDirectory = ModelStorage.directory(context.applicationContext)
-                // Prefer the dynamically quantized mobile package when present.
-                // Keep FP32 as a compatibility path for already-imported packages.
-                val int8Model = File(modelDirectory, QUANTIZED_MODEL_FILE_NAME)
-                val fp32Model = File(modelDirectory, MODEL_FILE_NAME)
-                val modelFile = int8Model.takeIf { it.isFile } ?: fp32Model
+                val modelFile = File(
+                    ModelStorage.directory(context.applicationContext),
+                    MODEL_FILE_NAME,
+                )
                 require(modelFile.isFile) {
-                    "FONTGPT_MODEL_MISSING: expected ${QUANTIZED_MODEL_FILE_NAME} or ${MODEL_FILE_NAME} in ${modelDirectory.absolutePath}"
+                    "FONTGPT_MODEL_MISSING: ${modelFile.absolutePath}"
                 }
-                val minimumBytes = if (modelFile.name == QUANTIZED_MODEL_FILE_NAME) {
-                    INT8_MODEL_MIN_BYTES
-                } else {
-                    FP32_MODEL_MIN_BYTES
-                }
-                require(modelFile.length() in minimumBytes..MODEL_MAX_BYTES) {
-                    "FONTGPT_MODEL_SIZE_INVALID: file=${modelFile.name}; bytes=${modelFile.length()}; minimum=${minimumBytes}"
+                require(modelFile.length() in MODEL_MIN_BYTES..MODEL_MAX_BYTES) {
+                    "FONTGPT_MODEL_SIZE_INVALID: ${modelFile.length()} bytes"
                 }
                 // ZIP import already verifies the entry size and CRC32. Do not pin
                 // this separately generated model artifact to one build's SHA-256.

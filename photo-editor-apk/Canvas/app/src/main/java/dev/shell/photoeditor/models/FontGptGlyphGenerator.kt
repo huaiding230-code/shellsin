@@ -58,9 +58,7 @@ internal object FontGptGlyphGenerator {
             "FONTGPT_TARGET_SELECTION_MISMATCH"
         }
         val modelDirectory = ModelStorage.directory(context.applicationContext)
-        val int8Model = File(modelDirectory, FontGptOnnxRuntime.QUANTIZED_MODEL_FILE_NAME)
-        val fp32Model = File(modelDirectory, FontGptOnnxRuntime.MODEL_FILE_NAME)
-        val model = int8Model.takeIf { it.isFile } ?: fp32Model
+        val model = File(modelDirectory, FontGptOnnxRuntime.MODEL_FILE_NAME)
         if (!model.isFile) {
             return FontGptGenerationResult(
                 emptyMap(),
