@@ -1,5 +1,8 @@
 package dev.shell.photoeditor.models
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.yield
 import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.max
@@ -352,12 +355,17 @@ internal class FontGptScribeCodec(metadataJson: String) {
     }
 
     /** Greedy autoregression constrained by the official PenTransformer.hop_mask(). */
-    fun generate(
+    suspend fun generate(
         runtime: FontGptOnnxRuntime,
         references: List<FontGptReferenceGlyph>,
         target: Char,
-        maxNewTokens: Int = 900,
+        maxNewTokens: Int = 256,
+        maxDurationMillis: Long = 20_000L,
     ): FontGptDecodedGlyph {
+        require(maxNewTokens > 0 && maxDurationMillis > 0L) {
+            "FONTGPT_GENERATION_LIMIT_INVALID"
+        }
+        val deadlineNanos = System.nanoTime() + maxDurationMillis * 1_000_000L
         val prefix = buildPrefix(references).toMutableList()
         val context = buildTextContext(references, target)
         val budget = min(maxNewTokens, (contextBlockSize - 2 - prefix.size).coerceAtLeast(0))
@@ -370,7 +378,12 @@ internal class FontGptScribeCodec(metadataJson: String) {
         val generated = ArrayList<Long>(budget)
 
         for (step in 0 until budget) {
+            currentCoroutineContext().ensureActive()
+            check(System.nanoTime() < deadlineNanos) {
+                "FONTGPT_GENERATION_TIME_BUDGET_EXCEEDED: max=${maxDurationMillis}ms; generated=${generated.size}"
+            }
             val logits = runtime.nextTokenLogits(prefix.toLongArray(), context)
+            currentCoroutineContext().ensureActive()
             require(logits.size == vocabSize) { "FONTGPT_LOGIT_SIZE_INVALID" }
             var bestToken = -1
             var bestLogit = Float.NEGATIVE_INFINITY
@@ -410,9 +423,13 @@ internal class FontGptScribeCodec(metadataJson: String) {
                 break
             }
             previousToken = bestToken
+            yield()
         }
 
         val decoded = decodeGenerated(generated, ended, stoppedAtAdvance)
+        require(!decoded.truncated) {
+            "FONTGPT_GENERATION_TOKEN_BUDGET_EXHAUSTED: generated=${generated.size}; budget=${budget}"
+        }
         require(decoded.contours.isNotEmpty()) {
             "FONTGPT_GENERATION_HAS_NO_COMPLETE_CONTOUR"
         }
