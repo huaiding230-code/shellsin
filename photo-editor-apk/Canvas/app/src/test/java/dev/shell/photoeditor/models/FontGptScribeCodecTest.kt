@@ -40,7 +40,12 @@ class FontGptScribeCodecTest {
             val decoded = codec.decodeGenerated(tokens, ended = true, stoppedAtAdvance = true)
             val expectedContours = contoursFromOfficialDecoded(vector.getJSONArray("decoded_smooth_points"))
             assertEquals("contour count: $name", expectedContours.size, decoded.contours.size)
-            assertEquals("advance: $name", vector.getDouble("advance"), decoded.advance, 1e-9)
+            assertEquals(
+                "advance: $name",
+                officialAdvance(vector.getJSONArray("decoded_smooth_points")),
+                decoded.advance,
+                1e-9,
+            )
             for (contourIndex in expectedContours.indices) {
                 val expected = expectedContours[contourIndex]
                 val actual = decoded.contours[contourIndex]
@@ -95,6 +100,24 @@ class FontGptScribeCodecTest {
             contours = contours,
             advance = advance ?: vector.getDouble("advance"),
         )
+    }
+
+    private fun officialAdvance(rows: org.json.JSONArray): Double {
+        val strokes = mutableListOf<MutableList<FontGptPoint>>()
+        var current = mutableListOf<FontGptPoint>()
+        for (index in 0 until rows.length()) {
+            val row = rows.getJSONArray(index)
+            val point = FontGptPoint(row.getDouble(0), row.getDouble(1))
+            if (row.getDouble(2) >= 0.5) {
+                current += point
+            } else if (current.isNotEmpty()) {
+                strokes += current
+                current = mutableListOf()
+            }
+        }
+        if (current.isNotEmpty()) strokes += current
+        return strokes.lastOrNull()?.singleOrNull()?.x
+            ?: error("FONTGPT_OFFICIAL_ADVANCE_MARKER_MISSING")
     }
 
     private fun contoursFromOfficialDecoded(rows: org.json.JSONArray): List<List<FontGptPoint>> {
