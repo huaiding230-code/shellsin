@@ -454,6 +454,19 @@ def export_runtime_source_contract(dataset, output_dir: Path):
     tokenizer_type = type(tokenizer)
     tokenizer_module = importlib.import_module(tokenizer_type.__module__)
     dataset_type = type(dataset)
+    text_tokenizer = dataset.told
+    text_tokenizer_type = type(text_tokenizer)
+    module_globals = {
+        name: getattr(tokenizer_module, name)
+        for name in ("DIRECTIONS", "HOP_X", "HOP_Y", "N_HOP_X", "N_HOP_Y")
+        if hasattr(tokenizer_module, name)
+    }
+    module_globals = {
+        name: (value.tolist() if isinstance(value, np.ndarray)
+               else list(value) if isinstance(value, (tuple, list))
+               else int(value))
+        for name, value in module_globals.items()
+    }
 
     def source_of(value):
         try:
@@ -482,6 +495,14 @@ def export_runtime_source_contract(dataset, output_dir: Path):
 
     encode_text = getattr(dataset_type, "encode_text", None)
     encode_text_source = source_of(encode_text) if encode_text is not None else None
+    text_tokenizer_methods = {}
+    for name, member in inspect.getmembers(text_tokenizer_type):
+        if name.startswith("_"):
+            continue
+        if inspect.isfunction(member) or inspect.ismethod(member):
+            code = source_of(member)
+            if code:
+                text_tokenizer_methods[name] = code
 
     constants = {}
     for name in dir(tokenizer):
@@ -507,10 +528,31 @@ def export_runtime_source_contract(dataset, output_dir: Path):
         "dataset_module": dataset_type.__module__,
         "dataset_class": dataset_type.__name__,
         "tokenizer_constants": constants,
+        "tokenizer_class_source": source_of(tokenizer_type),
         "tokenizer_methods": methods,
         "related_tokenizer_functions": related_functions,
+        "tokenizer_module_globals": module_globals,
+        "dataset_class_source": source_of(dataset_type),
         "dataset_encode_text_source": encode_text_source,
+        "text_tokenizer_class": text_tokenizer_type.__name__,
+        "text_tokenizer_class_source": source_of(text_tokenizer_type),
+        "text_tokenizer_methods": text_tokenizer_methods,
         "text_context_test_vectors": text_vectors,
+        "tokenizer_runtime": {
+            "grid": float(tokenizer.grid),
+            "hop0": int(tokenizer.HOP0) if tokenizer.HOP0 is not None else None,
+            "vocab_size": int(tokenizer.vocab_size),
+            "block_size": int(dataset.encode_text("H o a g 5").size),
+            "decoder": str(tokenizer.decoder),
+            "raster": str(tokenizer.raster),
+            "raster_shuffle": bool(tokenizer.raster_shuffle),
+            "plan0": None if tokenizer.PLAN0 is None else int(tokenizer.PLAN0),
+            "pen_hop": tokenizer.HOP0 is not None,
+        },
+        "generate_cli_source": (
+            (Path(args.model_dir) / "generate.py").read_text(encoding="utf-8")
+            if (Path(args.model_dir) / "generate.py").is_file() else None
+        ),
     }
     destination = output_dir / "fontgpt_v2.6_runtime_source_contract.json"
     destination.write_text(
@@ -652,6 +694,23 @@ def main():
         "checkpoint_sha256": sha256(checkpoint),
         "model_parameters": sum(parameter.numel() for parameter in model.parameters()),
         "model_config": model_config,
+        "app_runtime": {
+            "schema_version": 1,
+            "tokenizer": str(dataset.stroke_tok.__class__.__name__).lower().replace("tokenizer", ""),
+            "grid": float(dataset.stroke_tok.grid),
+            "hop0": int(dataset.stroke_tok.HOP0) if dataset.stroke_tok.HOP0 is not None else None,
+            "hop_x": [int(value) for value in tokenizer_module.HOP_X],
+            "hop_y": [int(value) for value in tokenizer_module.HOP_Y],
+            "directions": tokenizer_module.DIRECTIONS.tolist(),
+            "n_hop_x": int(tokenizer_module.N_HOP_X),
+            "n_hop_y": int(tokenizer_module.N_HOP_Y),
+            "pen_hop": dataset.stroke_tok.HOP0 is not None,
+            "text_context_length": int(np.asarray(dataset.encode_text("H o a g 5")).size),
+            "text_max_bytes": 64,
+            "text_end_token": 257,
+            "maximum_new_tokens": 900,
+            "maximum_prefix_tokens": int(model.cfg.block_size),
+        },
         "special_tokens": {
             "pad": int(dataset.stroke_tok.PAD),
             "end": int(dataset.stroke_tok.END),
