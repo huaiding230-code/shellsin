@@ -270,6 +270,17 @@ internal object FontGptGlyphGenerator {
             return FontGptGenerationResult(emptyMap(), reports, null)
         }
 
+        // Do not initialize the 658 MB full-context ONNX session inside the
+        // interactive replacement transaction. This exported graph recomputes
+        // the complete token prefix at every step and has no KV cache; session
+        // creation/graph optimization can therefore hold the editor in
+        // "Replacing" for an unbounded amount of time on mobile devices.
+        // Keep this optional candidate generator isolated until a cache-aware
+        // mobile decoder is available. The validated pixel/font-library route
+        // remains responsible for the actual replacement and pixel audit.
+        reports += "FontGPT：已跳过交互替换中的 FP32 ONNX 会话初始化（当前模型无 KV Cache）；继续使用已验证的真实像素/字库候选流程，避免替换界面被模型加载阻塞。"
+        return FontGptGenerationResult(emptyMap(), reports, null)
+
         val outputDirectory = File(context.cacheDir, "fontgpt-candidates-" + System.nanoTime())
         check(outputDirectory.mkdirs() || outputDirectory.isDirectory) {
             "FONTGPT_CANDIDATE_DIRECTORY_CREATE_FAILED"
