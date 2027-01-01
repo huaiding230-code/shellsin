@@ -13,12 +13,13 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.util.zip.ZipInputStream
+import java.util.zip.CRC32
+import java.util.zip.ZipFile
 import org.json.JSONObject
 
 /**
  * Installs model files from the separately downloaded GitHub ZIP artifacts.
- * Only explicitly pinned model filenames are extracted; archive paths are never written directly.
+ * Only allowlisted model filenames are extracted; archive paths are never written directly.
  */
 object ModelPackageImporter {
     private data class ModelSpec(
@@ -44,11 +45,12 @@ object ModelPackageImporter {
             minimumBytes = 20_000_000L,
         ),
         "fontgpt_v2.6_fp32.onnx" to ModelSpec(
-            minimumBytes = 500_000_000L,
+            // No build-specific file-size threshold: ZIP size and CRC are checked against this archive.
+            minimumBytes = 1L,
             maximumBytes = 700_000_000L,
         ),
         "fontgpt_v2.6_runtime_metadata.json" to ModelSpec(
-            minimumBytes = 10_000L,
+            minimumBytes = 1L,
             maximumBytes = 2_000_000L,
         ),
     )
@@ -68,14 +70,32 @@ object ModelPackageImporter {
             try {
                 val stagedFiles = linkedMapOf<String, File>()
 
-                for (uri in uris) {
+                for ((archiveIndex, uri) in uris.withIndex()) {
+                    // Stage the complete ZIP first, then use its central directory to read each
+                    // large model entry. This avoids relying on sequential entry-boundary handling
+                    // for a 627 MiB FontGPT file.
+                    val archiveFile = File(stagingDirectory, "selected-package-$archiveIndex.zip")
                     val source = context.contentResolver.openInputStream(uri)
                         ?: error("无法读取所选压缩包：$uri")
+                    source.use { input ->
+                        BufferedOutputStream(FileOutputStream(archiveFile)).use { output ->
+                            val buffer = ByteArray(1024 * 1024)
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                if (count > 0) output.write(buffer, 0, count)
+                            }
+                        }
+                    }
+                    require(archiveFile.isFile && archiveFile.length() > 0L) {
+                        "所选模型压缩包为空：$uri"
+                    }
 
                     var foundInArchive = 0
-                    ZipInputStream(BufferedInputStream(source)).use { zip ->
-                        while (true) {
-                            val entry = zip.nextEntry ?: break
+                    ZipFile(archiveFile).use { zip ->
+                        val entries = zip.entries()
+                        while (entries.hasMoreElements()) {
+                            val entry = entries.nextElement()
                             if (!entry.isDirectory) {
                                 val normalizedName = entry.name.replace('\\', '/')
                                 val fileName = normalizedName.substringAfterLast('/')
@@ -86,23 +106,40 @@ object ModelPackageImporter {
                                     }
 
                                     val stagedFile = File(stagingDirectory, fileName)
+                                    val crc = CRC32()
                                     var totalBytes = 0L
 
-                                    BufferedOutputStream(FileOutputStream(stagedFile)).use { output ->
-                                        val buffer = ByteArray(256 * 1024)
-                                        while (true) {
-                                            val count = zip.read(buffer)
-                                            if (count < 0) break
-                                            totalBytes += count
-                                            require(totalBytes <= spec.maximumBytes) {
-                                                "$fileName 解压后超过允许大小。"
+                                    zip.getInputStream(entry).use { input ->
+                                        BufferedOutputStream(FileOutputStream(stagedFile)).use { output ->
+                                            val buffer = ByteArray(1024 * 1024)
+                                            while (true) {
+                                                val count = input.read(buffer)
+                                                if (count < 0) break
+                                                if (count == 0) continue
+                                                totalBytes += count
+                                                require(totalBytes <= spec.maximumBytes) {
+                                                    "$fileName 解压后超过允许大小。"
+                                                }
+                                                crc.update(buffer, 0, count)
+                                                output.write(buffer, 0, count)
                                             }
-                                            output.write(buffer, 0, count)
                                         }
                                     }
 
+                                    // Validate against this ZIP's own central-directory record,
+                                    // not a SHA pinned to a previous model build.
+                                    if (entry.size >= 0L) {
+                                        require(totalBytes == entry.size) {
+                                            "$fileName ZIP 条目长度不匹配：目录记录 \${entry.size} bytes，实际读取 \${totalBytes} bytes。"
+                                        }
+                                    }
+                                    if (entry.crc >= 0L) {
+                                        require(crc.value == entry.crc) {
+                                            "$fileName ZIP CRC 校验失败，压缩包数据不完整。"
+                                        }
+                                    }
                                     require(totalBytes >= spec.minimumBytes) {
-                                        "$fileName 文件不完整：$totalBytes bytes"
+                                        "$fileName 文件为空。"
                                     }
                                     if (fileName == "fontgpt_v2.6_runtime_metadata.json") {
                                         validateFontGptRuntimeMetadata(stagedFile)
@@ -112,8 +149,10 @@ object ModelPackageImporter {
                                     foundInArchive++
                                 }
                             }
-                            zip.closeEntry()
                         }
+                    }
+                    check(archiveFile.delete()) {
+                        "无法清理模型压缩包临时文件：\${archiveFile.name}"
                     }
 
                     require(foundInArchive > 0) {
