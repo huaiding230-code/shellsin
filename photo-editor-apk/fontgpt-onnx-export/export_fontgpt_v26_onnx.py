@@ -445,10 +445,13 @@ def verify_onnx(model_path: Path, wrapper, dataset, tokens, context, torch_out):
     }
 
 
-def export_runtime_source_contract(dataset, output_dir: Path, model_dir: Path):
+def export_runtime_source_contract(dataset, model, output_dir: Path, model_dir: Path):
     """Capture the exact official tokenizer and text encoder used by this checkpoint."""
     import inspect
     import importlib
+    from strokes import quantize, to_points, to_strokes
+    from fonts import UNIT
+    import fonteval as FE
 
     tokenizer = dataset.stroke_tok
     tokenizer_type = type(tokenizer)
@@ -520,6 +523,37 @@ def export_runtime_source_contract(dataset, output_dir: Path, model_dir: Path):
             )
         text_vectors[text] = encoded.tolist()
 
+    # Exact deterministic Scribe tokenizer/decoder vectors for Kotlin parity.
+    rect = np.asarray([[0.05, -0.60], [0.45, -0.60],
+                       [0.45, 0.0], [0.05, 0.0], [0.05, -0.60]], dtype=float)
+    donut_outer = np.asarray([[0.02, -0.62], [0.48, -0.62],
+                              [0.48, 0.0], [0.02, 0.0], [0.02, -0.62]], dtype=float)
+    donut_inner = np.asarray([[0.14, -0.48], [0.14, -0.14],
+                              [0.36, -0.14], [0.36, -0.48], [0.14, -0.48]], dtype=float)
+    codec_vectors = {}
+    for name, paths, advance in (
+        ("rectangle", [rect], 0.60),
+        ("counter", [donut_outer, donut_inner], 0.60),
+    ):
+        quantized = [quantize(path, UNIT) * UNIT for path in paths]
+        points = to_points([*quantized, np.asarray([[advance, 0.0]], dtype=float)])
+        tokens = tokenizer.encode_word(points)
+        decoded = tokenizer.decode_word(tokens, smooth=False)
+        codec_vectors[name] = {
+            "input_points": points.tolist(),
+            "tokens": np.asarray(tokens, dtype=np.int64).tolist(),
+            "decoded_points": np.asarray(decoded, dtype=float).tolist(),
+            "decoded_smooth_points": np.asarray(tokenizer.decode_word(tokens, smooth=True), dtype=float).tolist(),
+            "advance": advance,
+        }
+
+    fonteval_sources = {}
+    for name in ("decode", "tokens_of_glyph", "salvage", "no_plan"):
+        member = getattr(FE, name, None)
+        code = source_of(member) if member is not None else None
+        if code:
+            fonteval_sources[name] = code
+
     contract = {
         "model": "FontGPT v2.6",
         "source_revision": "a2017c3",
@@ -538,6 +572,10 @@ def export_runtime_source_contract(dataset, output_dir: Path, model_dir: Path):
         "text_tokenizer_class_source": source_of(text_tokenizer_type),
         "text_tokenizer_methods": text_tokenizer_methods,
         "text_context_test_vectors": text_vectors,
+        "codec_test_vectors": codec_vectors,
+        "fonteval_sources": fonteval_sources,
+        "model_block_size": int(model.cfg.block_size),
+        "model_vocab_size": int(model.cfg.vocab_size),
         "tokenizer_module_globals": module_globals,
         "walk_merges": [list(map(int, merge)) for merge in tokenizer.merges],
         "tokenizer_runtime": {
@@ -614,7 +652,7 @@ def main():
     device = torch.device("cpu")
     started = time.time()
     model, dataset, _data_cfg, ckpt = pg.load_for_sampling(str(checkpoint), device=device)
-    export_runtime_source_contract(dataset, args.output_dir, args.model_dir)
+    export_runtime_source_contract(dataset, model, args.output_dir, args.model_dir)
     model.eval()
     if int(model.cfg.vocab_size) <= 0 or int(model.cfg.block_size) <= 0:
         raise RuntimeError("Loaded checkpoint has invalid vocabulary or context-window dimensions")
