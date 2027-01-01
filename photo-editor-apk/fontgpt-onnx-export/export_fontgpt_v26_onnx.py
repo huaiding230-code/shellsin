@@ -445,7 +445,7 @@ def verify_onnx(model_path: Path, wrapper, dataset, tokens, context, torch_out):
     }
 
 
-def export_runtime_source_contract(dataset, output_dir: Path):
+def export_runtime_source_contract(dataset, output_dir: Path, model_dir: Path):
     """Capture the exact official tokenizer and text encoder used by this checkpoint."""
     import inspect
     import importlib
@@ -550,8 +550,8 @@ def export_runtime_source_contract(dataset, output_dir: Path):
             "pen_hop": tokenizer.HOP0 is not None,
         },
         "generate_cli_source": (
-            (Path(args.model_dir) / "generate.py").read_text(encoding="utf-8")
-            if (Path(args.model_dir) / "generate.py").is_file() else None
+            (model_dir / "generate.py").read_text(encoding="utf-8")
+            if (model_dir / "generate.py").is_file() else None
         ),
     }
     destination = output_dir / "fontgpt_v2.6_runtime_source_contract.json"
@@ -612,7 +612,7 @@ def main():
     device = torch.device("cpu")
     started = time.time()
     model, dataset, _data_cfg, ckpt = pg.load_for_sampling(str(checkpoint), device=device)
-    export_runtime_source_contract(dataset, args.output_dir)
+    export_runtime_source_contract(dataset, args.output_dir, args.model_dir)
     model.eval()
     if int(model.cfg.vocab_size) <= 0 or int(model.cfg.block_size) <= 0:
         raise RuntimeError("Loaded checkpoint has invalid vocabulary or context-window dimensions")
