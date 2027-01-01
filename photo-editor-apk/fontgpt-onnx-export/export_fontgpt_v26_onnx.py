@@ -227,6 +227,80 @@ def install_onnx_compatible_cumprod():
     return original, original_tensor_method
 
 
+def install_onnx_compatible_gqa():
+    """Expand grouped-query attention K/V heads before calling standard SDPA.
+
+    PyTorch's GQA semantics repeat each KV head across its query-head group.
+    Materializing that repeat explicitly avoids the legacy ONNX exporter's
+    unsupported enable_gqa=True branch while preserving the attention math.
+    """
+    import torch.nn.functional as functional
+
+    original = functional.scaled_dot_product_attention
+
+    def expanded_sdpa(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_mask=None,
+        dropout_p: float = 0.0,
+        is_causal: bool = False,
+        scale=None,
+        enable_gqa: bool = False,
+    ):
+        if enable_gqa:
+            query_heads = query.size(-3)
+            key_heads = key.size(-3)
+            value_heads = value.size(-3)
+            if key_heads != value_heads or key_heads <= 0 or query_heads % key_heads:
+                raise RuntimeError(
+                    "Invalid FontGPT GQA head counts: "
+                    f"query={query_heads}, key={key_heads}, value={value_heads}"
+                )
+            group_size = query_heads // key_heads
+            key = key.repeat_interleave(group_size, dim=-3)
+            value = value.repeat_interleave(group_size, dim=-3)
+        return original(
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            enable_gqa=False,
+        )
+
+    functional.scaled_dot_product_attention = expanded_sdpa
+    return original
+
+
+def verify_gqa_decomposition():
+    """Check grouped K/V expansion against PyTorch native GQA."""
+    import torch.nn.functional as functional
+
+    torch.manual_seed(2301)
+    query = torch.randn(1, 12, 9, 64, dtype=torch.float32)
+    key = torch.randn(1, 3, 9, 64, dtype=torch.float32)
+    value = torch.randn(1, 3, 9, 64, dtype=torch.float32)
+    mask = torch.ones(1, 1, 9, 9, dtype=torch.bool).tril()
+    expected = functional.scaled_dot_product_attention(
+        query, key, value, attn_mask=mask, dropout_p=0.0,
+        is_causal=False, enable_gqa=True,
+    )
+    expanded_key = key.repeat_interleave(4, dim=-3)
+    expanded_value = value.repeat_interleave(4, dim=-3)
+    actual = functional.scaled_dot_product_attention(
+        query, expanded_key, expanded_value, attn_mask=mask,
+        dropout_p=0.0, is_causal=False, enable_gqa=False,
+    )
+    max_error = float((expected - actual).abs().max().item())
+    if max_error > 1e-6:
+        raise RuntimeError(f"GQA expansion parity failed: max_abs_error={max_error}")
+    return {"query_heads": 12, "kv_heads": 3, "group_size": 4, "max_abs_error": max_error}
+
+
+
 def verify_cumprod_decomposition():
     """Verify exact prefix-product semantics for the actual Long 0/1 inputs."""
     examples = [
@@ -421,6 +495,8 @@ def main():
     original_rms_norm = install_onnx_compatible_rms_norm()
     cumprod_decomposition_report = verify_cumprod_decomposition()
     original_cumprod = install_onnx_compatible_cumprod()
+    gqa_decomposition_report = verify_gqa_decomposition()
+    original_sdpa = install_onnx_compatible_gqa()
     fp32_path = args.output_dir / "fontgpt_v2.6_fp32.onnx"
     try:
         with torch.inference_mode():
@@ -443,6 +519,8 @@ def main():
         import torch.nn.functional as functional
         functional.rms_norm, torch.rms_norm = original_rms_norm
         torch.cumprod, torch.Tensor.cumprod = original_cumprod
+        import torch.nn.functional as functional
+        functional.scaled_dot_product_attention = original_sdpa
 
     quant_metrics = None
     int8_path = None
@@ -496,6 +574,7 @@ def main():
             "cummax_model_logit_parity": cummax_model_parity,
             "rms_norm": "expanded to standard ReduceMean/Mul/Add/Rsqrt ops",
             "cumprod_decomposition": cumprod_decomposition_report,
+            "gqa_decomposition": gqa_decomposition_report,
             "kind": "full-context next-token logits",
             "opset": 18,
             "fp32_file": fp32_path.name,
@@ -524,6 +603,7 @@ def main():
         "verification": verification,
         "cummax_model_logit_parity": cummax_model_parity,
         "cumprod_decomposition": cumprod_decomposition_report,
+        "gqa_decomposition": gqa_decomposition_report,
         "int8_verification": quant_metrics,
         "elapsed_seconds": round(time.time() - started, 3),
     }
