@@ -23,6 +23,7 @@ internal class FontGptScribeCodec(metadataJson: String) {
     private val app = root.getJSONObject("app_runtime")
     private val special = root.getJSONObject("special_tokens")
     private val grid = app.getDouble("grid")
+    private val pointQuantizationUnit = app.getDouble("point_quantization_unit")
     private val hop0 = app.getInt("hop0")
     private val vocabSize = config.getInt("vocab_size")
     private val contextBlockSize = config.getInt("block_size")
@@ -60,6 +61,9 @@ internal class FontGptScribeCodec(metadataJson: String) {
             app.optBoolean("pen_hop")
         ) { "FONTGPT_SCRIBE_RUNTIME_METADATA_UNSUPPORTED" }
         require(kotlin.math.abs(grid - 1.0 / 128.0) < 1e-12) { "FONTGPT_GRID_INVALID" }
+        require(kotlin.math.abs(pointQuantizationUnit - 0.0005) < 1e-12) {
+            "FONTGPT_POINT_QUANTIZATION_UNIT_INVALID"
+        }
         require(hop0 == 522 && vocabSize == 1710 && contextBlockSize == 2560) {
             "FONTGPT_MODEL_CONFIG_UNSUPPORTED"
         }
@@ -131,8 +135,15 @@ internal class FontGptScribeCodec(metadataJson: String) {
             if (points.size > 1 &&
                 distanceSquared(points.first(), points.last()) > grid * grid * 0.25
             ) points += points.first()
+            // Upstream generate.py first quantizes outline points to fonts.UNIT
+            // (0.0005 em), then ScribeTokenizer.encode_bases rounds to 1/128 em.
             val cells = points.map {
-                Cell(Math.rint(it.x / grid).toInt(), Math.rint(it.y / grid).toInt())
+                val quantizedX = Math.rint(it.x / pointQuantizationUnit) * pointQuantizationUnit
+                val quantizedY = Math.rint(it.y / pointQuantizationUnit) * pointQuantizationUnit
+                Cell(
+                    Math.rint(quantizedX / grid).toInt(),
+                    Math.rint(quantizedY / grid).toInt(),
+                )
             }
             appendHop(base, cells.first())
             base += down

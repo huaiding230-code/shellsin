@@ -193,7 +193,8 @@ object ModelPackageImporter {
         require(app.optInt("schema_version") == 1 &&
             app.optString("tokenizer") == "scribe" &&
             app.optBoolean("pen_hop") &&
-            kotlin.math.abs(app.getDouble("grid") - 1.0 / 128.0) < 1e-12
+            kotlin.math.abs(app.getDouble("grid") - 1.0 / 128.0) < 1e-12 &&
+            kotlin.math.abs(app.getDouble("point_quantization_unit") - 0.0005) < 1e-12
         ) { "FontGPT Scribe 运行时参数不匹配。" }
 
         val hopX = app.getJSONArray("hop_x")

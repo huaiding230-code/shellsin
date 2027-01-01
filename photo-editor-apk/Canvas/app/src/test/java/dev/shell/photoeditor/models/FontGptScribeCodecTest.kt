@@ -82,7 +82,9 @@ class FontGptScribeCodecTest {
         val input = vector.getJSONArray("input_points")
         for (index in 0 until input.length()) {
             val row = input.getJSONArray(index)
-            val point = FontGptPoint(row.getDouble(0), row.getDouble(1))
+            // Golden inputs are already on fonts.UNIT=0.0005 em. Small
+            // sub-unit jitter must quantize away before the 1/128 grid step.
+            val point = FontGptPoint(row.getDouble(0) + 0.0001, row.getDouble(1) - 0.0001)
             if (row.getDouble(2) >= 0.5) {
                 current += point
             } else if (current.isNotEmpty()) {

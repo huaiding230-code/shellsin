@@ -136,6 +136,18 @@ internal object FontGptGlyphGenerator {
         require(regionRight - regionLeft >= 3 && regionBottom - regionTop >= 3) {
             "FONTGPT_REFERENCE_SCAN_REGION_INVALID"
         }
+        // Never turn the optional local-reference pass into a second full-image
+        // scan, and never recycle the caller's source if Bitmap.createBitmap
+        // can return it unchanged for an immutable full-size crop.
+        if (regionLeft == 0 && regionTop == 0 &&
+            regionRight == source.width && regionBottom == source.height
+        ) {
+            return FontGptGenerationResult(
+                emptyMap(),
+                listOf("FontGPT：参考区覆盖整张图片；为避免重复全图分割，本次跳过模型候选。"),
+                null,
+            )
+        }
         val regionBitmap = Bitmap.createBitmap(
             source, regionLeft, regionTop,
             regionRight - regionLeft, regionBottom - regionTop,

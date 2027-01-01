@@ -59,7 +59,8 @@
       "text_max_bytes": 64,
       "text_end_token": 257,
       "maximum_new_tokens": 900,
-      "maximum_prefix_tokens": 2560
+      "maximum_prefix_tokens": 2560,
+      "point_quantization_unit": 0.0005
     },
     "special_tokens": {
       "down": 8,
