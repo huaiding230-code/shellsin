@@ -554,6 +554,21 @@ def export_runtime_source_contract(dataset, model, output_dir: Path, model_dir: 
         if code:
             fonteval_sources[name] = code
 
+    model_methods = {}
+    for name in ("hop_state", "hop_mask", "hop_step", "pen_walk", "walk_pen"):
+        member = getattr(type(model), name, None)
+        code = source_of(member) if member is not None else None
+        if code:
+            model_methods[name] = code
+
+    model_state_shapes = {
+        "pen_deltas_shape": list(model.pen_deltas.shape) if hasattr(model, "pen_deltas") else None,
+        "pen_deltas": model.pen_deltas.detach().cpu().tolist() if hasattr(model, "pen_deltas") else None,
+        "config_hop0": int(getattr(model.cfg, "hop0", 0)),
+        "config_outline": bool(getattr(model.cfg, "outline", False)),
+        "config_outline2": bool(getattr(model.cfg, "outline2", False)),
+    }
+
     fonteval_module_source = (
         (model_dir / "code" / "fonteval.py").read_text(encoding="utf-8")
         if (model_dir / "code" / "fonteval.py").is_file() else None
@@ -584,6 +599,8 @@ def export_runtime_source_contract(dataset, model, output_dir: Path, model_dir: 
         "codec_test_vectors": codec_vectors,
         "fonteval_sources": fonteval_sources,
         "fonteval_module_source": fonteval_module_source,
+        "model_generation_methods": model_methods,
+        "model_generation_state": model_state_shapes,
         "jscore_module_source": jscore_module_source,
         "coordinate_pick": "argmax",
         "walk_dotstop": True,
