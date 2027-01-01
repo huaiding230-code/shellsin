@@ -445,6 +445,381 @@ def verify_onnx(model_path: Path, wrapper, dataset, tokens, context, torch_out):
     }
 
 
+
+class FontGptCachePrefill(nn.Module):
+    """Run the complete reference prefix once and return the real per-layer KV cache."""
+
+    def __init__(self, model: nn.Module, pengpt_module):
+        super().__init__()
+        self.model = model
+        self.pengpt = pengpt_module
+        self.cross_index = next(
+            i for i, layer in enumerate(model.blocks) if hasattr(layer, "cross_attn")
+        )
+
+    def forward(self, tokens: torch.Tensor, text_context: torch.Tensor):
+        model = self.model
+        batch, length = tokens.shape
+        safe = model.unraster(tokens)
+        pen = model.pen_walk(safe)
+        start = model.start_of(safe, pen)
+        labels = model.glyph_labels(tokens, text_context)
+        embedded = model.embed(tokens, pen, start, label=labels)
+        head_dim = model.cfg.n_embd // model.cfg.n_head
+        positions = torch.arange(length, dtype=torch.long, device=tokens.device)
+        if model.cfg.pen_rotary:
+            rotary = self.pengpt.pen_rotary_tables(positions, pen, head_dim)
+        else:
+            rotary = (model.rotary_cos[positions], model.rotary_sin[positions])
+        context, context_mask = model.encode_context(text_context)
+        context_kv = model.context_kv(context)
+        cross_key, cross_value = context_kv[self.cross_index]
+        causal = torch.ones(
+            (batch, 1, length, length), dtype=torch.bool, device=tokens.device
+        ).tril()
+        caches = []
+        for layer in model.blocks:
+            cache = torch.zeros(
+                (2, batch, layer.attn.n_kv_head, length, head_dim),
+                dtype=embedded.dtype,
+                device=tokens.device,
+            )
+            caches.append((cache, positions))
+        logits = model.logits(
+            embedded,
+            context_kv,
+            context_mask,
+            rotary,
+            causal,
+            caches,
+            idx=safe,
+            last=True,
+        )
+        return (
+            logits[:, -1, :],
+            context_mask,
+            cross_key,
+            cross_value,
+            labels[:, -1:, :],
+            pen[:, -1:, :],
+            start[:, -1:, :],
+            *[cache for cache, _ in caches],
+        )
+
+
+class FontGptCacheDecode(nn.Module):
+    """Consume one generated token, append one KV slot, and return next-token logits."""
+
+    def __init__(self, model: nn.Module, pengpt_module, cross_index: int):
+        super().__init__()
+        self.model = model
+        self.pengpt = pengpt_module
+        self.cross_index = cross_index
+
+    def forward(
+        self,
+        token: torch.Tensor,
+        position: torch.Tensor,
+        pen_xy: torch.Tensor,
+        start_xy: torch.Tensor,
+        target_label: torch.Tensor,
+        context_mask: torch.Tensor,
+        cross_key: torch.Tensor,
+        cross_value: torch.Tensor,
+        self_mask: torch.Tensor,
+        *past_caches: torch.Tensor,
+    ):
+        import torch.nn.functional as functional
+
+        model = self.model
+        next_pen = model.walk_pen(pen_xy, token)
+        if model.cfg.pen_local:
+            next_pen = torch.where(
+                (token >= model.cfg.vocab_size - 2)[..., None],
+                torch.zeros_like(next_pen),
+                next_pen,
+            )
+        next_start = torch.where(
+            (token == model.blocks[0].attn.q.weight.new_tensor(8, dtype=torch.long))[..., None],
+            next_pen,
+            start_xy,
+        )
+        head_dim = model.cfg.n_embd // model.cfg.n_head
+        rotary = self.pengpt.pen_rotary_tables(position, next_pen, head_dim)
+        caches = []
+        for past in past_caches:
+            # The input cache contains every valid prior slot. Add exactly one writable slot.
+            expanded = functional.pad(past, (0, 0, 0, 1))
+            caches.append((expanded, position))
+        context_kv = [None] * len(model.blocks)
+        context_kv[self.cross_index] = (cross_key, cross_value)
+        embedded = model.embed(token, next_pen, next_start, label=target_label)
+        safe = model.unraster(token)
+        logits = model.logits(
+            embedded,
+            context_kv,
+            context_mask,
+            rotary,
+            self_mask,
+            caches,
+            idx=safe,
+        )
+        return (
+            logits[:, -1, :],
+            next_pen,
+            next_start,
+            *[cache for cache, _ in caches],
+        )
+
+
+def _onnx_initializers_by_name(graph):
+    return {tensor.name: tensor for tensor in graph.graph.initializer}
+
+
+def externalize_shared_model_weights(
+    prefill_path: Path, decode_path: Path, weights_path: Path
+) -> dict[str, Any]:
+    """Store one model weight payload referenced by both prefill and decode ONNX graphs."""
+    import onnx
+
+    prefill = onnx.load(str(prefill_path), load_external_data=False)
+    onnx.external_data_helper.convert_model_to_external_data(
+        prefill,
+        all_tensors_to_one_file=True,
+        location=weights_path.name,
+        size_threshold=1024,
+        convert_attribute=False,
+    )
+    onnx.save_model(prefill, str(prefill_path))
+
+    shared = onnx.load(str(prefill_path), load_external_data=False)
+    shared_by_name = _onnx_initializers_by_name(shared)
+    decode = onnx.load(str(decode_path), load_external_data=False)
+    externalized = 0
+    externalized_bytes = 0
+    unmatched_large = []
+    for tensor in decode.graph.initializer:
+        source = shared_by_name.get(tensor.name)
+        if source is not None and source.data_location == onnx.TensorProto.EXTERNAL:
+            if list(tensor.dims) != list(source.dims) or tensor.data_type != source.data_type:
+                raise RuntimeError(
+                    f"Cache graph initializer shape mismatch for shared weight {tensor.name}"
+                )
+            length = next(
+                (int(entry.value) for entry in source.external_data if entry.key == "length"),
+                0,
+            )
+            tensor.CopyFrom(source)
+            externalized += 1
+            externalized_bytes += length
+        elif len(tensor.raw_data) > 1024 * 1024:
+            unmatched_large.append((tensor.name, len(tensor.raw_data)))
+    if unmatched_large:
+        raise RuntimeError(
+            "Cache decode graph contains unshared large initializers: "
+            + json.dumps(unmatched_large[:20])
+        )
+    if externalized_bytes < 600_000_000:
+        raise RuntimeError(
+            f"Shared external model weights are incomplete: {externalized_bytes} bytes"
+        )
+    onnx.save_model(decode, str(decode_path))
+    return {
+        "externalized_initializers": externalized,
+        "externalized_bytes": externalized_bytes,
+        "weights_file": weights_path.name,
+        "weights_bytes": weights_path.stat().st_size,
+        "prefill_graph_bytes": prefill_path.stat().st_size,
+        "decode_graph_bytes": decode_path.stat().st_size,
+    }
+
+
+def export_and_verify_cache_pair(
+    model: nn.Module,
+    dataset,
+    output_dir: Path,
+    device: torch.device,
+    tokens: torch.Tensor,
+    context: torch.Tensor,
+    baseline_logits: np.ndarray,
+) -> dict[str, Any]:
+    """Export KV-cache prefill/decode graphs and verify every incremental step against full-prefix PyTorch."""
+    import onnx
+    import onnxruntime as ort
+    import pengpt as pg
+
+    prefill_path = output_dir / "fontgpt_v2.6_fp32_prefill.onnx"
+    decode_path = output_dir / "fontgpt_v2.6_fp32_decode.onnx"
+    weights_path = output_dir / "fontgpt_v2.6_fp32.weights"
+    prefill = FontGptCachePrefill(model, pg).eval()
+    with torch.inference_mode():
+        prefill_outputs = prefill(tokens, context)
+    prefill_logits = prefill_outputs[0].detach().cpu().numpy()
+    prefill_parity = compare_logits(baseline_logits, prefill_logits)
+    if prefill_parity["top1_agreement"] != 1.0 or prefill_parity["max_abs_error"] > 2e-3:
+        raise RuntimeError("KV prefill does not match full-prefix logits: " + json.dumps(prefill_parity))
+
+    cache_count = len(model.blocks)
+    prefill_output_names = [
+        "next_token_logits", "context_mask", "cross_key", "cross_value",
+        "target_label", "pen_xy", "start_xy",
+    ] + [f"cache_{i}" for i in range(cache_count)]
+    prefill_dynamic_axes = {"tokens": {1: "prefix_tokens"}}
+    for i in range(cache_count):
+        prefill_dynamic_axes[f"cache_{i}"] = {3: "prefix_tokens"}
+    torch.onnx.export(
+        prefill,
+        (tokens, context),
+        str(prefill_path),
+        export_params=True,
+        opset_version=18,
+        do_constant_folding=True,
+        input_names=["tokens", "text_context"],
+        output_names=prefill_output_names,
+        dynamic_axes=prefill_dynamic_axes,
+        training=torch.onnx.TrainingMode.EVAL,
+        dynamo=False,
+    )
+
+    cross_index = prefill.cross_index
+    decoder = FontGptCacheDecode(model, pg, cross_index).eval()
+    token = torch.tensor([[int(dataset.stroke_tok.DOWN)]], dtype=torch.long, device=device)
+    position = torch.tensor([tokens.shape[1]], dtype=torch.long, device=device)
+    pen_xy = prefill_outputs[5]
+    start_xy = prefill_outputs[6]
+    target_label = prefill_outputs[4]
+    context_mask = prefill_outputs[1]
+    cross_key = prefill_outputs[2]
+    cross_value = prefill_outputs[3]
+    mask = torch.ones(
+        (tokens.shape[0], 1, 1, tokens.shape[1] + 1),
+        dtype=torch.bool,
+        device=device,
+    )
+    cache_inputs = list(prefill_outputs[7:])
+    with torch.inference_mode():
+        step_outputs = decoder(
+            token, position, pen_xy, start_xy, target_label,
+            context_mask, cross_key, cross_value, mask, *cache_inputs,
+        )
+        extended = torch.cat([tokens, token], dim=1)
+        full_extended = NextTokenLogits(model)(extended, context)
+    step_parity = compare_logits(
+        full_extended.detach().cpu().numpy(),
+        step_outputs[0].detach().cpu().numpy(),
+    )
+    if step_parity["top1_agreement"] != 1.0 or step_parity["max_abs_error"] > 3e-3:
+        raise RuntimeError("KV decode step does not match full-prefix logits: " + json.dumps(step_parity))
+
+    decode_input_names = [
+        "token", "position", "pen_xy", "start_xy", "target_label",
+        "context_mask", "cross_key", "cross_value", "self_mask",
+    ] + [f"past_cache_{i}" for i in range(cache_count)]
+    decode_output_names = [
+        "next_token_logits", "pen_xy_out", "start_xy_out",
+    ] + [f"cache_{i}" for i in range(cache_count)]
+    decode_dynamic_axes = {
+        "self_mask": {3: "cache_tokens"},
+    }
+    for i in range(cache_count):
+        decode_dynamic_axes[f"past_cache_{i}"] = {3: "past_tokens"}
+        decode_dynamic_axes[f"cache_{i}"] = {3: "cache_tokens"}
+    torch.onnx.export(
+        decoder,
+        (
+            token, position, pen_xy, start_xy, target_label,
+            context_mask, cross_key, cross_value, mask, *cache_inputs,
+        ),
+        str(decode_path),
+        export_params=True,
+        opset_version=18,
+        do_constant_folding=True,
+        input_names=decode_input_names,
+        output_names=decode_output_names,
+        dynamic_axes=decode_dynamic_axes,
+        training=torch.onnx.TrainingMode.EVAL,
+        dynamo=False,
+    )
+
+    external_report = externalize_shared_model_weights(prefill_path, decode_path, weights_path)
+    onnx.checker.check_model(str(prefill_path))
+    onnx.checker.check_model(str(decode_path))
+
+    session_options = ort.SessionOptions()
+    session_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    session_options.intra_op_num_threads = 4
+    session_options.inter_op_num_threads = 1
+    prefill_session = ort.InferenceSession(
+        str(prefill_path), sess_options=session_options, providers=["CPUExecutionProvider"]
+    )
+    decode_session = ort.InferenceSession(
+        str(decode_path), sess_options=session_options, providers=["CPUExecutionProvider"]
+    )
+    ort_prefill = prefill_session.run(
+        prefill_output_names,
+        {
+            "tokens": tokens.cpu().numpy().astype(np.int64),
+            "text_context": context.cpu().numpy().astype(np.int64),
+        },
+    )
+    ort_prefill_parity = compare_logits(prefill_logits, ort_prefill[0])
+    if ort_prefill_parity["top1_agreement"] != 1.0 or ort_prefill_parity["max_abs_error"] > 3e-3:
+        raise RuntimeError("ONNX KV prefill parity failed: " + json.dumps(ort_prefill_parity))
+
+    ort_token = token.cpu().numpy().astype(np.int64)
+    ort_position = position.cpu().numpy().astype(np.int64)
+    ort_pen, ort_start, ort_label = ort_prefill[5], ort_prefill[6], ort_prefill[4]
+    ort_mask = mask.cpu().numpy()
+    ort_context_mask, ort_cross_key, ort_cross_value = ort_prefill[1:4]
+    ort_caches = ort_prefill[7:]
+    ort_full_prefix = tokens.cpu().numpy().astype(np.int64)
+    ort_step_metrics = []
+    current_token = ort_token.copy()
+    for step in range(8):
+        ort_mask = np.ones((1, 1, 1, int(ort_position[0]) + 1), dtype=np.bool_)
+        feed = {
+            "token": current_token,
+            "position": ort_position,
+            "pen_xy": ort_pen,
+            "start_xy": ort_start,
+            "target_label": ort_label,
+            "context_mask": ort_context_mask,
+            "cross_key": ort_cross_key,
+            "cross_value": ort_cross_value,
+            "self_mask": ort_mask,
+        }
+        feed.update({f"past_cache_{i}": cache for i, cache in enumerate(ort_caches)})
+        output = decode_session.run(
+            decode_output_names,
+            feed,
+        )
+        ort_pen, ort_start, ort_caches = output[1], output[2], output[3:]
+        ort_full_prefix = np.concatenate([ort_full_prefix, current_token], axis=1)
+        full_reference = NextTokenLogits(model)(
+            torch.from_numpy(ort_full_prefix).to(device=device, dtype=torch.long),
+            context,
+        ).detach().cpu().numpy()
+        metrics = compare_logits(full_reference, output[0])
+        ort_step_metrics.append(metrics)
+        if metrics["top1_agreement"] != 1.0 or metrics["max_abs_error"] > 4e-3:
+            raise RuntimeError(
+                f"ONNX KV decode parity failed at step {step}: " + json.dumps(metrics)
+            )
+        current_token = np.asarray([[int(output[0][0].argmax())]], dtype=np.int64)
+        ort_position = ort_position + 1
+
+    return {
+        "prefill_torch_parity": prefill_parity,
+        "decode_torch_parity": step_parity,
+        "prefill_onnx_parity": ort_prefill_parity,
+        "decode_onnx_steps": len(ort_step_metrics),
+        "decode_onnx_min_top1_agreement": min(x["top1_agreement"] for x in ort_step_metrics),
+        "decode_onnx_max_abs_error": max(x["max_abs_error"] for x in ort_step_metrics),
+        "shared_weights": external_report,
+        "provider": "CPUExecutionProvider",
+    }
+
+
 def export_runtime_source_contract(dataset, model, output_dir: Path, model_dir: Path):
     """Capture the exact official tokenizer and text encoder used by this checkpoint."""
     import inspect
@@ -764,6 +1139,9 @@ def main():
             model, dataset, fp32_path, device, args.sample_seq_len
         )
         verification = verify_onnx(fp32_path, wrapper, dataset, tokens, context, torch_out)
+        cache_pair_report = export_and_verify_cache_pair(
+            model, dataset, args.output_dir, device, tokens, context, torch_out
+        )
     finally:
         torch.cummax, torch.Tensor.cummax = original_cummax
         import torch.nn.functional as functional
@@ -851,6 +1229,7 @@ def main():
             "int8_file": None if int8_path is None else int8_path.name,
             "fp32_verification": verification,
             "int8_verification": quant_metrics,
+            "cache_aware_prefill_decode": cache_pair_report,
             "elapsed_seconds": round(time.time() - started, 3),
         },
         "runtime_note": (
@@ -875,6 +1254,7 @@ def main():
         "cumprod_decomposition": cumprod_decomposition_report,
         "gqa_decomposition": gqa_decomposition_report,
         "int8_verification": quant_metrics,
+        "cache_aware_prefill_decode": cache_pair_report,
         "elapsed_seconds": round(time.time() - started, 3),
     }
     (args.output_dir / "conversion_report.json").write_text(
