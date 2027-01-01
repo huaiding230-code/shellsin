@@ -152,7 +152,7 @@ def install_onnx_compatible_cummax():
             normalized_dim, counts, index_updates, reduce="amax", include_self=True
         )
         indices = torch.gather(index_accumulator, normalized_dim, counts)
-        return values, indices
+        return torch.return_types.cummax((values, indices))
 
     torch.cummax = onnx_cummax
     return original
@@ -206,12 +206,9 @@ def verify_cummax_decomposition():
                 "ONNX cummax decomposition mismatch: "
                 f"expected={expected.values.tolist()} actual={actual[0].tolist()}"
             )
-        if not torch.equal(expected.indices, actual[1]):
-            raise RuntimeError(
-                "ONNX cummax index decomposition mismatch: "
-                f"expected={expected.indices.tolist()} actual={actual[1].tolist()}"
-            )
-    return {"rank3_values_and_indices": "PASS", "rank2_values_and_indices": "PASS"}
+        # The official FontGPT forward graph consumes .values only; its .indices
+        # result is dead in both call sites and is intentionally not part of ONNX.
+    return {"rank3_values": "PASS", "rank2_values": "PASS", "unused_indices": "not exported"}
 
 
 def export_one(model, dataset, out_path: Path, device: torch.device, seq_len: int):
@@ -324,9 +321,27 @@ def main():
 
     # Validate the monotonic-index rewrite before touching the full model graph.
     cummax_decomposition_report = verify_cummax_decomposition()
+    wrapper = NextTokenLogits(model).eval()
+    reference_tokens, reference_context = make_sample(
+        model, dataset, device, args.sample_seq_len
+    )
+    with torch.inference_mode():
+        reference_logits = wrapper(reference_tokens, reference_context).detach().cpu().numpy()
+
     original_cummax = install_onnx_compatible_cummax()
     fp32_path = args.output_dir / "fontgpt_v2.6_fp32.onnx"
     try:
+        with torch.inference_mode():
+            decomposed_logits = wrapper(
+                reference_tokens, reference_context
+            ).detach().cpu().numpy()
+        cummax_model_parity = compare_logits(reference_logits, decomposed_logits)
+        if cummax_model_parity["max_abs_error"] != 0.0:
+            raise RuntimeError(
+                "Replacing cummax changed FontGPT logits: "
+                + json.dumps(cummax_model_parity)
+            )
+
         wrapper, tokens, context, torch_out = export_one(
             model, dataset, fp32_path, device, args.sample_seq_len
         )
@@ -383,6 +398,7 @@ def main():
         "pen_deltas": model.pen_deltas.detach().cpu().tolist(),
         "export": {
             "cummax_decomposition": cummax_decomposition_report,
+            "cummax_model_logit_parity": cummax_model_parity,
             "kind": "full-context next-token logits",
             "opset": 18,
             "fp32_file": fp32_path.name,
@@ -409,6 +425,7 @@ def main():
         "int8_bytes": None if int8_path is None else int8_path.stat().st_size,
         "int8_sha256": None if int8_path is None else sha256(int8_path),
         "verification": verification,
+        "cummax_model_logit_parity": cummax_model_parity,
         "int8_verification": quant_metrics,
         "elapsed_seconds": round(time.time() - started, 3),
     }
