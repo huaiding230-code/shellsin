@@ -4,7 +4,10 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
+@RunWith(RobolectricTestRunner::class)
 class FontGptScribeCodecTest {
     private val fixture: JSONObject by lazy {
         val stream = javaClass.getResourceAsStream("/fontgpt_v2.6_codec_golden.json")
