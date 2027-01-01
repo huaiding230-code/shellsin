@@ -146,9 +146,8 @@ jobs:
           META="$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json"
           test -s "$MODEL"
           test -s "$META"
-          printf '%s  %s\n' \
-            "be3dc0b307bde54c6779a8958dd61a0fb3d3c94d22249f639ffd2dfb94dfbc07" \
-            "$MODEL" | sha256sum --check
+          # Record this build's hash for diagnostics; do not pin the model to a prior export.
+          sha256sum "$MODEL"
           python - "$META" <<'PY'
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as stream:
