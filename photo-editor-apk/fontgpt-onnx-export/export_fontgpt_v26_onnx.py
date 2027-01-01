@@ -160,6 +160,39 @@ def install_onnx_compatible_cummax():
     return original, original_tensor_method
 
 
+def install_onnx_compatible_rms_norm():
+    """Expand fused RMSNorm into standard ReduceMean/Mul/Add/Rsqrt ops."""
+    import torch.nn.functional as functional
+
+    original_functional = functional.rms_norm
+    original_torch = torch.rms_norm
+
+    def primitive_rms_norm(
+        input: torch.Tensor,
+        normalized_shape,
+        weight: torch.Tensor | None = None,
+        eps: float | None = None,
+    ) -> torch.Tensor:
+        normalized_shape = tuple(normalized_shape)
+        if not normalized_shape or tuple(input.shape[-len(normalized_shape):]) != normalized_shape:
+            raise RuntimeError(
+                "Unsupported FontGPT RMSNorm shape: "
+                f"input={tuple(input.shape)} normalized_shape={normalized_shape}"
+            )
+        axes = tuple(range(input.dim() - len(normalized_shape), input.dim()))
+        effective_eps = torch.finfo(input.dtype).eps if eps is None else eps
+        mean_square = torch.mean(input * input, dim=axes, keepdim=True)
+        output = input * torch.rsqrt(mean_square + effective_eps)
+        if weight is not None:
+            output = output * weight
+        return output
+
+    functional.rms_norm = primitive_rms_norm
+    torch.rms_norm = primitive_rms_norm
+    return original_functional, original_torch
+
+
+
 def verify_cummax_decomposition():
     """Compare the replacement with torch.cummax on both exact FontGPT input forms."""
     original = torch.cummax
@@ -331,6 +364,7 @@ def main():
         reference_logits = wrapper(reference_tokens, reference_context).detach().cpu().numpy()
 
     original_cummax = install_onnx_compatible_cummax()
+    original_rms_norm = install_onnx_compatible_rms_norm()
     fp32_path = args.output_dir / "fontgpt_v2.6_fp32.onnx"
     try:
         with torch.inference_mode():
@@ -350,6 +384,8 @@ def main():
         verification = verify_onnx(fp32_path, wrapper, dataset, tokens, context, torch_out)
     finally:
         torch.cummax, torch.Tensor.cummax = original_cummax
+        import torch.nn.functional as functional
+        functional.rms_norm, torch.rms_norm = original_rms_norm
 
     quant_metrics = None
     int8_path = None
@@ -401,6 +437,7 @@ def main():
         "export": {
             "cummax_decomposition": cummax_decomposition_report,
             "cummax_model_logit_parity": cummax_model_parity,
+            "rms_norm": "expanded to standard ReduceMean/Mul/Add/Rsqrt ops",
             "kind": "full-context next-token logits",
             "opset": 18,
             "fp32_file": fp32_path.name,
