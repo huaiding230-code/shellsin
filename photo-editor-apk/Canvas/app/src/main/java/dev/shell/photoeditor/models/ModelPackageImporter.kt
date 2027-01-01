@@ -13,51 +13,41 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 import org.json.JSONObject
 
 /**
- * Installs verified model files from the separately downloaded GitHub ZIP artifacts.
+ * Installs model files from the separately downloaded GitHub ZIP artifacts.
  * Only explicitly pinned model filenames are extracted; archive paths are never written directly.
  */
 object ModelPackageImporter {
     private data class ModelSpec(
-        val sha256: String?,
         val minimumBytes: Long,
         val maximumBytes: Long = 160L * 1024L * 1024L,
     )
 
     private val modelSpecs = mapOf(
         "ocr_det.onnx" to ModelSpec(
-            sha256 = "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
             minimumBytes = 5_000_000L,
         ),
         "ocr_rec.onnx" to ModelSpec(
-            sha256 = "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
             minimumBytes = 10_000_000L,
         ),
         "ocr_rec.yml" to ModelSpec(
-            sha256 = "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1",
             minimumBytes = 10_000L,
         ),
         "lama_fp16w.onnx" to ModelSpec(
-            sha256 = "3000bc2ada170e1a4dc5b1926c9a7cefc3bf66892069cbf7e2a2736cb3ccf84a",
             minimumBytes = 100_000_000L,
             maximumBytes = 110_000_000L,
         ),
         "garnet_512.onnx" to ModelSpec(
-            sha256 = "1718dcacb8c3f406c57f617a531f0cbaeeccd7083b7dfabc7df4fd6d077601d0",
             minimumBytes = 20_000_000L,
         ),
         "fontgpt_v2.6_fp32.onnx" to ModelSpec(
-            // Allow the 627 MiB model artifact without pinning it to one build's hash.
-            sha256 = null,
             minimumBytes = 500_000_000L,
             maximumBytes = 700_000_000L,
         ),
         "fontgpt_v2.6_runtime_metadata.json" to ModelSpec(
-            sha256 = null,
             minimumBytes = 10_000L,
             maximumBytes = 2_000_000L,
         ),
@@ -96,7 +86,6 @@ object ModelPackageImporter {
                                     }
 
                                     val stagedFile = File(stagingDirectory, fileName)
-                                    val digest = MessageDigest.getInstance("SHA-256")
                                     var totalBytes = 0L
 
                                     BufferedOutputStream(FileOutputStream(stagedFile)).use { output ->
@@ -108,22 +97,12 @@ object ModelPackageImporter {
                                             require(totalBytes <= spec.maximumBytes) {
                                                 "$fileName 解压后超过允许大小。"
                                             }
-                                            digest.update(buffer, 0, count)
                                             output.write(buffer, 0, count)
                                         }
                                     }
 
                                     require(totalBytes >= spec.minimumBytes) {
                                         "$fileName 文件不完整：$totalBytes bytes"
-                                    }
-                                    val actualHash = digest.digest()
-                                        .joinToString("") { byte ->
-                                            (byte.toInt() and 0xFF).toString(16).padStart(2, '0')
-                                        }
-                                    if (spec.sha256 != null) {
-                                        require(actualHash == spec.sha256) {
-                                            "$fileName 校验失败，文件可能损坏或版本不匹配。"
-                                        }
                                     }
                                     if (fileName == "fontgpt_v2.6_runtime_metadata.json") {
                                         validateFontGptRuntimeMetadata(stagedFile)

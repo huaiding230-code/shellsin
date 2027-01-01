@@ -164,7 +164,7 @@ private fun ModelManagerScreen(
         ) {
             Text("模型管理", style = MaterialTheme.typography.headlineMedium)
             Text(
-                "选择从 GitHub 下载的模型 ZIP 压缩包。应用会校验模型 SHA-256；FontGPT v2.6 约 658 MB，必须与 runtime metadata 一起导入。",
+                "选择从 GitHub 下载的模型 ZIP 压缩包。FontGPT v2.6 约 627 MiB，必须与 runtime metadata 一起导入。",
                 style = MaterialTheme.typography.bodyMedium,
             )
             Button(
