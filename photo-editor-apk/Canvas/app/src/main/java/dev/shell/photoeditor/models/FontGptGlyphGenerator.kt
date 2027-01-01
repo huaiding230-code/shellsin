@@ -31,12 +31,11 @@ internal data class FontGptGenerationResult(
  * target geometry, row fitting, alpha, colour, background repair and audit.
  */
 internal object FontGptGlyphGenerator {
-    private const val MODEL_FILE = "fontgpt_v2.6_fp32.onnx"
     private const val METADATA_FILE = "fontgpt_v2.6_runtime_metadata.json"
     private const val MAX_CONTOURS = 12
     private const val MAX_CONTOUR_POINTS = 96
-    private const val MAX_MODEL_GENERATION_MS = 8_000L
-    private const val MAX_MODEL_NEW_TOKENS = 64
+    private const val MAX_MODEL_GENERATION_MS = 45_000L
+    private const val MAX_MODEL_NEW_TOKENS = 256
 
     private data class PixelGlyph(
         val hint: VisualCharacterHint,
@@ -59,11 +58,13 @@ internal object FontGptGlyphGenerator {
             "FONTGPT_TARGET_SELECTION_MISMATCH"
         }
         val modelDirectory = ModelStorage.directory(context.applicationContext)
-        val model = File(modelDirectory, MODEL_FILE)
+        val int8Model = File(modelDirectory, FontGptOnnxRuntime.QUANTIZED_MODEL_FILE_NAME)
+        val fp32Model = File(modelDirectory, FontGptOnnxRuntime.MODEL_FILE_NAME)
+        val model = int8Model.takeIf { it.isFile } ?: fp32Model
         if (!model.isFile) {
             return FontGptGenerationResult(
                 emptyMap(),
-                listOf("FontGPT：模型未安装，本次使用现有像素/字体候选流程。"),
+                listOf("FontGPT：模型未安装；需要 ${FontGptOnnxRuntime.QUANTIZED_MODEL_FILE_NAME} 或 ${FontGptOnnxRuntime.MODEL_FILE_NAME}，本次无法生成模型字形。"),
                 null,
             )
         }
@@ -273,9 +274,10 @@ internal object FontGptGlyphGenerator {
         // The current FP32 graph has no KV cache and must not be initialized
         // inside an interactive replacement transaction on mobile.
         if (!shouldRunInlineOnnxRuntime()) {
-            reports += "FontGPT：已跳过交互替换中的 FP32 ONNX 会话初始化（当前模型无 KV Cache）；继续使用真实像素/字库候选流程。"
+            reports += "FontGPT：运行时策略关闭；本次不生成模型字形。"
             return FontGptGenerationResult(emptyMap(), reports, null)
         }
+        reports += "FontGPT：开始实际模型字形生成；权重=${model.name}；最多 256 Token/目标；单批推理预算 45 秒。"
 
         val outputDirectory = File(context.cacheDir, "fontgpt-candidates-" + System.nanoTime())
         check(outputDirectory.mkdirs() || outputDirectory.isDirectory) {
@@ -391,7 +393,7 @@ internal object FontGptGlyphGenerator {
     private fun isPrintableAscii(hint: VisualCharacterHint): Boolean =
         hint.text.singleOrNull()?.code?.let { it in 0x21..0x7e } == true
 
-    private fun shouldRunInlineOnnxRuntime(): Boolean = false
+    private fun shouldRunInlineOnnxRuntime(): Boolean = true
 
     private fun isUsableHint(hint: VisualCharacterHint): Boolean {
         val character = hint.text.singleOrNull() ?: return false
