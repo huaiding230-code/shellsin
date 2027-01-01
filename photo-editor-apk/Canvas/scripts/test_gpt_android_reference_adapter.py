@@ -469,7 +469,8 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         result = watermark_pipeline.validate_final_calibration(report)
         self.assertEqual(3, result["phase_one_attempts"])
         self.assertEqual(3, result["phase_two_attempts"])
-        self.assertTrue(result["current_phase_pass"])\n        self.assertFalse(result["final_precision_pass"])
+        self.assertTrue(result["current_phase_pass"])
+        self.assertFalse(result["final_precision_pass"])
 
     def test_error_above_01px_fails_without_real_first_stage_trials(self):
         report = {
