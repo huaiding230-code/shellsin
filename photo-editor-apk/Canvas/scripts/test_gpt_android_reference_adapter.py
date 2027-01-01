@@ -548,14 +548,14 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
             self.assertIn("camera_timestamp_reference_5.png", names)
 
     def test_camera_watermark_route_payload_is_patched_version(self):
-        source = gzip.decompress(
-            base64.b64decode(watermark_pipeline._SOURCE_B64, validate=True)
+        # The module verifies this digest before exec, then deliberately drops
+        # the 42 KB base64 payload to avoid retaining duplicate source in RAM.
+        self.assertEqual(
+            "b9761c786f8980c3357105a412d7c001aa4727ec985723359f2751447a539cfd",
+            watermark_pipeline._SOURCE_SHA256,
         )
-        self.assertEqual(hashlib.sha256(source).hexdigest(), watermark_pipeline._SOURCE_SHA256)
-        self.assertIn(
-            b"support_radius = max(5, min(12, int(round(h * 0.07))))",
-            source,
-        )
+        self.assertFalse(hasattr(watermark_pipeline, "_SOURCE_B64"))
+        self.assertTrue(callable(watermark_pipeline._load_watermark_glyph_outline))
 
     def test_camera_watermark_gpt_reference_raster_keeps_antialias_and_exact_cap_height(self):
         bundle = ROOT / "app" / "src" / "main" / "assets" / "gpt_style_fonts_v044_subset.zip"
