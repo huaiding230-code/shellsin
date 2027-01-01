@@ -49,6 +49,10 @@ object ModelPackageImporter {
             minimumBytes = 1L,
             maximumBytes = 700_000_000L,
         ),
+        "fontgpt_v2.6_int8.onnx" to ModelSpec(
+            minimumBytes = 250_000_000L,
+            maximumBytes = 400_000_000L,
+        ),
         "fontgpt_v2.6_runtime_metadata.json" to ModelSpec(
             minimumBytes = 1L,
             maximumBytes = 2_000_000L,
@@ -160,10 +164,12 @@ object ModelPackageImporter {
                     }
                 }
 
-                val hasFontGptWeights = stagedFiles.containsKey("fontgpt_v2.6_fp32.onnx")
+                val hasFontGptWeights =
+                    stagedFiles.containsKey("fontgpt_v2.6_fp32.onnx") ||
+                        stagedFiles.containsKey("fontgpt_v2.6_int8.onnx")
                 val hasFontGptMetadata = stagedFiles.containsKey("fontgpt_v2.6_runtime_metadata.json")
                 require(hasFontGptWeights == hasFontGptMetadata) {
-                    "FontGPT v2.6 必须在同一导入操作中同时包含 ONNX 权重和 runtime metadata。"
+                    "FontGPT v2.6 必须在同一导入操作中至少包含一种 ONNX 权重（FP32/INT8）和 runtime metadata。"
                 }
 
                 val modelDirectory = ModelStorage.directory(context)
