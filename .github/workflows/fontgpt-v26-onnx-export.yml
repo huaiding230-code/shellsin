@@ -1,0 +1,84 @@
+name: FontGPT v2.6 ONNX conversion
+
+on:
+  push:
+    branches:
+      - fontgpt-onnx-export
+    paths:
+      - "photo-editor-apk/fontgpt-onnx-export/**"
+      - ".github/workflows/fontgpt-v26-onnx-export.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out conversion scripts
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install CPU conversion runtime
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install \
+            numpy \
+            onnx==1.17.0 \
+            onnxruntime==1.21.1 \
+            huggingface_hub hf_xet
+
+      - name: Download official FontGPT v2.6 source and RL-SoupX checkpoint
+        env:
+          HF_HUB_DISABLE_TELEMETRY: "1"
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download
+          snapshot_download(
+              repo_id="tenzer0/fontgpt-v2.6",
+              local_dir=os.path.join(os.environ["RUNNER_TEMP"], "fontgpt-v2.6"),
+              allow_patterns=[
+                  "config.json",
+                  "requirements.txt",
+                  "code/**",
+                  "fontgpt_v2.6_rlsoupx_ckpt1.pt",
+              ],
+          )
+          PY
+          MODEL_DIR="$RUNNER_TEMP/fontgpt-v2.6"
+          test -s "$MODEL_DIR/fontgpt_v2.6_rlsoupx_ckpt1.pt"
+          test -s "$MODEL_DIR/code/pengpt.py"
+          test -s "$MODEL_DIR/code/strokes.py"
+          sha256sum "$MODEL_DIR/fontgpt_v2.6_rlsoupx_ckpt1.pt"
+
+      - name: Export FP32 and INT8 ONNX and verify numerical parity
+        run: |
+          set -euo pipefail
+          python photo-editor-apk/fontgpt-onnx-export/export_fontgpt_v26_onnx.py \
+            --model-dir "$RUNNER_TEMP/fontgpt-v2.6" \
+            --checkpoint fontgpt_v2.6_rlsoupx_ckpt1.pt \
+            --output-dir "$RUNNER_TEMP/fontgpt-onnx-output" \
+            --quantize
+          test -s "$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_fp32.onnx"
+          test -s "$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_int8.onnx"
+          test -s "$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json"
+          test -s "$RUNNER_TEMP/fontgpt-onnx-output/conversion_report.json"
+
+      - name: Upload ONNX models and conversion report
+        uses: actions/upload-artifact@v7
+        with:
+          name: fontgpt-v2.6-onnx-conversion
+          path: ${{ runner.temp }}/fontgpt-onnx-output/
+          if-no-files-found: error
+          retention-days: 14
