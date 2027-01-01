@@ -555,11 +555,54 @@ def export_runtime_source_contract(dataset, model, output_dir: Path, model_dir: 
             fonteval_sources[name] = code
 
     model_methods = {}
-    for name in ("hop_state", "hop_mask", "hop_step", "pen_walk", "walk_pen"):
+    for name in (
+        "forward", "logits", "embed", "encode_context", "context_kv",
+        "hop_state", "hop_mask", "hop_step", "pen_walk", "walk_pen",
+        "grammar_state", "grammar_mask", "grammar_step", "start_of",
+    ):
         member = getattr(type(model), name, None)
         code = source_of(member) if member is not None else None
         if code:
             model_methods[name] = code
+
+    # Export the exact model/cache implementation used by the official decoder.
+    # The first ONNX artifact only exposed full-prefix forward(); this contract
+    # is used to build a cache-aware prefill/decode pair without guessing tensor
+    # layouts, attention masks, rotary positions, or per-layer cache structure.
+    model_cache_classes = {}
+    for module_name, submodule in model.named_modules():
+        cls = type(submodule)
+        if cls.__module__ != tokenizer_module.__name__:
+            continue
+        class_name = cls.__name__
+        if class_name not in model_cache_classes:
+            model_cache_classes[class_name] = source_of(cls)
+
+    model_cache_helpers = {}
+    for name in (
+        "cache_dims", "rotary_tables", "pen_rotary_tables",
+        "Cascade", "repeat_kv", "apply_rotary_emb",
+    ):
+        member = getattr(tokenizer_module, name, None)
+        code = source_of(member) if member is not None else None
+        if code:
+            model_cache_helpers[name] = code
+
+    model_cache_execution = {
+        "module": tokenizer_module.__name__,
+        "model_class": type(model).__name__,
+        "model_class_source": source_of(type(model)),
+        "model_methods": model_methods,
+        "submodule_classes": model_cache_classes,
+        "helpers": model_cache_helpers,
+        "layer_count": len(getattr(model, "blocks", [])),
+        "parameter_count": sum(p.numel() for p in model.parameters()),
+        "model_config": {
+            key: (value.item() if hasattr(value, "item") else value)
+            for key, value in vars(model.cfg).items()
+            if isinstance(value, (str, int, float, bool)) or value is None
+        },
+    }
 
     model_state_shapes = {
         "pen_deltas_shape": list(model.pen_deltas.shape) if hasattr(model, "pen_deltas") else None,
@@ -601,6 +644,7 @@ def export_runtime_source_contract(dataset, model, output_dir: Path, model_dir: 
         "fonteval_sources": fonteval_sources,
         "fonteval_module_source": fonteval_module_source,
         "model_generation_methods": model_methods,
+        "model_cache_execution": model_cache_execution,
         "model_generation_state": model_state_shapes,
         "jscore_module_source": jscore_module_source,
         "coordinate_pick": "argmax",
