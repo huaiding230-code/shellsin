@@ -86,8 +86,100 @@ jobs:
             "$RUNNER_TEMP/garnet_512.onnx.sha256" \
             --clobber
 
+  build-fontgpt-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out FontGPT conversion source
+        uses: actions/checkout@v7
+        with:
+          ref: fontgpt-onnx-export
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU ONNX conversion runtime
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy onnx==1.17.0 onnxruntime==1.21.1 huggingface_hub hf_xet
+
+      - name: Download official FontGPT v2.6 source and checkpoint
+        env:
+          HF_HUB_DISABLE_TELEMETRY: "1"
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download
+          snapshot_download(
+              repo_id="tenzer0/fontgpt-v2.6",
+              local_dir=os.path.join(os.environ["RUNNER_TEMP"], "fontgpt-v2.6"),
+              allow_patterns=[
+                  "config.json",
+                  "requirements.txt",
+                  "code/**",
+                  "generate.py",
+                  "fontgpt_v2.6_rlsoupx_ckpt1.pt",
+              ],
+          )
+          PY
+          MODEL_DIR="$RUNNER_TEMP/fontgpt-v2.6"
+          test -s "$MODEL_DIR/fontgpt_v2.6_rlsoupx_ckpt1.pt"
+          test -s "$MODEL_DIR/code/pengpt.py"
+          test -s "$MODEL_DIR/code/strokes.py"
+          test -s "$MODEL_DIR/code/fonteval.py"
+          test -s "$MODEL_DIR/generate.py"
+          sha256sum "$MODEL_DIR/fontgpt_v2.6_rlsoupx_ckpt1.pt"
+
+      - name: Export FP32 ONNX and exact runtime metadata
+        run: |
+          set -euo pipefail
+          python photo-editor-apk/fontgpt-onnx-export/export_fontgpt_v26_onnx.py \
+            --model-dir "$RUNNER_TEMP/fontgpt-v2.6" \
+            --checkpoint fontgpt_v2.6_rlsoupx_ckpt1.pt \
+            --output-dir "$RUNNER_TEMP/fontgpt-onnx-output"
+          MODEL="$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_fp32.onnx"
+          META="$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json"
+          test -s "$MODEL"
+          test -s "$META"
+          printf '%s  %s\n' \
+            "be3dc0b307bde54c6779a8958dd61a0fb3d3c94d22249f639ffd2dfb94dfbc07" \
+            "$MODEL" | sha256sum --check
+          python - "$META" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              meta = json.load(stream)
+          assert meta["model"] == "FontGPT v2.6"
+          assert meta["model_config"]["vocab_size"] == 1710
+          assert meta["model_config"]["block_size"] == 2560
+          app = meta["app_runtime"]
+          assert app["tokenizer"] == "scribe" and app["pen_hop"] is True
+          assert app["text_context_length"] == 65
+          assert len(meta["walk_merges"]) == 512
+          assert app["point_quantization_unit"] > 0
+          print("FontGPT metadata validated:", len(meta["walk_merges"]), "BPE merges; point quantization unit:", app["point_quantization_unit"])
+          PY
+          sha256sum "$MODEL" "$META"
+
+      - name: Upload import-ready FontGPT model package
+        uses: actions/upload-artifact@v7
+        with:
+          name: photo-editor-model-fontgpt-v2.6-fp32
+          path: |
+            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32.onnx
+            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
   build:
-    needs: prepare-garnet-model
+    needs:
+      - prepare-garnet-model
+      - build-fontgpt-model
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -167,6 +259,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --only-binary=:all: opencv-python-headless==4.10.0.84
+          python -m pip install fonttools==4.58.0
 
       - name: Run glyph and Android unit-test regressions
         working-directory: photo-editor-apk/Canvas
@@ -177,6 +270,7 @@ jobs:
 
           python scripts/test_gpt_reference_receipt_pipeline.py || python_status=$?
           python scripts/test_gpt_android_reference_adapter.py || python_status=$?
+          python scripts/test_gpt_fontgpt_ttf_builder.py || python_status=$?
 
           chmod +x gradlew
           ./gradlew --no-daemon testDebugUnitTest || unit_status=$?
@@ -263,10 +357,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   build-release-apk:
-    # Build and release APK run independently after the shared model-preparation job.
+    # Release only after the model package and all source/unit regressions succeed.
     # Device instrumentation is intentionally excluded from this default workflow.
     needs:
-      - prepare-garnet-model
+      - build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

@@ -15,6 +15,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
+import org.json.JSONObject
 
 /**
  * Installs verified model files from the separately downloaded GitHub ZIP artifacts.
@@ -22,7 +23,7 @@ import java.util.zip.ZipInputStream
  */
 object ModelPackageImporter {
     private data class ModelSpec(
-        val sha256: String,
+        val sha256: String?,
         val minimumBytes: Long,
         val maximumBytes: Long = 160L * 1024L * 1024L,
     )
@@ -48,6 +49,16 @@ object ModelPackageImporter {
         "garnet_512.onnx" to ModelSpec(
             sha256 = "1718dcacb8c3f406c57f617a531f0cbaeeccd7083b7dfabc7df4fd6d077601d0",
             minimumBytes = 20_000_000L,
+        ),
+        "fontgpt_v2.6_fp32.onnx" to ModelSpec(
+            sha256 = "be3dc0b307bde54c6779a8958dd61a0fb3d3c94d22249f639ffd2dfb94dfbc07",
+            minimumBytes = 650_000_000L,
+            maximumBytes = 700_000_000L,
+        ),
+        "fontgpt_v2.6_runtime_metadata.json" to ModelSpec(
+            sha256 = null,
+            minimumBytes = 2_000L,
+            maximumBytes = 2_000_000L,
         ),
         "fontgpt_v2.6_fp32.onnx" to ModelSpec(
             sha256 = "be3dc0b307bde54c6779a8958dd61a0fb3d3c94d22249f639ffd2dfb94dfbc07",
@@ -113,8 +124,13 @@ object ModelPackageImporter {
                                         .joinToString("") { byte ->
                                             (byte.toInt() and 0xFF).toString(16).padStart(2, '0')
                                         }
-                                    require(actualHash == spec.sha256) {
-                                        "$fileName 校验失败，文件可能损坏或版本不匹配。"
+                                    if (spec.sha256 != null) {
+                                        require(actualHash == spec.sha256) {
+                                            "$fileName 校验失败，文件可能损坏或版本不匹配。"
+                                        }
+                                    }
+                                    if (fileName == "fontgpt_v2.6_runtime_metadata.json") {
+                                        validateFontGptRuntimeMetadata(stagedFile)
                                     }
 
                                     stagedFiles[fileName] = stagedFile
@@ -128,6 +144,12 @@ object ModelPackageImporter {
                     require(foundInArchive > 0) {
                         "所选压缩包中没有找到支持的模型文件：$uri"
                     }
+                }
+
+                val hasFontGptWeights = stagedFiles.containsKey("fontgpt_v2.6_fp32.onnx")
+                val hasFontGptMetadata = stagedFiles.containsKey("fontgpt_v2.6_runtime_metadata.json")
+                require(hasFontGptWeights == hasFontGptMetadata) {
+                    "FontGPT v2.6 必须在同一个模型 ZIP 中同时包含 ONNX 权重和 runtime_metadata.json。"
                 }
 
                 val modelDirectory = ModelStorage.directory(context)
@@ -161,4 +183,44 @@ object ModelPackageImporter {
                 stagingDirectory.deleteRecursively()
             }
         }
+
+    private fun validateFontGptRuntimeMetadata(file: File) {
+        val root = JSONObject(file.readText(Charsets.UTF_8))
+        require(root.optString("model") == "FontGPT v2.6") {
+            "FontGPT runtime metadata 型号不匹配。"
+        }
+        val config = root.getJSONObject("model_config")
+        require(config.getInt("vocab_size") == 1710 && config.getInt("block_size") == 2560) {
+            "FontGPT runtime metadata 的词表或上下文长度不匹配。"
+        }
+        val app = root.getJSONObject("app_runtime")
+        require(app.optInt("schema_version") == 1 &&
+            app.optString("tokenizer") == "scribe" &&
+            app.optBoolean("pen_hop") &&
+            kotlin.math.abs(app.getDouble("grid") - 1.0 / 128.0) < 1e-12 &&
+            app.getDouble("point_quantization_unit") in 1e-6..0.1
+        ) {
+            "FontGPT Scribe 运行时参数不匹配。"
+        }
+        val merges = root.getJSONArray("walk_merges")
+        require(merges.length() == 512) {
+            "FontGPT BPE 合并表不完整：${merges.length()}/512。"
+        }
+        val tokens = root.getJSONObject("special_tokens")
+        require(tokens.getInt("down") == 8 && tokens.getInt("up") == 9 &&
+            tokens.getInt("pad") == 1706 && tokens.getInt("end") == 1707 &&
+            tokens.getInt("word") == 1708 && tokens.getInt("bos") == 1709
+        ) {
+            "FontGPT 特殊 Token ID 不匹配。"
+        }
+        require(app.getJSONArray("hop_x").length() == 2 &&
+            app.getJSONArray("hop_x").getInt(0) == -192 &&
+            app.getJSONArray("hop_x").getInt(1) == 447 &&
+            app.getJSONArray("hop_y").length() == 2 &&
+            app.getJSONArray("hop_y").getInt(0) == -320 &&
+            app.getJSONArray("hop_y").getInt(1) == 223
+        ) {
+            "FontGPT HOP 坐标范围不匹配。"
+        }
+    }
 }

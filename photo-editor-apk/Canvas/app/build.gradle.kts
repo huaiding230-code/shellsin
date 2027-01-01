@@ -181,6 +181,7 @@ chaquopy {
             install("numpy")
             install("opencv-python-headless==4.5.1.48")
             install("Pillow==11.0.0")
+            install("fonttools==4.58.0")
         }
     }
     sourceSets {

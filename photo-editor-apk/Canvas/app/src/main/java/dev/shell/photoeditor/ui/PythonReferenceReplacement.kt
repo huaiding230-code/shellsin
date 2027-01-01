@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import dev.shell.photoeditor.models.GptSourceGlyphArchive
+import dev.shell.photoeditor.models.FontGptGlyphGenerator
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
@@ -285,6 +286,30 @@ internal object PythonReferenceReplacement {
             output.toByteArray()
         }
 
+    private fun mergeFontPathsJson(
+        baseJson: String,
+        generated: Map<String, List<String>>,
+    ): String {
+        if (generated.isEmpty()) return baseJson
+        val merged = JSONObject(baseJson)
+        for ((character, candidates) in generated) {
+            val output = JSONArray()
+            val seen = linkedSetOf<String>()
+            candidates.forEach { candidate ->
+                if (candidate.isNotBlank() && seen.add(candidate)) output.put(candidate)
+            }
+            val existing = merged.optJSONArray(character)
+            if (existing != null) {
+                for (index in 0 until existing.length()) {
+                    val candidate = existing.optString(index)
+                    if (candidate.isNotBlank() && seen.add(candidate)) output.put(candidate)
+                }
+            }
+            merged.put(character, output)
+        }
+        return merged.toString()
+    }
+
     /**
      * Complete GPT reference engine entry point.
      *
@@ -293,7 +318,7 @@ internal object PythonReferenceReplacement {
      * alpha recovery, repair mask, rendering, overlay merge and pixel audit.
      * No Kotlin PixelTextScanner geometry or legacy batch renderer is consulted.
      */
-    fun replaceWithGptReference(
+    suspend fun replaceWithGptReference(
         context: Context,
         source: Bitmap,
         selectedCharacters: List<VisualCharacterHint>,
@@ -382,6 +407,17 @@ internal object PythonReferenceReplacement {
             ByteArray(0)
         }
         val extractedFontBundle = extractFontBundle(context, fontBundleBytes)
+        val fontGptGeneration = FontGptGlyphGenerator.generate(
+            context = context.applicationContext,
+            source = source,
+            selected = selectedCharacters,
+            references = referenceCharacters,
+            replacements = replacements,
+        )
+        val fontPathsJson = mergeFontPathsJson(
+            extractedFontBundle.pathsJson,
+            fontGptGeneration.fontPathsByCharacter,
+        )
         val engineSourceXz = context.applicationContext.assets
             .open("gpt_style_redraw_engine.py.xz").use { input ->
                 input.readBytes().also { bytes ->
@@ -403,12 +439,13 @@ internal object PythonReferenceReplacement {
                 25,
                 11,
                 2.0,
-                extractedFontBundle.pathsJson,
+                fontPathsJson,
                 engineSourceXz,
                 adapterSourceXz,
             )
         } finally {
             extractedFontBundle.directory?.deleteRecursively()
+            fontGptGeneration.temporaryDirectory?.deleteRecursively()
         }
         val outputBytes = result.callAttr("__getitem__", "output_png")
             .toJava(ByteArray::class.java)
@@ -613,7 +650,7 @@ internal object PythonReferenceReplacement {
             return PythonReferencePatch(
                 bitmap = patch.asImageBitmap(),
                 offset = IntOffset(left, top),
-                reports = listOf(
+                reports = fontGptGeneration.reports + listOf(
                     "执行引擎：GPT 原始视觉像素参考算法（Python/NumPy/OpenCV）",
                     "前景分割：灰度 Adaptive Gaussian；blockSize=25；C=11；THRESH_BINARY_INV；8 邻域。",
                     "像素流程：一次全图连通域扫描；每个视觉行一次 union Telea 背景修复；原生供体优先，缺字按同图字形/字体风格拟合重绘；冲突按原目标中心分配。",

@@ -80,6 +80,7 @@ private fun ModelManagerScreen(
             "lama_fp16w.onnx",
             "garnet_512.onnx",
             "fontgpt_v2.6_fp32.onnx",
+            "fontgpt_v2.6_runtime_metadata.json",
         )
     }
     var statuses by remember { mutableStateOf(emptyList<String>()) }
@@ -163,7 +164,7 @@ private fun ModelManagerScreen(
         ) {
             Text("模型管理", style = MaterialTheme.typography.headlineMedium)
             Text(
-                "选择从 GitHub 下载的模型 ZIP 压缩包。应用会校验 SHA-256 并解压到自己的模型目录；FontGPT v2.6 FP32 约 658 MB，需预留足够空间。",
+                "选择从 GitHub 下载的模型 ZIP 压缩包。应用会校验 SHA-256 并解压到自己的模型目录；FontGPT v2.6 FP32 约 658 MB，必须与 runtime_metadata.json 一起导入才可用于字形生成。",
                 style = MaterialTheme.typography.bodyMedium,
             )
             Button(
