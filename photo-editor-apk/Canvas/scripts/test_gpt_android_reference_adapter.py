@@ -364,7 +364,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         self.assertEqual(2, len(segments[0]["labels"]))
         self.assertEqual(36, segments[0]["h"])
 
-    def test_near_miss_cannot_fake_three_refinements_with_empty_log(self):
+    def test_near_miss_can_pass_current_gate_without_faking_phase2_completion(self):
         report = {
             "initial_errors": {
                 "binary_stroke": 0.0, "edge_profile_mae": 0.02,
@@ -375,11 +375,35 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
                 "baseline_error_px": 0.0, "center_error_px": 0.0,
             },
             "coverage_stroke_comparable": False,
-            "adjustments": [], "phase_2_attempts": 3,
+            "adjustments": [], "phase_2_attempts": 0,
+        }
+        result = watermark_pipeline.validate_final_calibration(report)
+        self.assertTrue(result["current_phase_pass"])
+        self.assertFalse(result["final_precision_pass"])
+        self.assertEqual(
+            "NOT_STARTED_VISUAL_REVIEW_PENDING", result["phase_two_status"]
+        )
+
+    def test_incomplete_phase2_log_never_claims_final_precision(self):
+        report = {
+            "initial_errors": {
+                "binary_stroke": 0.0, "edge_profile_mae": 0.02,
+                "baseline_error_px": 0.0, "center_error_px": 0.0,
+            },
+            "final_errors": {
+                "binary_stroke": 0.0, "edge_profile_mae": 0.02,
+                "baseline_error_px": 0.0, "center_error_px": 0.0,
+            },
+            "coverage_stroke_comparable": False,
+            "adjustments": [{}, {}, {}], "phase_2_attempts": 3,
             "phase_2_complete": True,
         }
-        with self.assertRaisesRegex(RuntimeError, "PHASE_2_REFINEMENT_NOT_COMPLETED"):
-            watermark_pipeline.validate_final_calibration(report)
+        result = watermark_pipeline.validate_final_calibration(report)
+        self.assertTrue(result["current_phase_pass"])
+        self.assertFalse(result["final_precision_pass"])
+        self.assertEqual(
+            "INCOMPLETE_FINAL_PRECISION_PENDING", result["phase_two_status"]
+        )
 
     def test_phase2_executes_three_safe_trials_and_corrects_050373px_center_error(self):
         alpha = np.zeros((40, 32), dtype=np.uint8)
