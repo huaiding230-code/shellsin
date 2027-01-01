@@ -17,6 +17,7 @@ import org.opencv.imgproc.Imgproc
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.max
 
 internal data class FontGptGenerationResult(
     val fontPathsByCharacter: Map<String, List<String>>,

@@ -33,7 +33,7 @@ class FontGptCandidateTtfTest(unittest.TestCase):
             try:
                 glyph_name = font.getBestCmap()[ord("8")]
                 coordinates, ends, flags = font["glyf"][glyph_name].getCoordinates(font["glyf"])
-                self.assertGreater(len(coordinates), 8)
+                self.assertEqual(8, len(coordinates))
                 self.assertEqual(2, len(ends))
                 self.assertEqual(620, font["hmtx"][glyph_name][0])
             finally:

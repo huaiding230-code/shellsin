@@ -271,7 +271,6 @@ jobs:
           python scripts/test_gpt_reference_receipt_pipeline.py || python_status=$?
           python scripts/test_gpt_android_reference_adapter.py || python_status=$?
           python scripts/test_gpt_fontgpt_ttf_builder.py || python_status=$?
-          python scripts/test_gpt_fontgpt_ttf_builder.py || python_status=$?
 
           chmod +x gradlew
           ./gradlew --no-daemon testDebugUnitTest || unit_status=$?
