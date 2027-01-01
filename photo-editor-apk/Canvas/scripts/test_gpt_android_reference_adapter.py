@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import tempfile
 import zipfile
 from pathlib import Path
 import unittest
@@ -541,6 +542,32 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
             self.assertIn("LICENSE-fonts-inter.txt", names)
             font_map = json.loads(archive.read("font_paths.json"))
             self.assertIn("inter_display_medium.otf", font_map["5"])
+            self.assertEqual("camera_timestamp_reference_5.png", font_map["5"][0])
+            self.assertIn("camera_timestamp_reference_5.png", names)
+
+    def test_camera_watermark_route_payload_is_patched_version(self):
+        self.assertEqual(
+            "0797c11f9e5fe35596dde43cdee3b0f9444f49e1683c1ec9b0d4a1fdc67f0291",
+            watermark_pipeline._SOURCE_SHA256,
+        )
+
+    def test_camera_watermark_gpt_reference_raster_keeps_antialias_and_exact_cap_height(self):
+        bundle = ROOT / "app" / "src" / "main" / "assets" / "gpt_style_fonts_v044_subset.zip"
+        with zipfile.ZipFile(bundle) as archive:
+            template_bytes = archive.read("camera_timestamp_reference_5.png")
+        with tempfile.NamedTemporaryFile(suffix=".png") as template:
+            template.write(template_bytes)
+            template.flush()
+            alpha = watermark_pipeline._load_watermark_glyph_outline(
+                self.engine, template.name, "5", 88
+            )
+        mask = alpha >= 128
+        ys, xs = np.where(mask)
+        self.assertGreater(len(xs), 0)
+        self.assertEqual(88, int(ys.max() - ys.min() + 1))
+        antialias = alpha[(alpha > 5) & (alpha < 250)]
+        self.assertGreaterEqual(len(np.unique(antialias)), 16)
+        self.assertGreater(float(np.count_nonzero(antialias)) / alpha.size, 0.20)
 
     def test_final_visual_readback_rejects_mask_iou_below_095(self):
         class ProbeEngine:
