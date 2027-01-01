@@ -77,6 +77,114 @@ jobs:
           test -s "$RUNNER_TEMP/fontgpt-onnx-output/conversion_report.json"
           test -s "$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_runtime_source_contract.json"
 
+      - name: Test FP32 ONNX inference and autoregressive speed
+        env:
+          FONTGPT_MODEL: ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32.onnx
+          FONTGPT_CONTRACT: ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_runtime_source_contract.json
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import time
+          from pathlib import Path
+
+          import numpy as np
+          import onnxruntime as ort
+
+          model_path = Path(os.environ["FONTGPT_MODEL"])
+          contract_path = Path(os.environ["FONTGPT_CONTRACT"])
+          contract = json.loads(contract_path.read_text(encoding="utf-8"))
+          metadata = contract["tokenizer_module_globals"]
+          text = np.asarray(
+              contract["text_context_test_vectors"]["H o a g 5"],
+              dtype=np.int64,
+          )[None, :]
+          assert text.shape == (1, 65), text.shape
+
+          special = contract["tokenizer_constants"]
+          bos = int(special["BOS"])
+          down = int(special["DOWN"])
+          up = int(special["UP"])
+          word = int(special["WORD"])
+          vocab = int(contract["model_vocab_size"])
+          prompt = [
+              bos, down, 0, 2, 4, 6, up, word,
+              word, down, 1, 3, 5, 7, up, word,
+          ]
+          assert all(0 <= token < vocab for token in prompt)
+
+          options = ort.SessionOptions()
+          options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+          options.intra_op_num_threads = 4
+          options.inter_op_num_threads = 1
+          session = ort.InferenceSession(
+              str(model_path),
+              sess_options=options,
+              providers=["CPUExecutionProvider"],
+          )
+
+          def infer(tokens):
+              result = session.run(
+                  ["next_token_logits"],
+                  {
+                      "tokens": np.asarray(tokens, dtype=np.int64)[None, :],
+                      "text_context": text,
+                  },
+              )[0]
+              if result.shape != (1, vocab) or not np.isfinite(result).all():
+                  raise RuntimeError(
+                      f"Invalid logits: shape={result.shape}; finite={np.isfinite(result).all()}"
+                  )
+              return result[0]
+
+          warmup = infer(prompt)
+          print(
+              "FONTGPT_ONNX_WARMUP PASS",
+              json.dumps({"logits": len(warmup), "vocab": vocab}),
+              flush=True,
+          )
+
+          latency = {}
+          for length in (24, 64, 128, 256, 512, 1024):
+              tokens = (prompt * ((length + len(prompt) - 1) // len(prompt)))[:length]
+              infer(tokens)
+              samples = []
+              for _ in range(3):
+                  started = time.perf_counter()
+                  infer(tokens)
+                  samples.append((time.perf_counter() - started) * 1000.0)
+              latency[str(length)] = {
+                  "median_ms": round(float(np.median(samples)), 2),
+                  "samples_ms": [round(value, 2) for value in samples],
+              }
+          print("FONTGPT_PREFIX_LATENCY " + json.dumps(latency), flush=True)
+
+          # Fixed-length autoregressive stress test. The graph receives its own
+          # previous top-1 token each step, just like the Android next-token loop.
+          prefix = prompt.copy()
+          token_latencies = []
+          started = time.perf_counter()
+          for step in range(32):
+              token_started = time.perf_counter()
+              logits = infer(prefix)
+              token_latencies.append((time.perf_counter() - token_started) * 1000.0)
+              prefix.append(int(np.argmax(logits)))
+          total_seconds = time.perf_counter() - started
+          report = {
+              "steps": len(token_latencies),
+              "total_seconds": round(total_seconds, 3),
+              "mean_token_ms": round(float(np.mean(token_latencies)), 2),
+              "p50_token_ms": round(float(np.percentile(token_latencies, 50)), 2),
+              "p95_token_ms": round(float(np.percentile(token_latencies, 95)), 2),
+              "last_prefix_length": len(prefix),
+              "provider": "CPUExecutionProvider",
+              "threads": {"intra_op": 4, "inter_op": 1},
+          }
+          print("FONTGPT_AUTOREGRESSIVE_32_STEP " + json.dumps(report), flush=True)
+          print("FONTGPT_MODEL_ONLY_TEST PASS", flush=True)
+          PY
+
       - name: Upload ONNX models and conversion report
         uses: actions/upload-artifact@v7
         with:
