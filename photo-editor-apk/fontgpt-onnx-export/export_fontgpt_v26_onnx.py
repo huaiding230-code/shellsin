@@ -193,6 +193,60 @@ def install_onnx_compatible_rms_norm():
 
 
 
+def install_onnx_compatible_cumprod():
+    """Rewrite FontGPT's binary-prefix cumprod using standard CumSum + Equal.
+
+    The official v2.6 graph calls cumprod on a Long tensor produced from a
+    boolean range check (values are exactly 0 or 1). For such input,
+    cumprod(x) equals cumsum(x == 0) == 0, with the original integer dtype.
+    This is the exact prefix-AND semantics required by the token matcher.
+    """
+    original = torch.cumprod
+    original_tensor_method = torch.Tensor.cumprod
+
+    def onnx_cumprod(input: torch.Tensor, dim: int, dtype=None):
+        if input.dtype == torch.bool:
+            invalid = (~input).to(dtype=torch.int64)
+            result = torch.cumsum(invalid, dim=dim) == 0
+            return result if dtype is None else result.to(dtype=dtype)
+
+        # FontGPT v2.6 only uses this branch with 0/1 integral tensors.
+        if not (input.dtype.is_floating_point or input.dtype.is_complex):
+            valid_binary = torch.logical_or(input == 0, input == 1)
+        else:
+            valid_binary = torch.logical_or(input == 0, input == 1)
+        if not bool(torch.all(valid_binary)):
+            return original(input, dim, dtype=dtype)
+
+        invalid = (input == 0).to(dtype=torch.int64)
+        result = (torch.cumsum(invalid, dim=dim) == 0).to(dtype=input.dtype)
+        return result if dtype is None else result.to(dtype=dtype)
+
+    torch.cumprod = onnx_cumprod
+    torch.Tensor.cumprod = onnx_cumprod
+    return original, original_tensor_method
+
+
+def verify_cumprod_decomposition():
+    """Verify exact prefix-product semantics for the actual Long 0/1 inputs."""
+    examples = [
+        torch.tensor([[1, 1, 1], [1, 0, 1]], dtype=torch.int64),
+        torch.tensor([[0, 1, 1], [1, 1, 0]], dtype=torch.int64),
+        torch.tensor([[1, 1, 0, 0, 1]], dtype=torch.int64),
+    ]
+    for value in examples:
+        expected = torch.cumprod(value, dim=1)
+        invalid = (value == 0).to(torch.int64)
+        actual = (torch.cumsum(invalid, dim=1) == 0).to(value.dtype)
+        if not torch.equal(expected, actual):
+            raise RuntimeError(
+                "ONNX cumprod decomposition mismatch: "
+                f"expected={expected.tolist()} actual={actual.tolist()}"
+            )
+    return {"binary_prefix_cumprod": "PASS", "semantics": "exact_cumulative_prefix_and"}
+
+
+
 def verify_cummax_decomposition():
     """Compare the replacement with torch.cummax on both exact FontGPT input forms."""
     original = torch.cummax
@@ -365,6 +419,8 @@ def main():
 
     original_cummax = install_onnx_compatible_cummax()
     original_rms_norm = install_onnx_compatible_rms_norm()
+    cumprod_decomposition_report = verify_cumprod_decomposition()
+    original_cumprod = install_onnx_compatible_cumprod()
     fp32_path = args.output_dir / "fontgpt_v2.6_fp32.onnx"
     try:
         with torch.inference_mode():
@@ -386,6 +442,7 @@ def main():
         torch.cummax, torch.Tensor.cummax = original_cummax
         import torch.nn.functional as functional
         functional.rms_norm, torch.rms_norm = original_rms_norm
+        torch.cumprod, torch.Tensor.cumprod = original_cumprod
 
     quant_metrics = None
     int8_path = None
@@ -438,6 +495,7 @@ def main():
             "cummax_decomposition": cummax_decomposition_report,
             "cummax_model_logit_parity": cummax_model_parity,
             "rms_norm": "expanded to standard ReduceMean/Mul/Add/Rsqrt ops",
+            "cumprod_decomposition": cumprod_decomposition_report,
             "kind": "full-context next-token logits",
             "opset": 18,
             "fp32_file": fp32_path.name,
@@ -465,6 +523,7 @@ def main():
         "int8_sha256": None if int8_path is None else sha256(int8_path),
         "verification": verification,
         "cummax_model_logit_parity": cummax_model_parity,
+        "cumprod_decomposition": cumprod_decomposition_report,
         "int8_verification": quant_metrics,
         "elapsed_seconds": round(time.time() - started, 3),
     }
