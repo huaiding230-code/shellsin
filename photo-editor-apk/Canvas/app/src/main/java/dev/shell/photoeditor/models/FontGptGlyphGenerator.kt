@@ -35,6 +35,8 @@ internal object FontGptGlyphGenerator {
     private const val METADATA_FILE = "fontgpt_v2.6_runtime_metadata.json"
     private const val MAX_CONTOURS = 12
     private const val MAX_CONTOUR_POINTS = 96
+    private const val MAX_MODEL_GENERATION_MS = 30_000L
+    private const val MAX_MODEL_NEW_TOKENS = 256
 
     private data class PixelGlyph(
         val hint: VisualCharacterHint,
@@ -98,6 +100,12 @@ internal object FontGptGlyphGenerator {
         val nearRowHints = hints.filter {
             isUsableHint(it) && abs(it.normalizedCenterY - selectedGlobalY) <= 0.12f
         }.distinctBy { it.text }
+        // Include requested output characters first: when the original image
+        // already contains a same-row donor, the main pixel renderer can reuse
+        // it and there is no reason to load or run the 658 MB ONNX model.
+        for (wanted in targets) {
+            nearRowHints.firstOrNull { it.text == wanted.toString() }?.let(preferredByLabel::add)
+        }
         for (wanted in listOf("H", "o", "a", "g")) {
             nearRowHints.firstOrNull { it.text == wanted }?.let(preferredByLabel::add)
         }
@@ -220,6 +228,48 @@ internal object FontGptGlyphGenerator {
             return FontGptGenerationResult(emptyMap(), reports, null)
         }
 
+        val selectedLocalY = localHints
+            .filter { it.id in selectedIds }
+            .map { it.normalizedCenterY }
+            .average().toFloat()
+        val selectedHeights = pixelGlyphs
+            .filter { it.hint.id in selectedIds }
+            .map { it.height.toDouble() }
+            .ifEmpty { pixelGlyphs.map { it.height.toDouble() } }
+        val targetHeight = median(selectedHeights)
+        val localRegionHeight = (regionBottom - regionTop).coerceAtLeast(1).toDouble()
+        val rowTolerance = max(4.0 / localRegionHeight, targetHeight / localRegionHeight * 0.35)
+        val heightTolerance = max(2.0, targetHeight * 0.18)
+        val modelReferencesByTarget = linkedMapOf<Char, List<PixelGlyph>>()
+        for (target in targets) {
+            val hasNativeDonor = pixelGlyphs.any { glyph ->
+                glyph.hint.id !in selectedIds &&
+                    glyph.hint.text.singleOrNull() == target &&
+                    abs(glyph.hint.normalizedCenterY - selectedLocalY) <= rowTolerance &&
+                    abs(glyph.height - targetHeight) <= heightTolerance
+            }
+            if (hasNativeDonor) {
+                reports += "FontGPT $target：原图已有同行、同字号真实像素供体；跳过 ONNX，交由主像素流程复用。"
+                continue
+            }
+            val chosen = chooseReferences(
+                glyphs = pixelGlyphs,
+                sourceHeight = regionBottom - regionTop,
+                targetRowY = selectedLocalY,
+                targetHeight = targetHeight,
+                target = target,
+            )
+            if (chosen.size != 4) {
+                reports += "FontGPT $target：同行/同字号可用的不同源字符不足四个，跳过模型。"
+                continue
+            }
+            modelReferencesByTarget[target] = chosen
+        }
+        if (modelReferencesByTarget.isEmpty()) {
+            reports += "FontGPT：现有真实像素供体或可用参考字足以走原流程；未加载 ONNX 模型。"
+            return FontGptGenerationResult(emptyMap(), reports, null)
+        }
+
         val outputDirectory = File(context.cacheDir, "fontgpt-candidates-" + System.nanoTime())
         check(outputDirectory.mkdirs() || outputDirectory.isDirectory) {
             "FONTGPT_CANDIDATE_DIRECTORY_CREATE_FAILED"
@@ -249,31 +299,17 @@ internal object FontGptGlyphGenerator {
         }
 
         val generatedPaths = linkedMapOf<String, List<String>>()
+        val generationDeadlineNanos =
+            System.nanoTime() + MAX_MODEL_GENERATION_MS * 1_000_000L
         try {
-            val selectedLocalY = localHints
-                .filter { it.id in selectedIds }
-                .map { it.normalizedCenterY }
-                .average().toFloat()
-            val selectedHeights = pixelGlyphs
-                .filter { it.hint.id in selectedIds }
-                .map { it.height.toDouble() }
-                .ifEmpty { pixelGlyphs.map { it.height.toDouble() } }
-            val targetHeight = median(selectedHeights)
-
-            for (target in targets) {
+            for ((target, chosen) in modelReferencesByTarget) {
                 try {
-                    val chosen = chooseReferences(
-                        glyphs = pixelGlyphs,
-                        sourceHeight = regionBottom - regionTop,
-                        targetRowY = selectedLocalY,
-                        targetHeight = targetHeight,
-                        target = target,
-                    )
-                    if (chosen.size != 4) {
-                        reports += "FontGPT $target：同行/同字号可用的不同源字符不足四个，跳过模型。"
-                        continue
+                    val remainingMillis =
+                        (generationDeadlineNanos - System.nanoTime()) / 1_000_000L
+                    if (remainingMillis <= 0L) {
+                        reports += "FontGPT：本次 ONNX 总推理时间达到 30 秒上限；剩余字符沿用原像素/字库路径。"
+                        break
                     }
-
                     val referenceHeight = median(chosen.map { it.height.toDouble() })
                     val scale = 0.70 / referenceHeight.coerceAtLeast(1.0)
                     val gap = medianGap(chosen).coerceAtLeast(1.0)
@@ -289,7 +325,8 @@ internal object FontGptGlyphGenerator {
                         runtime = runtime,
                         references = referenceGlyphs,
                         target = target,
-                        maxNewTokens = 900,
+                        maxNewTokens = MAX_MODEL_NEW_TOKENS,
+                        maxDurationMillis = remainingMillis,
                     )
 
                     val contourJson = JSONArray()
