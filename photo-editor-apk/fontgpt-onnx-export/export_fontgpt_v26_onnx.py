@@ -538,6 +538,8 @@ def export_runtime_source_contract(dataset, output_dir: Path, model_dir: Path):
         "text_tokenizer_class_source": source_of(text_tokenizer_type),
         "text_tokenizer_methods": text_tokenizer_methods,
         "text_context_test_vectors": text_vectors,
+        "tokenizer_module_globals": module_globals,
+        "walk_merges": [list(map(int, merge)) for merge in tokenizer.merges],
         "tokenizer_runtime": {
             "grid": float(tokenizer.grid),
             "hop0": int(tokenizer.HOP0) if tokenizer.HOP0 is not None else None,
@@ -683,6 +685,8 @@ def main():
         )[0]
         quant_metrics = compare_logits(torch_out, quant_output)
 
+    import importlib
+    tokenizer_module = importlib.import_module(type(dataset.stroke_tok).__module__)
     merges = [list(map(int, merge)) for merge in ckpt.get("merges", [])]
     model_config = {
         key: (value.item() if hasattr(value, "item") else value)
