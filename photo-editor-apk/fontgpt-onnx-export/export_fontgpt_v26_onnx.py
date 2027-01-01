@@ -580,6 +580,7 @@ def export_runtime_source_contract(dataset, model, output_dir: Path, model_dir: 
 
     contract = {
         "model": "FontGPT v2.6",
+        "point_quantization_unit": float(UNIT),
         "source_revision": "a2017c3",
         "tokenizer_module": tokenizer_type.__module__,
         "tokenizer_class": tokenizer_type.__name__,
