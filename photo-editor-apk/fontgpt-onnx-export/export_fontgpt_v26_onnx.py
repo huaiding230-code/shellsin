@@ -102,6 +102,7 @@ def install_onnx_compatible_cummax():
     result in O(T), unlike a pairwise T*T expansion.
     """
     original = torch.cummax
+    original_tensor_method = torch.Tensor.cummax
 
     def onnx_cummax(input: torch.Tensor, dim: int, *, out=None):
         if out is not None:
@@ -155,7 +156,8 @@ def install_onnx_compatible_cummax():
         return torch.return_types.cummax((values, indices))
 
     torch.cummax = onnx_cummax
-    return original
+    torch.Tensor.cummax = onnx_cummax
+    return original, original_tensor_method
 
 
 def verify_cummax_decomposition():
@@ -347,7 +349,7 @@ def main():
         )
         verification = verify_onnx(fp32_path, wrapper, dataset, tokens, context, torch_out)
     finally:
-        torch.cummax = original_cummax
+        torch.cummax, torch.Tensor.cummax = original_cummax
 
     quant_metrics = None
     int8_path = None
