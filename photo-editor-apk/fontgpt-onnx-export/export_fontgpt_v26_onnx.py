@@ -91,6 +91,129 @@ def compare_logits(reference: np.ndarray, candidate: np.ndarray) -> dict[str, An
     }
 
 
+def install_onnx_compatible_cummax():
+    """Replace FontGPT's two indexed-prefix cummax uses with ONNX ScatterElements.
+
+    In v2.6 forward(), both calls are monotonic-index lookups:
+      * rank-3: where(valid, timestep_index, -1), along token dimension 1;
+      * rank-2: where(token_is_special, timestep_index, 0), along token dimension 1.
+    Only the cumulative values are consumed by the model. The original indices output
+    is unused. ScatterElements(reduction='max') plus CumSum computes the same prefix
+    result in O(T), unlike a pairwise T*T expansion.
+    """
+    original = torch.cummax
+
+    def onnx_cummax(input: torch.Tensor, dim: int, *, out=None):
+        if out is not None:
+            raise RuntimeError("FontGPT ONNX export does not use cummax(out=...)")
+        rank = input.dim()
+        normalized_dim = dim if dim >= 0 else rank + dim
+        if normalized_dim != 1 or rank not in (2, 3):
+            # Preserve regular eager behavior for any unexpected non-model use.
+            return original(input, dim)
+
+        if rank == 3:
+            # Invalid pen-position markers are -1; timestep 0 remains a valid marker.
+            active = input >= 0
+            baseline = -1
+        else:
+            # The second call uses zero as its no-hit value; timestep 0 is equivalent
+            # whether or not token 8 occurs there, so only positive indices are updates.
+            active = input > 0
+            baseline = 0
+
+        time_length = input.size(normalized_dim)
+        position_shape = [1] * rank
+        position_shape[normalized_dim] = time_length
+        positions = torch.arange(
+            time_length, dtype=torch.int64, device=input.device
+        ).reshape(position_shape).expand_as(input)
+
+        counts = torch.cumsum(active.to(dtype=torch.int64), dim=normalized_dim)
+        accumulator_shape = list(input.shape)
+        accumulator_shape[normalized_dim] += 1
+
+        value_seed = torch.full(
+            accumulator_shape, baseline, dtype=input.dtype, device=input.device
+        )
+        value_updates = torch.where(
+            active, input, torch.full_like(input, baseline)
+        )
+        value_accumulator = value_seed.scatter_reduce(
+            normalized_dim, counts, value_updates, reduce="amax", include_self=True
+        )
+        values = torch.gather(value_accumulator, normalized_dim, counts)
+
+        index_seed = torch.zeros(
+            accumulator_shape, dtype=torch.int64, device=input.device
+        )
+        index_updates = torch.where(active, positions, torch.zeros_like(positions))
+        index_accumulator = index_seed.scatter_reduce(
+            normalized_dim, counts, index_updates, reduce="amax", include_self=True
+        )
+        indices = torch.gather(index_accumulator, normalized_dim, counts)
+        return values, indices
+
+    torch.cummax = onnx_cummax
+    return original
+
+
+def verify_cummax_decomposition():
+    """Compare the replacement with torch.cummax on both exact FontGPT input forms."""
+    original = torch.cummax
+
+    def replacement_for_test(input: torch.Tensor, dim: int):
+        rank = input.dim()
+        if rank == 3:
+            active, baseline = input >= 0, -1
+        elif rank == 2:
+            active, baseline = input > 0, 0
+        else:
+            raise AssertionError(f"unexpected cummax rank: {rank}")
+        n = input.size(dim)
+        shape = [1] * rank
+        shape[dim] = n
+        positions = torch.arange(n, device=input.device, dtype=torch.int64).reshape(shape).expand_as(input)
+        counts = torch.cumsum(active.to(torch.int64), dim=dim)
+        seed_shape = list(input.shape)
+        seed_shape[dim] += 1
+        value_seed = torch.full(seed_shape, baseline, dtype=input.dtype, device=input.device)
+        value_src = torch.where(active, input, torch.full_like(input, baseline))
+        values = torch.gather(
+            value_seed.scatter_reduce(dim, counts, value_src, reduce="amax", include_self=True),
+            dim, counts,
+        )
+        index_seed = torch.zeros(seed_shape, dtype=torch.int64, device=input.device)
+        index_src = torch.where(active, positions, torch.zeros_like(positions))
+        indices = torch.gather(
+            index_seed.scatter_reduce(dim, counts, index_src, reduce="amax", include_self=True),
+            dim, counts,
+        )
+        return values, indices
+
+    # Rank-3: per-axis marker table OR HOP token; invalid entries are -1.
+    x3 = torch.tensor(
+        [[[-1, -1], [1, -1], [-1, 2], [3, 3], [-1, -1], [5, -1]]],
+        dtype=torch.int64,
+    )
+    # Rank-2: last token-8 position, with zero as the no-hit value.
+    x2 = torch.tensor([[0, 0, 2, 0, 4, 0, 0, 7, 0]], dtype=torch.int64)
+    for value in (x3, x2):
+        expected = original(value, 1)
+        actual = replacement_for_test(value, 1)
+        if not torch.equal(expected.values, actual[0]):
+            raise RuntimeError(
+                "ONNX cummax decomposition mismatch: "
+                f"expected={expected.values.tolist()} actual={actual[0].tolist()}"
+            )
+        if not torch.equal(expected.indices, actual[1]):
+            raise RuntimeError(
+                "ONNX cummax index decomposition mismatch: "
+                f"expected={expected.indices.tolist()} actual={actual[1].tolist()}"
+            )
+    return {"rank3_values_and_indices": "PASS", "rank2_values_and_indices": "PASS"}
+
+
 def export_one(model, dataset, out_path: Path, device: torch.device, seq_len: int):
     wrapper = NextTokenLogits(model).eval()
     tokens, context = make_sample(model, dataset, device, seq_len)
@@ -199,11 +322,17 @@ def main():
     if int(model.cfg.vocab_size) <= 0 or int(model.cfg.block_size) <= 0:
         raise RuntimeError("Loaded checkpoint has invalid vocabulary or context-window dimensions")
 
+    # Validate the monotonic-index rewrite before touching the full model graph.
+    cummax_decomposition_report = verify_cummax_decomposition()
+    original_cummax = install_onnx_compatible_cummax()
     fp32_path = args.output_dir / "fontgpt_v2.6_fp32.onnx"
-    wrapper, tokens, context, torch_out = export_one(
-        model, dataset, fp32_path, device, args.sample_seq_len
-    )
-    verification = verify_onnx(fp32_path, wrapper, dataset, tokens, context, torch_out)
+    try:
+        wrapper, tokens, context, torch_out = export_one(
+            model, dataset, fp32_path, device, args.sample_seq_len
+        )
+        verification = verify_onnx(fp32_path, wrapper, dataset, tokens, context, torch_out)
+    finally:
+        torch.cummax = original_cummax
 
     quant_metrics = None
     int8_path = None
@@ -253,6 +382,7 @@ def main():
         "walk_merges": merges,
         "pen_deltas": model.pen_deltas.detach().cpu().tolist(),
         "export": {
+            "cummax_decomposition": cummax_decomposition_report,
             "kind": "full-context next-token logits",
             "opset": 18,
             "fp32_file": fp32_path.name,
