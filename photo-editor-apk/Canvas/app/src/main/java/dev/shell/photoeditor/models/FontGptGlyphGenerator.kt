@@ -286,6 +286,9 @@ internal object FontGptGlyphGenerator {
             )
         }
 
+        // The budget includes ONNX session creation/loading, not only token decoding.
+        val generationDeadlineNanos =
+            System.nanoTime() + MAX_MODEL_GENERATION_MS * 1_000_000L
         val runtime = try {
             FontGptOnnxRuntime.create(context.applicationContext)
         } catch (failure: Exception) {
@@ -299,8 +302,6 @@ internal object FontGptGlyphGenerator {
         }
 
         val generatedPaths = linkedMapOf<String, List<String>>()
-        val generationDeadlineNanos =
-            System.nanoTime() + MAX_MODEL_GENERATION_MS * 1_000_000L
         try {
             for ((target, chosen) in modelReferencesByTarget) {
                 try {
