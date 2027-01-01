@@ -548,11 +548,20 @@ def export_runtime_source_contract(dataset, model, output_dir: Path, model_dir: 
         }
 
     fonteval_sources = {}
-    for name in ("decode", "tokens_of_glyph", "salvage", "no_plan"):
+    for name in ("decode", "decode_iter", "tokens_of_glyph", "salvage", "no_plan"):
         member = getattr(FE, name, None)
         code = source_of(member) if member is not None else None
         if code:
             fonteval_sources[name] = code
+
+    fonteval_module_source = (
+        (model_dir / "code" / "fonteval.py").read_text(encoding="utf-8")
+        if (model_dir / "code" / "fonteval.py").is_file() else None
+    )
+    jscore_module_source = (
+        (model_dir / "code" / "jscore.py").read_text(encoding="utf-8")
+        if (model_dir / "code" / "jscore.py").is_file() else None
+    )
 
     contract = {
         "model": "FontGPT v2.6",
@@ -574,6 +583,10 @@ def export_runtime_source_contract(dataset, model, output_dir: Path, model_dir: 
         "text_context_test_vectors": text_vectors,
         "codec_test_vectors": codec_vectors,
         "fonteval_sources": fonteval_sources,
+        "fonteval_module_source": fonteval_module_source,
+        "jscore_module_source": jscore_module_source,
+        "coordinate_pick": "argmax",
+        "walk_dotstop": True,
         "model_block_size": int(model.cfg.block_size),
         "model_vocab_size": int(model.cfg.vocab_size),
         "tokenizer_module_globals": module_globals,
