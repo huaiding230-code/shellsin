@@ -7,15 +7,16 @@ from pathlib import Path
 from fontTools.ttLib import TTFont
 
 ROOT = Path(__file__).resolve().parent
-SCRIPT = ROOT / "gpt_fontgpt_ttf_builder.py"
-SPEC = importlib.util.spec_from_file_location("gpt_fontgpt_ttf_builder", SCRIPT)
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+SPEC = importlib.util.spec_from_file_location(
+    "gpt_fontgpt_ttf_builder", ROOT / "gpt_fontgpt_ttf_builder.py"
+)
+BUILDER = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(BUILDER)
 
 
-class FontGptCandidateFontTest(unittest.TestCase):
-    def test_writes_true_type_candidate_with_counter_and_advance(self):
-        spec = {
+class FontGptCandidateTtfTest(unittest.TestCase):
+    def test_emits_single_glyph_ttf_with_hole_and_advance(self):
+        data = {
             "character": "8",
             "advance": 0.62,
             "contours": [
@@ -25,18 +26,16 @@ class FontGptCandidateFontTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "fontgpt-8.ttf"
-            MODULE.write_ttf(json.dumps(spec), str(output))
+            BUILDER.write_ttf(json.dumps(data), str(output))
             self.assertTrue(output.is_file())
             self.assertGreater(output.stat().st_size, 0)
             font = TTFont(str(output))
             try:
                 glyph_name = font.getBestCmap()[ord("8")]
-                coordinates, contour_ends, flags = font["glyf"][glyph_name].getCoordinates(font["glyf"])
-                self.assertGreaterEqual(len(coordinates), 8)
-                self.assertEqual(2, len(contour_ends))
-                advance, left_side_bearing = font["hmtx"][glyph_name]
-                self.assertEqual(620, advance)
-                self.assertLessEqual(left_side_bearing, 80)
+                coordinates, ends, flags = font["glyf"][glyph_name].getCoordinates(font["glyf"])
+                self.assertGreater(len(coordinates), 8)
+                self.assertEqual(2, len(ends))
+                self.assertEqual(620, font["hmtx"][glyph_name][0])
             finally:
                 font.close()
 

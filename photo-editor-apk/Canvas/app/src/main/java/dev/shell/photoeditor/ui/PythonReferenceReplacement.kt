@@ -287,23 +287,18 @@ internal object PythonReferenceReplacement {
         }
 
     private fun mergeFontPathsJson(
-        baseJson: String,
-        generated: Map<String, List<String>>,
+        existingJson: String,
+        generatedPaths: Map<String, List<String>>,
     ): String {
-        if (generated.isEmpty()) return baseJson
-        val merged = JSONObject(baseJson)
-        for ((character, candidates) in generated) {
+        if (generatedPaths.isEmpty()) return existingJson
+        val merged = JSONObject(existingJson)
+        for ((character, generated) in generatedPaths) {
             val output = JSONArray()
             val seen = linkedSetOf<String>()
-            candidates.forEach { candidate ->
+            (generated + List(merged.optJSONArray(character)?.length() ?: 0) { index ->
+                merged.getJSONArray(character).getString(index)
+            }).forEach { candidate ->
                 if (candidate.isNotBlank() && seen.add(candidate)) output.put(candidate)
-            }
-            val existing = merged.optJSONArray(character)
-            if (existing != null) {
-                for (index in 0 until existing.length()) {
-                    val candidate = existing.optString(index)
-                    if (candidate.isNotBlank() && seen.add(candidate)) output.put(candidate)
-                }
             }
             merged.put(character, output)
         }
@@ -415,8 +410,8 @@ internal object PythonReferenceReplacement {
             replacements = replacements,
         )
         val fontPathsJson = mergeFontPathsJson(
-            extractedFontBundle.pathsJson,
-            fontGptGeneration.fontPathsByCharacter,
+            existingJson = extractedFontBundle.pathsJson,
+            generatedPaths = fontGptGeneration.fontPathsByCharacter,
         )
         val engineSourceXz = context.applicationContext.assets
             .open("gpt_style_redraw_engine.py.xz").use { input ->
