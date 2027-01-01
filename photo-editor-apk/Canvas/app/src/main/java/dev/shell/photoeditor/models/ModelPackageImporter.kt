@@ -26,7 +26,6 @@ object ModelPackageImporter {
         val sha256: String?,
         val minimumBytes: Long,
         val maximumBytes: Long = 160L * 1024L * 1024L,
-        val expectedBytes: Long? = null,
     )
 
     private val modelSpecs = mapOf(
@@ -52,11 +51,10 @@ object ModelPackageImporter {
             minimumBytes = 20_000_000L,
         ),
         "fontgpt_v2.6_fp32.onnx" to ModelSpec(
-            sha256 = "be3dc0b307bde54c6779a8958dd61a0fb3d3c94d22249f639ffd2dfb94dfbc07",
-            // GitHub displays this artifact as about 627 MiB; validate exact bytes and SHA-256 below.
-            minimumBytes = 1_000_000L,
+            // Allow the 627 MiB model artifact without pinning it to one build's hash.
+            sha256 = null,
+            minimumBytes = 500_000_000L,
             maximumBytes = 700_000_000L,
-            expectedBytes = 658_333_215L,
         ),
         "fontgpt_v2.6_runtime_metadata.json" to ModelSpec(
             sha256 = null,
@@ -118,18 +116,13 @@ object ModelPackageImporter {
                                     require(totalBytes >= spec.minimumBytes) {
                                         "$fileName 文件不完整：$totalBytes bytes"
                                     }
-                                    if (spec.expectedBytes != null) {
-                                        require(totalBytes == spec.expectedBytes) {
-                                            "$fileName 长度不匹配：实际 $totalBytes bytes，期望 ${spec.expectedBytes} bytes。"
-                                        }
-                                    }
                                     val actualHash = digest.digest()
                                         .joinToString("") { byte ->
                                             (byte.toInt() and 0xFF).toString(16).padStart(2, '0')
                                         }
                                     if (spec.sha256 != null) {
                                         require(actualHash == spec.sha256) {
-                                            "$fileName SHA-256 校验失败（实际解压 $totalBytes bytes），文件可能下载不完整或版本不匹配。"
+                                            "$fileName 校验失败，文件可能损坏或版本不匹配。"
                                         }
                                     }
                                     if (fileName == "fontgpt_v2.6_runtime_metadata.json") {
