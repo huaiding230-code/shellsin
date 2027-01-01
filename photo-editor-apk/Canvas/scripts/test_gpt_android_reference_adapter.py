@@ -563,5 +563,86 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         self.assertFalse(result["exact"])
 
 
+
+    def test_shadow_alpha_profile_is_invariant_to_background_brightness(self):
+        height = width = 120
+        core = np.zeros((height, width), np.uint8)
+        core[35:85, 40:80] = 1
+        expected = np.asarray(
+            [0.88, 0.84, 0.64, 0.38, 0.18, 0.09, 0.045, 0.04],
+            dtype=np.float32
+        )
+        distance = cv2.distanceTransform((core == 0).astype(np.uint8), cv2.DIST_L2, 5)
+        alpha = np.interp(distance, np.arange(1, 9, dtype=np.float32), expected,
+                          left=float(expected[0]), right=0.0).astype(np.float32)
+        alpha[core > 0] = 0.0
+        white = np.asarray([253.0, 254.0, 254.0], np.float32)
+        pigment = np.asarray([166.0, 168.0, 168.0], np.float32)
+        results = []
+        for brightness in (220, 250):
+            background = np.full((height, width, 3), brightness, np.uint8)
+            source = background.astype(np.float32)
+            source -= alpha[:, :, None] * (background.astype(np.float32) -
+                                            pigment.reshape(1, 1, 3))
+            source[core > 0] = white
+            source = np.clip(source, 0, 255).astype(np.uint8)
+            halo = ((distance > 0) & (distance < 8.5)).astype(np.uint8)
+            measured = watermark_pipeline._measure_row_shadow_delta_profile(
+                source, background, [core], [(0, 0)], [halo],
+                (0, 0, width, height), 1.0,
+                white_color=white, shadow_color=pigment
+            )
+            self.assertEqual("same_row_shadow_pigment_opacity_profile", measured["method"])
+            self.assertEqual(8, len(measured["shadow_alpha"]))
+            self.assertLess(
+                float(np.mean(np.abs(np.asarray(measured["shadow_alpha"]) - expected))),
+                0.04
+            )
+            results.append(np.asarray(measured["shadow_alpha"]))
+        self.assertLess(
+            float(np.mean(np.abs(results[0] - results[1]))),
+            0.025
+        )
+
+    def test_final_shadow_composite_uses_local_background_and_preserves_pigment(self):
+        height, width = 100, 120
+        core = np.zeros((height, width), np.float32)
+        core[30:70, 20:55] = 1.0
+        core[30:70, 70:105] = 1.0
+        background = np.full((height, width, 3), 220, np.uint8)
+        background[:, 70:] = 250
+        profile = {
+            "scale": 1.0,
+            "distance_px": list(range(1, 9)),
+            "shadow_alpha": [0.86, 0.82, 0.62, 0.35, 0.18, 0.09, 0.04, 0.02],
+        }
+        white = np.asarray([253.0, 254.0, 254.0], np.float32)
+        pigment = np.asarray([166.0, 168.0, 168.0], np.float32)
+        delta, alpha, _ = watermark_pipeline._render_measured_shadow(
+            core, background, profile, pigment, white, None
+        )
+        base = background.astype(np.float32) * (1.0 - core[:, :, None])
+        base += white[None, None, :] * core[:, :, None]
+        output = np.clip(base - delta, 0, 255).astype(np.uint8)
+        denom = np.maximum(background.astype(np.float32) -
+                           pigment.reshape(1, 1, 3), 8.0)
+        observed_alpha = np.mean((base - output.astype(np.float32)) / denom, axis=2)
+        for left, right in ((20, 55), (70, 105)):
+            region = core[:, left-10:right+10]
+            distance = cv2.distanceTransform((region < 0.5).astype(np.uint8),
+                                             cv2.DIST_L2, 5)
+            band = (distance >= 0.5) & (distance < 1.5)
+            values = observed_alpha[:, left-10:right+10][band]
+            self.assertGreater(values.size, 20)
+            self.assertLess(abs(float(np.median(values)) - 0.86), 0.025)
+        low_background_edge = float(output[40, 19, 0])
+        high_background_edge = float(output[40, 105, 0])
+        self.assertGreater(high_background_edge, low_background_edge)
+        self.assertLess(
+            abs(high_background_edge - (250.0 - 0.86 * (250.0 - 166.0))),
+            2.5
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
