@@ -135,19 +135,24 @@ jobs:
           test -s "$MODEL_DIR/generate.py"
           sha256sum "$MODEL_DIR/fontgpt_v2.6_rlsoupx_ckpt1.pt"
 
-      - name: Export FP32 ONNX and exact runtime metadata
+      - name: Export FP32 and mobile INT8 ONNX weights
         run: |
           set -euo pipefail
           python photo-editor-apk/fontgpt-onnx-export/export_fontgpt_v26_onnx.py \
             --model-dir "$RUNNER_TEMP/fontgpt-v2.6" \
             --checkpoint fontgpt_v2.6_rlsoupx_ckpt1.pt \
-            --output-dir "$RUNNER_TEMP/fontgpt-onnx-output"
+            --output-dir "$RUNNER_TEMP/fontgpt-onnx-output" \
+            --quantize
           MODEL="$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_fp32.onnx"
+          INT8="$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_int8.onnx"
           META="$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json"
           test -s "$MODEL"
+          test -s "$INT8"
           test -s "$META"
-          # Record this build's hash for diagnostics; do not pin the model to a prior export.
-          sha256sum "$MODEL"
+          test "$(stat -c '%s' "$INT8")" -lt "$(stat -c '%s' "$MODEL")"
+          # Record this build's hashes for diagnostics; model integrity is ZIP CRC32,
+          # not a build-specific SHA pin.
+          sha256sum "$MODEL" "$INT8"
           python - "$META" <<'PY'
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as stream:
@@ -160,16 +165,76 @@ jobs:
           assert app["text_context_length"] == 65
           assert len(meta["walk_merges"]) == 512
           assert app["point_quantization_unit"] > 0
-          print("FontGPT metadata validated:", len(meta["walk_merges"]), "BPE merges; point quantization unit:", app["point_quantization_unit"])
+          verification = meta["export"]["int8_verification"]
+          assert verification and verification["top1_agreement"] == 1.0, verification
+          print("FontGPT metadata and INT8 sample parity PASS:", verification)
           PY
-          sha256sum "$MODEL" "$META"
+
+      - name: Stress-test INT8 greedy next-token parity
+        env:
+          FONTGPT_FP32: ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32.onnx
+          FONTGPT_INT8: ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_int8.onnx
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, time
+          import numpy as np
+          import onnxruntime as ort
+
+          options = ort.SessionOptions()
+          options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+          options.intra_op_num_threads = 4
+          options.inter_op_num_threads = 1
+
+          def open_session(path):
+              started = time.perf_counter()
+              session = ort.InferenceSession(path, sess_options=options, providers=["CPUExecutionProvider"])
+              return session, (time.perf_counter() - started) * 1000.0
+
+          fp32, fp32_load_ms = open_session(os.environ["FONTGPT_FP32"])
+          int8, int8_load_ms = open_session(os.environ["FONTGPT_INT8"])
+          text = np.zeros((1, 65), dtype=np.int64)
+          encoded = [ord(c) + 1 for c in "H o a g 5"]
+          text[0, :len(encoded)] = encoded
+          text[0, len(encoded)] = 257
+          prefix = [1709, 8, 0, 2, 4, 6, 9, 1708, 1708, 8, 1, 3, 5, 7, 9, 1708]
+          agreements, fp32_ms, int8_ms = 0, [], []
+          for step in range(32):
+              inputs = {"tokens": np.asarray(prefix, dtype=np.int64)[None, :], "text_context": text}
+              started = time.perf_counter()
+              a = fp32.run(["next_token_logits"], inputs)[0][0]
+              fp32_ms.append((time.perf_counter() - started) * 1000.0)
+              started = time.perf_counter()
+              b = int8.run(["next_token_logits"], inputs)[0][0]
+              int8_ms.append((time.perf_counter() - started) * 1000.0)
+              if not np.isfinite(a).all() or not np.isfinite(b).all():
+                  raise RuntimeError("FontGPT model produced non-finite logits")
+              ta, tb = int(np.argmax(a)), int(np.argmax(b))
+              agreements += int(ta == tb)
+              prefix.append(ta)
+          report = {
+              "steps": 32,
+              "top1_agreement": agreements / 32,
+              "fp32_session_load_ms": round(fp32_load_ms, 1),
+              "int8_session_load_ms": round(int8_load_ms, 1),
+              "fp32_mean_step_ms": round(float(np.mean(fp32_ms)), 1),
+              "int8_mean_step_ms": round(float(np.mean(int8_ms)), 1),
+              "int8_bytes": os.path.getsize(os.environ["FONTGPT_INT8"]),
+              "fp32_bytes": os.path.getsize(os.environ["FONTGPT_FP32"]),
+          }
+          print("FONTGPT_INT8_MOBILE_PROXY " + json.dumps(report), flush=True)
+          if agreements != 32:
+              raise RuntimeError("INT8 autoregressive top-1 parity failed: " + json.dumps(report))
+          print("FONTGPT_INT8_MOBILE_PROXY PASS", flush=True)
+          PY
 
       - name: Upload import-ready FontGPT model package
         uses: actions/upload-artifact@v7
         with:
-          name: photo-editor-model-fontgpt-v2.6-fp32
+          name: photo-editor-model-fontgpt-v2.6
           path: |
             ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32.onnx
+            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_int8.onnx
             ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json
           if-no-files-found: error
           compression-level: 0
