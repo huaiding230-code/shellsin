@@ -31,31 +31,44 @@ internal class FontGptOnnxRuntime private constructor(
 
     companion object {
         const val MODEL_FILE_NAME = "fontgpt_v2.6_fp32.onnx"
+        const val QUANTIZED_MODEL_FILE_NAME = "fontgpt_v2.6_int8.onnx"
         const val TEXT_CONTEXT_LENGTH = 65
         const val VOCABULARY_SIZE = 1710
 
-        private const val MODEL_MIN_BYTES = 650_000_000L
+        private const val FP32_MODEL_MIN_BYTES = 650_000_000L
+        private const val INT8_MODEL_MIN_BYTES = 250_000_000L
         private const val MODEL_MAX_BYTES = 700_000_000L
         private const val MAX_PREFIX_TOKENS = 2560
 
         suspend fun create(context: Context): FontGptOnnxRuntime =
             withContext(Dispatchers.IO) {
-                val modelFile = File(
-                    ModelStorage.directory(context.applicationContext),
-                    MODEL_FILE_NAME,
-                )
+                val modelDirectory = ModelStorage.directory(context.applicationContext)
+                // Prefer the dynamically quantized mobile package when present.
+                // Keep FP32 as a compatibility path for already-imported packages.
+                val int8Model = File(modelDirectory, QUANTIZED_MODEL_FILE_NAME)
+                val fp32Model = File(modelDirectory, MODEL_FILE_NAME)
+                val modelFile = int8Model.takeIf { it.isFile } ?: fp32Model
                 require(modelFile.isFile) {
-                    "FONTGPT_MODEL_MISSING: ${modelFile.absolutePath}"
+                    "FONTGPT_MODEL_MISSING: expected ${QUANTIZED_MODEL_FILE_NAME} or ${MODEL_FILE_NAME} in ${modelDirectory.absolutePath}"
                 }
-                require(modelFile.length() in MODEL_MIN_BYTES..MODEL_MAX_BYTES) {
-                    "FONTGPT_MODEL_SIZE_INVALID: ${modelFile.length()} bytes"
+                val minimumBytes = if (modelFile.name == QUANTIZED_MODEL_FILE_NAME) {
+                    INT8_MODEL_MIN_BYTES
+                } else {
+                    FP32_MODEL_MIN_BYTES
+                }
+                require(modelFile.length() in minimumBytes..MODEL_MAX_BYTES) {
+                    "FONTGPT_MODEL_SIZE_INVALID: file=${modelFile.name}; bytes=${modelFile.length()}; minimum=${minimumBytes}"
                 }
                 // ZIP import already verifies the entry size and CRC32. Do not pin
                 // this separately generated model artifact to one build's SHA-256.
 
                 val environment = OrtEnvironment.getEnvironment()
                 val options = OrtSession.SessionOptions().apply {
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    // The graph has 18 transformer layers and 164M parameters.
+                    // ALL_OPT performs an expensive full-graph optimization on
+                    // every cold start on mobile; the exporter already folds
+                    // constants and INT8 weights are quantized offline.
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
                     setIntraOpNumThreads(4)
                     setInterOpNumThreads(1)
                 }
