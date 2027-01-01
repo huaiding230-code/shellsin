@@ -215,11 +215,27 @@ def patch_embedded_camera_watermark_route():
     if route_end < 0:
         route_end = len(patched_text)
     route_section = patched_text[route_start:route_end]
-    old_support_line = "    support_radius = max(5, min(18, int(round(h * 0.18))))"
-    new_support_line = "    support_radius = max(5, min(12, int(round(h * 0.07))))"
-    if old_support_line not in route_section:
-        raise SystemExit("GPT_CAMERA_WATERMARK_CORE_SUPPORT_GATE_NOT_FOUND")
-    route_section = route_section.replace(old_support_line, new_support_line, 1)
+    route_lines = route_section.splitlines()
+    support_indexes = [
+        i for i, line in enumerate(route_lines)
+        if "support_radius" in line and "=" in line
+    ]
+    if not support_indexes:
+        candidates = [
+            line.strip() for line in patched_text.splitlines()
+            if "support_" in line or "support_radius" in line
+        ][:12]
+        raise SystemExit(
+            "GPT_CAMERA_WATERMARK_CORE_SUPPORT_GATE_NOT_FOUND: "
+            + repr(candidates)
+        )
+    support_index = support_indexes[0]
+    indent = route_lines[support_index][:len(route_lines[support_index]) -
+                                        len(route_lines[support_index].lstrip())]
+    route_lines[support_index] = (
+        indent + "support_radius = max(5, min(12, int(round(h * 0.07))))"
+    )
+    route_section = "\n".join(route_lines)
     patched_source = (patched_text[:route_start] + route_section + patched_text[route_end:]).encode("utf-8")
     actual_sha = hashlib.sha256(patched_source).hexdigest()
     if PATCHED_WATERMARK_SOURCE_SHA256 and actual_sha != PATCHED_WATERMARK_SOURCE_SHA256:
