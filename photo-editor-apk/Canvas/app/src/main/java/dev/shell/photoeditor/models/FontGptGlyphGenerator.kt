@@ -35,8 +35,8 @@ internal object FontGptGlyphGenerator {
     private const val METADATA_FILE = "fontgpt_v2.6_runtime_metadata.json"
     private const val MAX_CONTOURS = 12
     private const val MAX_CONTOUR_POINTS = 96
-    private const val MAX_MODEL_GENERATION_MS = 30_000L
-    private const val MAX_MODEL_NEW_TOKENS = 256
+    private const val MAX_MODEL_GENERATION_MS = 8_000L
+    private const val MAX_MODEL_NEW_TOKENS = 64
 
     private data class PixelGlyph(
         val hint: VisualCharacterHint,
@@ -307,7 +307,7 @@ internal object FontGptGlyphGenerator {
                     val remainingMillis =
                         (generationDeadlineNanos - System.nanoTime()) / 1_000_000L
                     if (remainingMillis <= 0L) {
-                        reports += "FontGPT：本次 ONNX 总推理时间达到 30 秒上限；剩余字符沿用原像素/字库路径。"
+                        reports += "FontGPT：本次 ONNX 总推理时间达到 8 秒上限；剩余字符沿用原像素/字库路径。"
                         break
                     }
                     val referenceHeight = median(chosen.map { it.height.toDouble() })
