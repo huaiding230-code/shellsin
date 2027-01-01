@@ -73,6 +73,7 @@ jobs:
           test -s "$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_int8.onnx"
           test -s "$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json"
           test -s "$RUNNER_TEMP/fontgpt-onnx-output/conversion_report.json"
+          test -s "$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_runtime_source_contract.json"
 
       - name: Upload ONNX models and conversion report
         uses: actions/upload-artifact@v7
