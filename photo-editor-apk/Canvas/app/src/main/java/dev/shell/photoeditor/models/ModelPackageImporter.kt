@@ -51,14 +51,14 @@ object ModelPackageImporter {
         ),
         "fontgpt_v2.6_fp32_prefill.onnx" to ModelSpec(
             minimumBytes = 1L,
-            maximumBytes = 32_000_000L,
+            maximumBytes = 256_000_000L,
         ),
         "fontgpt_v2.6_fp32_decode.onnx" to ModelSpec(
             minimumBytes = 1L,
-            maximumBytes = 32_000_000L,
+            maximumBytes = 256_000_000L,
         ),
         "fontgpt_v2.6_fp32.weights" to ModelSpec(
-            minimumBytes = 650_000_000L,
+            minimumBytes = 400_000_000L,
             maximumBytes = 700_000_000L,
         ),
         "fontgpt_v2.6_runtime_metadata.json" to ModelSpec(
