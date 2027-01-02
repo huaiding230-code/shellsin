@@ -404,3 +404,5 @@ jobs:
           git push origin HEAD:photo-editor-apk
 
 # Force the verified source patch run
+
+# Rerun after source-string indentation correction
