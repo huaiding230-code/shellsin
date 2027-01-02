@@ -76,9 +76,9 @@ internal class FontGptOnnxRuntime private constructor(
         const val TEXT_CONTEXT_LENGTH = 65
         const val VOCABULARY_SIZE = 1710
 
-        private const val MODEL_MIN_BYTES = 650_000_000L
+        private const val MODEL_MIN_BYTES = 400_000_000L
         private const val MODEL_MAX_BYTES = 700_000_000L
-        private const val CACHE_GRAPH_MAX_BYTES = 32_000_000L
+        private const val CACHE_GRAPH_MAX_BYTES = 256_000_000L
         private const val MAX_PREFIX_TOKENS = 2560
         private const val CACHE_LAYER_COUNT = 18
 
