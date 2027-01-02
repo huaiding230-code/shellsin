@@ -17,6 +17,13 @@
     "final": {
       "condition": "error < 0.01 px",
       "status": "final precision pass; stop"
+    },
+    "metric_independent_scheduling": true,
+    "execution_contract": {
+      "phase_1": "For each strict comparable metric >=0.1 px, run up to 3 targeted repairs from the immutable original. If it remains >=0.1 px, that metric fails and the entire edit must fail closed.",
+      "phase_2": "For each strict comparable metric >=0.01 px and <0.1 px, run up to 3 targeted refinements even if another metric is still in phase 1. After 3 attempts, if still >=0.01 px but <0.1 px, mark current-stage pass/final precision pending, not final pass.",
+      "final": "Each strict comparable metric <0.01 px passes immediately and receives no more adjustment.",
+      "reporting": "Record actual per-attempt metric values, adjustment axis, source immutability, readback, and pixel protection results. Attempt counts must match real adjustment records."
     }
   },
   "environment": {
@@ -135,7 +142,8 @@
     "The dark textured route currently requires an exact same-row donor; no-donor font fallback is not yet verified.",
     "Local route tests used the Q7 research-engine source; the APK's compressed XZ engine asset still requires CI validation.",
     "No Android emulator or phone runtime test has been completed.",
-    "The watermark-specific phase-1 repair loop and phase-2 near-miss refinement loop are not implemented/verified. The adapter now fails closed instead of claiming retries that did not occur."
+    "The watermark-specific phase-1 repair loop and phase-2 near-miss refinement loop are not implemented/verified. The adapter now fails closed instead of claiming retries that did not occur.",
+    "2027-01-02 OnePlus device run 1798850596310: 2->5 failed with baseline 0.5 px after 3 phase-1 attempts; center 0.0193 px received 0 phase-2 attempts. Pixel patch audit was never reached."
   ],
   "android_integration": {
     "status": "source_wired_ci_build_pending_device_verification",
@@ -159,7 +167,50 @@
       "coverage_stroke": "only participates when coverage_stroke_comparable=true",
       "near_miss_policy": "fail closed unless three real adjustment records exist; this route currently has no validated phase-2 optimizer",
       "large_error_policy": "fail closed and report zero executed repairs; no false retry count",
-      "tested_cases": "all comparable metrics strictly below 0.01px; no refinements required"
+      "tested_cases": "all comparable metrics strictly below 0.01px; no refinements required",
+      "latest_device_failure": "1798850596310",
+      "known_gap": "The device run shows phase 1 can end with baseline_error_px=0.5 and phase 2_attempts=0 even though center_error_px=0.0193 is independently eligible for phase 2. Implement per-metric scheduling and a vertical baseline optimizer; do not relax thresholds."
     }
+  },
+  "latest_device_failure": {
+    "timestamp_epoch_ms": 1798850596310,
+    "timestamp_utc": "2027-01-02T00:43:16.310Z",
+    "source_dimensions": [
+      3008,
+      4000
+    ],
+    "operation": "2->5",
+    "elapsed_seconds": "about 50+",
+    "failure_stage": "GPT reference pixel replacement",
+    "error_code": "WATERMARK_CURRENT_STAGE_THRESHOLD_FAILED_NO_SAFE_REFINEMENT",
+    "metrics": {
+      "binary_stroke": 0,
+      "edge_profile_mae": 0.000962,
+      "baseline_error_px": 0.5,
+      "center_error_px": 0.0193128363634969,
+      "coverage_width_px_diagnostic": 7.907219101248147
+    },
+    "phase_1": {
+      "attempts_executed": 3,
+      "required_attempts": 3,
+      "selected_offset_px": -0.11175213675219312,
+      "retry_source": "immutable_original",
+      "baseline_after_phase_1_px": 0.5,
+      "status": "FAIL_REMAINS_AT_OR_ABOVE_0_1_PX"
+    },
+    "phase_2": {
+      "attempts_executed": 0,
+      "required_attempts": 3,
+      "center_error_eligible_px": 0.0193128363634969,
+      "status": "NOT_EXECUTED_IMPLEMENTATION_GAP",
+      "required_behavior": "Per-metric scheduling: execute three center micro-adjustments independently even while baseline remains in phase 1; overall operation must still fail while baseline remains >=0.1 px."
+    },
+    "diagnostics": {
+      "scan_and_glyph_association": "not produced",
+      "python_pixel_stage": "not reached",
+      "pixel_patch_audit": "not produced",
+      "deliverable_image": false
+    },
+    "conclusion": "This is a real device failure, not a threshold change. Baseline needs a vertical subpixel correction path; center needs its own phase-2 micro-adjustments. Keep fail-closed until every strict metric passes."
   }
 }
