@@ -2054,6 +2054,62 @@ _source_replacements = [
     (
         b'return {"output_png": encoded.tobytes(), "report_json": json.dumps(report, ensure_ascii=False),\n            "target_geometry_json": json.dumps(archives, ensure_ascii=False)}',
         b'return {"output_png": encoded.tobytes(), "report_json": json.dumps(report, ensure_ascii=False),\n            "target_geometry_json": json.dumps(archives, ensure_ascii=False),\n            "edge_readback_contexts": edge_readback_contexts}'
+
+    ),
+    (
+        b'    feather_px = 2.2*scale',
+        b'    feather_px = 3.5*scale'
+    ),
+    (
+        b'''        score = (fit_error/3.0 + max(0.0, 0.98-similarity)*20.0
+                 + texture_penalty*0.55 + bad_count*0.015)
+        if best is None or score < best[0]:
+            best = (score, similarity, gx, gy, gains, biases, bad_count, texture_penalty)
+    if best is None:
+        raise RuntimeError("WATERMARK_SURFACE_REPAIR_NO_SAFE_LOCAL_EXEMPLAR")
+    score, similarity, gx, gy, gains, biases, bad_count, texture_penalty = best''',
+        b'''        if not _background_donor_color_transform_safe(gains, biases):
+            continue
+        transform_penalty = _background_donor_color_transform_penalty(gains, biases)
+        donor_distance = float(np.hypot(gx - mx, gy - my))
+        score = (fit_error/3.0 + max(0.0, 0.98-similarity)*20.0
+                 + texture_penalty*1.20 + bad_count*0.015
+                 + transform_penalty + donor_distance*0.004)
+        if best is None or score < best[0]:
+            best = (score, similarity, gx, gy, gains, biases, bad_count,
+                    texture_penalty, transform_penalty, donor_distance)
+    if best is None:
+        raise RuntimeError("WATERMARK_SURFACE_REPAIR_NO_NATURAL_LOCAL_EXEMPLAR")
+    (score, similarity, gx, gy, gains, biases, bad_count, texture_penalty,
+     transform_penalty, donor_distance) = best'''
+    ),
+    (
+        b'"donor_texture_penalty": texture_penalty, "gains_bgr": gains, "biases_bgr": biases,',
+        b'"donor_texture_penalty": texture_penalty,\n        "donor_color_transform_penalty": transform_penalty,\n        "donor_distance_px": donor_distance,\n        "gains_bgr": gains, "biases_bgr": biases,'
+    ),
+    (
+        b'            for x_scale in glyph_x_scales:',
+        b'            for x_scale in _fontgpt_candidate_x_scales(font_path, glyph_x_scales):'
+    ),
+    (
+        b'        accepted_previews.sort(key=lambda item:(item[0],item[1],-item[2],-item[3],item[4]))',
+        b'        accepted_previews.sort(key=_fontgpt_preview_sort_key)'
+    ),
+    (
+        b'                "font_family_count": len(coarse_by_font),',
+        b'''                "font_family_count": len(coarse_by_font),
+                "font_paths_received": [str(path) for path in font_paths],
+                "fontgpt_paths_received": [
+                    str(path) for path in font_paths
+                    if _is_fontgpt_generated_font_path(path)
+                ],
+                "fontgpt_paths_existing": [
+                    str(path) for path in font_paths
+                    if _is_fontgpt_generated_font_path(path)
+                    and __import__("os").path.isfile(path)
+                ],'''
+    )
+]
     )
 ]
 for _source_old, _source_new in _source_replacements:
@@ -2069,6 +2125,52 @@ if _patched_source_sha256 != _WATERMARK_POST_DECODE_PATCH_SHA256:
         raise RuntimeError("WATERMARK_POST_DECODE_PATCH_SHA256_MISMATCH")
 
 exec(compile(_source, __file__ + "<embedded>", "exec"), globals())
+
+def _fontgpt_candidate_x_scales(font_path, native_scales):
+    """Allow a wide model contour to fit the measured watermark cell."""
+    if _is_fontgpt_generated_font_path(font_path):
+        return (
+            0.55, 0.60, 0.65, 0.70, 0.75, 0.80,
+            0.85, 0.90, 0.95, 1.0, 1.025, 1.05, 1.075,
+        )
+    return tuple(native_scales)
+
+
+def _fontgpt_preview_sort_key(item):
+    """Prefer an accepted model outline, without bypassing any visual gate."""
+    path = item[5][1]
+    return (
+        0 if _is_fontgpt_generated_font_path(path) else 1,
+        item[0], item[1], -item[2], -item[3], item[4],
+    )
+
+
+def _background_donor_color_transform_penalty(gains, biases):
+    gain_values = np.asarray(gains, dtype=np.float32)
+    bias_values = np.asarray(biases, dtype=np.float32)
+    if gain_values.shape != (3,) or bias_values.shape != (3,):
+        raise RuntimeError("WATERMARK_DONOR_COLOR_FIT_SHAPE_INVALID")
+    clamp_count = int(np.count_nonzero(
+        (gain_values <= 0.751) | (gain_values >= 1.249)
+    ))
+    return float(
+        np.mean(np.abs(bias_values)) * 0.08
+        + np.mean(np.abs(gain_values - 1.0)) * 14.0
+        + clamp_count * 3.0
+    )
+
+
+def _background_donor_color_transform_safe(gains, biases):
+    gain_values = np.asarray(gains, dtype=np.float32)
+    bias_values = np.asarray(biases, dtype=np.float32)
+    if gain_values.shape != (3,) or bias_values.shape != (3,):
+        return False
+    return bool(
+        np.max(np.abs(bias_values)) <= 42.0
+        and np.min(gain_values) > 0.751
+        and np.max(gain_values) < 1.249
+    )
+
 
 # Pixel grouping repair: OCR contributes anchor centers only. All geometry below
 # comes from thresholded source pixels, including attached detached stroke pieces.
