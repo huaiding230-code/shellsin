@@ -462,9 +462,7 @@ def test_validator_accepts_six_phase2_trials_when_both_axes_need_micro_adjustmen
     assert result["final_precision_pass"] is True, result
     assert result["phase_two_attempts"] == 6, result
 '''
-    marker = "
-
-if __name__ == "__main__":"
+    marker = chr(10) + chr(10) + 'if __name__ == "__main__":'
     if marker not in test:
         raise RuntimeError("Test insertion point missing")
     test = test.replace(marker, insertion + marker, 1)
