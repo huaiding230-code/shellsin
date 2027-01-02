@@ -2088,6 +2088,66 @@ _source_replacements = [
         b'"donor_texture_penalty": texture_penalty,\n        "donor_color_transform_penalty": transform_penalty,\n        "donor_distance_px": donor_distance,\n        "gains_bgr": gains, "biases_bgr": biases,'
     ),
     (
+        b'    target_std = np.std(target_ring, axis=0)\n    best = None',
+        b'''    target_std = np.std(target_ring, axis=0)
+    target_ring_gray = target_gray[ring > 0]
+    target_luma_p05 = float(np.percentile(target_ring_gray, 5))
+    target_luma_median = float(np.median(target_ring_gray))
+    luma_rejected_candidates = 0
+    best = None'''
+    ),
+    (
+        b'''        pg = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        if float(np.percentile(pg, 5)) < 115:
+            continue''',
+        b'''        pg = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        donor_ring_gray = pg[ring > 0]
+        donor_luma_p05 = float(np.percentile(donor_ring_gray, 5))
+        donor_luma_median = float(np.median(donor_ring_gray))
+        # Dark and bright photo surfaces are both valid. Compare the donor with
+        # this target's actual boundary luminance instead of requiring a fixed
+        # bright-pixel floor that rejects every dark-texture watermark.
+        if (abs(donor_luma_p05 - target_luma_p05) > 42.0
+                or abs(donor_luma_median - target_luma_median) > 42.0):
+            luma_rejected_candidates += 1
+            continue'''
+    ),
+    (
+        b'''    if best is None:
+        raise RuntimeError("WATERMARK_SURFACE_REPAIR_NO_NATURAL_LOCAL_EXEMPLAR")
+    (score, similarity, gx, gy, gains, biases, bad_count, texture_penalty,
+     transform_penalty, donor_distance) = best''',
+        b'''    if best is None:
+        raise RuntimeError(
+            "WATERMARK_SURFACE_REPAIR_NO_NATURAL_LOCAL_EXEMPLAR: "
+            + json.dumps({
+                "target_ring_luma_p05": target_luma_p05,
+                "target_ring_luma_median": target_luma_median,
+                "luma_rejected_candidates": luma_rejected_candidates,
+            }, ensure_ascii=False)
+        )
+    (score, similarity, gx, gy, gains, biases, bad_count, texture_penalty,
+     transform_penalty, donor_distance) = best'''
+    ),
+    (
+        b'''        "donor_texture_penalty": texture_penalty,
+        "donor_color_transform_penalty": transform_penalty,
+        "donor_distance_px": donor_distance,
+        "gains_bgr": gains, "biases_bgr": biases,''',
+        b'''        "donor_texture_penalty": texture_penalty,
+        "donor_color_transform_penalty": transform_penalty,
+        "donor_distance_px": donor_distance,
+        "target_ring_luma_p05": target_luma_p05,
+        "target_ring_luma_median": target_luma_median,
+        "donor_ring_luma_p05": float(np.percentile(
+            cv2.cvtColor(source[gy:gy+rh, gx:gx+rw], cv2.COLOR_BGR2GRAY)[ring > 0], 5
+        )),
+        "donor_ring_luma_median": float(np.median(
+            cv2.cvtColor(source[gy:gy+rh, gx:gx+rw], cv2.COLOR_BGR2GRAY)[ring > 0]
+        )),
+        "gains_bgr": gains, "biases_bgr": biases,'''
+    ),
+    (
         b'            for x_scale in glyph_x_scales:',
         b'            for x_scale in _fontgpt_candidate_x_scales(font_path, glyph_x_scales):'
     ),
@@ -2132,7 +2192,9 @@ if _patched_source_sha256 != _WATERMARK_POST_DECODE_PATCH_SHA256:
     # The original embedded payload is still verified before patching. This
     # additional explicit patch is allowed only when its exact capture marker
     # is present after all byte-exact source-replacement anchors were checked.
-    if b'"rendered_alpha": np.asarray(placed, dtype=np.float32).copy()' not in _source:
+    if (b'"rendered_alpha": np.asarray(placed, dtype=np.float32).copy()' not in _source
+            or b'target_ring_luma_p05' not in _source
+            or b'same_photo_dark_smooth_surface_telea_local_roi' not in _source):
         raise RuntimeError("WATERMARK_POST_DECODE_PATCH_SHA256_MISMATCH")
 
 exec(compile(_source, __file__ + "<embedded>", "exec"), globals())
@@ -2142,6 +2204,118 @@ exec(compile(_source, __file__ + "<embedded>", "exec"), globals())
 _original_repair_watermark_background_from_local_surface = (
     _repair_watermark_background_from_local_surface
 )
+
+
+def _repair_dark_smooth_watermark_surface_with_local_inpaint(
+    source, repair_mask, protected_mask, core_box
+):
+    """Restore only a dark, low-texture watermark ROI when no safe donor exists.
+
+    This is not a generic inpaint fallback: bright/varied and high-frequency
+    surfaces remain fail-closed. The input mask must be glyph-shaped, and only
+    those audited pixels are written back into the immutable source.
+    """
+    h, w = source.shape[:2]
+    ys, xs = np.where(repair_mask > 0)
+    if not len(xs):
+        return None
+    mx, my, mw, mh = map(int, core_box)
+    scale = max(0.75, min(3.0, float(mh) / 45.0))
+    padx = max(3, int(round(mw * 0.10)))
+    pady = max(5, int(round(mh * 0.11)))
+    x0, x1 = int(xs.min()), int(xs.max() + 1)
+    y0, y1 = int(ys.min()), int(ys.max() + 1)
+    rx0, rx1 = max(0, x0 - padx), min(w, x1 + padx)
+    ry0, ry1 = max(0, y0 - pady), min(h, y1 + pady)
+    rh, rw = ry1 - ry0, rx1 - rx0
+    local_repair = (
+        (repair_mask[ry0:ry1, rx0:rx1] > 0)
+        & (protected_mask[ry0:ry1, rx0:rx1] == 0)
+    )
+    if not np.any(local_repair):
+        return None
+
+    # Refuse filled rectangles/large blocks; watermark foreground should remain
+    # a sparse glyph/shadow mask within its measured pixel bbox.
+    mask_fill_ratio = float(np.count_nonzero(local_repair)) / max(
+        1, int((x1 - x0) * (y1 - y0))
+    )
+    if mask_fill_ratio >= 0.90:
+        return None
+
+    ring_width = max(6, int(round(8.0 * scale)))
+    guard_width = max(2, int(round(2.0 * scale)))
+    ring = np.zeros((rh, rw), np.uint8)
+    ring[:ring_width, :] = 255
+    ring[-ring_width:, :] = 255
+    ring[:, :ring_width] = 255
+    ring[:, -guard_width:] = 0
+    ring[local_repair] = 0
+    ring[protected_mask[ry0:ry1, rx0:rx1] > 0] = 0
+    ring_valid = ring > 0
+    ring_pixels = int(np.count_nonzero(ring_valid))
+    if ring_pixels < 80:
+        return None
+
+    target = source[ry0:ry1, rx0:rx1].copy()
+    target_gray = cv2.cvtColor(target, cv2.COLOR_BGR2GRAY)
+    ring_gray = target_gray[ring_valid]
+    target_luma_p05 = float(np.percentile(ring_gray, 5))
+    target_luma_median = float(np.median(ring_gray))
+    if target_luma_p05 >= 115.0:
+        return None
+
+    high_pass = target_gray.astype(np.int16) - cv2.medianBlur(
+        target_gray, 3
+    ).astype(np.int16)
+    high_pass_abs = np.abs(high_pass[ring_valid]).astype(np.float32)
+    texture_p90 = float(np.percentile(high_pass_abs, 90))
+    texture_p95 = float(np.percentile(high_pass_abs, 95))
+    # Telea is safe here only for smooth painted/plastic surfaces, not gravel,
+    # grass, weave, or other high-frequency textures where it would blur detail.
+    if texture_p90 > 5.5 or texture_p95 > 15.0:
+        return None
+
+    inpaint_mask = local_repair.astype(np.uint8) * 255
+    inpaint_radius = float(max(2.0, min(4.0, 2.4 * scale)))
+    cleaned = cv2.inpaint(
+        target, inpaint_mask, inpaint_radius, cv2.INPAINT_TELEA
+    )
+    out = source.copy()
+    out_roi = out[ry0:ry1, rx0:rx1]
+    out_roi[local_repair] = cleaned[local_repair]
+
+    changed = np.any(out != source, axis=2)
+    protected_changed = int(np.count_nonzero(changed & (protected_mask > 0)))
+    outside_repair_changed = int(np.count_nonzero(changed & (repair_mask == 0)))
+    if protected_changed or outside_repair_changed:
+        raise RuntimeError(
+            "WATERMARK_DARK_INPAINT_PIXEL_AUDIT_FAILED: "
+            + json.dumps({
+                "protected_changed_pixels": protected_changed,
+                "outside_repair_changed_pixels": outside_repair_changed,
+            })
+        )
+
+    effective = cv2.dilate(repair_mask, np.ones((7, 7), np.uint8))
+    effective[protected_mask > 0] = 0
+    return out, effective, {
+        "method": "same_photo_dark_smooth_surface_telea_local_roi",
+        "repair_roi_xywh": [rx0, ry0, rw, rh],
+        "donor_used": False,
+        "donor_fallback_reason": "no_natural_local_exemplar_in_any_search_window",
+        "target_ring_luma_p05": target_luma_p05,
+        "target_ring_luma_median": target_luma_median,
+        "ring_high_frequency_p90": texture_p90,
+        "ring_high_frequency_p95": texture_p95,
+        "mask_fill_ratio": mask_fill_ratio,
+        "inpaint_radius_px": inpaint_radius,
+        "ring_samples": ring_pixels,
+        "core_repair_pixels": int(np.count_nonzero(repair_mask)),
+        "protected_changed_pixels": protected_changed,
+        "outside_repair_changed_pixels": outside_repair_changed,
+    }
+
 
 def _repair_watermark_background_from_local_surface(
     source, repair_mask, protected_mask, core_box, row_y
@@ -2168,7 +2342,11 @@ def _repair_watermark_background_from_local_surface(
             if "WATERMARK_SURFACE_REPAIR_NO_NATURAL_LOCAL_EXEMPLAR" not in str(failure):
                 raise
             last_failure = failure
-            attempts.append({"window": label, "result": "no_natural_donor"})
+            attempts.append({
+                "window": label,
+                "result": "no_natural_donor",
+                "detail": str(failure)[:500],
+            })
             continue
 
         donor_x, donor_y, donor_w, donor_h = map(int, report["donor_xywh"])
@@ -2196,6 +2374,20 @@ def _repair_watermark_background_from_local_surface(
             "attempts": attempts + [{"window": label, "result": "accepted"}],
             "color_transform_limits_relaxed": False,
             "protected_and_repair_overlap_checked": True,
+        }
+        return output, effective, report
+
+    fallback = _repair_dark_smooth_watermark_surface_with_local_inpaint(
+        source, repair_mask, protected_mask, core_box
+    )
+    if fallback is not None:
+        output, effective, report = fallback
+        report["donor_search_recovery"] = {
+            "mode": "dark_smooth_local_inpaint",
+            "attempts": attempts,
+            "donor_used": False,
+            "color_transform_limits_relaxed": False,
+            "write_scope": "repair_mask_only",
         }
         return output, effective, report
 
