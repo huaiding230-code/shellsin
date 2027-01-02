@@ -135,18 +135,24 @@ jobs:
           test -s "$MODEL_DIR/generate.py"
           sha256sum "$MODEL_DIR/fontgpt_v2.6_rlsoupx_ckpt1.pt"
 
-      - name: Export FP32 ONNX and exact runtime metadata
+      - name: Export FontGPT cache-aware FP32 graphs
         run: |
           set -euo pipefail
+          OUT="$RUNNER_TEMP/fontgpt-onnx-output"
           python photo-editor-apk/fontgpt-onnx-export/export_fontgpt_v26_onnx.py \
             --model-dir "$RUNNER_TEMP/fontgpt-v2.6" \
             --checkpoint fontgpt_v2.6_rlsoupx_ckpt1.pt \
-            --output-dir "$RUNNER_TEMP/fontgpt-onnx-output"
-          MODEL="$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_fp32.onnx"
-          META="$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json"
+            --output-dir "$OUT"
+          MODEL="$OUT/fontgpt_v2.6_fp32.onnx"
+          PREFILL="$OUT/fontgpt_v2.6_fp32_prefill.onnx"
+          DECODE="$OUT/fontgpt_v2.6_fp32_decode.onnx"
+          WEIGHTS="$OUT/fontgpt_v2.6_fp32.weights"
+          META="$OUT/fontgpt_v2.6_runtime_metadata.json"
           test -s "$MODEL"
+          test -s "$PREFILL"
+          test -s "$DECODE"
+          test -s "$WEIGHTS"
           test -s "$META"
-          sha256sum "$MODEL"
           python - "$META" <<'PY'
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as stream:
@@ -159,59 +165,110 @@ jobs:
           assert app["text_context_length"] == 65
           assert len(meta["walk_merges"]) == 512
           assert app["point_quantization_unit"] > 0
-          print("FontGPT metadata validated:", len(meta["walk_merges"]), "BPE merges")
+          cache = meta["export"]["cache_aware_prefill_decode"]
+          assert cache["decode_onnx_steps"] >= 8, cache
+          assert cache["decode_onnx_min_top1_agreement"] == 1.0, cache
+          shared = cache["shared_weights"]
+          assert shared["weights_file"] == "fontgpt_v2.6_fp32.weights"
+          assert shared["weights_bytes"] >= 400_000_000
+          assert shared["decode_graph_bytes"] < 256_000_000
+          print("FontGPT cache graph parity PASS:", json.dumps(cache), flush=True)
           PY
+          sha256sum "$PREFILL" "$DECODE" "$WEIGHTS" "$META"
 
-      - name: Test FP32 no-optimization mobile runtime
+      - name: Android-package runtime smoke test for KV-cache graphs
         env:
-          FONTGPT_MODEL: ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32.onnx
+          FONTGPT_OUT: \${{ runner.temp }}/fontgpt-onnx-output
         run: |
           set -euo pipefail
           python - <<'PY'
           import json, os, time
+          from pathlib import Path
           import numpy as np
           import onnxruntime as ort
 
+          out = Path(os.environ["FONTGPT_OUT"])
           options = ort.SessionOptions()
           options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
           options.intra_op_num_threads = 4
           options.inter_op_num_threads = 1
           started = time.perf_counter()
-          session = ort.InferenceSession(os.environ["FONTGPT_MODEL"], sess_options=options, providers=["CPUExecutionProvider"])
-          load_ms = (time.perf_counter() - started) * 1000.0
+          prefill = ort.InferenceSession(
+              str(out / "fontgpt_v2.6_fp32_prefill.onnx"),
+              sess_options=options,
+              providers=["CPUExecutionProvider"],
+          )
+          decode = ort.InferenceSession(
+              str(out / "fontgpt_v2.6_fp32_decode.onnx"),
+              sess_options=options,
+              providers=["CPUExecutionProvider"],
+          )
+          session_load_ms = (time.perf_counter() - started) * 1000.0
+
           text = np.zeros((1, 65), dtype=np.int64)
           encoded = [ord(c) + 1 for c in "H o a g 5"]
           text[0, :len(encoded)] = encoded
           text[0, len(encoded)] = 257
           prefix = [1709, 8, 0, 2, 4, 6, 9, 1708, 1708, 8, 1, 3, 5, 7, 9, 1708]
-          latencies = []
-          for _ in range(32):
-              inputs = {"tokens": np.asarray(prefix, dtype=np.int64)[None, :], "text_context": text}
+
+          tick = time.perf_counter()
+          outputs = prefill.run(
+              ["next_token_logits", "context_mask", "cross_key", "cross_value",
+               "target_label", "pen_xy", "start_xy"] + [f"cache_{i}" for i in range(18)],
+              {"tokens": np.asarray(prefix, np.int64)[None, :], "text_context": text},
+          )
+          prefill_ms = (time.perf_counter() - tick) * 1000.0
+          logits, context_mask, cross_key, cross_value, label, pen, start, *caches = outputs
+          decode_ms = []
+          for _ in range(8):
+              token = np.asarray([[int(np.argmax(logits[0]))]], dtype=np.int64)
+              position = np.asarray([len(prefix)], dtype=np.int64)
+              self_mask = np.ones((1, 1, 1, len(prefix) + 1), dtype=np.bool_)
+              feed = {
+                  "token": token,
+                  "position": position,
+                  "pen_xy": pen,
+                  "start_xy": start,
+                  "target_label": label,
+                  "context_mask": context_mask,
+                  "cross_key": cross_key,
+                  "cross_value": cross_value,
+                  "self_mask": self_mask,
+              }
+              feed.update({f"past_cache_{i}": value for i, value in enumerate(caches)})
               tick = time.perf_counter()
-              logits = session.run(["next_token_logits"], inputs)[0][0]
-              latencies.append((time.perf_counter() - tick) * 1000.0)
+              result = decode.run(
+                  ["next_token_logits", "pen_xy_out", "start_xy_out"] +
+                  [f"cache_{i}" for i in range(18)],
+                  feed,
+              )
+              decode_ms.append((time.perf_counter() - tick) * 1000.0)
+              logits, pen, start, *caches = result
               if not np.isfinite(logits).all():
-                  raise RuntimeError("FontGPT FP32 model produced non-finite logits")
-              prefix.append(int(np.argmax(logits)))
+                  raise RuntimeError("KV decode returned non-finite logits")
+              prefix.append(int(token[0, 0]))
           report = {
-              "steps": 32,
-              "session_load_ms": round(load_ms, 1),
-              "mean_step_ms": round(float(np.mean(latencies)), 1),
-              "last_prefix_length": len(prefix),
-              "graph_optimization": "disabled",
+              "session_load_ms": round(session_load_ms, 1),
+              "prefill_ms": round(prefill_ms, 1),
+              "decode_steps": len(decode_ms),
+              "mean_incremental_step_ms": round(float(np.mean(decode_ms)), 1),
+              "p95_incremental_step_ms": round(float(np.percentile(decode_ms, 95)), 1),
+              "prefix_length_after": len(prefix),
               "provider": "CPUExecutionProvider",
           }
-          print("FONTGPT_FP32_NO_OPT_RUNTIME " + json.dumps(report), flush=True)
-          print("FONTGPT_FP32_NO_OPT_RUNTIME PASS", flush=True)
+          print("FONTGPT_KV_CACHE_RUNTIME " + json.dumps(report), flush=True)
+          print("FONTGPT_KV_CACHE_RUNTIME PASS", flush=True)
           PY
 
-      - name: Upload import-ready FontGPT model package
+      - name: Upload import-ready FontGPT KV-cache model package
         uses: actions/upload-artifact@v7
         with:
-          name: photo-editor-model-fontgpt-v2.6-fp32
+          name: photo-editor-model-fontgpt-v2.6-kvcache
           path: |
-            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32.onnx
-            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json
+            \${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32_prefill.onnx
+            \${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32_decode.onnx
+            \${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32.weights
+            \${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
