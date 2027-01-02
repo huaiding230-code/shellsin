@@ -13,6 +13,7 @@ class MicroCalibrationGateTest {
         assertTrue(
             isMicroCalibrationPhaseTwoSatisfied(
                 isWatermarkRoute = true,
+                initialMax = 0.02,
                 finalMax = 0.008290889510590205,
                 phaseTwoAttempts = 3,
                 adjustmentCount = 3,
@@ -26,10 +27,25 @@ class MicroCalibrationGateTest {
         assertTrue(
             isMicroCalibrationPhaseTwoSatisfied(
                 isWatermarkRoute = true,
-                finalMax = 0.004,
+                initialMax = 0.000984,
+                finalMax = 0.000984,
                 phaseTwoAttempts = 0,
                 adjustmentCount = 0,
-                phaseTwoComplete = true,
+                phaseTwoComplete = false,
+            )
+        )
+    }
+
+    @Test
+    fun watermarkDoesNotTreatUnrefinedNearStrictTargetAsStrictPass() {
+        assertFalse(
+            isMicroCalibrationPhaseTwoSatisfied(
+                isWatermarkRoute = true,
+                initialMax = 0.02,
+                finalMax = 0.009,
+                phaseTwoAttempts = 0,
+                adjustmentCount = 0,
+                phaseTwoComplete = false,
             )
         )
     }
@@ -39,6 +55,7 @@ class MicroCalibrationGateTest {
         assertFalse(
             isMicroCalibrationPhaseTwoSatisfied(
                 isWatermarkRoute = true,
+                initialMax = 0.02,
                 finalMax = 0.008,
                 phaseTwoAttempts = 2,
                 adjustmentCount = 2,
@@ -48,6 +65,7 @@ class MicroCalibrationGateTest {
         assertFalse(
             isMicroCalibrationPhaseTwoSatisfied(
                 isWatermarkRoute = true,
+                initialMax = 0.02,
                 finalMax = 0.008,
                 phaseTwoAttempts = 3,
                 adjustmentCount = 2,
@@ -57,6 +75,7 @@ class MicroCalibrationGateTest {
         assertFalse(
             isMicroCalibrationPhaseTwoSatisfied(
                 isWatermarkRoute = true,
+                initialMax = 0.02,
                 finalMax = 0.008,
                 phaseTwoAttempts = 3,
                 adjustmentCount = 3,
@@ -70,6 +89,7 @@ class MicroCalibrationGateTest {
         assertTrue(
             isMicroCalibrationPhaseTwoSatisfied(
                 isWatermarkRoute = false,
+                initialMax = 0.005,
                 finalMax = 0.005,
                 phaseTwoAttempts = 0,
                 adjustmentCount = 0,
@@ -79,6 +99,7 @@ class MicroCalibrationGateTest {
         assertTrue(
             isMicroCalibrationPhaseTwoSatisfied(
                 isWatermarkRoute = false,
+                initialMax = 0.005,
                 finalMax = 0.02,
                 phaseTwoAttempts = 3,
                 adjustmentCount = 1,
