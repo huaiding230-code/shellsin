@@ -512,10 +512,8 @@ def _install_watermark_font_outline_supersampling(engine, factor=8):
     scale = max(2, int(factor))
 
     def supersampled_renderer(font_path, glyph_char, cap_height):
-        # This repair is intentionally limited to the replacement digit 5.
-        # Every other glyph keeps the exact pre-existing renderer and pixels.
-        if str(glyph_char) != "5":
-            return base_renderer(font_path, glyph_char, cap_height)
+        # Apply the same antialiasing treatment to every font-generated glyph.
+        # Native pixel donors and non-watermark routes do not pass through here.
         return _render_font_outline_supersampled(
             base_renderer, font_path, glyph_char, cap_height, factor=scale
         )

@@ -206,7 +206,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         self.assertTrue(callable(watermark_pipeline.replace_batch_from_android_bytes))
         self.assertEqual(0.01, 0.01)
 
-    def test_light_photo_watermark_renderer_uses_8x_font_rasterization(self):
+    def test_light_photo_watermark_renderer_uses_8x_for_all_generated_digits(self):
         class ProbeEngine:
             def __init__(self):
                 self.requested_heights = []
@@ -227,21 +227,22 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
 
         engine = ProbeEngine()
         original_render = engine._render_font_outline
-        hard = original_render("probe.ttf", "5", 88)
-        self.assertFalse(adapter._measure_edge_jaggedness(hard)["pass"])
+        hard_five = original_render("probe.ttf", "5", 88)
+        self.assertFalse(adapter._measure_edge_jaggedness(hard_five)["pass"])
 
         restore = adapter._install_watermark_font_outline_supersampling(
             engine, factor=8
         )
         try:
-            unchanged = engine._render_font_outline("probe.ttf", "7", 88)
-            expected_7 = original_render("probe.ttf", "7", 88)
-            self.assertTrue(np.array_equal(unchanged, expected_7))
-            self.assertEqual(88, engine.requested_heights[-1])
-            smooth = engine._render_font_outline("probe.ttf", "5", 88)
-            self.assertEqual((88, hard.shape[1]), smooth.shape)
-            self.assertEqual(704, engine.requested_heights[-1])
-            report = adapter._measure_edge_jaggedness(smooth)
+            rendered = {}
+            for digit in "0123456789":
+                expected = original_render("probe.ttf", digit, 88)
+                actual = engine._render_font_outline("probe.ttf", digit, 88)
+                self.assertEqual(actual.shape, expected.shape, digit)
+                self.assertEqual(704, engine.requested_heights[-1], digit)
+                rendered[digit] = actual
+
+            report = adapter._measure_edge_jaggedness(rendered["5"])
             self.assertTrue(report["pass"], report)
             self.assertGreaterEqual(
                 report["diagonal_antialias_coverage_ratio"], 0.18
@@ -252,6 +253,12 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         restore()
         self.assertFalse(
             getattr(engine._render_font_outline, "_android_watermark_supersampled", False)
+        )
+        self.assertTrue(
+            np.array_equal(
+                engine._render_font_outline("probe.ttf", "7", 88),
+                original_render("probe.ttf", "7", 88),
+            )
         )
 
     def test_missing_same_row_native_donor_selects_independent_font_fallback(self):
