@@ -1,4 +1,4 @@
-name: One-time camera watermark regression repair
+name: One-time camera watermark regression repair - rerun
 on:
   push:
     branches: [photo-editor-apk]
