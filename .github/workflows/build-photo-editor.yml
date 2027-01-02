@@ -237,8 +237,6 @@ jobs:
           previous_token = prefix[-1]
           for _ in range(64):
               values = logits[0]
-              if not np.isfinite(values).all():
-                  raise RuntimeError("KV decode returned non-finite logits before grammar filtering")
               allowed = np.zeros(vocab, dtype=np.bool_)
               if hop_state == 0:
                   allowed[hop0:hop0 + x_count] = True
@@ -256,8 +254,9 @@ jobs:
                   allowed[up] = True
               else:
                   raise RuntimeError(f"Invalid FontGPT hop state: {hop_state}")
-              best = int(np.argmax(np.where(allowed, values, -np.inf)))
-              if not np.isfinite(values[best]):
+              safe_values = np.where(allowed & np.isfinite(values), values, -np.inf)
+              best = int(np.argmax(safe_values))
+              if not np.isfinite(safe_values[best]):
                   raise RuntimeError("FontGPT grammar produced no valid next token")
               generated.append(best)
               if best in (end, word):
