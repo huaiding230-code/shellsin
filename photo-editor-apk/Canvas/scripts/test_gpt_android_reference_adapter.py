@@ -10,6 +10,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 import unittest
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -1099,6 +1100,45 @@ class FontGptCandidateShortlistTest(unittest.TestCase):
             np.any(output != original, axis=2) & (protected_mask > 0)
         )))
         self.assertGreater(int(np.count_nonzero(effective)), 0)
+
+    def test_surface_repair_skips_donor_overlapping_protected_or_repair_pixels(self):
+        source = np.full((120, 120, 3), 140, np.uint8)
+        repair_mask = np.zeros((120, 120), np.uint8)
+        repair_mask[40:50, 40:50] = 255
+        protected_mask = np.zeros((120, 120), np.uint8)
+        protected_mask[75:80, 75:80] = 255
+        output = source.copy()
+        effective = repair_mask.copy()
+
+        overlapping_report = {"donor_xywh": [40, 40, 10, 10]}
+        safe_report = {
+            "donor_xywh": [10, 10, 8, 8],
+            "gains_bgr": [1.0, 1.0, 1.0],
+            "biases_bgr": [0.0, 0.0, 0.0],
+        }
+        with mock.patch.object(
+            watermark_pipeline,
+            "_original_repair_watermark_background_from_local_surface",
+            side_effect=[
+                (output, effective, overlapping_report),
+                (output, effective, safe_report),
+            ],
+        ) as original:
+            _, _, report = (
+                watermark_pipeline._repair_watermark_background_from_local_surface(
+                    source, repair_mask, protected_mask, (50, 50, 10, 20), 50.0
+                )
+            )
+
+        recovery = report["donor_search_recovery"]
+        self.assertEqual(2, original.call_count)
+        self.assertEqual("left", recovery["selected_window"])
+        self.assertEqual(
+            "rejected_donor_overlap", recovery["attempts"][0]["result"]
+        )
+        self.assertTrue(recovery["attempts"][0]["repair_overlap"])
+        self.assertFalse(recovery["attempts"][0]["protected_overlap"])
+        self.assertFalse(recovery["color_transform_limits_relaxed"])
 
     def test_existing_fontgpt_candidate_does_not_silently_fallback_to_installed_font(self):
         with tempfile.TemporaryDirectory() as directory:
