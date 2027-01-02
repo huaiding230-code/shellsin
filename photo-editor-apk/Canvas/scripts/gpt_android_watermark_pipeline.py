@@ -2108,6 +2108,20 @@ _source_replacements = [
                     if _is_fontgpt_generated_font_path(path)
                     and __import__("os").path.isfile(path)
                 ],'''
+    ),
+    (
+        b'''        accepted_previews = [item for item in preview_candidates
+                             if item[0] < 0.01 and item[1] == 0.0
+                             and item[2] >= 0.95 and item[3] >= 0.95]
+        if not accepted_previews:''',
+        b'''        accepted_previews = [item for item in preview_candidates
+                             if item[0] < 0.01 and item[1] == 0.0
+                             and item[2] >= 0.95 and item[3] >= 0.95]
+        _require_fontgpt_accepted_preview(
+            font_paths, accepted_previews, preview_candidates
+        )
+        if not accepted_previews:'''
+    )
     )
 ]
 for _source_old, _source_new in _source_replacements:
@@ -2123,6 +2137,42 @@ if _patched_source_sha256 != _WATERMARK_POST_DECODE_PATCH_SHA256:
         raise RuntimeError("WATERMARK_POST_DECODE_PATCH_SHA256_MISMATCH")
 
 exec(compile(_source, __file__ + "<embedded>", "exec"), globals())
+
+def _require_fontgpt_accepted_preview(font_paths, accepted_previews, preview_candidates):
+    """Never silently ship an installed-font substitute when a model glyph exists."""
+    model_paths = [
+        str(path) for path in font_paths
+        if _is_fontgpt_generated_font_path(path)
+        and __import__("os").path.isfile(path)
+    ]
+    if not model_paths:
+        return
+    accepted_paths = {
+        str(item[5][1]) for item in accepted_previews
+        if len(item) > 5 and isinstance(item[5], (list, tuple)) and len(item[5]) > 1
+    }
+    if set(model_paths) & accepted_paths:
+        return
+    preview_report = [
+        {
+            "font": str(item[5][1]),
+            "binary_stroke_error_px": float(item[0]),
+            "cell_width_error_px": float(item[1]),
+            "mask_iou": float(item[2]),
+            "observable_expected_fraction": float(item[3]),
+        }
+        for item in preview_candidates
+        if len(item) > 5 and isinstance(item[5], (list, tuple)) and len(item[5]) > 1
+    ]
+    raise RuntimeError(
+        "WATERMARK_FONTGPT_CANDIDATE_NOT_ACCEPTED: "
+        + json.dumps({
+            "generated_paths": model_paths,
+            "accepted_paths": sorted(accepted_paths),
+            "preview_candidates": preview_report,
+        }, ensure_ascii=False)
+    )
+
 
 def _fontgpt_candidate_x_scales(font_path, native_scales):
     """Allow a wide model contour to fit the measured watermark cell."""
