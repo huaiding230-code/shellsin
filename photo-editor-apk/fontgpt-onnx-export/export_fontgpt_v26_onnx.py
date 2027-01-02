@@ -652,7 +652,14 @@ def externalize_shared_model_weights(
             )
             if length <= 0:
                 raise RuntimeError(f"Shared initializer has no external-data length: {source.name}")
-            tensor.CopyFrom(source)
+            # Preserve the decode graph's initializer name: graph nodes
+            # reference that name even when the matching prefill initializer
+            # was emitted under a different generated ONNX name.
+            tensor.data_location = source.data_location
+            del tensor.external_data[:]
+            for entry in source.external_data:
+                tensor.external_data.add().CopyFrom(entry)
+            tensor.ClearField("raw_data")
             externalized += 1
             externalized_bytes += length
         elif len(tensor.raw_data) > 1024 * 1024:
