@@ -49,6 +49,18 @@ object ModelPackageImporter {
             minimumBytes = 1L,
             maximumBytes = 700_000_000L,
         ),
+        "fontgpt_v2.6_fp32_prefill.onnx" to ModelSpec(
+            minimumBytes = 1L,
+            maximumBytes = 32_000_000L,
+        ),
+        "fontgpt_v2.6_fp32_decode.onnx" to ModelSpec(
+            minimumBytes = 1L,
+            maximumBytes = 32_000_000L,
+        ),
+        "fontgpt_v2.6_fp32.weights" to ModelSpec(
+            minimumBytes = 650_000_000L,
+            maximumBytes = 700_000_000L,
+        ),
         "fontgpt_v2.6_runtime_metadata.json" to ModelSpec(
             minimumBytes = 1L,
             maximumBytes = 2_000_000L,
@@ -160,10 +172,21 @@ object ModelPackageImporter {
                     }
                 }
 
-                val hasFontGptWeights = stagedFiles.containsKey("fontgpt_v2.6_fp32.onnx")
+                val cacheModelFiles = setOf(
+                    "fontgpt_v2.6_fp32_prefill.onnx",
+                    "fontgpt_v2.6_fp32_decode.onnx",
+                    "fontgpt_v2.6_fp32.weights",
+                )
+                val presentCacheFiles = cacheModelFiles.count(stagedFiles::containsKey)
+                require(presentCacheFiles == 0 || presentCacheFiles == cacheModelFiles.size) {
+                    "FontGPT v2.6 KV-cache 模型包不完整：必须同时包含 prefill、decode 和共享权重文件。"
+                }
+                val hasFontGptWeights =
+                    stagedFiles.containsKey("fontgpt_v2.6_fp32.onnx") ||
+                        presentCacheFiles == cacheModelFiles.size
                 val hasFontGptMetadata = stagedFiles.containsKey("fontgpt_v2.6_runtime_metadata.json")
                 require(hasFontGptWeights == hasFontGptMetadata) {
-                    "FontGPT v2.6 必须在同一导入操作中同时包含 FP32 ONNX 权重和 runtime metadata。"
+                    "FontGPT v2.6 必须在同一导入操作中包含完整模型权重（KV-cache 文件组或旧版 FP32 图）和 runtime metadata。"
                 }
 
                 val modelDirectory = ModelStorage.directory(context)
