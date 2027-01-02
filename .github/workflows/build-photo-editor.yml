@@ -188,6 +188,27 @@ jobs:
           import onnxruntime as ort
 
           out = Path(os.environ["FONTGPT_OUT"])
+          expected_files = [
+              "fontgpt_v2.6_fp32_prefill.onnx",
+              "fontgpt_v2.6_fp32_decode.onnx",
+              "fontgpt_v2.6_fp32.weights",
+              "fontgpt_v2.6_runtime_metadata.json",
+          ]
+          inventory = {
+              name: {
+                  "exists": (out / name).is_file(),
+                  "bytes": (out / name).stat().st_size if (out / name).is_file() else None,
+              }
+              for name in expected_files
+          }
+          print("FONTGPT_CACHE_PACKAGE_INVENTORY " + json.dumps({
+              "directory": str(out.resolve()),
+              "directory_exists": out.is_dir(),
+              "files": inventory,
+          }), flush=True)
+          missing = [name for name, state in inventory.items() if not state["exists"]]
+          if missing:
+              raise RuntimeError("Cache package files missing before runtime smoke: " + ", ".join(missing))
           options = ort.SessionOptions()
           options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
           options.intra_op_num_threads = 4
