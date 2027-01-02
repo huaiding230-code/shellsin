@@ -523,3 +523,25 @@
 - Python 语法编译：**PASS**。
 - 字库打包器的内嵌源码完整性检查：**PASS**；修正后的解压源码 SHA-256：`1d161bcd1533cf6568cda6b48b6fd0efab4c210935637536414f5c6e8bc581e0`。
 - 本地回归上下文没有包含用户这张 3008×4000 原图，因此以上不是该照片的图像级通过，也不是手机端通过。正式 APK 构建完成后，仍须用同一张照片复测 `2→5`，检查扫描、像素补丁审计、边缘平滑度及相邻数字保护；在此之前不记为真机通过。
+
+
+## 16. 2027-01-02：修复 #1046 严格精度通过后被 Kotlin 零尝试状态误拒绝
+
+### 真机失败证据与准确根因
+
+- 用户在 #1046 APK 上复测同一张 3008×4000 图片，执行数字 `2→5`。失败异常为 `GPT_REFERENCE_MICRO_CALIBRATION_THRESHOLD_FAILED`，`target=0`，`initial=9.84E-4`，`final=9.84E-4`，`attempts=0`。
+- 设备报告中的水印内部校验已经全部通过：`micro_calibration.status=FINAL_PRECISION_PASS`、`pass=true`；`two_threshold_gate.all_targets_current_phase_pass=true`、`all_targets_final_precision_pass=true`；二值笔画误差 0、边缘 MAE 0.000984、基线误差 0、中心误差 0.0005387 px。
+- `coverage_stroke=3.4577 px` 明确标记为不可比诊断项（`coverage_stroke_comparable=false`），因此不参与硬阈值；阴影分层校准、最终阴影边缘和像素保护审计均报告通过。
+- 根因是 Python 与 Kotlin 对“严格阈值内无需执行第二阶段”的状态约定不一致。Python 正确将其写为 `NOT_REQUIRED_ALREADY_STRICT`，并因没有进入第二阶段而保留 `phase_2_complete=false`、0 次尝试；Kotlin `isMicroCalibrationPhaseTwoSatisfied` 却要求零次尝试必须同时满足 `phase_2_complete=true`，把已通过目标误判为异常。失败发生在 Java/Kotlin 对 Python 报告的二次验收，不是水印图像修复或像素审计失败。
+
+### 修复内容
+
+- Kotlin 验收函数增加 `initialMax` 输入；仅当初始最大可比误差和最终最大可比误差都严格小于 0.01、第二阶段尝试为 0、调整记录为 0 时，接受“无需第二阶段”的合法状态，不再要求未启动的阶段标记为完成。
+- 若初始误差处于 `0.01–<0.1`，但没有真实微调记录，即使最终值低于 0.01，也仍然拒绝；若已执行第二阶段，则继续要求恰好 3 次真实调整记录且 `phase_2_complete=true`。未改变 0.1 px / 0.01 px 门槛，也没有放宽失败关闭规则。
+- 回归测试改为准确模拟手机报告中的 `initial=final=0.000984`、0 次尝试、0 条调整且 `phase_2_complete=false`；增加“初始 0.02、没有微调但最终 0.009”必须拒绝的反向测试，并保留三次真实微调和不完整日志的拒绝测试。
+
+### 构建与设备验收边界
+
+- 这是 Kotlin/Python 报告状态契约修复；没有改动生成字形、字体、背景修复、阴影模型或任何图像阈值。
+- 修复提交后的 Android 单元测试、完整 Python/Android 回归和正式签名 APK 均需以新 CI 结果为准。#1046 APK 不包含本修复，不能再用于证明该问题已解决。
+- 即使 CI 通过，也必须在手机上对同一张 3008×4000 原图重新执行 `2→5`；检查是否真正返回替换结果、边缘视觉质量、完整扫描/像素补丁审计及相邻字符保护。CI 成功不等于真机视觉验收通过。
