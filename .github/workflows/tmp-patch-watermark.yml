@@ -217,10 +217,18 @@ jobs:
 
           start = s.index("        phase1 = _phase1_refine_horizontal(")
           end = s.index("        core_h, core_w = alpha.shape", start)
-          new_block = '''phase1 = _phase1_refine_horizontal(
-              engine, replacement, placed, left, cx, target_source_width,
-              float(edge_info.get("mae",999.0)), float(baseline_candidate)
-          )
+          new_block = '''phase1 = {
+              "attempts": 0, "offsets": [], "selected_offset": 0.0,
+              "binary_stroke_error": phase1_initial_binary_stroke_error,
+              "center_error": phase1_initial_alpha_center_error,
+              "placed": placed, "left": int(left), "candidate_scores": [],
+          }
+          # Phase 1 only repairs metrics that are still >= 0.1 px.
+          if phase1_initial_alpha_center_error >= 0.1:
+              phase1 = _phase1_refine_horizontal(
+                  engine, replacement, placed, left, cx, target_source_width,
+                  float(edge_info.get("mae",999.0)), float(baseline_candidate)
+              )
           phase1_attempts = int(phase1["attempts"])
           phase1_offsets = tuple(phase1["offsets"])
           phase1_offset = float(phase1["selected_offset"])
@@ -229,12 +237,21 @@ jobs:
           placed = phase1["placed"]
           left = int(phase1["left"])
 
-          baseline_before_y = abs(float(top)+_subpixel_alpha_y_baseline(placed)-target_baseline)
+          baseline_before_y = abs(float(top)+_subpixel_alpha_y_baseline(placed,0.60)-target_baseline)
           cap_height_reference = _subpixel_alpha_y_cap_height(placed)
-          phase1_vertical = _phase1_refine_vertical(
-              engine,replacement,placed,top,target_baseline,target_source_width,
-              float(edge_info.get("mae",999.0)),float(center_candidate)
-          )
+          phase1_vertical = {
+              "placed": placed, "top": int(top),
+              "baseline_error": baseline_before_y,
+              "binary_stroke_error": float(engine._stroke_width((placed >= 128).astype(np.uint8))),
+              "attempts": 0, "offsets": [], "selected_offset": 0.0,
+              "candidate_log": [], "candidate_scores": [],
+          }
+          # Baseline has its own independent phase-1 schedule.
+          if baseline_before_y >= 0.1:
+              phase1_vertical = _phase1_refine_vertical(
+                  engine,replacement,placed,top,target_baseline,target_source_width,
+                  float(edge_info.get("mae",999.0)),float(center_candidate)
+              )
           top = int(phase1_vertical["top"])
           placed = phase1_vertical["placed"]
           baseline_candidate = float(phase1_vertical["baseline_error"])
@@ -254,7 +271,7 @@ jobs:
               "center_error_px": float(center_candidate),
           }
           phase2_eligible = _phase2_eligible_metrics(phase1_metric_errors)
-          # Metrics advance independently: a failed baseline cannot suppress center repair.
+          # Phase 2 runs for each eligible metric even when another metric remains >=0.1 px.
           for phase2_metric in phase2_eligible:
               if phase2_metric == "center_error_px":
                   phase2_x = _phase2_refine_horizontal(
@@ -380,6 +397,9 @@ jobs:
           print("WATERMARK_SOURCE_BYTES", len(new_source))
           print("WATERMARK_COMPRESSED_BYTES", len(compressed))
           PY
+      - name: Install watermark calibration smoke-test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check numpy==1.26.4 opencv-python-headless==4.10.0.84
       - name: Verify production module and metric scheduling
         run: |
           python - <<'PY'
@@ -394,6 +414,7 @@ jobs:
           }) == ["center_error_px"]
           print("WATERMARK_EMBEDDED_MODULE_PATCH_PASS")
           PY
+          python photo-editor-apk/Canvas/scripts/test_watermark_phase_calibration.py
       - name: Commit production watermark module
         run: |
           set -euo pipefail
