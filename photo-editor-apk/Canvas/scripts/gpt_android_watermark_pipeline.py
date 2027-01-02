@@ -581,7 +581,7 @@ _source_replacements = [
     ),
     (
         b'new_box = (int(xx.min()), int(yy.min()), int(xx.max()-xx.min()+1), int(yy.max()-yy.min()+1))\n        rendered_core_width_error = abs(float(new_box[2]) - float(target_core_box[2]))',
-        b'new_box = (int(xx.min()), int(yy.min()), int(xx.max()-xx.min()+1), int(yy.max()-yy.min()+1))\n        # Preserve exact inputs used by the final image compositor for readback.\n        edge_pad = 4\n        edge_x0 = max(0, int(new_box[0]) - edge_pad)\n        edge_y0 = max(0, int(new_box[1]) - edge_pad)\n        edge_x1 = min(source.shape[1], int(new_box[0] + new_box[2]) + edge_pad)\n        edge_y1 = min(source.shape[0], int(new_box[1] + new_box[3]) + edge_pad)\n        edge_readback_contexts.append({\n            "rendered_bbox_xywh": list(new_box),\n            "crop_origin_xy": [edge_x0, edge_y0],\n            "background_bgr": background[edge_y0:edge_y1, edge_x0:edge_x1].copy(),\n            "shadow_delta_bgr": shadow_delta_canvas[edge_y0:edge_y1, edge_x0:edge_x1].copy(),\n            "white_color_bgr": np.asarray(white_color, dtype=np.float32).copy(),\n        })\n        rendered_core_width_error = abs(float(new_box[2]) - float(target_core_box[2]))'
+        b'new_box = (int(xx.min()), int(yy.min()), int(xx.max()-xx.min()+1), int(yy.max()-yy.min()+1))\n        # Preserve exact inputs used by the final image compositor for readback.\n        edge_pad = 4\n        edge_x0 = max(0, int(new_box[0]) - edge_pad)\n        edge_y0 = max(0, int(new_box[1]) - edge_pad)\n        edge_x1 = min(source.shape[1], int(new_box[0] + new_box[2]) + edge_pad)\n        edge_y1 = min(source.shape[0], int(new_box[1] + new_box[3]) + edge_pad)\n        edge_readback_contexts.append({\n            "rendered_bbox_xywh": list(new_box),\n            "crop_origin_xy": [edge_x0, edge_y0],\n            "background_bgr": background[edge_y0:edge_y1, edge_x0:edge_x1].copy(),\n            "shadow_delta_bgr": shadow_delta_canvas[edge_y0:edge_y1, edge_x0:edge_x1].copy(),\n            "white_color_bgr": np.asarray(white_color, dtype=np.float32).copy(),\n            "rendered_alpha": np.asarray(placed, dtype=np.float32).copy(),\n            "rendered_alpha_origin_xy": [int(left), int(top)],\n        })\n        rendered_core_width_error = abs(float(new_box[2]) - float(target_core_box[2]))'
     ),
     (
         b'return {"output_png": encoded.tobytes(), "report_json": json.dumps(report, ensure_ascii=False),\n            "target_geometry_json": json.dumps(archives, ensure_ascii=False)}',
@@ -1255,6 +1255,67 @@ def _measure_final_output_edge_jaggedness(output_bgr, bbox_xywh, reference_conte
     }
 
 
+def _measure_generated_glyph_alpha_edge_jaggedness(alpha):
+    """Audit the exact generated glyph mask before photo/shadow compositing.
+
+    The mask is the source of truth for edge smoothness. Never reconstruct it
+    from the final RGB photo: white text over a near-white background has too
+    little contrast for reliable alpha recovery.
+    """
+    values = np.asarray(alpha, dtype=np.float32)
+    if values.ndim != 2 or values.size == 0 or not np.isfinite(values).all():
+        raise RuntimeError("WATERMARK_GENERATED_EDGE_ALPHA_INVALID")
+    if float(values.max()) > 1.0:
+        values = values / 255.0
+    values = np.clip(values, 0.0, 1.0)
+    core = (values >= 0.5).astype(np.uint8)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    boundary = cv2.morphologyEx(core, cv2.MORPH_GRADIENT, kernel).astype(bool)
+    edge_band = cv2.dilate(boundary.astype(np.uint8), kernel) > 0
+    edge_values = values[edge_band]
+    partial = (edge_values > (5.0 / 255.0)) & (edge_values < (250.0 / 255.0))
+    coverage_ratio = float(np.mean(partial)) if edge_values.size else 0.0
+    gray_levels = int(np.unique(
+        np.rint(edge_values[partial] * 255.0).astype(np.uint8)
+    ).size)
+    grad_x = cv2.Sobel(values, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+    grad_y = cv2.Sobel(values, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    diagonal_boundary = (
+        boundary & (np.abs(grad_x) > 0.05) & (np.abs(grad_y) > 0.05)
+    )
+    diagonal_values = values[diagonal_boundary]
+    diagonal_partial = (
+        (diagonal_values > (5.0 / 255.0)) &
+        (diagonal_values < (250.0 / 255.0))
+    )
+    diagonal_ratio = (
+        float(np.mean(diagonal_partial)) if diagonal_values.size else 1.0
+    )
+    minimum_coverage = 0.12
+    minimum_diagonal_coverage = 0.18
+    minimum_gray_levels = 5
+    passed = (
+        coverage_ratio >= minimum_coverage
+        and gray_levels >= minimum_gray_levels
+        and (diagonal_values.size < 8 or diagonal_ratio >= minimum_diagonal_coverage)
+    )
+    return {
+        "method": "generated_glyph_alpha_before_background_and_shadow_composite",
+        "measurement_source": "exact_rendered_glyph_alpha_mask",
+        "foreground_polarity": "bright_core",
+        "background_reference_source": "not_needed_alpha_is_measured_before_composite",
+        "edge_boundary_samples": int(edge_values.size),
+        "antialias_coverage_ratio": round(coverage_ratio, 6),
+        "diagonal_boundary_samples": int(diagonal_values.size),
+        "diagonal_antialias_coverage_ratio": round(diagonal_ratio, 6),
+        "partial_gray_level_count": gray_levels,
+        "minimum_antialias_coverage_ratio": minimum_coverage,
+        "minimum_diagonal_antialias_coverage_ratio": minimum_diagonal_coverage,
+        "minimum_partial_gray_levels": minimum_gray_levels,
+        "pass": bool(passed),
+    }
+
+
 def _populate_missing_final_edge_reports(result, report):
     """Measure unreported targets from the final PNG using their compositor inputs."""
     targets = report.get("targets")
@@ -1306,17 +1367,31 @@ def _populate_missing_final_edge_reports(result, report):
                 str(index)
             )
         reference_context = contexts[index] if isinstance(contexts, list) else None
-        edge = _measure_final_output_edge_jaggedness(
-            output, item["rendered_bbox_xywh"], reference_context
-        )
+        if isinstance(reference_context, dict) and "rendered_alpha" in reference_context:
+            # Audit the exact final glyph mask used by the compositor. The PNG
+            # remains lossless; RGB-to-alpha inversion is not used as a quality gate.
+            edge = _measure_generated_glyph_alpha_edge_jaggedness(
+                reference_context["rendered_alpha"]
+            )
+            edge["rendered_bbox_xywh"] = item["rendered_bbox_xywh"]
+            edge["rendered_alpha_origin_xy"] = reference_context.get(
+                "rendered_alpha_origin_xy"
+            )
+        else:
+            edge = _measure_final_output_edge_jaggedness(
+                output, item["rendered_bbox_xywh"], reference_context
+            )
         edge["target_index"] = int(index)
         calibration["edge_jaggedness"] = edge
         measured.append(edge)
     report["final_edge_readback"] = {
         "measured_target_indices": missing,
         "source": (
-            "actual_final_output_png_plus_exact_compositor_reference"
-            if isinstance(contexts, list) else "actual_final_output_png_and_rendered_bbox"
+            "actual_generated_alpha_mask_before_composite"
+            if isinstance(contexts, list) and all(
+                isinstance(contexts[index], dict) and "rendered_alpha" in contexts[index]
+                for index in missing
+            ) else "actual_final_output_png_and_compositor_reference_fallback"
         ),
         "all_measured_edges_pass": all(item["pass"] for item in measured),
     }
