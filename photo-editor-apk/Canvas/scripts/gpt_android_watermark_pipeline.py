@@ -2137,6 +2137,73 @@ if _patched_source_sha256 != _WATERMARK_POST_DECODE_PATCH_SHA256:
 
 exec(compile(_source, __file__ + "<embedded>", "exec"), globals())
 
+# Retry local surface matching in adjacent regions only when the primary window
+# has no naturally matching donor. All original color and pixel guards remain.
+_original_repair_watermark_background_from_local_surface = (
+    _repair_watermark_background_from_local_surface
+)
+
+def _repair_watermark_background_from_local_surface(
+    source, repair_mask, protected_mask, core_box, row_y
+):
+    mx, my, mw, mh = map(int, core_box)
+    attempts = []
+    last_failure = None
+    search_offsets = (
+        (0.0, 0.0, "primary"),
+        (-4.0 * mw, 0.0, "left"),
+        (4.0 * mw, 0.0, "right"),
+        (0.0, -2.0 * mh, "upper"),
+    )
+    for dx, dy, label in search_offsets:
+        shifted_box = (mx + dx, my + dy, mw, mh)
+        try:
+            output, effective, report = (
+                _original_repair_watermark_background_from_local_surface(
+                    source, repair_mask, protected_mask, shifted_box,
+                    float(row_y) + dy,
+                )
+            )
+        except RuntimeError as failure:
+            if "WATERMARK_SURFACE_REPAIR_NO_NATURAL_LOCAL_EXEMPLAR" not in str(failure):
+                raise
+            last_failure = failure
+            attempts.append({"window": label, "result": "no_natural_donor"})
+            continue
+
+        donor_x, donor_y, donor_w, donor_h = map(int, report["donor_xywh"])
+        donor_region = np.s_[donor_y:donor_y + donor_h, donor_x:donor_x + donor_w]
+        donor_protected = bool(np.any(protected_mask[donor_region] > 0))
+        donor_repair_overlap = bool(np.any(repair_mask[donor_region] > 0))
+        if donor_protected or donor_repair_overlap:
+            attempts.append({
+                "window": label,
+                "result": "rejected_donor_overlap",
+                "protected_overlap": donor_protected,
+                "repair_overlap": donor_repair_overlap,
+            })
+            continue
+
+        report = dict(report)
+        report["donor_distance_px"] = float(np.hypot(donor_x - mx, donor_y - my))
+        report["donor_search_recovery"] = {
+            "mode": (
+                "primary_local_search"
+                if label == "primary" else "adjacent_local_search_retry"
+            ),
+            "selected_window": label,
+            "offset_px": [float(dx), float(dy)],
+            "attempts": attempts + [{"window": label, "result": "accepted"}],
+            "color_transform_limits_relaxed": False,
+            "protected_and_repair_overlap_checked": True,
+        }
+        return output, effective, report
+
+    raise RuntimeError(
+        "WATERMARK_SURFACE_REPAIR_NO_NATURAL_LOCAL_EXEMPLAR: "
+        + json.dumps({"alternate_search_attempts": attempts}, ensure_ascii=False)
+    ) from last_failure
+
 def _require_fontgpt_accepted_preview(font_paths, accepted_previews, preview_candidates):
     """Never silently ship an installed-font substitute when a model glyph exists."""
     model_paths = [
