@@ -769,3 +769,29 @@ Camera-watermark font outlines are rasterized at 16x target resolution and area-
 - 既有“大幅颜色偏移供体必须拒绝”测试通过，证明修复没有解除原有贴片保护。
 - 本地完整适配器类在裁剪 CI 复现包中因缺少 `gpt_reference_parts/adapter_00.b64` 资源无法启动；该类需由完整仓库 CI 执行，不能记成本地通过。
 - 尚未在用户这条 3008×4000 原图上完成设备复测，也没有对应输出 PNG 的最终放大验收；CI 成功不能代替真机视觉验收。
+
+
+## 28. 2027-01-02：相机水印风格/自然供体门禁失败时接入像素档案 + GaRNet 局部背景兜底
+
+### 设备失败证据
+
+- 用户日志 `1798897913252`：3008×4000，`2→5`；`WATERMARK_STYLE_NOT_CONFIDENT`，测量为 ring median 214.5、bright contrast 40.5、dark contrast -6.0、outer texture std 31.44。白色字符亮对比明确，但本路线还强制要求暗色阴影对比至少 15，因此在背景修复前错误拒绝。
+- 用户日志 `1798897979564`：同尺寸、同目标；四个 donor windows 均未找到自然供体，目标边界亮度 p05/median 为 241/253，`luma_rejected_candidates=0`。这表示亮度过滤没有拒绝供体，剩余候选因纹理相关度/前景污染/颜色安全条件而未通过，不能再降低现有自然纹理门槛。
+- 两条错误均在扫描/字素诊断及 Python 像素补丁审计开始前退出。
+
+### 修正
+
+- 对上述两个**限定的背景/分类失败码**增加恢复路径；其它错误（OCR 像素绑定、边缘锯齿、模型输出/校准、像素审计等）仍直接失败，不进入备用路线。
+- 备用路线在 untouched 原图上调用 `captureTextCharacterSnapshots`，再由独立 PixelTextScanner 像素结果封存原字档案和修复区域；OCR 仅保留语义锚点，不将 OCR 框作为修复/绘制矩形。
+- 通过 `LocalMaskedTeleaInpainting.assess` 判定局部底纹：只有均匀/低纹理区域才能使用掩码 Telea；复杂照片纹理走现有 `GaRNetInpaintingEngine`，并使用 `snapshot.bounds` 这类像素派生修复区域，不将模型输出扩散到区域外。
+- 背景恢复后继续使用 `renderTextReplacementPatch` 的原始像素档案、同行真实样本优先和本地候选生成流程；必须满足完整档案字段回读、字形/边缘/最终像素审计后才返回 patch。随后 UI 仍执行最终 PaddleOCR 严格字符核验。
+- 报告显式记录 GPT 路径失败原因、Telea/GaRNet 实际背景恢复路线、局部像素档案来源和最终核验；不再把备用路线伪装成 GPT 原生路由成功。
+- 新增路由测试：仅 `WATERMARK_STYLE_NOT_CONFIDENT` 与 `WATERMARK_SURFACE_REPAIR_NO_NATURAL_LOCAL_EXEMPLAR` 可进入受控备用路线；边缘失败、像素绑定失败和无 Android route 前缀的其它错误继续 fail closed。
+
+### 提交与验证
+
+- 局部像素档案 + Telea/GaRNet 兜底：`8291aa81cd362bdff04bc9b722309c59aeaebf71`。
+- UI 报告实际路线：`627b771c46f95182a0e2a10800f56926ac0deeef`。
+- 限定失败码路由回归：`89be6f1574b3d95b7904285dbbba1792933908eb`。
+- 诊断字符串插值修正：`ebe6c313d37bf5115e7a12e4f8c97b937577c046`。
+- 最新完整 CI 以 `#1089` / run `53307993246` 为准；在其完成前不视为构建/回归通过。当前没有该设备 3008×4000 原图与最终输出 PNG，因此即使 CI 通过，也不能代替同图真机视觉验收。
