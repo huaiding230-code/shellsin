@@ -13,7 +13,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import dev.shell.photoeditor.models.GptSourceGlyphArchive
 import dev.shell.photoeditor.models.FontGptGlyphGenerator
-import dev.shell.photoeditor.ext.EraserPatch
 import dev.shell.photoeditor.ext.GaRNetInpaintingEngine
 import dev.shell.photoeditor.ext.LocalMaskedTeleaInpainting
 import kotlinx.coroutines.CancellationException
@@ -729,7 +728,7 @@ internal object PythonReferenceReplacement {
         )
         require(capture.snapshots.size == selectedCharacters.size) {
             "WATERMARK_LOCAL_FALLBACK_PIXEL_SNAPSHOT_COUNT_MISMATCH: " +
-                "snapshots=\${capture.snapshots.size}; targets=\${selectedCharacters.size}"
+                "snapshots=${capture.snapshots.size}; targets=${selectedCharacters.size}"
         }
         val assessment = LocalMaskedTeleaInpainting.assess(image, capture.snapshots)
         val backgroundPatch = if (assessment.useTelea) {
@@ -781,8 +780,8 @@ internal object PythonReferenceReplacement {
                 backgroundPatch.offset.y + patchBitmap.height <= source.height
         ) {
             "WATERMARK_LOCAL_FALLBACK_PATCH_BOUNDS_INVALID: " +
-                "offset=\${backgroundPatch.offset}; size=\${patchBitmap.width}x\${patchBitmap.height}; " +
-                "source=\${source.width}x\${source.height}"
+                "offset=${backgroundPatch.offset}; size=${patchBitmap.width}x${patchBitmap.height}; " +
+                "source=${source.width}x${source.height}"
         }
         val sourceRow = IntArray(patchBitmap.width)
         val patchRow = IntArray(patchBitmap.width)
