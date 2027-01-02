@@ -191,4 +191,42 @@ def write_ttf(spec_json: str, output_path: str) -> str:
         if (signed < 0.0) != outer:
             polygon = list(reversed(polygon))
         point_count += _smooth_contour_to_pen(pen, polygon)
-        min_x = min()
+        min_x = min(min_x, min(point[0] for point in polygon))
+    if point_count < 8:
+        raise ValueError("FONTGPT_TTF_TOO_FEW_OUTLINE_POINTS")
+
+    builder = FontBuilder(1000, isTTF=True)
+    builder.setupGlyphOrder([".notdef", name])
+    builder.setupCharacterMap({ord(character): name})
+    builder.setupGlyf({
+        ".notdef": TTGlyphPen(None).glyph(),
+        name: pen.glyph(),
+    })
+    builder.setupHorizontalMetrics({
+        ".notdef": (2000, 0),
+        name: (round(advance * 1000), min_x),
+    })
+    builder.setupHorizontalHeader(ascent=1000, descent=-300)
+    builder.setupNameTable({
+        "familyName": "FontGPT v2.6 Candidate",
+        "styleName": "Regular",
+        "uniqueFontIdentifier": "FontGPT-v2.6-" + str(ord(character)),
+        "fullName": "FontGPT v2.6 Candidate " + character,
+        "psName": "FontGPTv26Candidate" + str(ord(character)),
+        "version": "Version 2.6",
+    })
+    builder.setupOS2(
+        sTypoAscender=1000,
+        sTypoDescender=-300,
+        sTypoLineGap=0,
+        usWinAscent=1000,
+        usWinDescent=300,
+    )
+    builder.setupPost()
+    builder.setupMaxp()
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    builder.save(str(output))
+    if not output.is_file() or output.stat().st_size <= 0:
+        raise RuntimeError("FONTGPT_TTF_WRITE_FAILED")
+    return str(output)
