@@ -405,5 +405,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add photo-editor-apk/Canvas/scripts/gpt_android_watermark_pipeline.py
-          git commit -m "Fix independent camera watermark baseline and center refinement"
+          git commit -m "Fix independent camera watermark baseline and center refinement v2"
           git push origin HEAD:photo-editor-apk
