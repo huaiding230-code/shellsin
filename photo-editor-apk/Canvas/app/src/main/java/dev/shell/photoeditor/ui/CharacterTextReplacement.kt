@@ -3732,6 +3732,18 @@ internal fun calculateLocalVectorGlyphCalibrationStep(
     )
 }
 
+internal fun shouldSelectLocalVectorGlyphCandidate(
+    candidateConverged: Boolean,
+    candidateScore: Float,
+    selectedConverged: Boolean?,
+    selectedScore: Float,
+): Boolean = when {
+    selectedConverged == null -> true
+    candidateConverged && !selectedConverged -> true
+    !candidateConverged && selectedConverged -> false
+    else -> candidateScore < selectedScore
+}
+
 private data class LocalGlyphRenderMetrics(
     val targetInkWidthPx: Float,
     val targetInkHeightPx: Float,
@@ -5302,10 +5314,14 @@ private fun drawLocalVectorGlyphMask(
             val edgeError = abs(expectedEdgeCoverage - measuredEdgeCoverage) / 64f
             val convergencePenalty = if (metrics.calibrationConverged) 0f else 4f
             val score = widthError * 2f + heightError * 2f + baselineError * 1.5f + strokeError * 2f + blurError + edgeError + convergencePenalty
-            // 一旦存在闭环收敛候选，未收敛候选不得因其它评分更低而覆盖它。
-            val convergedCandidateAlreadySelected = bestMetrics?.calibrationConverged == true
-            if ((!convergedCandidateAlreadySelected || metrics.calibrationConverged) &&
-                score < bestScore
+            // 收敛状态优先级高于风格评分：收敛候选无条件替换未收敛候选；
+            // 同一收敛状态内才按分数比较。
+            if (shouldSelectLocalVectorGlyphCandidate(
+                    candidateConverged = metrics.calibrationConverged,
+                    candidateScore = score,
+                    selectedConverged = bestMetrics?.calibrationConverged,
+                    selectedScore = bestScore,
+                )
             ) {
                 bestScore = score
                 selectedTrial = trial
