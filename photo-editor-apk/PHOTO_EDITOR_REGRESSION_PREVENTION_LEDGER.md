@@ -805,3 +805,25 @@ Camera-watermark font outlines are rasterized at 16x target resolution and area-
 - 完整 CI 日志确认：Python glyph regressions `Ran 54 tests ... OK`、`Python glyph regression exit: 0`；Gradle `BUILD SUCCESSFUL`；`Android/Kotlin unit-test exit: 0`；签名 Release APK 构建及上传成功。
 - Release artifact：`photo-editor-apk-ppocrv6-signed-release`，ID `18470751096`，ZIP digest `sha256:41aaf36a7f0c43d84dff260786a69dbaf7df988e63218e6d1c65f526dc2f3014`；APK 大小 `128,564,337` bytes，SHA-256 `9a1593b53aaf3c97aefe3c2265edeb81139cade849c041daaa40d7ef0143d279`。
 - 本轮仍未获得设备失败时那张 3008×4000 原图及最终输出 PNG；CI 和 APK 成功不代表这张真图已完成肉眼/真机验收。下一次同图 `2→5` 需检查实际执行路线（`local_pixel_archive_garnet_scene_text` 或 `local_pixel_archive_local_masked_telea`）、最终 OCR 核验和输出底纹连续性。
+
+
+## 30. 2027-01-02：修复水印数字矢量回退的 cap-height / 基线耦合校准
+
+- 两条同图设备日志（3008×4000，数字 `2→5`）均已通过背景恢复，但在第 10 阶段因矢量“5”偏矮、顶部偏下、底部未对齐而拒绝合成。共同条件：全图没有可用的真实 `5` 像素供体；本地矢量回退是实际执行路线。
+- 根因：档案中的目标高度是同行基线到上边线的字高（cap-height），而旧代码用完整路径包围盒高度（包含可能的下伸部分）初始化并反馈校准；校准和候选评分又把整字可见高度与 cap-height 直接比较。导致有下伸几何的矢量字符被错误缩放，阶段 10 才发现顶/底边不合格。
+- `CharacterTextReplacement.kt` 修复：
+  - 按路径基线锚点到真实路径顶边的归一化高度比例计算水平字形缩放，不再把总路径包围盒高度当作基线上方字高。
+  - 使用实际栅格回读的顶边投影与保存的同行基线计算 cap-height；底边按独立投影误差校正，局部 Canvas Y 轴与扫描器基线轴的投影系数也计入修正。
+  - 校准最多 10 轮；最终像素验收仍严格检查顶部、底部、宽度、笔画、颜色和边缘，不降低任何容差。
+  - 候选先按是否收敛排序；只在同一收敛状态内比较综合分，未收敛候选不能以较低评分覆盖已收敛候选。
+  - 诊断分别报告基线上方实测字高和可见总高度，避免再次把两个高度口径混淆。
+- 新增 `LocalVectorGlyphCalibrationTest.kt`，覆盖两条设备日志的实测顶/底误差、错误的轴投影拒绝，以及收敛候选优先级规则。
+- 提交：
+  - 几何/像素校准：`e864b4e985f4daa75dda6178ac2bea1a7c89415a`。
+  - 两条设备数据回归用例：`906fc85f647a199113bae4543f8b3d0f7df19bf9`。
+  - 收敛候选强制优先：`98090d8d2f10205ee5fdba3fbc0db7f4b372c668`。
+  - 最终测试补充及构建 head：`82cee82234f40da3a88d8e8ac31281cbdda39dc0`。
+- 最终 CI #1092（run `53313396803`）四个 job 全部 success：`prepare-garnet-model`、`build-fontgpt-model`、`build`、`build-release-apk`。Gradle `BUILD SUCCESSFUL`；Android/Kotlin unit-test exit 0；Python glyph regressions `Ran 54 tests ... OK`，exit 0。
+- Release artifact：`photo-editor-apk-ppocrv6-signed-release`，ID `18472632493`，ZIP digest `sha256:7eda14ba026625337923d0e1352f2fe5e3f79451e0cf5dd37cfc588830a9251b`。
+- APK：`128,564,937` bytes；SHA-256 `a6be5d252b9379968488c1566cca0c593c40f626466bcfbe1a3b0be22ab659d1`。签名 Release APK 已下载并验证文件类型。
+- 目前仍未取得这两条日志对应的原始 3008×4000 图片及该版本输出 PNG；CI/单元测试/Release 成功不等同于真实照片视觉验收通过。下一步用同一张原图再次执行 `2→5`，核对校准收敛状态、上下边线误差、OCR 复核和背景连续性。
