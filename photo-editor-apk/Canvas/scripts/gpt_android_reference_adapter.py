@@ -497,36 +497,6 @@ def _render_font_outline_supersampled(render_outline, font_path, char, height, f
     )
 
 
-def _safe_font_attempt_value(value, depth=0):
-    """Keep candidate diagnostics JSON-safe and bounded; never serialize pixel arrays."""
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, np.ndarray):
-        return {"type": "ndarray", "shape": list(value.shape), "dtype": str(value.dtype)}
-    if depth >= 2:
-        return str(value)[:160]
-    if isinstance(value, dict):
-        return {
-            str(key): _safe_font_attempt_value(item, depth + 1)
-            for key, item in list(value.items())[:24]
-        }
-    if isinstance(value, (list, tuple)):
-        return [_safe_font_attempt_value(item, depth + 1) for item in list(value)[:24]]
-    return str(value)[:160]
-
-
-def _font_candidate_diagnostics(attempts):
-    output = []
-    for index, attempt in enumerate(list(attempts or [])[:32]):
-        output.append({
-            "index": index,
-            "details": _safe_font_attempt_value(attempt),
-        })
-    return output
-
-
 def _install_fast_sparse_selector(module):
     """Search candidates at 16x; re-place and re-audit the winner at 128x."""
     engine = module.engine
@@ -580,7 +550,7 @@ def _install_fast_sparse_selector(module):
         font_path = selected["font_path"]
         delta = float(selected.get("sdf_width_delta_px", 0.0))
         base = _render_font_outline_supersampled(
-            original_render, font_path, char, height, factor=4
+            original_render, font_path, char, height, factor=8
         )
         if char == "4" and base.shape[1] != target.w:
             base = cv2.resize(
@@ -654,19 +624,10 @@ def _install_fast_sparse_selector(module):
                 "exact_final_gate_rechecked": True,
             },
             "font_rasterization": {
-                "method": "4x_vector_outline_supersampling_then_area_downsample",
-                "supersample_factor": 4,
-                "candidate_selection_and_final_render_match": True,
-            },
-            "font_candidate_selection": {
-                "chosen_font_path": str(font_path),
-                "chosen_font_kind": (
-                    "fontgpt_model_candidate"
-                    if "fontgpt_v26_" in str(font_path).lower()
-                    else "bundled_font_fallback"
-                ),
-                "candidate_trial_count": len(attempts),
-                "candidate_trials": _font_candidate_diagnostics(attempts),
+                "method": "8x_final_vector_outline_supersampling_then_area_downsample",
+                "candidate_search_supersample_factor": 4,
+                "final_render_supersample_factor": 8,
+                "final_edge_quality_rechecked": True,
             },
         })
         candidate.alpha = alpha
@@ -735,6 +696,16 @@ def _install_fast_sparse_selector(module):
                 "MICRO_CALIBRATION_FINAL_ERROR_NOT_BELOW_0_1 " +
                 json.dumps(errors, ensure_ascii=False)
             )
+
+        # This runs after final placement and all micro-adjustments, on the
+        # exact alpha patch that will be composited into the user's photo.
+        edge_jaggedness = _measure_edge_jaggedness(alpha)
+        if not edge_jaggedness["pass"]:
+            raise engine.RedrawError(
+                "SPARSE_FINAL_EDGE_JAGGEDNESS_GATE_FAILED " +
+                json.dumps(edge_jaggedness, ensure_ascii=False)
+            )
+
         selected["metrics"] = metrics
         selected["micro_calibration"] = {
             "strict_threshold": module.STRICT_ERROR,
@@ -745,6 +716,7 @@ def _install_fast_sparse_selector(module):
             "adjustments": adjustments,
             "final_errors": dict(errors),
             "final_max_error": final_error,
+            "edge_jaggedness": edge_jaggedness,
             "status": "STRICT_BELOW_0_01" if final_error < module.STRICT_ERROR
                       else "PASS_AFTER_LIMIT_BELOW_0_1",
             "pass": True,
