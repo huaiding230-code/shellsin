@@ -217,7 +217,7 @@ jobs:
 
           start = s.index("        phase1 = _phase1_refine_horizontal(")
           end = s.index("        core_h, core_w = alpha.shape", start)
-          new_block = '''          phase1 = _phase1_refine_horizontal(
+          new_block = '''phase1 = _phase1_refine_horizontal(
               engine, replacement, placed, left, cx, target_source_width,
               float(edge_info.get("mae",999.0)), float(baseline_candidate)
           )
