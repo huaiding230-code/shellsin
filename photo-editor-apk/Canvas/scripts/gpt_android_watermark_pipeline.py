@@ -7,6 +7,7 @@ are recorded in the watermark research archive.
 import base64 as _base64
 import gzip as _gzip
 import hashlib as _hashlib
+import os
 import cv2
 import numpy as np
 _SOURCE_SHA256 = "888e159895432203f065931d065884432f40ccf4b478415db01ce0f06ff47f1b"
