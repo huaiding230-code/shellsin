@@ -9,7 +9,7 @@ jobs:
   patch:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v10
+      - uses: actions/checkout@v11
       - name: Patch embedded production watermark engine
         run: |
           python - <<'PY'
