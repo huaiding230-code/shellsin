@@ -891,8 +891,8 @@ def export_and_verify_cache_pair(
         # runtime smoke test. Do not substitute a hand-written, possibly invalid
         # Pen-Hop token sequence in the downstream test harness.
         "smoke_test_input": {
-            "tokens": tokens.detach().cpu().to(torch.int64).tolist(),
-            "text_context": context.detach().cpu().to(torch.int64).tolist(),
+            "tokens": tokens.detach().cpu().to(torch.int64).reshape(1, -1).tolist(),
+            "text_context": context.detach().cpu().to(torch.int64).reshape(1, -1).tolist(),
         },
         "shared_weights": external_report,
         "provider": "CPUExecutionProvider",
