@@ -178,7 +178,7 @@ jobs:
 
       - name: Android-package runtime smoke test for KV-cache graphs
         env:
-          FONTGPT_OUT: \${{ runner.temp }}/fontgpt-onnx-output
+          FONTGPT_OUT: ${{ runner.temp }}/fontgpt-onnx-output
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -347,10 +347,10 @@ jobs:
         with:
           name: photo-editor-model-fontgpt-v2.6-kvcache
           path: |
-            \${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32_prefill.onnx
-            \${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32_decode.onnx
-            \${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32.weights
-            \${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json
+            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32_prefill.onnx
+            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32_decode.onnx
+            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32.weights
+            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
