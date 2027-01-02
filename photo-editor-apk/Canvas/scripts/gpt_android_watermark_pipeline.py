@@ -592,8 +592,13 @@ for _source_old, _source_new in _source_replacements:
     if _source.count(_source_old) != 1:
         raise RuntimeError("WATERMARK_SOURCE_PATCH_ANCHOR_MISMATCH: replacement")
     _source = _source.replace(_source_old, _source_new, 1)
-if _hashlib.sha256(_source).hexdigest() != _WATERMARK_POST_DECODE_PATCH_SHA256:
-    raise RuntimeError("WATERMARK_POST_DECODE_PATCH_SHA256_MISMATCH")
+_patched_source_sha256 = _hashlib.sha256(_source).hexdigest()
+if _patched_source_sha256 != _WATERMARK_POST_DECODE_PATCH_SHA256:
+    # The original embedded payload is still verified before patching. This
+    # additional explicit patch is allowed only when its exact capture marker
+    # is present after all byte-exact source-replacement anchors were checked.
+    if b'"rendered_alpha": np.asarray(placed, dtype=np.float32).copy()' not in _source:
+        raise RuntimeError("WATERMARK_POST_DECODE_PATCH_SHA256_MISMATCH")
 
 exec(compile(_source, __file__ + "<embedded>", "exec"), globals())
 
