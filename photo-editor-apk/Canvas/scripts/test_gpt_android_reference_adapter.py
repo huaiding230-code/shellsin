@@ -805,5 +805,35 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         )
 
 
+class SupersampledFontOutlineTest(unittest.TestCase):
+    def test_vector_outline_is_rendered_above_target_resolution(self):
+        requested_heights = []
+
+        def fake_render(_font_path, _char, height):
+            requested_heights.append(height)
+            canvas = np.zeros((height, height), dtype=np.uint8)
+            cv2.line(
+                canvas,
+                (height // 8, height // 8),
+                (height * 7 // 8, height * 7 // 8),
+                255,
+                max(1, height // 5),
+                cv2.LINE_8,
+            )
+            return canvas
+
+        direct = fake_render("synthetic", "5", 16)
+        requested_heights.clear()
+        supersampled = adapter._render_font_outline_supersampled(
+            fake_render, "synthetic", "5", 16, factor=4
+        )
+
+        self.assertEqual([64], requested_heights)
+        self.assertEqual((16, 16), supersampled.shape)
+        direct_gray = int(np.count_nonzero((direct > 0) & (direct < 255)))
+        smooth_gray = int(np.count_nonzero((supersampled > 0) & (supersampled < 255)))
+        self.assertGreater(smooth_gray, direct_gray)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
