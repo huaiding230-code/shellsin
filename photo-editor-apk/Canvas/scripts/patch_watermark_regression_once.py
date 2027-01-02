@@ -5,7 +5,7 @@ import hashlib
 import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 WRAPPER = ROOT / "photo-editor-apk/Canvas/scripts/gpt_android_watermark_pipeline.py"
 TEST = ROOT / "photo-editor-apk/Canvas/scripts/test_watermark_phase_calibration.py"
 WORKFLOW = ROOT / ".github/workflows/one-time-watermark-fix.yml"
