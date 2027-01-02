@@ -1048,6 +1048,58 @@ class FontGptCandidateShortlistTest(unittest.TestCase):
             ),
         )
 
+    def test_surface_repair_retries_adjacent_local_windows_without_relaxing_color_guards(self):
+        rng = np.random.default_rng(5)
+        height = width = 1000
+        coarse = rng.normal(0, 1, (40, 40, 3)).astype(np.float32)
+        texture = cv2.resize(coarse, (width, height), interpolation=cv2.INTER_CUBIC) * 23.0
+        yy, xx = np.mgrid[:height, :width]
+        base = np.stack([
+            133.0 + texture[:, :, channel] + 0.005 * xx + 0.003 * yy
+            for channel in range(3)
+        ], axis=2)
+        source = np.clip(base, 80, 210).astype(np.uint8)
+
+        core_box = (400, 400, 50, 100)
+        repair_mask = np.zeros((height, width), np.uint8)
+        repair_mask[365:435, 390:410] = 255
+        protected_mask = np.zeros((height, width), np.uint8)
+        protected_mask[430:434, 370:380] = 255
+
+        # The exact surface exemplar is outside the primary search's left edge.
+        # Its boundary matches the target ROI, but the old glyph is not a safe donor.
+        donor_x, donor_y = 220, 50
+        rx0, ry0, rx1, ry1 = 385, 354, 415, 446
+        source[ry0:ry1, rx0:rx1] = source[
+            donor_y:donor_y + (ry1 - ry0),
+            donor_x:donor_x + (rx1 - rx0),
+        ].copy()
+        source[365:435, 390:410] = np.array([35, 35, 35], np.uint8)
+        original = source.copy()
+
+        output, effective, report = (
+            watermark_pipeline._repair_watermark_background_from_local_surface(
+                source, repair_mask, protected_mask, core_box, 400.0
+            )
+        )
+
+        recovery = report["donor_search_recovery"]
+        self.assertEqual("adjacent_local_search_retry", recovery["mode"])
+        self.assertEqual("left", recovery["selected_window"])
+        self.assertEqual("no_natural_donor", recovery["attempts"][0]["result"])
+        self.assertFalse(recovery["color_transform_limits_relaxed"])
+        self.assertTrue(recovery["protected_and_repair_overlap_checked"])
+        self.assertTrue(
+            watermark_pipeline._background_donor_color_transform_safe(
+                report["gains_bgr"], report["biases_bgr"]
+            )
+        )
+        self.assertGreaterEqual(report["donor_correlation"], 0.99)
+        self.assertEqual(0, int(np.count_nonzero(
+            np.any(output != original, axis=2) & (protected_mask > 0)
+        )))
+        self.assertGreater(int(np.count_nonzero(effective)), 0)
+
     def test_existing_fontgpt_candidate_does_not_silently_fallback_to_installed_font(self):
         with tempfile.TemporaryDirectory() as directory:
             model_path = Path(directory) / "fontgpt_v26_35.ttf"
