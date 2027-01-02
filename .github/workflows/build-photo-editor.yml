@@ -446,6 +446,7 @@ jobs:
           python_status=0
           unit_status=0
 
+          # Camera watermark: enforce 0.1px repair and 0.01px final precision.
           python scripts/test_watermark_phase_calibration.py || python_status=$?
           python scripts/test_gpt_reference_receipt_pipeline.py || python_status=$?
           python scripts/test_gpt_android_reference_adapter.py || python_status=$?
