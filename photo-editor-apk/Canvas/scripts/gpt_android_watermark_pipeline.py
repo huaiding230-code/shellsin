@@ -2084,7 +2084,7 @@ _source_replacements = [
      transform_penalty, donor_distance) = best'''
     ),
     (
-        b'"donor_texture_penalty": texture_penalty, "gains_bgr": gains, "biases_bgr": biases,',
+        b'"donor_texture_penalty": texture_penalty, "gains_bgr": gains, "bias_bgr": biases,',
         b'"donor_texture_penalty": texture_penalty,\n        "donor_color_transform_penalty": transform_penalty,\n        "donor_distance_px": donor_distance,\n        "gains_bgr": gains, "biases_bgr": biases,'
     ),
     (
