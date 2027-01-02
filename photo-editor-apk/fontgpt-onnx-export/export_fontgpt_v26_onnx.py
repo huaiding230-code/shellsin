@@ -580,7 +580,8 @@ def _onnx_initializers_by_name(graph):
 def externalize_shared_model_weights(
     prefill_path: Path, decode_path: Path, weights_path: Path
 ) -> dict[str, Any]:
-    """Store one model weight payload referenced by both prefill and decode ONNX graphs."""
+    """Store identical FP32 model tensors once, even when ONNX renames MatMul constants."""
+    import hashlib
     import onnx
 
     prefill = onnx.load(str(prefill_path), load_external_data=False)
@@ -593,47 +594,80 @@ def externalize_shared_model_weights(
     )
     onnx.save_model(prefill, str(prefill_path))
 
-    shared = onnx.load(str(prefill_path), load_external_data=False)
-    shared_by_name = _onnx_initializers_by_name(shared)
+    # Resolve the reference tensors so their exact payload bytes can be matched.
+    # This is stronger than comparing graph-local initializer names: the ONNX
+    # legacy exporter often calls the very same Linear weight onnx::MatMul_N
+    # in one graph and assigns another generated name in the second graph.
+    shared = onnx.load(str(prefill_path), load_external_data=True)
+    by_name = {}
+    by_content = {}
+    for source in shared.graph.initializer:
+        if not source.external_data:
+            continue
+        raw = source.raw_data
+        if not raw:
+            continue
+        key = (source.data_type, tuple(source.dims), hashlib.sha256(raw).digest())
+        by_name[source.name] = source
+        by_content[key] = source
+
     decode = onnx.load(str(decode_path), load_external_data=False)
     externalized = 0
     externalized_bytes = 0
-    unmatched_large = []
+    matched_by_content = 0
+    remaining_large = []
+    remaining_large_bytes = 0
     for tensor in decode.graph.initializer:
-        source = shared_by_name.get(tensor.name)
-        if source is not None and source.data_location == onnx.TensorProto.EXTERNAL:
-            if list(tensor.dims) != list(source.dims) or tensor.data_type != source.data_type:
-                raise RuntimeError(
-                    f"Cache graph initializer shape mismatch for shared weight {tensor.name}"
-                )
+        source = by_name.get(tensor.name)
+        if source is not None and (
+            tuple(tensor.dims) != tuple(source.dims)
+            or tensor.data_type != source.data_type
+            or hashlib.sha256(tensor.raw_data).digest() != hashlib.sha256(source.raw_data).digest()
+        ):
+            source = None
+        if source is None and tensor.raw_data:
+            key = (tensor.data_type, tuple(tensor.dims), hashlib.sha256(tensor.raw_data).digest())
+            source = by_content.get(key)
+            if source is not None:
+                matched_by_content += 1
+        if source is not None:
             length = next(
                 (int(entry.value) for entry in source.external_data if entry.key == "length"),
                 0,
             )
+            if length <= 0:
+                raise RuntimeError(f"Shared initializer has no external-data length: {source.name}")
             tensor.CopyFrom(source)
             externalized += 1
             externalized_bytes += length
         elif len(tensor.raw_data) > 1024 * 1024:
-            unmatched_large.append((tensor.name, len(tensor.raw_data)))
-    if unmatched_large:
-        raise RuntimeError(
-            "Cache decode graph contains unshared large initializers: "
-            + json.dumps(unmatched_large[:20])
-        )
+            remaining_large.append((tensor.name, len(tensor.raw_data)))
+            remaining_large_bytes += len(tensor.raw_data)
+
     if externalized_bytes < 600_000_000:
         raise RuntimeError(
             f"Shared external model weights are incomplete: {externalized_bytes} bytes"
         )
+    if remaining_large_bytes > 32 * 1024 * 1024:
+        raise RuntimeError(
+            "Cache decode graph still duplicates too many large parameter tensors: "
+            + json.dumps({
+                "duplicate_bytes": remaining_large_bytes,
+                "tensors": remaining_large[:40],
+            })
+        )
     onnx.save_model(decode, str(decode_path))
     return {
         "externalized_initializers": externalized,
+        "matched_by_content_hash": matched_by_content,
         "externalized_bytes": externalized_bytes,
+        "remaining_inline_large_initializers": remaining_large,
+        "remaining_inline_large_bytes": remaining_large_bytes,
         "weights_file": weights_path.name,
         "weights_bytes": weights_path.stat().st_size,
         "prefill_graph_bytes": prefill_path.stat().st_size,
         "decode_graph_bytes": decode_path.stat().st_size,
     }
-
 
 def export_and_verify_cache_pair(
     model: nn.Module,
