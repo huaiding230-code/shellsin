@@ -259,8 +259,10 @@ def main():
         if not template_bytes.startswith(b"\x89PNG\r\n\x1a\n") or len(template_bytes) < 100:
             raise SystemExit("GPT_REFERENCE_GLYPH_TEMPLATE_INVALID")
         (root / template_name).write_bytes(template_bytes)
+        # The PNG is a raster reference image, never a TTF/OTF candidate.
+        # Keep it in the bundle as a separate resource; the font renderer only
+        # receives actual font files from this map.
         font_map = {character: list(fonts) for character in SUPPORTED_CHARS}
-        font_map["5"].insert(0, template_name)
         (root / "font_paths.json").write_text(json.dumps(font_map, sort_keys=True), encoding="utf-8")
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
             for name in fonts:
@@ -276,8 +278,13 @@ def main():
         packed_map = json.loads(bundle.read("font_paths.json"))
         if len(packed_map) != len(SUPPORTED_CHARS):
             raise SystemExit("GPT_FONT_BUNDLE_CHARACTER_MAP_SELF_CHECK_FAILED")
-        if template_name not in names or not packed_map.get("5") or packed_map["5"][0] != template_name:
+        if template_name not in names or not packed_map.get("5"):
             raise SystemExit("GPT_REFERENCE_GLYPH_TEMPLATE_SELF_CHECK_FAILED")
+        if template_name in packed_map["5"]:
+            raise SystemExit("GPT_REFERENCE_RASTER_MUST_NOT_BE_FONT_CANDIDATE")
+        if any(Path(name).suffix.lower() not in {".ttf", ".otf", ".ttc"}
+               for candidates in packed_map.values() for name in candidates):
+            raise SystemExit("GPT_FONT_MAP_CONTAINS_NON_FONT_ASSET")
     print(f"GPT 0.4.4 font bundle: {output.stat().st_size} bytes")
 if __name__ == "__main__":
     main()
