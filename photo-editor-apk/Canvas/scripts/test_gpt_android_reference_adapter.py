@@ -1000,6 +1000,54 @@ class FontGptCandidateShortlistTest(unittest.TestCase):
             paths[:5],
         )
 
+    def test_fontgpt_model_candidates_try_compression_to_fit_the_source_cell(self):
+        generated = "/cache/fontgpt-candidates-1/fontgpt_v26_35.ttf"
+        native_scales = (1.0, 1.025, 1.05, 1.075)
+        model_scales = watermark_pipeline._fontgpt_candidate_x_scales(
+            generated, native_scales
+        )
+        self.assertIn(0.55, model_scales)
+        self.assertIn(0.85, model_scales)
+        self.assertIn(1.0, model_scales)
+        self.assertEqual(native_scales, watermark_pipeline._fontgpt_candidate_x_scales(
+            "/fonts/inter_display_medium.otf", native_scales
+        ))
+
+    def test_accepted_fontgpt_preview_is_preferred_over_installed_font(self):
+        generated = "/cache/fontgpt-candidates-1/fontgpt_v26_35.ttf"
+        model_entry = (0.2, generated, 0.0, None, {}, 0.0, None, 0, 0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        native_entry = (0.0, "/fonts/inter_display_medium.otf", 0.0, None, {}, 0.0, None, 0, 0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        model_preview = (0.0, 0.0, 0.99, 1.0, -0.2, model_entry, {})
+        native_preview = (0.0, 0.0, 0.99, 1.0, 0.0, native_entry, {})
+        self.assertLess(
+            watermark_pipeline._fontgpt_preview_sort_key(model_preview),
+            watermark_pipeline._fontgpt_preview_sort_key(native_preview),
+        )
+
+    def test_surface_repair_rejects_large_color_shift_that_looks_pasted(self):
+        old_gains = [0.8777, 0.75, 0.75]
+        old_biases = [25.96, 63.5, 63.75]
+        natural_gains = [0.99, 1.01, 1.0]
+        natural_biases = [2.0, 3.0, 4.0]
+        self.assertFalse(
+            watermark_pipeline._background_donor_color_transform_safe(
+                old_gains, old_biases
+            )
+        )
+        self.assertTrue(
+            watermark_pipeline._background_donor_color_transform_safe(
+                natural_gains, natural_biases
+            )
+        )
+        self.assertGreater(
+            watermark_pipeline._background_donor_color_transform_penalty(
+                old_gains, old_biases
+            ),
+            watermark_pipeline._background_donor_color_transform_penalty(
+                natural_gains, natural_biases
+            ),
+        )
+
     def test_regular_font_candidates_keep_original_shortlist_limits(self):
         coarse = [
             (float(index), f"/fonts/native_{index}.otf", None, 0.0, 1.0)
