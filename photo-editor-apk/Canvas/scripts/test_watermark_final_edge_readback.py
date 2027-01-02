@@ -46,7 +46,7 @@ class FinalPngEdgeReadbackTest(unittest.TestCase):
         return decoded, bbox, context
 
     def _smooth_five(self):
-        scale = 8
+        scale = 16
         high = np.zeros((88 * scale, 59 * scale), dtype=np.uint8)
         cv2.putText(
             high, "5", (8 * scale, 67 * scale), cv2.FONT_HERSHEY_SIMPLEX,
