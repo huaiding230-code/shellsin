@@ -2122,7 +2122,6 @@ _source_replacements = [
         )
         if not accepted_previews:'''
     )
-    )
 ]
 for _source_old, _source_new in _source_replacements:
     if _source.count(_source_old) != 1:
