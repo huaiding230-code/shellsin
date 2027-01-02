@@ -217,11 +217,11 @@ jobs:
           end, word, bos = int(special["end"]), int(special["word"]), int(special["bos"])
           vocab = int(metadata["model_config"]["vocab_size"])
 
-          text = np.zeros((1, 65), dtype=np.int64)
-          encoded = [ord(c) + 1 for c in "H o a g 5"]
-          text[0, :len(encoded)] = encoded
-          text[0, len(encoded)] = 257
-          prefix = [bos, down, 0, 2, 4, 6, up, word, word, down, 1, 3, 5, 7, up, word]
+          sample = metadata["export"]["cache_aware_prefill_decode"]["smoke_test_input"]
+          text = np.asarray(sample["text_context"], dtype=np.int64)
+          prefix = [int(value) for value in sample["tokens"][0]]
+          if text.shape != (1, 65) or not prefix:
+              raise RuntimeError("Invalid exported FontGPT cache smoke-test input")
 
           tick = time.perf_counter()
           outputs = prefill.run(
