@@ -887,6 +887,13 @@ def export_and_verify_cache_pair(
         "decode_onnx_steps": len(ort_step_metrics),
         "decode_onnx_min_top1_agreement": min(x["top1_agreement"] for x in ort_step_metrics),
         "decode_onnx_max_abs_error": max(x["max_abs_error"] for x in ort_step_metrics),
+        # Keep the exact validated dataset prefix/context for the Android-package
+        # runtime smoke test. Do not substitute a hand-written, possibly invalid
+        # Pen-Hop token sequence in the downstream test harness.
+        "smoke_test_input": {
+            "tokens": tokens.detach().cpu().to(torch.int64).tolist(),
+            "text_context": context.detach().cpu().to(torch.int64).tolist(),
+        },
         "shared_weights": external_report,
         "provider": "CPUExecutionProvider",
     }
