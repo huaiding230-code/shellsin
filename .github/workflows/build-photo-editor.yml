@@ -218,10 +218,14 @@ jobs:
           vocab = int(metadata["model_config"]["vocab_size"])
 
           sample = metadata["export"]["cache_aware_prefill_decode"]["smoke_test_input"]
-          text = np.asarray(sample["text_context"], dtype=np.int64)
-          prefix = [int(value) for value in sample["tokens"][0]]
+          text = np.asarray(sample["text_context"], dtype=np.int64).reshape(1, -1)
+          prefix_array = np.asarray(sample["tokens"], dtype=np.int64).reshape(-1)
+          prefix = [int(value) for value in prefix_array]
           if text.shape != (1, 65) or not prefix:
-              raise RuntimeError("Invalid exported FontGPT cache smoke-test input")
+              raise RuntimeError(
+                  "Invalid exported FontGPT cache smoke-test input: "
+                  f"text_shape={text.shape}; prefix_tokens={len(prefix)}"
+              )
 
           tick = time.perf_counter()
           outputs = prefill.run(
