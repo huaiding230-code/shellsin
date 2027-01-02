@@ -712,5 +712,6 @@ Camera-watermark font outlines are rasterized at 16x target resolution and area-
 - 语法修正：`db46f9ee6d491f03d3e1131748650b882d11a9c0`。
 - 模型候选不合格时失败关闭：`26c86655f68d469165edc9759129defa167219f8`。
 - 新增候选筛选与供体回归：`d1866c3387da0c3629016c19f74fd4e6a997ff9e`、`af8fcd8ff01d92754ad5c19506c13ec31397815c`。
-- 构建 #1076（run `53290754299`）、#1077（run `53291218667`）、#1078（run `53291237281`）在本节记录时尚未全部完成；不得写成 CI 通过。
+- #1076（run `53290754299`）在 Python 导入时失败，具体为 `WATERMARK_SOURCE_PATCH_ANCHOR_MISMATCH`。本地从 CI 快照复现后定位到嵌入源码报告键名是 `bias_bgr`，补丁锚点误写为 `biases_bgr`；提交 `6a85cdfccf489eaef3d4de383eee648bf37ee93e` 已修正真实键名，并在同一快照中验证水印模块可导入、FontGPT 压缩档位和 donor 拒绝函数可调用。
+- #1077（run `53291218667`）、#1078（run `53291237281`）是键名修复前启动的旧提交；#1079（run `53291661024`）包含键名修复，必须以该轮完整 Python 回归和 APK 构建结果作为验收依据。以上任何一个未完成的运行均不得写成 CI 通过。
 - 本轮只有诊断文本，没有上传对应原始照片及替换后 PNG，因此尚无真实照片底缘连续性或肉眼锯齿消失的结论。CI 成功也不能替代同一张 3008×4000 原图的最终 PNG 放大检查和 OnePlus 9 Pro 真机验收。
