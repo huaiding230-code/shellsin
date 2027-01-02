@@ -1,5 +1,6 @@
 """Regression tests for camera-watermark dual-threshold placement calibration."""
 import cv2
+import json
 import numpy as np
 
 import gpt_android_watermark_pipeline as watermark
@@ -248,6 +249,84 @@ def test_validator_rejects_jagged_final_white_core():
         raise AssertionError("jagged final white-core edge was accepted")
 
 
+def test_final_output_readback_rejects_hard_staircase_and_accepts_smooth_digit():
+    height = width = 96
+    yy, xx = np.mgrid[0:height, 0:width]
+    background_gray = np.clip(34.0 + 0.12 * xx + 0.08 * yy, 0, 255).astype(np.uint8)
+    background = np.repeat(background_gray[:, :, None], 3, axis=2)
+
+    hard = np.zeros((height, width), dtype=np.uint8)
+    cv2.putText(
+        hard, "5", (22, 70), cv2.FONT_HERSHEY_SIMPLEX, 1.55, 255, 4, cv2.LINE_8
+    )
+    high = np.zeros((height * 8, width * 8), dtype=np.uint8)
+    cv2.putText(
+        high, "5", (22 * 8, 70 * 8), cv2.FONT_HERSHEY_SIMPLEX,
+        1.55 * 8, 4 * 8, 255, cv2.LINE_8
+    )
+    smooth = cv2.resize(
+        high, (width, height), interpolation=cv2.INTER_AREA
+    )
+    outputs = []
+    for alpha in (hard, smooth):
+        coverage = alpha.astype(np.float32)[:, :, None] / 255.0
+        output = np.clip(
+            background.astype(np.float32) * (1.0 - coverage) +
+            250.0 * coverage,
+            0, 255
+        ).astype(np.uint8)
+        ys, xs = np.where(alpha > 0)
+        bbox = (
+            int(xs.min()), int(ys.min()),
+            int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)
+        )
+        outputs.append(watermark._measure_final_output_edge_jaggedness(output, bbox))
+
+    assert outputs[0]["pass"] is False, outputs[0]
+    assert outputs[1]["pass"] is True, outputs[1]
+    assert outputs[1]["measurement_source"] == "exact_output_png_pixels"
+
+
+def test_missing_edge_report_is_measured_from_actual_final_output_png():
+    height = width = 96
+    background = np.full((height, width, 3), 32, dtype=np.uint8)
+    high = np.zeros((height * 8, width * 8), dtype=np.uint8)
+    cv2.putText(
+        high, "5", (22 * 8, 70 * 8), cv2.FONT_HERSHEY_SIMPLEX,
+        1.55 * 8, 4 * 8, 255, cv2.LINE_8
+    )
+    alpha = cv2.resize(high, (width, height), interpolation=cv2.INTER_AREA)
+    coverage = alpha.astype(np.float32)[:, :, None] / 255.0
+    output = np.clip(
+        background.astype(np.float32) * (1.0 - coverage) +
+        250.0 * coverage,
+        0, 255
+    ).astype(np.uint8)
+    ys, xs = np.where(alpha > 0)
+    bbox = [
+        int(xs.min()), int(ys.min()),
+        int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)
+    ]
+    success, encoded = cv2.imencode(".png", output)
+    assert success
+    result = {
+        "output_png": encoded.tobytes(),
+        "target_geometry_json": json.dumps([{"rendered_bbox_xywh": bbox}]),
+    }
+    report = {"targets": [{"micro_calibration": {"initial_errors": {}, "final_errors": {}}}]}
+
+    measured = watermark._populate_missing_final_edge_reports(result, report)
+
+    assert len(measured) == 1
+    edge = report["targets"][0]["micro_calibration"]["edge_jaggedness"]
+    assert edge["measurement_source"] == "exact_output_png_pixels"
+    assert edge["rendered_bbox_xywh"] == bbox
+    assert edge["pass"] is True
+    assert report["final_edge_readback"]["measured_target_indices"] == [0]
+
+
+
+
 if __name__ == "__main__":
     test_alpha_centered_candidate_exposes_post_alignment_binary_stroke_error_before_acceptance()
     test_phase1_vertical_repairs_half_pixel_baseline()
@@ -258,4 +337,6 @@ if __name__ == "__main__":
     test_validator_accepts_six_phase2_trials_when_both_axes_need_micro_adjustment()
     test_validator_rejects_missing_final_edge_jaggedness()
     test_validator_rejects_jagged_final_white_core()
+    test_final_output_readback_rejects_hard_staircase_and_accepts_smooth_digit()
+    test_missing_edge_report_is_measured_from_actual_final_output_png()
     print("CAMERA_WATERMARK_TWO_THRESHOLD_CALIBRATION_PASS")

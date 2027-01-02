@@ -1074,6 +1074,183 @@ def _filter_raster_assets_from_font_map(font_paths_json):
     return json.dumps(filtered, ensure_ascii=False), rejected
 
 
+def _measure_final_output_edge_jaggedness(output_bgr, bbox_xywh):
+    """Audit antialiasing from the exact composited output pixels, not a placeholder."""
+    image = np.asarray(output_bgr)
+    if image.ndim != 3 or image.shape[2] < 3 or image.size == 0:
+        raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_IMAGE_INVALID")
+    try:
+        x, y, width, height = (int(round(float(value))) for value in bbox_xywh)
+    except (TypeError, ValueError):
+        raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_BOUNDS_INVALID")
+    image_height, image_width = image.shape[:2]
+    if (x < 0 or y < 0 or width < 5 or height < 5 or
+            x + width > image_width or y + height > image_height):
+        raise RuntimeError(
+            "WATERMARK_FINAL_EDGE_READBACK_BOUNDS_OUTSIDE_IMAGE: " +
+            repr((x, y, width, height))
+        )
+
+    padding = 4
+    x0, y0 = max(0, x - padding), max(0, y - padding)
+    x1 = min(image_width, x + width + padding)
+    y1 = min(image_height, y + height + padding)
+    crop = image[y0:y1, x0:x1, :3]
+    if min(crop.shape[:2]) < 7:
+        raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_CROP_TOO_SMALL")
+    gray_u8 = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray = gray_u8.astype(np.float32)
+    border = np.concatenate((
+        gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]
+    ))
+    background_level = float(np.median(border))
+    bx, by = x - x0, y - y0
+    target_gray = gray[by:by + height, bx:bx + width]
+    low, high = np.percentile(target_gray, [5.0, 95.0])
+    bright_foreground = (high - background_level) >= (background_level - low)
+    foreground_level = float(high if bright_foreground else low)
+    contrast = abs(foreground_level - background_level)
+    if not np.isfinite(contrast) or contrast < 20.0:
+        raise RuntimeError(
+            "WATERMARK_FINAL_EDGE_READBACK_CONTRAST_TOO_LOW: " +
+            repr({"background": background_level, "foreground": foreground_level})
+        )
+
+    # Median background estimation suppresses camera texture while preserving
+    # the subpixel transition visible at the actual white-core boundary.
+    local_background = cv2.medianBlur(gray_u8, 7).astype(np.float32)
+    denominator = np.maximum(8.0, np.abs(foreground_level - local_background))
+    if bright_foreground:
+        alpha = (gray - local_background) / denominator
+        polarity = "bright_core"
+    else:
+        alpha = (local_background - gray) / denominator
+        polarity = "dark_core"
+    alpha = np.clip(alpha, 0.0, 1.0)
+
+    midpoint = (background_level + foreground_level) * 0.5
+    if bright_foreground:
+        core = (gray >= midpoint).astype(np.uint8)
+    else:
+        core = (gray <= midpoint).astype(np.uint8)
+    if not np.any(core):
+        raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_EMPTY_CORE")
+
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    boundary = cv2.morphologyEx(core, cv2.MORPH_GRADIENT, kernel).astype(bool)
+    edge_band = cv2.dilate(boundary.astype(np.uint8), kernel) > 0
+    edge_values = alpha[edge_band]
+    partial = (edge_values > (5.0 / 255.0)) & (edge_values < (250.0 / 255.0))
+    coverage_ratio = float(np.mean(partial)) if edge_values.size else 0.0
+    gray_levels = int(np.unique(
+        np.rint(edge_values[partial] * 255.0).astype(np.uint8)
+    ).size)
+
+    grad_x = cv2.Sobel(alpha, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+    grad_y = cv2.Sobel(alpha, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    diagonal_boundary = (
+        boundary & (np.abs(grad_x) > 0.05) & (np.abs(grad_y) > 0.05)
+    )
+    diagonal_values = alpha[diagonal_boundary]
+    diagonal_partial = (
+        (diagonal_values > (5.0 / 255.0)) &
+        (diagonal_values < (250.0 / 255.0))
+    )
+    diagonal_ratio = (
+        float(np.mean(diagonal_partial)) if diagonal_values.size else 1.0
+    )
+    minimum_coverage = 0.12
+    minimum_diagonal_coverage = 0.18
+    minimum_gray_levels = 5
+    passed = (
+        coverage_ratio >= minimum_coverage
+        and gray_levels >= minimum_gray_levels
+        and (
+            diagonal_values.size < 8
+            or diagonal_ratio >= minimum_diagonal_coverage
+        )
+    )
+    return {
+        "method": "final_composited_output_local_background_readback",
+        "measurement_source": "exact_output_png_pixels",
+        "rendered_bbox_xywh": [x, y, width, height],
+        "foreground_polarity": polarity,
+        "background_median_gray": round(background_level, 3),
+        "foreground_reference_gray": round(foreground_level, 3),
+        "local_background_filter_ksize": 7,
+        "edge_boundary_samples": int(edge_values.size),
+        "antialias_coverage_ratio": round(coverage_ratio, 6),
+        "diagonal_boundary_samples": int(diagonal_values.size),
+        "diagonal_antialias_coverage_ratio": round(diagonal_ratio, 6),
+        "partial_gray_level_count": gray_levels,
+        "minimum_antialias_coverage_ratio": minimum_coverage,
+        "minimum_diagonal_antialias_coverage_ratio": minimum_diagonal_coverage,
+        "minimum_partial_gray_levels": minimum_gray_levels,
+        "pass": bool(passed),
+    }
+
+
+def _populate_missing_final_edge_reports(result, report):
+    """Measure any unreported target from final output PNG pixels before the gate."""
+    targets = report.get("targets")
+    if not isinstance(targets, list) or not targets:
+        raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_TARGETS_MISSING")
+    missing = [
+        index for index, target in enumerate(targets)
+        if not isinstance(target.get("micro_calibration"), dict)
+        or not isinstance(target["micro_calibration"].get("edge_jaggedness"), dict)
+    ]
+    if not missing:
+        return []
+
+    output_bytes = result.get("output_png")
+    geometry_value = result.get("target_geometry_json")
+    if not output_bytes or geometry_value is None:
+        raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_OUTPUT_OR_GEOMETRY_MISSING")
+    if isinstance(geometry_value, bytes):
+        geometry_value = geometry_value.decode("utf-8")
+    try:
+        geometry = json.loads(str(geometry_value))
+    except (TypeError, ValueError) as failure:
+        raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_GEOMETRY_INVALID") from failure
+    if not isinstance(geometry, list) or len(geometry) != len(targets):
+        raise RuntimeError(
+            "WATERMARK_FINAL_EDGE_READBACK_GEOMETRY_COUNT_MISMATCH: " +
+            repr({"targets": len(targets), "geometry": len(geometry) if isinstance(geometry, list) else None})
+        )
+
+    output = cv2.imdecode(
+        np.frombuffer(bytes(output_bytes), dtype=np.uint8), cv2.IMREAD_COLOR
+    )
+    if output is None:
+        raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_OUTPUT_DECODE_FAILED")
+    measured = []
+    for index in missing:
+        calibration = targets[index].get("micro_calibration")
+        if not isinstance(calibration, dict):
+            raise RuntimeError(
+                "WATERMARK_FINAL_MICRO_CALIBRATION_MISSING: target=" + str(index)
+            )
+        item = geometry[index]
+        if not isinstance(item, dict) or "rendered_bbox_xywh" not in item:
+            raise RuntimeError(
+                "WATERMARK_FINAL_EDGE_READBACK_RENDERED_BOUNDS_MISSING: target=" +
+                str(index)
+            )
+        edge = _measure_final_output_edge_jaggedness(
+            output, item["rendered_bbox_xywh"]
+        )
+        edge["target_index"] = int(index)
+        calibration["edge_jaggedness"] = edge
+        measured.append(edge)
+    report["final_edge_readback"] = {
+        "measured_target_indices": missing,
+        "source": "actual_final_output_png_and_rendered_bbox",
+        "all_measured_edges_pass": all(item["pass"] for item in measured),
+    }
+    return measured
+
+
 _original_replace_batch_from_android_bytes = replace_batch_from_android_bytes
 
 
@@ -1093,6 +1270,7 @@ def replace_batch_from_android_bytes(engine, encoded_image, requests_json,
         raise RuntimeError(message) from failure
 
     report = json.loads(str(result["report_json"]))
+    _populate_missing_final_edge_reports(result, report)
     gate_results = []
     for target in report.get("targets", []):
         calibration = target.get("micro_calibration")
