@@ -249,8 +249,10 @@ jobs:
               elif hop_state == 2:
                   allowed[:hop0] = True
                   allowed[down] = True
+                  allowed[up] = False
               elif hop_state == 3:
                   allowed[:hop0] = True
+                  allowed[down] = False
                   allowed[up] = True
               else:
                   raise RuntimeError(f"Invalid FontGPT hop state: {hop_state}")
