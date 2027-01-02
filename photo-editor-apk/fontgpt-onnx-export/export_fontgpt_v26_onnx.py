@@ -510,11 +510,12 @@ class FontGptCachePrefill(nn.Module):
 class FontGptCacheDecode(nn.Module):
     """Consume one generated token, append one KV slot, and return next-token logits."""
 
-    def __init__(self, model: nn.Module, pengpt_module, cross_index: int):
+    def __init__(self, model: nn.Module, pengpt_module, cross_index: int, down_token: int):
         super().__init__()
         self.model = model
         self.pengpt = pengpt_module
         self.cross_index = cross_index
+        self.down_token = int(down_token)
 
     def forward(
         self,
@@ -540,7 +541,7 @@ class FontGptCacheDecode(nn.Module):
                 next_pen,
             )
         next_start = torch.where(
-            (token == model.blocks[0].attn.q.weight.new_tensor(8, dtype=torch.long))[..., None],
+            (token == self.down_token)[..., None],
             next_pen,
             start_xy,
         )
@@ -652,7 +653,10 @@ def export_and_verify_cache_pair(
     decode_path = output_dir / "fontgpt_v2.6_fp32_decode.onnx"
     weights_path = output_dir / "fontgpt_v2.6_fp32.weights"
     prefill = FontGptCachePrefill(model, pg).eval()
-    with torch.inference_mode():
+    # Use no_grad rather than inference_mode: these cache tensors are passed
+    # back through ONNX tracing, whose embedding operators must not receive
+    # inference tensors as inputs.
+    with torch.no_grad():
         prefill_outputs = prefill(tokens, context)
     prefill_logits = prefill_outputs[0].detach().cpu().numpy()
     prefill_parity = compare_logits(baseline_logits, prefill_logits)
@@ -682,7 +686,9 @@ def export_and_verify_cache_pair(
     )
 
     cross_index = prefill.cross_index
-    decoder = FontGptCacheDecode(model, pg, cross_index).eval()
+    decoder = FontGptCacheDecode(
+        model, pg, cross_index, int(dataset.stroke_tok.DOWN)
+    ).eval()
     token = torch.tensor([[int(dataset.stroke_tok.DOWN)]], dtype=torch.long, device=device)
     position = torch.tensor([tokens.shape[1]], dtype=torch.long, device=device)
     pen_xy = prefill_outputs[5]
@@ -697,7 +703,7 @@ def export_and_verify_cache_pair(
         device=device,
     )
     cache_inputs = list(prefill_outputs[7:])
-    with torch.inference_mode():
+    with torch.no_grad():
         step_outputs = decoder(
             token, position, pen_xy, start_xy, target_label,
             context_mask, cross_key, cross_value, mask, *cache_inputs,
