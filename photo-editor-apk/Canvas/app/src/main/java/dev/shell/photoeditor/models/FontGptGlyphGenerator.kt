@@ -58,11 +58,23 @@ internal object FontGptGlyphGenerator {
             "FONTGPT_TARGET_SELECTION_MISMATCH"
         }
         val modelDirectory = ModelStorage.directory(context.applicationContext)
-        val model = File(modelDirectory, FontGptOnnxRuntime.MODEL_FILE_NAME)
-        if (!model.isFile) {
+        val cachePrefill = File(modelDirectory, FontGptOnnxRuntime.PREFILL_FILE_NAME)
+        val cacheDecode = File(modelDirectory, FontGptOnnxRuntime.DECODE_FILE_NAME)
+        val cacheWeights = File(modelDirectory, FontGptOnnxRuntime.SHARED_WEIGHTS_FILE_NAME)
+        val legacyModel = File(modelDirectory, FontGptOnnxRuntime.MODEL_FILE_NAME)
+        val hasCachePackage =
+            cachePrefill.isFile && cacheDecode.isFile && cacheWeights.isFile
+        val model = when {
+            hasCachePackage -> cachePrefill
+            legacyModel.isFile -> legacyModel
+            else -> null
+        }
+        if (model == null) {
             return FontGptGenerationResult(
                 emptyMap(),
-                listOf("FontGPT：模型未安装；需要 ${FontGptOnnxRuntime.MODEL_FILE_NAME}，本次无法生成模型字形。"),
+                listOf(
+                    "FontGPT：模型未安装；需要完整 KV-cache 模型包（prefill/decode/weights）或旧版 FP32 图，本次无法生成模型字形。"
+                ),
                 null,
             )
         }
