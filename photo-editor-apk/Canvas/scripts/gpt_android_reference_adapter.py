@@ -502,7 +502,7 @@ def _install_watermark_font_outline_supersampling(engine, factor=8):
 
     The light-photo watermark route uses the same font-outline renderer as the
     reference engine, but it can reach that renderer outside the sparse selector.
-    Apply 8x rasterization for the route itself, then area-filter to final pixels.
+    Apply 16x vector-outline rasterization for the route, then area-filter once to final pixels.
     The returned callback restores the original bound method after the route.
     """
     current_renderer = engine._render_font_outline
@@ -868,7 +868,7 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
             ) from failure
         try:
             restore_watermark_renderer = _install_watermark_font_outline_supersampling(
-                engine, factor=8
+                engine, factor=16
             )
             try:
                 watermark_result = watermark_pipeline.replace_batch_from_android_bytes(
