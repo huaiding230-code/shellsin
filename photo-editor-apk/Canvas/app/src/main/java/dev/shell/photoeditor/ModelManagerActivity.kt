@@ -46,13 +46,33 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 class ModelManagerActivity : ComponentActivity() {
+    private var preserveProcessOnNextLeave = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             CanvasTheme {
-                ModelManagerScreen(onBack = { finish() })
+                ModelManagerScreen(
+                    onBack = { finish() },
+                    onBeforeDocumentPicker = { preserveProcessOnNextLeave = true },
+                )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        preserveProcessOnNextLeave = false
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (preserveProcessOnNextLeave) return
+
+        // Model Manager is the launcher entry; leaving it for Home/another app
+        // must not keep the editor's native and Python runtimes resident.
+        finishAndRemoveTask()
+        android.os.Process.killProcess(android.os.Process.myPid())
     }
 
     override fun onDestroy() {
@@ -69,6 +89,7 @@ class ModelManagerActivity : ComponentActivity() {
 @Composable
 private fun ModelManagerScreen(
     onBack: () -> Unit,
+    onBeforeDocumentPicker: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -169,6 +190,7 @@ private fun ModelManagerScreen(
             )
             Button(
                 onClick = {
+                    onBeforeDocumentPicker()
                     documentPicker.launch(
                         arrayOf(
                             "application/zip",

@@ -28,6 +28,10 @@ import dev.shell.photoeditor.viewmodels.EditViewModel
 import dev.shell.photoeditor.viewmodels.ResultOpsViewModel
 
 class MainActivity : ComponentActivity() {
+    // System pickers, the share sheet, and the in-app model manager temporarily
+    // leave this Activity in the background; keep the process for those flows.
+    private var preserveProcessOnNextLeave = false
+
     // View models
     private val editViewModel: EditViewModel by viewModels()
     private val resultOpsViewModel: ResultOpsViewModel by viewModels()
@@ -81,6 +85,7 @@ class MainActivity : ComponentActivity() {
                             )
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
+                        preserveProcessOnNextLeave = true
                         startActivity(Intent.createChooser(shareIntent, getString(R.string.share)))
                     }
 
@@ -120,6 +125,7 @@ class MainActivity : ComponentActivity() {
                     onSaveAs = {
                         image?.format?.let {
                             val fileName = resultOpsViewModel.suggestedFilename(it)
+                            preserveProcessOnNextLeave = true
                             when (it) {
                                 ImageFormat.JPEG -> createJpegDocumentLauncher.launch(fileName)
                                 ImageFormat.PNG -> createPngDocumentLauncher.launch(fileName)
@@ -133,6 +139,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onOpenModelManager = {
+                        preserveProcessOnNextLeave = true
                         startActivity(Intent(this@MainActivity, ModelManagerActivity::class.java))
                     },
                 )
@@ -140,12 +147,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // A result from the picker/share sheet or returning from Model Manager
+        // means the editor is foreground again; the next user leave is real.
+        preserveProcessOnNextLeave = false
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (preserveProcessOnNextLeave) return
+
+        // Home / Recents / switching to another app must not leave the editor,
+        // Python interpreter, OpenCV, or bitmap caches resident in the background.
+        setResult(RESULT_CANCELED, null)
+        finishAndRemoveTask()
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
     override fun onDestroy() {
         removeOnNewIntentListener(onNewIntentListener)
-
         super.onDestroy()
 
-        // 编辑会话结束后直接退出本进程，避免被系统留在后台缓存。
+        // Also release the process when the editing Activity is explicitly closed.
         if (isFinishing && !isChangingConfigurations) {
             android.os.Process.killProcess(android.os.Process.myPid())
         }
