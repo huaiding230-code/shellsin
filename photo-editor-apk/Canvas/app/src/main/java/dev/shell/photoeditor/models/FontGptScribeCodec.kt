@@ -376,15 +376,22 @@ internal class FontGptScribeCodec(metadataJson: String) {
         var ended = false
         var stoppedAtAdvance = false
         val generated = ArrayList<Long>(budget)
+        var cacheState: FontGptDecodeState? = null
 
-        for (step in 0 until budget) {
-            currentCoroutineContext().ensureActive()
-            check(System.nanoTime() < deadlineNanos) {
-                "FONTGPT_GENERATION_TIME_BUDGET_EXCEEDED: max=${maxDurationMillis}ms; generated=${generated.size}"
+        try {
+            if (runtime.supportsKvCache) {
+                cacheState = runtime.prefill(prefix.toLongArray(), context)
             }
-            val logits = runtime.nextTokenLogits(prefix.toLongArray(), context)
-            currentCoroutineContext().ensureActive()
-            require(logits.size == vocabSize) { "FONTGPT_LOGIT_SIZE_INVALID" }
+
+            for (step in 0 until budget) {
+                currentCoroutineContext().ensureActive()
+                check(System.nanoTime() < deadlineNanos) {
+                    "FONTGPT_GENERATION_TIME_BUDGET_EXCEEDED: max=${maxDurationMillis}ms; generated=${generated.size}"
+                }
+                val logits = cacheState?.logits
+                    ?: runtime.nextTokenLogits(prefix.toLongArray(), context)
+                currentCoroutineContext().ensureActive()
+                require(logits.size == vocabSize) { "FONTGPT_LOGIT_SIZE_INVALID" }
             var bestToken = -1
             var bestLogit = Float.NEGATIVE_INFINITY
 
@@ -404,26 +411,32 @@ internal class FontGptScribeCodec(metadataJson: String) {
             }
             require(bestToken >= 0) { "FONTGPT_NO_VALID_HOP_GRAMMAR_TOKEN" }
 
-            generated += bestToken.toLong()
-            prefix += bestToken.toLong()
-            when {
-                bestToken == end || bestToken == word -> {
-                    ended = true
+                generated += bestToken.toLong()
+                prefix += bestToken.toLong()
+                when {
+                    bestToken == end || bestToken == word -> {
+                        ended = true
+                        break
+                    }
+                    bestToken == up || bestToken >= vocabSize - 2 -> hopState = 0
+                    bestToken in hop0 until hop0 + xCount -> hopState = 1
+                    bestToken in hop0 + xCount until hop0 + xCount + yCount -> hopState = 2
+                    bestToken == down -> hopState = 3
+                }
+
+                // FONTEVAL_WALK_DOTSTOP=1: DOWN,UP is the one-point advance marker.
+                if (previousToken == down && bestToken == up) {
+                    stoppedAtAdvance = true
                     break
                 }
-                bestToken == up || bestToken >= vocabSize - 2 -> hopState = 0
-                bestToken in hop0 until hop0 + xCount -> hopState = 1
-                bestToken in hop0 + xCount until hop0 + xCount + yCount -> hopState = 2
-                bestToken == down -> hopState = 3
+                previousToken = bestToken
+                if (cacheState != null && step + 1 < budget) {
+                    cacheState = runtime.decode(cacheState, bestToken.toLong())
+                }
+                yield()
             }
-
-            // FONTEVAL_WALK_DOTSTOP=1: DOWN,UP is the one-point advance marker.
-            if (previousToken == down && bestToken == up) {
-                stoppedAtAdvance = true
-                break
-            }
-            previousToken = bestToken
-            yield()
+        } finally {
+            cacheState?.close()
         }
 
         val decoded = decodeGenerated(generated, ended, stoppedAtAdvance)
