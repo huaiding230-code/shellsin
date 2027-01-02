@@ -475,6 +475,114 @@ _SOURCE_B64 = (
 _source = _gzip.decompress(_base64.b64decode(_SOURCE_B64))
 if _hashlib.sha256(_source).hexdigest() != _SOURCE_SHA256:
     raise RuntimeError("WATERMARK_PIPELINE_SOURCE_HASH_MISMATCH")
+
+# Apply a guarded, byte-exact repair to the decoded watermark implementation.
+# The embedded payload is validated above; this second digest validates the
+# fully patched source before it is executed and packaged into the APK.
+_WATERMARK_POST_DECODE_PATCH_SHA256 = "1d161bcd1533cf6568cda6b48b6fd0efab4c210935637536414f5c6e8bc581e0"
+_source_helper_anchor = b'def _phase2_refine_horizontal(engine, replacement, placed, left, target_center,\n'
+_source_helper = b'''def _place_alpha_centered_x(alpha, target_center, pad=3, max_iterations=8):
+    """Rasterize an immutable alpha glyph directly at its measured visual center.
+
+    Candidate scoring must see the exact antialiased pixels that will be used by
+    preview/compositing. Centering the binary bbox first and correcting the
+    alpha-edge center later performs a second resample; that can change the
+    >=128 binary stroke width after the candidate has already passed its width
+    check. Each iteration below re-renders from the same immutable input alpha,
+    adjusting only the placement coordinate, never resampling a prior result.
+    """
+    source = np.asarray(alpha, dtype=np.float32)
+    if source.ndim != 2 or source.size == 0 or not np.any(source >= 128.0):
+        raise RuntimeError("WATERMARK_ALPHA_CENTER_PLACEMENT_INVALID")
+    pad = max(2, int(pad))
+    left_float = float(target_center) - _subpixel_alpha_x_center(source)
+    integer_left = int(math.floor(left_float))
+    fraction = float(left_float - integer_left)
+    placed = None
+    center_error = float("inf")
+    iterations = 0
+    for iterations in range(1, max(1, int(max_iterations)) + 1):
+        # Always render from source; never accumulate interpolation blur.
+        placed = _translate_alpha_x_exact(source, fraction, pad=pad)
+        global_center = (integer_left - pad) + _subpixel_alpha_x_center(placed)
+        center_error = float(global_center - float(target_center))
+        if abs(center_error) < 0.001:
+            break
+        fraction -= center_error
+        if fraction < 0.0:
+            integer_left -= 1
+            fraction += 1.0
+        elif fraction >= 1.0:
+            integer_left += 1
+            fraction -= 1.0
+    if placed is None or not math.isfinite(center_error):
+        raise RuntimeError("WATERMARK_ALPHA_CENTER_PLACEMENT_FAILED")
+    return placed, integer_left - pad, {
+        "target_center_px": float(target_center),
+        "measured_center_px": float(integer_left - pad + _subpixel_alpha_x_center(placed)),
+        "center_error_px": abs(float(center_error)),
+        "fractional_offset_px": float(fraction),
+        "iterations": int(iterations),
+        "resample_source": "immutable_input_alpha",
+    }
+
+
+'''
+if _source.count(_source_helper_anchor) != 1:
+    raise RuntimeError("WATERMARK_SOURCE_PATCH_ANCHOR_MISMATCH: helper")
+_source = _source.replace(_source_helper_anchor, _source_helper + _source_helper_anchor, 1)
+_source_replacements = [
+    (
+        b'''        def _place_and_measure(matched):
+            core_h, core_w = matched.shape
+            ink_y, ink_x = np.where(matched >= 128)
+            if not len(ink_x):
+                return None
+            # Center the measured ink bounds, not a font canvas that may carry
+            # asymmetric side bearings or transparent edge padding.
+            ink_center = (float(ink_x.min()) + float(ink_x.max()) + 1.0) / 2.0
+            left_float = cx - ink_center
+            left_floor = int(math.floor(left_float))
+            frac_x = left_float - left_floor
+            pad_x = 3
+            left = left_floor - pad_x
+            top = int(round(target_baseline-core_h))
+            placed_candidate = cv2.warpAffine(
+                matched.astype(np.float32), np.float32([[1,0,frac_x+pad_x],[0,1,0]]),
+                (core_w+2*pad_x+1,core_h), flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,borderValue=0,
+            )
+            ink_y2, ink_x2 = np.where(placed_candidate >= 128)''',
+        b'''        def _place_and_measure(matched):
+            core_h, core_w = matched.shape
+            ink_y, ink_x = np.where(matched >= 128)
+            if not len(ink_x):
+                return None
+            # Align the antialiased 50%-edge center at generation time. Do not
+            # center the integer bbox and then run a second fractional shift: the
+            # latter can change the final binary stroke width after width scoring.
+            placed_candidate, left, _placement_report = _place_alpha_centered_x(
+                matched, cx, pad=3
+            )
+            top = int(round(target_baseline-core_h))
+            ink_y2, ink_x2 = np.where(placed_candidate >= 128)'''
+    ),
+    (
+        b'            center = abs((left + float(ink_x2.min()+ink_x2.max()+1)/2.0)-cx)',
+        b'            center = abs((left + _subpixel_alpha_x_center(placed_candidate))-cx)'
+    ),
+    (
+        b'            "center_measurement_method": "final_alpha_50pct_edge_crossings_subpixel",',
+        b'            "center_measurement_method": "final_alpha_50pct_edge_crossings_subpixel",\n            "candidate_placement_method": "antialiased_alpha_50pct_center_rendered_once_from_immutable_glyph",'
+    )
+]
+for _source_old, _source_new in _source_replacements:
+    if _source.count(_source_old) != 1:
+        raise RuntimeError("WATERMARK_SOURCE_PATCH_ANCHOR_MISMATCH: replacement")
+    _source = _source.replace(_source_old, _source_new, 1)
+if _hashlib.sha256(_source).hexdigest() != _WATERMARK_POST_DECODE_PATCH_SHA256:
+    raise RuntimeError("WATERMARK_POST_DECODE_PATCH_SHA256_MISMATCH")
+
 exec(compile(_source, __file__ + "<embedded>", "exec"), globals())
 
 # Pixel grouping repair: OCR contributes anchor centers only. All geometry below

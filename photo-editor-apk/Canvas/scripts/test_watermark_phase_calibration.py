@@ -23,6 +23,65 @@ def make_five():
     return alpha
 
 
+def test_alpha_centered_candidate_exposes_post_alignment_binary_stroke_error_before_acceptance():
+    # This asymmetric 5 reproduces the previous two-stage placement bug: the
+    # candidate first passed stroke scoring at its bbox center, then a later
+    # 0.12px alpha-center translation changed its binary stroke width.
+    source = np.zeros((25, 80), dtype=np.uint8)
+    cv2.putText(source, "5", (2, 20), cv2.FONT_HERSHEY_SIMPLEX,
+                (20 - 4) / 30.0, 255, 9, cv2.LINE_AA)
+    yy, xx = np.where(source >= 128)
+    assert len(xx) > 0
+    target_center = 20.0
+
+    # Reproduce the old bbox-centered preview. It appears to match its own
+    # measured stroke width exactly before the later center correction.
+    bbox_center = (float(xx.min()) + float(xx.max()) + 1.0) / 2.0
+    left_float = target_center - bbox_center
+    left_floor = int(np.floor(left_float))
+    frac_x = left_float - left_floor
+    pad = 3
+    old_preview = cv2.warpAffine(
+        source.astype(np.float32),
+        np.float32([[1, 0, frac_x + pad], [0, 1, 0]]),
+        (source.shape[1] + 2 * pad + 1, source.shape[0]),
+        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+    )
+    old_left = left_floor - pad
+    preview_width = watermark._stroke_width((old_preview >= 128).astype(np.uint8))
+    old_center_error = abs(
+        old_left + watermark._subpixel_alpha_x_center(old_preview) - target_center
+    )
+    assert old_center_error >= 0.1
+
+    class ProbeEngine:
+        EXPECTED_HOLES = {"5": 0}
+        _stroke_width = staticmethod(watermark._stroke_width)
+        @staticmethod
+        def _hole_count(mask):
+            return 0 if cv2.connectedComponents((mask > 0).astype(np.uint8), 8)[0] - 1 == 1 else 99
+
+    delayed = watermark._phase1_refine_horizontal(
+        ProbeEngine(), "5", old_preview, old_left, target_center,
+        preview_width, 0.0, 0.0
+    )
+    assert delayed["attempts"] == 3
+    assert delayed["binary_stroke_error"] >= 0.1
+
+    # New candidate placement solves the alpha-edge center directly from the
+    # immutable glyph, so its width metric is measured on the final placement.
+    placed, placed_left, report = watermark._place_alpha_centered_x(
+        source, target_center, pad=3
+    )
+    final_center_error = abs(
+        placed_left + watermark._subpixel_alpha_x_center(placed) - target_center
+    )
+    final_width = watermark._stroke_width((placed >= 128).astype(np.uint8))
+    assert final_center_error < 0.001, report
+    assert abs(final_width - preview_width) >= 0.1
+    assert report["resample_source"] == "immutable_input_alpha"
+
+
 def test_phase1_vertical_repairs_half_pixel_baseline():
     alpha = make_five()
     top = 10
@@ -155,6 +214,7 @@ def test_validator_accepts_six_phase2_trials_when_both_axes_need_micro_adjustmen
 
 
 if __name__ == "__main__":
+    test_alpha_centered_candidate_exposes_post_alignment_binary_stroke_error_before_acceptance()
     test_phase1_vertical_repairs_half_pixel_baseline()
     test_phase2_center_runs_even_when_baseline_is_still_hard_failed()
     test_phase2_vertical_has_three_real_refinement_trials()
