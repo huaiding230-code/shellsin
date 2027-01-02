@@ -479,7 +479,7 @@ if _hashlib.sha256(_source).hexdigest() != _SOURCE_SHA256:
 # Apply a guarded, byte-exact repair to the decoded watermark implementation.
 # The embedded payload is validated above; this second digest validates the
 # fully patched source before it is executed and packaged into the APK.
-_WATERMARK_POST_DECODE_PATCH_SHA256 = "1d161bcd1533cf6568cda6b48b6fd0efab4c210935637536414f5c6e8bc581e0"
+_WATERMARK_POST_DECODE_PATCH_SHA256 = "062ffc770a9834e4d9b9815dab766334a6ce74f6affa64728368fe36242decf4"
 _source_helper_anchor = b'def _phase2_refine_horizontal(engine, replacement, placed, left, target_center,\n'
 _source_helper = b'''def _place_alpha_centered_x(alpha, target_center, pad=3, max_iterations=8):
     """Rasterize an immutable alpha glyph directly at its measured visual center.
@@ -574,6 +574,18 @@ _source_replacements = [
     (
         b'            "center_measurement_method": "final_alpha_50pct_edge_crossings_subpixel",',
         b'            "center_measurement_method": "final_alpha_50pct_edge_crossings_subpixel",\n            "candidate_placement_method": "antialiased_alpha_50pct_center_rendered_once_from_immutable_glyph",'
+    ),
+    (
+        b'render_canvas_meta = []\n    changed_union = np.zeros(source.shape[:2], np.uint8)',
+        b'render_canvas_meta = []\n    edge_readback_contexts = []\n    changed_union = np.zeros(source.shape[:2], np.uint8)'
+    ),
+    (
+        b'new_box = (int(xx.min()), int(yy.min()), int(xx.max()-xx.min()+1), int(yy.max()-yy.min()+1))\n        rendered_core_width_error = abs(float(new_box[2]) - float(target_core_box[2]))',
+        b'new_box = (int(xx.min()), int(yy.min()), int(xx.max()-xx.min()+1), int(yy.max()-yy.min()+1))\n        # Preserve exact inputs used by the final image compositor for readback.\n        edge_pad = 4\n        edge_x0 = max(0, int(new_box[0]) - edge_pad)\n        edge_y0 = max(0, int(new_box[1]) - edge_pad)\n        edge_x1 = min(source.shape[1], int(new_box[0] + new_box[2]) + edge_pad)\n        edge_y1 = min(source.shape[0], int(new_box[1] + new_box[3]) + edge_pad)\n        edge_readback_contexts.append({\n            "rendered_bbox_xywh": list(new_box),\n            "crop_origin_xy": [edge_x0, edge_y0],\n            "background_bgr": background[edge_y0:edge_y1, edge_x0:edge_x1].copy(),\n            "shadow_delta_bgr": shadow_delta_canvas[edge_y0:edge_y1, edge_x0:edge_x1].copy(),\n            "white_color_bgr": np.asarray(white_color, dtype=np.float32).copy(),\n        })\n        rendered_core_width_error = abs(float(new_box[2]) - float(target_core_box[2]))'
+    ),
+    (
+        b'return {"output_png": encoded.tobytes(), "report_json": json.dumps(report, ensure_ascii=False),\n            "target_geometry_json": json.dumps(archives, ensure_ascii=False)}',
+        b'return {"output_png": encoded.tobytes(), "report_json": json.dumps(report, ensure_ascii=False),\n            "target_geometry_json": json.dumps(archives, ensure_ascii=False),\n            "edge_readback_contexts": edge_readback_contexts}'
     )
 ]
 for _source_old, _source_new in _source_replacements:
@@ -1074,8 +1086,14 @@ def _filter_raster_assets_from_font_map(font_paths_json):
     return json.dumps(filtered, ensure_ascii=False), rejected
 
 
-def _measure_final_output_edge_jaggedness(output_bgr, bbox_xywh):
-    """Audit antialiasing from the exact composited output pixels, not a placeholder."""
+def _measure_final_output_edge_jaggedness(output_bgr, bbox_xywh, reference_context=None):
+    """Measure exact PNG edge coverage using the compositor's actual source layers.
+
+    The light-photo route retains its repaired background and calibrated shadow
+    contribution for this small target crop. Recover the glyph alpha from the
+    encoded PNG using the same layer equation used to make that PNG. This avoids
+    estimating background with a median filter that can absorb a bright glyph.
+    """
     image = np.asarray(output_bgr)
     if image.ndim != 3 or image.shape[2] < 3 or image.size == 0:
         raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_IMAGE_INVALID")
@@ -1091,65 +1109,109 @@ def _measure_final_output_edge_jaggedness(output_bgr, bbox_xywh):
             repr((x, y, width, height))
         )
 
-    padding = 4
-    x0, y0 = max(0, x - padding), max(0, y - padding)
-    x1 = min(image_width, x + width + padding)
-    y1 = min(image_height, y + height + padding)
-    crop = image[y0:y1, x0:x1, :3]
-    if min(crop.shape[:2]) < 7:
-        raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_CROP_TOO_SMALL")
-    gray_u8 = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    gray = gray_u8.astype(np.float32)
-    border = np.concatenate((
-        gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]
-    ))
-    background_level = float(np.median(border))
-    bx, by = x - x0, y - y0
-    target_gray = gray[by:by + height, bx:bx + width]
-    low, high = np.percentile(target_gray, [5.0, 95.0])
-    bright_foreground = (high - background_level) >= (background_level - low)
-    foreground_level = float(high if bright_foreground else low)
-    contrast = abs(foreground_level - background_level)
-    if not np.isfinite(contrast) or contrast < 20.0:
-        raise RuntimeError(
-            "WATERMARK_FINAL_EDGE_READBACK_CONTRAST_TOO_LOW: " +
-            repr({"background": background_level, "foreground": foreground_level})
-        )
+    if reference_context is not None:
+        try:
+            context_bbox = tuple(int(value) for value in reference_context["rendered_bbox_xywh"])
+            crop_x, crop_y = map(int, reference_context["crop_origin_xy"])
+            background = np.asarray(reference_context["background_bgr"], dtype=np.float32)
+            shadow_delta = np.asarray(reference_context["shadow_delta_bgr"], dtype=np.float32)
+            white = np.asarray(reference_context["white_color_bgr"], dtype=np.float32).reshape(1, 1, 3)
+        except (KeyError, TypeError, ValueError) as failure:
+            raise RuntimeError("WATERMARK_FINAL_EDGE_REFERENCE_CONTEXT_INVALID") from failure
+        if context_bbox != (x, y, width, height):
+            raise RuntimeError("WATERMARK_FINAL_EDGE_REFERENCE_CONTEXT_TARGET_MISMATCH")
+        if background.ndim != 3 or background.shape[2] != 3 or shadow_delta.shape != background.shape:
+            raise RuntimeError("WATERMARK_FINAL_EDGE_REFERENCE_CONTEXT_SHAPE_INVALID")
+        crop_h, crop_w = background.shape[:2]
+        if (crop_x < 0 or crop_y < 0 or crop_x + crop_w > image_width
+                or crop_y + crop_h > image_height
+                or x < crop_x or y < crop_y
+                or x + width > crop_x + crop_w
+                or y + height > crop_y + crop_h):
+            raise RuntimeError("WATERMARK_FINAL_EDGE_REFERENCE_CONTEXT_BOUNDS_INVALID")
 
-    # Median background estimation suppresses camera texture while preserving
-    # the subpixel transition visible at the actual white-core boundary.
-    local_background = cv2.medianBlur(gray_u8, 9).astype(np.float32)
-    denominator = np.maximum(8.0, np.abs(foreground_level - local_background))
-    if bright_foreground:
-        alpha = (gray - local_background) / denominator
+        # The compositor writes:
+        # png = background + alpha * (white - background) - calibrated_shadow.
+        # Project the final PNG residual onto the known white/background vector.
+        observed = image[crop_y:crop_y + crop_h, crop_x:crop_x + crop_w, :3].astype(np.float32)
+        white_vector = white - background
+        denominator = np.sum(white_vector * white_vector, axis=2)
+        valid = denominator >= 400.0
+        residual = observed - background + shadow_delta
+        alpha = np.zeros((crop_h, crop_w), dtype=np.float32)
+        alpha[valid] = (
+            np.sum(residual * white_vector, axis=2)[valid] /
+            denominator[valid]
+        )
+        alpha = np.clip(alpha, 0.0, 1.0)
+        reconstruction = background + alpha[:, :, None] * white_vector - shadow_delta
+        reconstruction_error = np.abs(reconstruction - observed)
+        readback_rmse = float(np.sqrt(np.mean(reconstruction_error[valid] ** 2))) if np.any(valid) else float("inf")
+        core = (alpha >= 0.5).astype(np.uint8)
+        background_gray = cv2.cvtColor(
+            np.clip(background, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY
+        )
+        background_level = float(np.median(background_gray))
+        foreground_gray = float(np.mean(white))
+        reference_method = "final_composited_output_exact_png_unmixed_with_reference_background_and_shadow"
+        filter_ksize = None
+        crop_origin = [crop_x, crop_y]
         polarity = "bright_core"
     else:
-        alpha = (local_background - gray) / denominator
-        polarity = "dark_core"
-    alpha = np.clip(alpha, 0.0, 1.0)
-
-    midpoint = (background_level + foreground_level) * 0.5
-    if bright_foreground:
-        core = (gray >= midpoint).astype(np.uint8)
-    else:
-        core = (gray <= midpoint).astype(np.uint8)
-    if not np.any(core):
-        raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_EMPTY_CORE")
+        # Retain the existing photo-independent readback path for routes that do
+        # not expose compositor layers.
+        padding = 4
+        x0, y0 = max(0, x - padding), max(0, y - padding)
+        x1 = min(image_width, x + width + padding)
+        y1 = min(image_height, y + height + padding)
+        crop = image[y0:y1, x0:x1, :3]
+        if min(crop.shape[:2]) < 7:
+            raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_CROP_TOO_SMALL")
+        gray_u8 = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        gray = gray_u8.astype(np.float32)
+        border = np.concatenate((gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]))
+        background_level = float(np.median(border))
+        bx, by = x - x0, y - y0
+        target_gray = gray[by:by + height, bx:bx + width]
+        low, high = np.percentile(target_gray, [5.0, 95.0])
+        bright_foreground = (high - background_level) >= (background_level - low)
+        foreground_level = float(high if bright_foreground else low)
+        contrast = abs(foreground_level - background_level)
+        if not np.isfinite(contrast) or contrast < 20.0:
+            raise RuntimeError(
+                "WATERMARK_FINAL_EDGE_READBACK_CONTRAST_TOO_LOW: " +
+                repr({"background": background_level, "foreground": foreground_level})
+            )
+        local_background = cv2.medianBlur(gray_u8, 9).astype(np.float32)
+        denominator = np.maximum(8.0, np.abs(foreground_level - local_background))
+        if bright_foreground:
+            alpha = (gray - local_background) / denominator
+            polarity = "bright_core"
+        else:
+            alpha = (local_background - gray) / denominator
+            polarity = "dark_core"
+        alpha = np.clip(alpha, 0.0, 1.0)
+        midpoint = (background_level + foreground_level) * 0.5
+        core = (gray >= midpoint).astype(np.uint8) if bright_foreground else (gray <= midpoint).astype(np.uint8)
+        reference_method = "final_composited_output_local_background_readback"
+        filter_ksize = 9
+        foreground_gray = foreground_level
+        readback_rmse = None
+        crop_origin = [x0, y0]
+        valid = np.ones(alpha.shape, dtype=bool)
 
     kernel = np.ones((3, 3), dtype=np.uint8)
     boundary = cv2.morphologyEx(core, cv2.MORPH_GRADIENT, kernel).astype(bool)
-    edge_band = cv2.dilate(boundary.astype(np.uint8), kernel) > 0
+    edge_band = (cv2.dilate(boundary.astype(np.uint8), kernel) > 0) & valid
     edge_values = alpha[edge_band]
     partial = (edge_values > (5.0 / 255.0)) & (edge_values < (250.0 / 255.0))
     coverage_ratio = float(np.mean(partial)) if edge_values.size else 0.0
-    gray_levels = int(np.unique(
-        np.rint(edge_values[partial] * 255.0).astype(np.uint8)
-    ).size)
+    gray_levels = int(np.unique(np.rint(edge_values[partial] * 255.0).astype(np.uint8)).size)
 
-    grad_x = cv2.Sobel(alpha, cv2.CV_32F, 1, 0, ksize=3) / 8.0
-    grad_y = cv2.Sobel(alpha, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    grad_x = cv2.Sobel(alpha.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3) / 8.0
+    grad_y = cv2.Sobel(alpha.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3) / 8.0
     diagonal_boundary = (
-        boundary & (np.abs(grad_x) > 0.05) & (np.abs(grad_y) > 0.05)
+        boundary & valid & (np.abs(grad_x) > 0.05) & (np.abs(grad_y) > 0.05)
     )
     diagonal_values = alpha[diagonal_boundary]
     diagonal_partial = (
@@ -1165,19 +1227,22 @@ def _measure_final_output_edge_jaggedness(output_bgr, bbox_xywh):
     passed = (
         coverage_ratio >= minimum_coverage
         and gray_levels >= minimum_gray_levels
-        and (
-            diagonal_values.size < 8
-            or diagonal_ratio >= minimum_diagonal_coverage
-        )
+        and (diagonal_values.size < 8 or diagonal_ratio >= minimum_diagonal_coverage)
     )
     return {
-        "method": "final_composited_output_local_background_readback",
+        "method": reference_method,
         "measurement_source": "exact_output_png_pixels",
         "rendered_bbox_xywh": [x, y, width, height],
         "foreground_polarity": polarity,
         "background_median_gray": round(background_level, 3),
-        "foreground_reference_gray": round(foreground_level, 3),
-        "local_background_filter_ksize": 9,
+        "foreground_reference_gray": round(float(foreground_gray), 3),
+        "local_background_filter_ksize": filter_ksize,
+        "background_reference_source": (
+            "exact_repaired_background_used_by_compositor" if reference_context is not None
+            else "output_png_local_median_fallback"
+        ),
+        "reference_crop_origin_xy": crop_origin,
+        "readback_rgb_rmse": round(readback_rmse, 5) if readback_rmse is not None and np.isfinite(readback_rmse) else None,
         "edge_boundary_samples": int(edge_values.size),
         "antialias_coverage_ratio": round(coverage_ratio, 6),
         "diagonal_boundary_samples": int(diagonal_values.size),
@@ -1191,7 +1256,7 @@ def _measure_final_output_edge_jaggedness(output_bgr, bbox_xywh):
 
 
 def _populate_missing_final_edge_reports(result, report):
-    """Measure any unreported target from final output PNG pixels before the gate."""
+    """Measure unreported targets from the final PNG using their compositor inputs."""
     targets = report.get("targets")
     if not isinstance(targets, list) or not targets:
         raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_TARGETS_MISSING")
@@ -1224,6 +1289,9 @@ def _populate_missing_final_edge_reports(result, report):
     )
     if output is None:
         raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_OUTPUT_DECODE_FAILED")
+    contexts = result.get("edge_readback_contexts")
+    if contexts is not None and (not isinstance(contexts, list) or len(contexts) != len(targets)):
+        raise RuntimeError("WATERMARK_FINAL_EDGE_READBACK_CONTEXT_COUNT_MISMATCH")
     measured = []
     for index in missing:
         calibration = targets[index].get("micro_calibration")
@@ -1237,15 +1305,19 @@ def _populate_missing_final_edge_reports(result, report):
                 "WATERMARK_FINAL_EDGE_READBACK_RENDERED_BOUNDS_MISSING: target=" +
                 str(index)
             )
+        reference_context = contexts[index] if isinstance(contexts, list) else None
         edge = _measure_final_output_edge_jaggedness(
-            output, item["rendered_bbox_xywh"]
+            output, item["rendered_bbox_xywh"], reference_context
         )
         edge["target_index"] = int(index)
         calibration["edge_jaggedness"] = edge
         measured.append(edge)
     report["final_edge_readback"] = {
         "measured_target_indices": missing,
-        "source": "actual_final_output_png_and_rendered_bbox",
+        "source": (
+            "actual_final_output_png_plus_exact_compositor_reference"
+            if isinstance(contexts, list) else "actual_final_output_png_and_rendered_bbox"
+        ),
         "all_measured_edges_pass": all(item["pass"] for item in measured),
     }
     return measured
@@ -1271,6 +1343,7 @@ def replace_batch_from_android_bytes(engine, encoded_image, requests_json,
 
     report = json.loads(str(result["report_json"]))
     _populate_missing_final_edge_reports(result, report)
+    result.pop("edge_readback_contexts", None)
     gate_results = []
     for target in report.get("targets", []):
         calibration = target.get("micro_calibration")
