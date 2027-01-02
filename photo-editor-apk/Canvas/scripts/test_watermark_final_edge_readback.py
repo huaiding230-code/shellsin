@@ -88,6 +88,23 @@ class FinalPngEdgeReadbackTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "REFERENCE_CONTEXT_TARGET_MISMATCH"):
             pipeline._measure_final_output_edge_jaggedness(output, bbox, context)
 
+    def test_generated_alpha_is_the_edge_gate_even_on_near_white_background(self):
+        alpha = self._smooth_five()
+        report = pipeline._measure_generated_glyph_alpha_edge_jaggedness(alpha)
+        self.assertTrue(report["pass"], report)
+        self.assertEqual(
+            "generated_glyph_alpha_before_background_and_shadow_composite",
+            report["method"],
+        )
+        self.assertGreaterEqual(report["partial_gray_level_count"], 5)
+        self.assertGreaterEqual(report["diagonal_antialias_coverage_ratio"], 0.18)
+
+    def test_generated_alpha_rejects_hard_staircase_directly(self):
+        hard = (self._smooth_five() >= 0.5).astype(np.float32)
+        report = pipeline._measure_generated_glyph_alpha_edge_jaggedness(hard)
+        self.assertFalse(report["pass"], report)
+        self.assertEqual(0, report["partial_gray_level_count"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
