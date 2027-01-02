@@ -245,6 +245,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         finally:
             restore()
 
+        restore()
         self.assertFalse(
             getattr(engine._render_font_outline, "_android_watermark_supersampled", False)
         )
