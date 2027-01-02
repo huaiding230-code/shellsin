@@ -16,6 +16,18 @@ class ProbeEngine:
     _stroke_width = staticmethod(watermark._stroke_width)
 
 
+def valid_edge_jaggedness():
+    return {
+        "method": "final_white_core_boundary_and_diagonal_coverage",
+        "edge_boundary_samples": 120,
+        "antialias_coverage_ratio": 0.24,
+        "diagonal_boundary_samples": 80,
+        "diagonal_antialias_coverage_ratio": 0.42,
+        "partial_gray_level_count": 18,
+        "pass": True,
+    }
+
+
 def make_five():
     alpha = np.zeros((40, 32), dtype=np.uint8)
     cv2.putText(alpha, "5", (2, 31), cv2.FONT_HERSHEY_SIMPLEX,
@@ -148,6 +160,7 @@ def test_phase2_schedules_each_metric_independently():
 def test_validator_accepts_independent_vertical_phase1_and_horizontal_phase2():
     valid = {"valid": True, "score": 0.008}
     calibration = {
+        "edge_jaggedness": valid_edge_jaggedness(),
         "initial_errors": {
             "binary_stroke": 0.0, "edge_profile_mae": 0.000962,
             "baseline_error_px": 0.5, "center_error_px": 0.0193,
@@ -183,6 +196,7 @@ def test_validator_accepts_independent_vertical_phase1_and_horizontal_phase2():
 def test_validator_accepts_six_phase2_trials_when_both_axes_need_micro_adjustment():
     valid = {"valid": True, "score": 0.008}
     calibration = {
+        "edge_jaggedness": valid_edge_jaggedness(),
         "initial_errors": {
             "binary_stroke": 0.0, "edge_profile_mae": 0.000962,
             "baseline_error_px": 0.019, "center_error_px": 0.019,
@@ -213,6 +227,27 @@ def test_validator_accepts_six_phase2_trials_when_both_axes_need_micro_adjustmen
     assert result["phase_two_attempts"] == 6, result
 
 
+def test_validator_rejects_missing_final_edge_jaggedness():
+    try:
+        watermark.validate_final_calibration({})
+    except RuntimeError as failure:
+        assert "WATERMARK_FINAL_EDGE_JAGGEDNESS_MISSING" in str(failure), failure
+    else:
+        raise AssertionError("missing edge-jaggedness report was accepted")
+
+
+def test_validator_rejects_jagged_final_white_core():
+    edge = valid_edge_jaggedness()
+    edge["pass"] = False
+    edge["antialias_coverage_ratio"] = 0.01
+    try:
+        watermark.validate_final_calibration({"edge_jaggedness": edge})
+    except RuntimeError as failure:
+        assert "WATERMARK_FINAL_EDGE_JAGGEDNESS_FAILED" in str(failure), failure
+    else:
+        raise AssertionError("jagged final white-core edge was accepted")
+
+
 if __name__ == "__main__":
     test_alpha_centered_candidate_exposes_post_alignment_binary_stroke_error_before_acceptance()
     test_phase1_vertical_repairs_half_pixel_baseline()
@@ -221,4 +256,6 @@ if __name__ == "__main__":
     test_phase2_schedules_each_metric_independently()
     test_validator_accepts_independent_vertical_phase1_and_horizontal_phase2()
     test_validator_accepts_six_phase2_trials_when_both_axes_need_micro_adjustment()
+    test_validator_rejects_missing_final_edge_jaggedness()
+    test_validator_rejects_jagged_final_white_core()
     print("CAMERA_WATERMARK_TWO_THRESHOLD_CALIBRATION_PASS")
