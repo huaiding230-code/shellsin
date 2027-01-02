@@ -1140,6 +1140,139 @@ class FontGptCandidateShortlistTest(unittest.TestCase):
         self.assertFalse(recovery["attempts"][0]["protected_overlap"])
         self.assertFalse(recovery["color_transform_limits_relaxed"])
 
+    def test_dark_watermark_surface_uses_matching_dark_local_donor(self):
+        rng = np.random.default_rng(41)
+        height, width = 600, 800
+        coarse = rng.normal(0, 1, (24, 32)).astype(np.float32)
+        texture = cv2.resize(
+            coarse, (width, height), interpolation=cv2.INTER_CUBIC
+        ) * 5.0
+        yy, xx = np.mgrid[:height, :width]
+        base = np.stack([
+            35.0 + texture + 0.006 * xx + 0.004 * yy,
+            33.0 + texture * 0.9 + 0.004 * xx,
+            31.0 + texture * 0.8 + 0.003 * yy,
+        ], axis=2)
+        source = np.clip(base, 10, 75).astype(np.uint8)
+        core_box = (350, 300, 42, 48)
+        repair = np.zeros((height, width), np.uint8)
+        repair[313:343, 366:386] = 255
+        protected = np.zeros((height, width), np.uint8)
+        rx0, rx1, ry0, ry1 = 362, 390, 308, 348
+        donor_x, donor_y = 260, 150
+        source[donor_y:donor_y + (ry1 - ry0), donor_x:donor_x + (rx1 - rx0)] = (
+            source[ry0:ry1, rx0:rx1].copy()
+        )
+        source[repair > 0] = [230, 230, 230]
+
+        output, effective, report = (
+            watermark_pipeline._repair_watermark_background_from_local_surface(
+                source, repair, protected, core_box, 300.0
+            )
+        )
+
+        self.assertLess(report["target_ring_luma_p05"], 115.0)
+        self.assertEqual("primary_local_search", report["donor_search_recovery"]["mode"])
+        self.assertAlmostEqual(1.0, report["donor_correlation"], places=5)
+        self.assertTrue(
+            watermark_pipeline._background_donor_color_transform_safe(
+                report["gains_bgr"], report["biases_bgr"]
+            )
+        )
+        self.assertEqual(0, int(np.count_nonzero(
+            np.any(output != source, axis=2) & (protected > 0)
+        )))
+        self.assertGreater(int(np.count_nonzero(effective)), 0)
+
+    def _dark_smooth_watermark_fixture(self, high_texture=False):
+        rng = np.random.default_rng(91)
+        height, width = 620, 820
+        yy, xx = np.mgrid[:height, :width]
+        base = 34.0 + 0.006 * xx + 0.004 * yy
+        if high_texture:
+            texture = rng.normal(0.0, 12.0, (height, width)).astype(np.float32)
+        else:
+            coarse = rng.normal(0.0, 1.0, (31, 41)).astype(np.float32)
+            texture = cv2.resize(
+                coarse, (width, height), interpolation=cv2.INTER_CUBIC
+            ) * 1.5
+        source = np.stack([
+            base + texture,
+            base - 2.0 + texture * 0.95,
+            base - 4.0 + texture * 0.85,
+        ], axis=2)
+        source = np.clip(source, 8, 90).astype(np.uint8)
+
+        repair = np.zeros((height, width), np.uint8)
+        cv2.putText(
+            repair, "2", (366, 348), cv2.FONT_HERSHEY_SIMPLEX,
+            1.45, 255, 4, cv2.LINE_AA,
+        )
+        shadow = cv2.warpAffine(
+            repair, np.float32([[1, 0, 0], [0, 1, 2]]), (width, height),
+            flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        repair = cv2.dilate(
+            cv2.max(repair, shadow), np.ones((5, 5), np.uint8)
+        )
+        source[repair > 0] = [230, 230, 230]
+        protected = np.zeros((height, width), np.uint8)
+        protected[305:360, 405:430] = 255
+        core_box = (350, 292, 48, 55)
+        return source, repair, protected, core_box
+
+    def test_dark_smooth_surface_uses_roi_inpaint_after_all_donors_fail(self):
+        source, repair, protected, core_box = self._dark_smooth_watermark_fixture()
+        immutable = source.copy()
+        with mock.patch.object(
+            watermark_pipeline,
+            "_original_repair_watermark_background_from_local_surface",
+            side_effect=RuntimeError(
+                "WATERMARK_SURFACE_REPAIR_NO_NATURAL_LOCAL_EXEMPLAR"
+            ),
+        ) as donor_search:
+            output, effective, report = (
+                watermark_pipeline._repair_watermark_background_from_local_surface(
+                    source, repair, protected, core_box, 320.0
+                )
+            )
+
+        self.assertEqual(4, donor_search.call_count)
+        self.assertEqual(
+            "same_photo_dark_smooth_surface_telea_local_roi", report["method"]
+        )
+        self.assertFalse(report["donor_used"])
+        self.assertEqual(
+            "dark_smooth_local_inpaint", report["donor_search_recovery"]["mode"]
+        )
+        self.assertLess(report["ring_high_frequency_p90"], 5.5)
+        self.assertLess(report["mask_fill_ratio"], 0.90)
+        changed = np.any(output != immutable, axis=2)
+        self.assertGreater(int(np.count_nonzero(changed)), 0)
+        self.assertEqual(0, int(np.count_nonzero(changed & (repair == 0))))
+        self.assertEqual(0, int(np.count_nonzero(changed & (protected > 0))))
+        self.assertGreater(int(np.count_nonzero(effective)), 0)
+
+    def test_high_texture_dark_surface_still_fails_closed_without_a_donor(self):
+        source, repair, protected, core_box = self._dark_smooth_watermark_fixture(
+            high_texture=True
+        )
+        with mock.patch.object(
+            watermark_pipeline,
+            "_original_repair_watermark_background_from_local_surface",
+            side_effect=RuntimeError(
+                "WATERMARK_SURFACE_REPAIR_NO_NATURAL_LOCAL_EXEMPLAR"
+            ),
+        ) as donor_search:
+            with self.assertRaisesRegex(
+                RuntimeError, "WATERMARK_SURFACE_REPAIR_NO_NATURAL_LOCAL_EXEMPLAR"
+            ):
+                watermark_pipeline._repair_watermark_background_from_local_surface(
+                    source, repair, protected, core_box, 320.0
+                )
+        self.assertEqual(4, donor_search.call_count)
+
     def test_existing_fontgpt_candidate_does_not_silently_fallback_to_installed_font(self):
         with tempfile.TemporaryDirectory() as directory:
             model_path = Path(directory) / "fontgpt_v26_35.ttf"
