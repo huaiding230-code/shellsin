@@ -479,6 +479,54 @@ def _install_binding_fallback():
 
 
 
+def _render_font_outline_supersampled(render_outline, font_path, char, height, factor=4):
+    """Render the vector outline above target resolution, then area-filter to final pixels."""
+    scale = max(2, int(factor))
+    requested_height = int(height)
+    if requested_height <= 0:
+        raise ValueError("ANDROID_FONT_RASTER_HEIGHT_INVALID")
+    high = np.asarray(render_outline(font_path, char, requested_height * scale))
+    if high.ndim != 2 or high.size == 0:
+        raise RuntimeError("ANDROID_FONT_SUPERSAMPLE_RENDER_INVALID")
+    if high.dtype != np.uint8:
+        high = np.clip(high, 0, 255).astype(np.uint8)
+    target_width = max(1, int(round(high.shape[1] / float(scale))))
+    target_height = max(1, int(round(high.shape[0] / float(scale))))
+    return cv2.resize(
+        high, (target_width, target_height), interpolation=cv2.INTER_AREA
+    )
+
+
+def _safe_font_attempt_value(value, depth=0):
+    """Keep candidate diagnostics JSON-safe and bounded; never serialize pixel arrays."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return {"type": "ndarray", "shape": list(value.shape), "dtype": str(value.dtype)}
+    if depth >= 2:
+        return str(value)[:160]
+    if isinstance(value, dict):
+        return {
+            str(key): _safe_font_attempt_value(item, depth + 1)
+            for key, item in list(value.items())[:24]
+        }
+    if isinstance(value, (list, tuple)):
+        return [_safe_font_attempt_value(item, depth + 1) for item in list(value)[:24]]
+    return str(value)[:160]
+
+
+def _font_candidate_diagnostics(attempts):
+    output = []
+    for index, attempt in enumerate(list(attempts or [])[:32]):
+        output.append({
+            "index": index,
+            "details": _safe_font_attempt_value(attempt),
+        })
+    return output
+
+
 def _install_fast_sparse_selector(module):
     """Search candidates at 16x; re-place and re-audit the winner at 128x."""
     engine = module.engine
@@ -489,6 +537,13 @@ def _install_fast_sparse_selector(module):
     def fast_select(char, target, row, style, max_width, height,
                     labels, image, polarity, alpha_cache=None):
         exact_place = engine._subpixel_place_alpha_patch
+        original_render = engine._render_font_outline
+
+        def supersampled_render(font_path, glyph_char, cap_height):
+            return _render_font_outline_supersampled(
+                original_render, font_path, glyph_char, cap_height, factor=4
+            )
+
         try:
             def coarse_place(alpha, core_bbox_xywh, target, baseline_y,
                              factor=128, guard=1):
@@ -497,12 +552,14 @@ def _install_fast_sparse_selector(module):
                     factor=min(int(factor), 16), guard=guard,
                 )
             engine._subpixel_place_alpha_patch = coarse_place
+            engine._render_font_outline = supersampled_render
             candidate, validation_style, selected, attempts = original_select(
                 char, target, row, style, max_width, height,
                 labels, image, polarity, alpha_cache,
             )
         finally:
             engine._subpixel_place_alpha_patch = exact_place
+            engine._render_font_outline = original_render
 
         # Reconstruct the chosen font alpha from its recorded font/delta and
         # measured row edge distribution. Only this candidate gets 128x placement.
@@ -522,7 +579,9 @@ def _install_fast_sparse_selector(module):
         row_edges = np.asarray(edge_parts, dtype=np.float32)
         font_path = selected["font_path"]
         delta = float(selected.get("sdf_width_delta_px", 0.0))
-        base = engine._render_font_outline(font_path, char, height)
+        base = _render_font_outline_supersampled(
+            original_render, font_path, char, height, factor=4
+        )
         if char == "4" and base.shape[1] != target.w:
             base = cv2.resize(
                 base, (max(1, int(target.w)), height), interpolation=cv2.INTER_AREA
@@ -593,6 +652,21 @@ def _install_fast_sparse_selector(module):
                 "final_factor": 128,
                 "candidate_trials": len(attempts),
                 "exact_final_gate_rechecked": True,
+            },
+            "font_rasterization": {
+                "method": "4x_vector_outline_supersampling_then_area_downsample",
+                "supersample_factor": 4,
+                "candidate_selection_and_final_render_match": True,
+            },
+            "font_candidate_selection": {
+                "chosen_font_path": str(font_path),
+                "chosen_font_kind": (
+                    "fontgpt_model_candidate"
+                    if "fontgpt_v26_" in str(font_path).lower()
+                    else "bundled_font_fallback"
+                ),
+                "candidate_trial_count": len(attempts),
+                "candidate_trials": _font_candidate_diagnostics(attempts),
             },
         })
         candidate.alpha = alpha
