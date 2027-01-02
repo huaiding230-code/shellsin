@@ -960,5 +960,64 @@ class SupersampledFontOutlineTest(unittest.TestCase):
         )
 
 
+
+class FontGptCandidateShortlistTest(unittest.TestCase):
+    def test_generated_ttf_survives_top_three_native_font_refinement(self):
+        generated = "/cache/fontgpt-candidates-1/fontgpt_v26_35.ttf"
+        coarse = [
+            (0.01, "/fonts/inter_display_medium.otf", None, 0.0, 1.0),
+            (0.02, "/fonts/roboto_regular.ttf", None, 0.0, 1.0),
+            (0.03, "/fonts/liberation_sans.ttf", None, 0.0, 1.0),
+            (0.04, "/fonts/dejavu_sans.ttf", None, 0.0, 1.0),
+            (0.50, generated, None, 0.0, 1.0),
+        ]
+        selected = watermark_pipeline._fontgpt_refinement_shortlist(coarse)
+        paths = [item[1] for item in selected]
+        self.assertEqual(4, len(paths))
+        self.assertIn(generated, paths)
+        self.assertEqual(
+            [
+                "/fonts/inter_display_medium.otf",
+                "/fonts/roboto_regular.ttf",
+                "/fonts/liberation_sans.ttf",
+            ],
+            paths[:3],
+        )
+
+    def test_generated_ttf_survives_top_five_visual_preview(self):
+        generated = "/cache/fontgpt-candidates-1/fontgpt_v26_35.ttf"
+        candidates = [
+            (float(index), f"/fonts/native_{index}.otf", None)
+            for index in range(6)
+        ]
+        candidates.append((99.0, generated, None))
+        selected = watermark_pipeline._fontgpt_preview_shortlist(candidates)
+        paths = [item[1] for item in selected]
+        self.assertEqual(6, len(paths))
+        self.assertIn(generated, paths)
+        self.assertEqual(
+            [f"/fonts/native_{index}.otf" for index in range(5)],
+            paths[:5],
+        )
+
+    def test_regular_font_candidates_keep_original_shortlist_limits(self):
+        coarse = [
+            (float(index), f"/fonts/native_{index}.otf", None, 0.0, 1.0)
+            for index in range(7)
+        ]
+        self.assertEqual(
+            [f"/fonts/native_{index}.otf" for index in range(3)],
+            [item[1] for item in watermark_pipeline._fontgpt_refinement_shortlist(coarse)],
+        )
+        candidates = [
+            (float(index), f"/fonts/native_{index}.otf", None)
+            for index in range(7)
+        ]
+        self.assertEqual(
+            [f"/fonts/native_{index}.otf" for index in range(5)],
+            [item[1] for item in watermark_pipeline._fontgpt_preview_shortlist(candidates)],
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
