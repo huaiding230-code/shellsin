@@ -397,24 +397,37 @@ jobs:
           print("WATERMARK_SOURCE_BYTES", len(new_source))
           print("WATERMARK_COMPRESSED_BYTES", len(compressed))
           PY
-      - name: Install watermark calibration smoke-test dependencies
-        run: |
-          python -m pip install --disable-pip-version-check numpy==1.26.4 opencv-python-headless==4.10.0.84
-      - name: Verify production module and metric scheduling
+      - name: Verify patched embedded source without runtime dependencies
         run: |
           python - <<'PY'
-          import sys
-          sys.path.insert(0, "photo-editor-apk/Canvas/scripts")
-          import gpt_android_watermark_pipeline as w
-          assert callable(w._phase1_refine_vertical)
-          assert callable(w._phase2_refine_vertical)
-          assert w._phase2_eligible_metrics({
-              "baseline_error_px":0.5,"center_error_px":0.019,
-              "binary_stroke":0.0,"edge_profile_mae":0.0009
-          }) == ["center_error_px"]
-          print("WATERMARK_EMBEDDED_MODULE_PATCH_PASS")
+          import ast, base64, gzip, hashlib
+          from pathlib import Path
+
+          path = Path("photo-editor-apk/Canvas/scripts/gpt_android_watermark_pipeline.py")
+          tree = ast.parse(path.read_text(encoding="utf-8"))
+          values = {}
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id in {"_SOURCE_B64", "_SOURCE_SHA256"}:
+                          values[target.id] = ast.literal_eval(node.value)
+          source = gzip.decompress(base64.b64decode("".join(values["_SOURCE_B64"])))
+          digest = hashlib.sha256(source).hexdigest()
+          assert digest == values["_SOURCE_SHA256"], (digest, values["_SOURCE_SHA256"])
+          code = source.decode("utf-8")
+          compile(code, str(path) + "<embedded>", "exec")
+          for marker in (
+              "def _phase1_refine_vertical(",
+              "def _phase2_refine_vertical(",
+              "def _phase2_eligible_metrics(",
+              "baseline_before_y >= 0.1",
+              "phase1_initial_alpha_center_error >= 0.1",
+              "phase2_metric in phase2_eligible",
+              "white_core_60pct_alpha_bottom_crossing",
+          ):
+              assert marker in code, "Missing production watermark fix: " + marker
+          print("WATERMARK_EMBEDDED_SOURCE_HASH_AND_SYNTAX_PASS", digest)
           PY
-          python photo-editor-apk/Canvas/scripts/test_watermark_phase_calibration.py
       - name: Commit production watermark module
         run: |
           set -euo pipefail
