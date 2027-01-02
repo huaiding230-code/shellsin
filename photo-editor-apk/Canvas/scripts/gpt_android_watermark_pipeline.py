@@ -2194,7 +2194,7 @@ if _patched_source_sha256 != _WATERMARK_POST_DECODE_PATCH_SHA256:
     # is present after all byte-exact source-replacement anchors were checked.
     if (b'"rendered_alpha": np.asarray(placed, dtype=np.float32).copy()' not in _source
             or b'target_ring_luma_p05' not in _source
-            or b'same_photo_dark_smooth_surface_telea_local_roi' not in _source):
+            or b'donor_ring_luma_p05' not in _source):
         raise RuntimeError("WATERMARK_POST_DECODE_PATCH_SHA256_MISMATCH")
 
 exec(compile(_source, __file__ + "<embedded>", "exec"), globals())
