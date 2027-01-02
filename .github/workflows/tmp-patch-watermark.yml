@@ -313,58 +313,51 @@ jobs:
           height_raster_parity_ok = (rendered_core_height_error <= 1.0 and cap_height_drift < 0.1)
           if new_box[2] != int(target_core_box[2]) or not height_raster_parity_ok:"""
           s = s.replace(geometry_gate, geometry_replacement, 1)
-          replace_once('''                    "height_error_px": rendered_core_height_error,
-          ''',
-                       '''                    "height_error_px": rendered_core_height_error,
-                      "continuous_cap_height_before_px": cap_height_reference,
-                      "continuous_cap_height_after_px": cap_height_final,
-                      "continuous_cap_height_drift_px": cap_height_drift,
-          ''', "height diagnostics")
-          replace_once('''                    "height_error_px": rendered_core_height_error,''',
-                       '''                    "height_error_px": rendered_core_height_error,
-                      "continuous_cap_height_before_px": cap_height_reference,
-                      "continuous_cap_height_after_px": cap_height_final,
-                      "continuous_cap_height_drift_px": cap_height_drift,''',
+          replace_once('"height_error_px": rendered_core_height_error,',
+                       '"height_error_px": rendered_core_height_error, '
+                       '"continuous_cap_height_before_px": cap_height_reference, '
+                       '"continuous_cap_height_after_px": cap_height_final, '
+                       '"continuous_cap_height_drift_px": cap_height_drift,',
                        "height diagnostics")
-          replace_once('''                    "phase_1_required_attempts": 3,''',
-                       '''                    "phase_1_vertical_attempts_executed": int(phase1_vertical["attempts"]),
-                    "phase_1_vertical_selected_offset_px": float(phase1_vertical["selected_offset"]),
-                    "phase_1_required_attempts_per_axis": 3,''',
+          replace_once('"phase_1_required_attempts": 3,',
+                       '"phase_1_vertical_attempts_executed": int(phase1_vertical["attempts"]), '
+                       '"phase_1_vertical_selected_offset_px": float(phase1_vertical["selected_offset"]), '
+                       '"phase_1_required_attempts_per_axis": 3,',
                        "phase1 diagnostics")
-          replace_once('''                    "phase_2_required_attempts": 3,''',
-                       '''                    "phase_2_metric_attempts": phase2_metric_attempts,
-                    "phase_2_unhandled_metrics": phase2_unhandled_metrics,
-                    "phase_2_required_attempts_per_eligible_metric": 3,''',
-                       "phase2 hard failure diagnostics")
-          replace_once('''                    "phase_2_required_attempts": 3,
-                    "phase_2_unsupported_metrics": phase2_unsupported_metrics,''',
-                       '''                    "phase_2_metric_attempts": phase2_metric_attempts,
-                    "phase_2_unhandled_metrics": phase2_unhandled_metrics,
-                    "phase_2_required_attempts_per_eligible_metric": 3,''',
-                       "phase2 near miss diagnostics")
-          replace_once('''            "phase_1_candidate_scores": phase1["candidate_scores"],''',
-                       '''            "phase_1_candidate_scores": phase1["candidate_scores"],
-            "phase_1_vertical_initial_baseline_error_px": baseline_before_y,
-            "baseline_measurement_method": "white_core_60pct_alpha_bottom_crossing",
-            "continuous_cap_height_before_px": cap_height_reference,
-            "continuous_cap_height_after_px": cap_height_final,
-            "continuous_cap_height_drift_px": cap_height_drift,
-            "phase_1_vertical_attempts": int(phase1_vertical["attempts"]),
-            "phase_1_vertical_offsets_px": list(phase1_vertical["offsets"]),
-            "phase_1_vertical_selected_offset_px": float(phase1_vertical["selected_offset"]),
-            "phase_1_vertical_candidate_log": phase1_vertical["candidate_log"],''',
+          replace_once('"phase_2_required_attempts": 3,',
+                       '"phase_2_metric_attempts": phase2_metric_attempts, '
+                       '"phase_2_unhandled_metrics": phase2_unhandled_metrics, '
+                       '"phase_2_required_attempts_per_eligible_metric": 3,',
+                       "phase2 first error diagnostics")
+          replace_once('"phase_2_required_attempts": 3,',
+                       '"phase_2_metric_attempts": phase2_metric_attempts, '
+                       '"phase_2_unhandled_metrics": phase2_unhandled_metrics, '
+                       '"phase_2_required_attempts_per_eligible_metric": 3,',
+                       "phase2 second error diagnostics")
+          replace_once('"phase_2_unsupported_metrics": phase2_unsupported_metrics,',
+                       '',
+                       "remove obsolete unsupported metrics")
+          replace_once('"phase_1_candidate_scores": phase1["candidate_scores"],',
+                       '"phase_1_candidate_scores": phase1["candidate_scores"], '
+                       '"phase_1_vertical_initial_baseline_error_px": baseline_before_y, '
+                       '"baseline_measurement_method": "white_core_60pct_alpha_bottom_crossing", '
+                       '"continuous_cap_height_before_px": cap_height_reference, '
+                       '"continuous_cap_height_after_px": cap_height_final, '
+                       '"continuous_cap_height_drift_px": cap_height_drift, '
+                       '"phase_1_vertical_attempts": int(phase1_vertical["attempts"]), '
+                       '"phase_1_vertical_offsets_px": list(phase1_vertical["offsets"]), '
+                       '"phase_1_vertical_selected_offset_px": float(phase1_vertical["selected_offset"]), '
+                       '"phase_1_vertical_candidate_log": phase1_vertical["candidate_log"],',
                        "phase1 report")
-          replace_once('''            "phase_2_required_attempts": 3,''',
-                       '''            "phase_2_required_attempts": 3 * len(phase2_eligible),
-            "phase_2_metric_logs": phase2_metric_logs,''',
-                       "phase2 required attempts")
-          replace_once('''            "phase_2_complete": phase2_attempts in (0, 3),''',
-                       '''            "phase_2_eligible_metrics": phase2_eligible,
-            "phase_2_unhandled_metrics": phase2_unhandled_metrics,
-            "phase_2_complete": (
-                not phase2_unhandled_metrics and
-                all(phase2_metric_attempts.get(name, 0) == 3 for name in phase2_eligible)
-            ),''',
+          replace_once('"phase_2_required_attempts": 3,',
+                       '"phase_2_required_attempts": 3 * len(phase2_eligible), '
+                       '"phase_2_metric_logs": phase2_metric_logs,',
+                       "phase2 report attempts")
+          replace_once('"phase_2_complete": phase2_attempts in (0,3),',
+                       '"phase_2_eligible_metrics": phase2_eligible, '
+                       '"phase_2_unhandled_metrics": phase2_unhandled_metrics, '
+                       '"phase_2_complete": (not phase2_unhandled_metrics and all('
+                       'phase2_metric_attempts.get(name,0)==3 for name in phase2_eligible)),',
                        "phase2 complete")
 
           compile(s, str(wrapper) + "<patched>", "exec")
