@@ -234,13 +234,13 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
             engine, factor=8
         )
         try:
-            smooth = engine._render_font_outline("probe.ttf", "5", 88)
             unchanged = engine._render_font_outline("probe.ttf", "7", 88)
             expected_7 = original_render("probe.ttf", "7", 88)
             self.assertTrue(np.array_equal(unchanged, expected_7))
-            self.assertEqual([88], engine.requested_heights[-1:])
+            self.assertEqual(88, engine.requested_heights[-1])
+            smooth = engine._render_font_outline("probe.ttf", "5", 88)
             self.assertEqual((88, hard.shape[1]), smooth.shape)
-            self.assertEqual([704], engine.requested_heights[-1:])
+            self.assertEqual(704, engine.requested_heights[-1])
             report = adapter._measure_edge_jaggedness(smooth)
             self.assertTrue(report["pass"], report)
             self.assertGreaterEqual(
