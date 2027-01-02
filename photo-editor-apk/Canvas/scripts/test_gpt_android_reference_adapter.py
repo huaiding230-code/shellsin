@@ -656,8 +656,27 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
             self.assertIn("LICENSE-fonts-inter.txt", names)
             font_map = json.loads(archive.read("font_paths.json"))
             self.assertIn("inter_display_medium.otf", font_map["5"])
-            self.assertEqual("camera_timestamp_reference_5.png", font_map["5"][0])
+            self.assertNotIn("camera_timestamp_reference_5.png", font_map["5"])
+            self.assertTrue(all(
+                Path(item).suffix.lower() in {".ttf", ".otf", ".ttc"}
+                for candidates in font_map.values() for item in candidates
+            ))
             self.assertIn("camera_timestamp_reference_5.png", names)
+
+    def test_raster_reference_images_are_filtered_out_of_font_candidates(self):
+        payload = json.dumps({
+            "5": [
+                "camera_timestamp_reference_5.png",
+                "inter_display_medium.otf",
+            ],
+            "7": ["roboto_light.ttf"],
+        })
+        filtered_json, rejected = watermark_pipeline._filter_raster_assets_from_font_map(payload)
+        filtered = json.loads(filtered_json)
+        self.assertEqual(["inter_display_medium.otf"], filtered["5"])
+        self.assertEqual(["roboto_light.ttf"], filtered["7"])
+        self.assertEqual(1, len(rejected))
+        self.assertEqual("raster_asset_is_not_a_font", rejected[0]["reason"])
 
     def test_camera_watermark_route_payload_is_patched_version(self):
         # The module verifies this digest before exec, then deliberately drops
