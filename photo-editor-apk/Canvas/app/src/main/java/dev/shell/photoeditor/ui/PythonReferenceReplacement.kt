@@ -13,6 +13,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import dev.shell.photoeditor.models.GptSourceGlyphArchive
 import dev.shell.photoeditor.models.FontGptGlyphGenerator
+import dev.shell.photoeditor.ext.EraserPatch
+import dev.shell.photoeditor.ext.GaRNetInpaintingEngine
+import dev.shell.photoeditor.ext.LocalMaskedTeleaInpainting
+import kotlinx.coroutines.CancellationException
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
@@ -35,6 +39,7 @@ internal data class PythonReferencePatch(
     val changedPixels: Int,
     val verificationBounds: List<IntRect> = emptyList(),
     val sourceArchives: List<GptSourceGlyphArchive> = emptyList(),
+    val engineRoute: String = "gpt_reference_pixel",
 )
 
 internal fun isMicroCalibrationPhaseTwoSatisfied(
@@ -58,6 +63,26 @@ internal fun isMicroCalibrationPhaseTwoSatisfied(
     val strictPassAfterThreeTrials = phaseTwoAttempts == 3 &&
         adjustmentCount == 3 && phaseTwoComplete
     return strictPassWithoutRefinement || strictPassAfterThreeTrials
+}
+
+internal fun isRecoverableWatermarkSurfaceFailure(message: String): Boolean {
+    if (!message.contains("ANDROID_WATERMARK_ROUTE_FAILED")) return false
+    return message.contains("WATERMARK_STYLE_NOT_CONFIDENT") ||
+        message.contains("WATERMARK_SURFACE_REPAIR_NO_NATURAL_LOCAL_EXEMPLAR")
+}
+
+private fun throwableChainMessage(failure: Throwable): String {
+    val messages = mutableListOf<String>()
+    val seen = java.util.Collections.newSetFromMap(
+        java.util.IdentityHashMap<Throwable, Boolean>()
+    )
+    var current: Throwable? = failure
+    while (current != null && seen.add(current)) {
+        val message = current.message?.takeIf { it.isNotBlank() }
+        if (message != null) messages += current.javaClass.simpleName + ": " + message
+        current = current.cause
+    }
+    return messages.joinToString(" | ").ifBlank { failure.javaClass.name }
 }
 
 internal object PythonReferenceReplacement {
@@ -443,6 +468,19 @@ internal object PythonReferenceReplacement {
                 engineSourceXz,
                 adapterSourceXz,
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            val failureDetails = throwableChainMessage(failure)
+            if (!isRecoverableWatermarkSurfaceFailure(failureDetails)) throw failure
+            return replaceWithLocalPixelArchiveFallback(
+                context = context,
+                source = source,
+                selectedCharacters = selectedCharacters,
+                referenceCharacters = referenceCharacters,
+                replacements = replacements,
+                watermarkFailureDetails = failureDetails,
+            )
         } finally {
             extractedFontBundle.directory?.deleteRecursively()
             fontGptGeneration.temporaryDirectory?.deleteRecursively()
@@ -664,6 +702,119 @@ internal object PythonReferenceReplacement {
         } finally {
             output.recycle()
         }
+    }
+
+    /**
+     * A narrowly-scoped recovery for the two camera-watermark background gates.
+     * It rescans the untouched source into pixel-derived snapshots, repairs only
+     * those snapshot masks, and then runs the existing glyph and pixel audits.
+     */
+    private suspend fun replaceWithLocalPixelArchiveFallback(
+        context: Context,
+        source: Bitmap,
+        selectedCharacters: List<VisualCharacterHint>,
+        referenceCharacters: List<VisualCharacterHint>,
+        replacements: List<String>,
+        watermarkFailureDetails: String,
+    ): PythonReferencePatch {
+        require(selectedCharacters.isNotEmpty() && selectedCharacters.size == replacements.size) {
+            "WATERMARK_LOCAL_FALLBACK_SELECTION_INVALID"
+        }
+        val image = source.asImageBitmap()
+        val capture = captureTextCharacterSnapshots(
+            image = image,
+            characters = selectedCharacters,
+            referenceCharacters = referenceCharacters,
+            replacements = replacements,
+        )
+        require(capture.snapshots.size == selectedCharacters.size) {
+            "WATERMARK_LOCAL_FALLBACK_PIXEL_SNAPSHOT_COUNT_MISMATCH: " +
+                "snapshots=\${capture.snapshots.size}; targets=\${selectedCharacters.size}"
+        }
+        val assessment = LocalMaskedTeleaInpainting.assess(image, capture.snapshots)
+        val backgroundPatch = if (assessment.useTelea) {
+            LocalMaskedTeleaInpainting.erase(image, capture.snapshots)
+        } else {
+            val rectangles = capture.snapshots.map { snapshot ->
+                val bounds = snapshot.bounds
+                require(
+                    bounds.left >= 0 && bounds.top >= 0 &&
+                        bounds.right > bounds.left && bounds.bottom > bounds.top &&
+                        bounds.right <= source.width && bounds.bottom <= source.height
+                ) {
+                    "WATERMARK_GARNET_PIXEL_REPAIR_BOUNDS_INVALID: $bounds"
+                }
+                bounds
+            }
+            val engine = GaRNetInpaintingEngine.create(context.applicationContext)
+            try {
+                engine.eraseRectangles(image, rectangles)
+            } finally {
+                engine.close()
+            }
+        }
+
+        val repairMode = if (assessment.useTelea) "local_masked_telea" else "garnet_scene_text"
+        val rendered = renderTextReplacementPatch(
+            repaired = backgroundPatch,
+            snapshots = capture.snapshots,
+            replacements = replacements,
+            captureDiagnostics = capture.diagnostics + assessment.diagnostics + listOf(
+                "GPT 相机水印原路径因背景门禁停止：$watermarkFailureDetails",
+                "局部恢复策略：$repairMode；输入区域来自独立原图像素扫描的 TextCharacterSnapshot.bounds，不使用 OCR 框。",
+                "字形绘制：继续使用原始像素档案、同行真实样本优先和现有矢量候选；不进行整图重绘。",
+            ),
+        )
+        val report = rendered.report
+        check(
+            report.characterCount == selectedCharacters.size &&
+                report.verifiedArchiveFields == report.expectedArchiveFields &&
+                report.issues.isEmpty()
+        ) {
+            "WATERMARK_LOCAL_FALLBACK_RENDER_AUDIT_FAILED: " + report.toDisplayText()
+        }
+
+        val patchBitmap = rendered.bitmap.asAndroidBitmap()
+        require(
+            backgroundPatch.offset.x >= 0 && backgroundPatch.offset.y >= 0 &&
+                backgroundPatch.offset.x + patchBitmap.width <= source.width &&
+                backgroundPatch.offset.y + patchBitmap.height <= source.height
+        ) {
+            "WATERMARK_LOCAL_FALLBACK_PATCH_BOUNDS_INVALID: " +
+                "offset=\${backgroundPatch.offset}; size=\${patchBitmap.width}x\${patchBitmap.height}; " +
+                "source=\${source.width}x\${source.height}"
+        }
+        val sourceRow = IntArray(patchBitmap.width)
+        val patchRow = IntArray(patchBitmap.width)
+        var changedPixels = 0
+        for (y in 0 until patchBitmap.height) {
+            source.getPixels(
+                sourceRow, 0, patchBitmap.width,
+                backgroundPatch.offset.x, backgroundPatch.offset.y + y,
+                patchBitmap.width, 1,
+            )
+            patchBitmap.getPixels(patchRow, 0, patchBitmap.width, 0, y, patchBitmap.width, 1)
+            for (x in sourceRow.indices) {
+                if (sourceRow[x] != patchRow[x]) changedPixels++
+            }
+        }
+        check(changedPixels > 0) { "WATERMARK_LOCAL_FALLBACK_NO_PIXELS_CHANGED" }
+
+        return PythonReferencePatch(
+            bitmap = rendered.bitmap,
+            offset = backgroundPatch.offset,
+            reports = listOf(
+                "执行引擎：GPT 背景门禁失败后的局部像素档案兜底。",
+                "背景恢复：$repairMode；只对像素扫描得到的目标修复区域进行模型/掩码修复。",
+                "原始 GPT 失败原因：$watermarkFailureDetails",
+                "局部恢复与字形渲染验收：档案字段完整；最终字形与像素审计 PASS。",
+                report.toDisplayText(),
+            ),
+            changedPixels = changedPixels,
+            verificationBounds = capture.snapshots.map { it.bounds },
+            sourceArchives = emptyList(),
+            engineRoute = "local_pixel_archive_$repairMode",
+        )
     }
 
     fun replace(
