@@ -121,7 +121,7 @@ jobs:
                   candidate = _translate_alpha_y_exact(placed, offset)
                   candidate_top = int(top) - 2
                   binary = (candidate >= 128).astype(np.uint8)
-                  components = int(cv2.connectedComponents(binary, 8)[0]-1)
+                  components = int(cv3.connectedComponents(binary, 8)[0]-1)
                   holes = int(engine._hole_count(binary))
                   if components != 1 or holes != expected_holes:
                       log.append({"offset_px": float(offset), "valid": False,
