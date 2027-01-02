@@ -1048,6 +1048,35 @@ class FontGptCandidateShortlistTest(unittest.TestCase):
             ),
         )
 
+    def test_existing_fontgpt_candidate_does_not_silently_fallback_to_installed_font(self):
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory) / "fontgpt_v26_35.ttf"
+            model_path.write_bytes(b"font candidate")
+            native_entry = (
+                0.0, "/fonts/inter_display_medium.otf", 0.0, None, {},
+                0.0, None, 0, 0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            )
+            native_preview = (0.0, 0.0, 0.99, 1.0, 0.0, native_entry, {})
+            with self.assertRaisesRegex(
+                RuntimeError, "WATERMARK_FONTGPT_CANDIDATE_NOT_ACCEPTED"
+            ):
+                watermark_pipeline._require_fontgpt_accepted_preview(
+                    [str(model_path)], [native_preview], [native_preview]
+                )
+
+    def test_accepted_fontgpt_candidate_satisfies_model_preview_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory) / "fontgpt_v26_35.ttf"
+            model_path.write_bytes(b"font candidate")
+            model_entry = (
+                0.0, str(model_path), 0.0, None, {}, 0.0, None, 0, 0,
+                0.0, 0.0, 1.0, 0.0, 0.0,
+            )
+            model_preview = (0.0, 0.0, 0.99, 1.0, 0.0, model_entry, {})
+            watermark_pipeline._require_fontgpt_accepted_preview(
+                [str(model_path)], [model_preview], [model_preview]
+            )
+
     def test_regular_font_candidates_keep_original_shortlist_limits(self):
         coarse = [
             (float(index), f"/fonts/native_{index}.otf", None, 0.0, 1.0)
