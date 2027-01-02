@@ -402,3 +402,5 @@ jobs:
           git add photo-editor-apk/Canvas/scripts/gpt_android_watermark_pipeline.py
           git commit -m "Fix independent camera watermark baseline and center refinement v2"
           git push origin HEAD:photo-editor-apk
+
+# Force the verified source patch run
