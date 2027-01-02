@@ -308,12 +308,12 @@ jobs:
           geometry_gate = "        if new_box[2] != int(target_core_box[2]) or new_box[3] != int(target_core_box[3]):"
           if geometry_gate not in s:
               raise SystemExit("Patch anchor not found: subpixel height parity")
-          geometry_replacement = """          rendered_core_height_error = abs(float(new_box[3]) - float(target_core_box[3]))
-          cap_height_final = _subpixel_alpha_y_cap_height(placed)
-          cap_height_drift = abs(cap_height_final-cap_height_reference)
-          height_raster_parity_ok = (rendered_core_height_error <= 1.0 and cap_height_drift < 0.1)
-          if new_box[2] != int(target_core_box[2]) or not height_raster_parity_ok:"""
-          geometry_replacement = textwrap.indent(textwrap.dedent(geometry_replacement), "        ")
+          geometry_replacement = "\\n".join([
+              "        cap_height_final = _subpixel_alpha_y_cap_height(placed)",
+              "        cap_height_drift = abs(cap_height_final-cap_height_reference)",
+              "        height_raster_parity_ok = (rendered_core_height_error <= 1.0 and cap_height_drift < 0.1)",
+              "        if new_box[2] != int(target_core_box[2]) or not height_raster_parity_ok:",
+          ])
           s = s.replace(geometry_gate, geometry_replacement, 1)
           replace_once('"height_error_px": rendered_core_height_error,',
                        '"height_error_px": rendered_core_height_error, '
