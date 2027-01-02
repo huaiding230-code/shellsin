@@ -30,6 +30,20 @@ def payload(prefix, count):
     return base64.b64decode(encoded)
 
 
+def _valid_final_edge_jaggedness():
+    # Synthetic report for calibration-contract tests; the production report
+    # is measured from the final composited alpha patch by the adapter.
+    return {
+        "method": "final_white_core_boundary_and_diagonal_coverage",
+        "edge_boundary_samples": 120,
+        "antialias_coverage_ratio": 0.24,
+        "diagonal_boundary_samples": 80,
+        "diagonal_antialias_coverage_ratio": 0.42,
+        "partial_gray_level_count": 18,
+        "pass": True,
+    }
+
+
 class RealReceiptBindingTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -300,6 +314,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
 
     def test_strict_final_precision_does_not_run_extra_attempts(self):
         report = {
+            "edge_jaggedness": _valid_final_edge_jaggedness(),
             "initial_errors": {
                 "binary_stroke": 0.0, "edge_profile_mae": 0.0005,
                 "baseline_error_px": 0.0, "center_error_px": 0.0,
@@ -366,6 +381,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
 
     def test_near_miss_can_pass_current_gate_without_faking_phase2_completion(self):
         report = {
+            "edge_jaggedness": _valid_final_edge_jaggedness(),
             "initial_errors": {
                 "binary_stroke": 0.0, "edge_profile_mae": 0.02,
                 "baseline_error_px": 0.0, "center_error_px": 0.0,
@@ -386,6 +402,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
 
     def test_incomplete_phase2_log_never_claims_final_precision(self):
         report = {
+            "edge_jaggedness": _valid_final_edge_jaggedness(),
             "initial_errors": {
                 "binary_stroke": 0.0, "edge_profile_mae": 0.02,
                 "baseline_error_px": 0.0, "center_error_px": 0.0,
@@ -434,6 +451,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
             for index in range(1, 4)
         ]
         report = {
+            "edge_jaggedness": _valid_final_edge_jaggedness(),
             "initial_errors": {
                 "binary_stroke": 0.0, "edge_profile_mae": 0.001193,
                 "baseline_error_px": 0.0, "center_error_px": 0.050373,
@@ -453,6 +471,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
 
     def test_002px_is_current_phase_pass_but_final_precision_pending(self):
         report = {
+            "edge_jaggedness": _valid_final_edge_jaggedness(),
             "initial_errors": {
                 "binary_stroke": 0.0, "edge_profile_mae": 0.02,
                 "baseline_error_px": 0.0, "center_error_px": 0.0,
@@ -475,6 +494,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
 
     def test_error_above_01px_requires_first_and_second_stage_repairs(self):
         report = {
+            "edge_jaggedness": _valid_final_edge_jaggedness(),
             "initial_errors": {
                 "binary_stroke": 0.0, "edge_profile_mae": 0.12,
                 "baseline_error_px": 0.0, "center_error_px": 0.0,
@@ -498,6 +518,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
 
     def test_error_above_01px_fails_without_real_first_stage_trials(self):
         report = {
+            "edge_jaggedness": _valid_final_edge_jaggedness(),
             "initial_errors": {
                 "binary_stroke": 0.0, "edge_profile_mae": 0.12,
                 "baseline_error_px": 0.0, "center_error_px": 0.0,
@@ -518,6 +539,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
 
     def test_error_between_thresholds_requires_second_stage_and_final_precision(self):
         report = {
+            "edge_jaggedness": _valid_final_edge_jaggedness(),
             "initial_errors": {
                 "binary_stroke": 0.0, "edge_profile_mae": 0.05,
                 "baseline_error_px": 0.0, "center_error_px": 0.0,
@@ -539,6 +561,7 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
 
     def test_exact_001px_is_current_phase_pass_not_final_precision(self):
         report = {
+            "edge_jaggedness": _valid_final_edge_jaggedness(),
             "initial_errors": {
                 "binary_stroke": 0.0, "edge_profile_mae": 0.01,
                 "baseline_error_px": 0.0, "center_error_px": 0.0,
