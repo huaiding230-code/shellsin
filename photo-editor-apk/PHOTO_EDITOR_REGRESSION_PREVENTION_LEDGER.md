@@ -655,3 +655,12 @@
 - 同组反向测试确认硬阶梯轮廓仍然会被拒绝；额外验证上下文渲染框与实际目标不匹配时明确报错。
 - 本地相关 Python 回归：4 项新测试全部通过；FontGPT 单字 TTF 构建测试通过。依赖仓库拆分模型资产的两组适配器整合测试在本地裁剪包中因缺少 gpt_reference_parts/*.b64 未能运行，交由正式 CI 完整执行。
 - 正式 CI 与同一张 3008×4000 原图的真机复测结果，以本次提交后的构建及用户实测为准。
+
+
+## 23. Camera watermark edge generation must be audited before compositing
+
+The final PNG must not be used to reconstruct glyph alpha for the edge-quality gate. White watermark glyphs can sit on near-white photo regions; when foreground/background differ by only a few gray levels, RGB-to-alpha inversion becomes underdetermined and may report only a handful of samples even when the actual generated mask is smooth.
+
+The watermark route now retains the exact final rendered glyph alpha mask and its placement origin alongside the compositor context. Edge coverage, diagonal coverage, and partial gray-level count are measured directly from that mask before background and shadow compositing. Final PNG encoding remains lossless and is checked separately; it is not reverse-engineered into a replacement mask.
+
+Camera-watermark font outlines are rasterized at 16x target resolution and area-downsampled once before subpixel placement. The regression tests cover smooth vector-rasterized edges and reject hard staircase masks using the pre-composite alpha directly. This is limited to the camera-watermark route and does not change receipt processing.
