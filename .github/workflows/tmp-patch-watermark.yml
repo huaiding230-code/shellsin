@@ -406,3 +406,5 @@ jobs:
 # Force the verified source patch run
 
 # Rerun after source-string indentation correction
+
+# exact-line geometry insertion
