@@ -7,6 +7,8 @@ import dev.shell.photoeditor.ui.PythonReferencePixelScan
 import dev.shell.photoeditor.ui.VisualCharacterHint
 import dev.shell.photoeditor.ui.scanPixelTextAndAssociateVisualHints
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.opencv.core.CvType
@@ -282,12 +284,8 @@ internal object FontGptGlyphGenerator {
             return FontGptGenerationResult(emptyMap(), reports, null)
         }
 
-        // The current FP32 graph has no KV cache and must not be initialized
-        // inside an interactive replacement transaction on mobile.
-        if (!shouldRunInlineOnnxRuntime()) {
-            reports += "FontGPT：运行时策略关闭；本次不生成模型字形。"
-            return FontGptGenerationResult(emptyMap(), reports, null)
-        }
+        // Cache-aware FP32 inference is the normal mobile path. Legacy full-prefix
+        // packages remain supported below with a deliberately smaller token cap.
         reports += "FontGPT：开始实际模型字形生成；权重=${model.name}；缓存解码优先；最多 900 Token/目标（旧版模型 64）；单批推理预算 45 秒。"
 
         val outputDirectory = File(context.cacheDir, "fontgpt-candidates-" + System.nanoTime())
@@ -342,17 +340,21 @@ internal object FontGptGlyphGenerator {
                             gapPx = gap,
                         )
                     }
-                    val decoded = codec.generate(
-                        runtime = runtime,
-                        references = referenceGlyphs,
-                        target = target,
-                        maxNewTokens = if (runtime.supportsKvCache) {
-                            MAX_MODEL_NEW_TOKENS
-                        } else {
-                            LEGACY_MODEL_NEW_TOKENS
-                        },
-                        maxDurationMillis = remainingMillis,
-                    )
+                    // ONNX session.run is synchronous. Keep every token step off
+                    // the UI dispatcher so progress animations and cancellation remain responsive.
+                    val decoded = withContext(Dispatchers.IO) {
+                        codec.generate(
+                            runtime = runtime,
+                            references = referenceGlyphs,
+                            target = target,
+                            maxNewTokens = if (runtime.supportsKvCache) {
+                                MAX_MODEL_NEW_TOKENS
+                            } else {
+                                LEGACY_MODEL_NEW_TOKENS
+                            },
+                            maxDurationMillis = remainingMillis,
+                        )
+                    }
 
                     val contourJson = JSONArray()
                     decoded.contours.forEach { contour ->
@@ -407,8 +409,6 @@ internal object FontGptGlyphGenerator {
 
     private fun isPrintableAscii(hint: VisualCharacterHint): Boolean =
         hint.text.singleOrNull()?.code?.let { it in 0x21..0x7e } == true
-
-    private fun shouldRunInlineOnnxRuntime(): Boolean = true
 
     private fun isUsableHint(hint: VisualCharacterHint): Boolean {
         val character = hint.text.singleOrNull() ?: return false
