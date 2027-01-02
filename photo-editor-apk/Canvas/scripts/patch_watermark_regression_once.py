@@ -96,8 +96,8 @@ source = replace_once(
 )
 source = replace_once(
     source,
-    '                  phase2_metric_logs["center_error_px"] = list(phase2_x["candidate_log"])\n'
-    '                  phase2_offsets = list(phase2_x["offsets"])\n',
+    '                phase2_metric_logs["center_error_px"] = list(phase2_x["candidate_log"])\n'
+    '                phase2_offsets = list(phase2_x["offsets"])\n',
     '                  phase2_metric_logs["center_error_px"] = list(phase2_x["candidate_log"])\n'
     '                  phase2_metric_success["center_error_px"] = True\n'
     '                  phase2_offsets = list(phase2_x["offsets"])\n',
@@ -105,8 +105,8 @@ source = replace_once(
 )
 source = replace_once(
     source,
-    '                  phase2_metric_logs["baseline_error_px"] = list(phase2_y["candidate_log"])\n'
-    '                  placed = phase2_y["placed"]\n',
+    '                phase2_metric_logs["baseline_error_px"] = list(phase2_y["candidate_log"])\n'
+    '                placed = phase2_y["placed"]\n',
     '                  phase2_metric_logs["baseline_error_px"] = list(phase2_y["candidate_log"])\n'
     '                  phase2_metric_success["baseline_error_px"] = bool(phase2_y.get("safe_candidate_found", False))\n'
     '                  placed = phase2_y["placed"]\n',
