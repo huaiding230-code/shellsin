@@ -1118,7 +1118,7 @@ def _measure_final_output_edge_jaggedness(output_bgr, bbox_xywh):
 
     # Median background estimation suppresses camera texture while preserving
     # the subpixel transition visible at the actual white-core boundary.
-    local_background = cv2.medianBlur(gray_u8, 7).astype(np.float32)
+    local_background = cv2.medianBlur(gray_u8, 9).astype(np.float32)
     denominator = np.maximum(8.0, np.abs(foreground_level - local_background))
     if bright_foreground:
         alpha = (gray - local_background) / denominator
@@ -1177,7 +1177,7 @@ def _measure_final_output_edge_jaggedness(output_bgr, bbox_xywh):
         "foreground_polarity": polarity,
         "background_median_gray": round(background_level, 3),
         "foreground_reference_gray": round(foreground_level, 3),
-        "local_background_filter_ksize": 7,
+        "local_background_filter_ksize": 9,
         "edge_boundary_samples": int(edge_values.size),
         "antialias_coverage_ratio": round(coverage_ratio, 6),
         "diagonal_boundary_samples": int(diagonal_values.size),

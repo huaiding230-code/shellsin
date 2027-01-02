@@ -262,7 +262,7 @@ def test_final_output_readback_rejects_hard_staircase_and_accepts_smooth_digit()
     high = np.zeros((height * 8, width * 8), dtype=np.uint8)
     cv2.putText(
         high, "5", (22 * 8, 70 * 8), cv2.FONT_HERSHEY_SIMPLEX,
-        1.55 * 8, 4 * 8, 255, cv2.LINE_8
+        1.55 * 8, 255, 4 * 8, cv2.LINE_8
     )
     smooth = cv2.resize(
         high, (width, height), interpolation=cv2.INTER_AREA
@@ -293,7 +293,7 @@ def test_missing_edge_report_is_measured_from_actual_final_output_png():
     high = np.zeros((height * 8, width * 8), dtype=np.uint8)
     cv2.putText(
         high, "5", (22 * 8, 70 * 8), cv2.FONT_HERSHEY_SIMPLEX,
-        1.55 * 8, 4 * 8, 255, cv2.LINE_8
+        1.55 * 8, 255, 4 * 8, cv2.LINE_8
     )
     alpha = cv2.resize(high, (width, height), interpolation=cv2.INTER_AREA)
     coverage = alpha.astype(np.float32)[:, :, None] / 255.0
