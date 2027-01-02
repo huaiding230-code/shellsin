@@ -423,3 +423,31 @@
 - `build-photo-editor.yml` 已将该脚本接入原有 Python/Android 回归门禁。
 - 正式 APK 工作流 #1027（run `53227195407`）正在执行；截至本记录更新时，FontGPT 模型构建已运行，APK regression 和签名 APK 尚未完成。
 - 以上源码通过不等于真机已验证。手机上的原图 `2→5` 仍需使用新 APK 做真实图片复测；当前不得记作真机视觉通过。
+
+
+## 12. 2027-01-02：修复 #1031 回归失败并补齐双轴验收
+
+### 已确认的失败根因
+
+- APK 工作流 #1031（run `53227838559`）的 Kotlin/Android 单测成功，但 Python glyph regression 失败。
+- 导入 `gpt_android_watermark_pipeline.py` 时，旧的 cap-height 包装器引用了生产内核中并不存在的 `_load_watermark_glyph_outline`，导致模块导入 `NameError`。已移除这段孤立包装，不再伪造一个字体轮廓加载函数。
+- Phase-1 垂直修复函数中有 `cv3.connectedComponents` 拼写错误，已改为 `cv2.connectedComponents`。
+- 垂直亚像素平移会在 alpha 画布顶部/底部各增加 2 px 保护边；Phase-2 基线测量此前没有扣除顶部保护边，现已将候选原点补偿为 `top - 2`，避免把保护边计入真实基线。
+
+### 双轴调度与验收器修正
+
+- Phase 1 中心和基线独立计数；两项都需要修复时最多合计 6 次（每轴 3 次），但每个指标自身仍最多 3 次。
+- Phase 2 的中心和基线继续独立调度；两项都进入 `0.01–<0.1 px` 时最多合计 6 次（每指标 3 次）。
+- 验收器不再把总尝试数固定限制为 3；改为核对每个指标实际执行次数、是否选中安全候选、对应调整日志数量和完成状态。
+- 初始误差报告改为记录修复前的原始中心/基线/笔画/边缘误差，不能再把 Phase-1 后残差误记为初始误差。
+- 第二阶段若三次都未找到安全候选，即使计数为 3 也不得记作完成；未达门槛继续失败关闭。
+- 新增回归覆盖：0.5 px 基线第一阶段、基线仍失败时中心仍执行第二阶段、Phase-2 只修中心、中心与基线同时执行 Phase-2 六次的验收器场景。
+
+### 本次源码与构建校验状态
+
+- 修复后的内嵌生产源码 SHA-256：`888e159895432203f065931d065884432f40ccf4b478415db01ce0f06ff47f1b`；源码大小 141,837 bytes；gzip payload 34,374 bytes。
+- 一次性修复工作流 #53230119896：**SUCCESS**；输出 `CAMERA_WATERMARK_TWO_THRESHOLD_CALIBRATION_PASS` 和 `WATERMARK_MODULE_IMPORT_PASS`，随后自动提交生产源码并清理临时补丁脚本。
+- 字体包构建器已更新为同一 SHA-256，避免新内核被旧哈希白名单拒绝。
+- Android adapter 回归已移动到 Gradle `testDebugUnitTest` 之后运行，因为它使用的 `gpt_reference_parts` 由 Gradle `assembleGptReferencePayloads` 生成。
+- 正式 APK 工作流 #1037（run `53230191584`，提交 `11450c3db4f1965fa74d45ef2d58380795ef52e2`）截至本节更新时已通过模型导出、字体资源、内核哈希校验及 Android SDK/OpenCV 准备；Python/Android 回归步骤仍在运行。签名 APK 尚未完成。
+- 本节属于代码和 CI 状态记录，不代表 OnePlus 9 Pro 真机上 `2→5` 已通过视觉验收；必须在新 APK 安装后再复测原图。
