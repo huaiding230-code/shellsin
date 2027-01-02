@@ -191,23 +191,13 @@ def patch_embedded_camera_watermark_route():
     try:
         encoded = "".join(re.findall(r'"([A-Za-z0-9+/=]+)"', match.group(2)))
         original_source = gzip.decompress(base64.b64decode(encoded, validate=True))
-        patch_bytes = gzip.decompress(base64.b64decode("".join(ROUTE_PATCH_B64.split()), validate=True))
-        patch_text = patch_bytes.decode("utf-8")
     except Exception as failure:
-        raise SystemExit(f"GPT_CAMERA_WATERMARK_PATCH_DECODE_FAILED: {failure}")
+        raise SystemExit(f"GPT_CAMERA_WATERMARK_SOURCE_DECODE_FAILED: {failure}")
     if hashlib.sha256(original_source).hexdigest() != EMBEDDED_WATERMARK_SOURCE_SHA256:
         raise SystemExit("GPT_CAMERA_WATERMARK_BASE_SOURCE_HASH_MISMATCH")
-    with tempfile.TemporaryDirectory(prefix="gpt-camera-watermark-") as tmp:
-        route_path = Path(tmp) / "android_watermark_route.py"
-        route_path.write_bytes(original_source)
-        result = subprocess.run(
-            ["patch", "--silent", str(route_path)],
-            input=patch_text, text=True, capture_output=True,
-        )
-        if result.returncode != 0:
-            raise SystemExit("GPT_CAMERA_WATERMARK_PATCH_APPLY_FAILED: " + (result.stderr or result.stdout).strip())
-        patched_source = route_path.read_bytes()
-    patched_text = patched_source.decode("utf-8")
+    # The engine source evolved after the old context-sensitive patch was written.
+    # Apply the bounded halo-support change directly to the current embedded source.
+    patched_text = original_source.decode("utf-8")
     route_start = patched_text.find("def _bright_core")
     route_end = patched_text.find("\ndef ", route_start + 1)
     if route_start < 0:
