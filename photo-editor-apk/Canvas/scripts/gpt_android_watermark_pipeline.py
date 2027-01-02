@@ -904,14 +904,54 @@ def _load_watermark_glyph_outline(engine, template_path, char, cap_height):
     return alpha
 
 
+def _filter_raster_assets_from_font_map(font_paths_json):
+    """Remove raster image assets from a map consumed by the TTF/OTF renderer."""
+    if font_paths_json is None or font_paths_json == "" or font_paths_json == b"":
+        return font_paths_json, []
+    try:
+        raw = (
+            font_paths_json.decode("utf-8")
+            if isinstance(font_paths_json, (bytes, bytearray))
+            else str(font_paths_json)
+        )
+        font_map = json.loads(raw)
+    except Exception as failure:
+        raise RuntimeError("WATERMARK_FONT_MAP_JSON_INVALID: " + str(failure)) from failure
+    if not isinstance(font_map, dict):
+        raise RuntimeError("WATERMARK_FONT_MAP_ROOT_NOT_OBJECT")
+
+    raster_extensions = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+    filtered = {}
+    rejected = []
+    for character, candidates in font_map.items():
+        if not isinstance(candidates, (list, tuple)):
+            raise RuntimeError(
+                "WATERMARK_FONT_MAP_CANDIDATES_INVALID: " + str(character)
+            )
+        accepted = []
+        for candidate in candidates:
+            path = str(candidate)
+            extension = os.path.splitext(path)[1].lower()
+            if extension in raster_extensions:
+                rejected.append({"character": str(character), "path": path,
+                                 "reason": "raster_asset_is_not_a_font"})
+            else:
+                accepted.append(path)
+        filtered[str(character)] = accepted
+    return json.dumps(filtered, ensure_ascii=False), rejected
+
+
 _original_replace_batch_from_android_bytes = replace_batch_from_android_bytes
 
 
 def replace_batch_from_android_bytes(engine, encoded_image, requests_json,
                                      ocr_hints_json, font_paths_json=""):
     try:
+        safe_font_paths_json, rejected_raster_assets = (
+            _filter_raster_assets_from_font_map(font_paths_json)
+        )
         result = _original_replace_batch_from_android_bytes(
-            engine, encoded_image, requests_json, ocr_hints_json, font_paths_json
+            engine, encoded_image, requests_json, ocr_hints_json, safe_font_paths_json
         )
     except Exception as failure:
         message = str(failure)
@@ -926,6 +966,11 @@ def replace_batch_from_android_bytes(engine, encoded_image, requests_json,
         if not isinstance(calibration, dict):
             raise RuntimeError("WATERMARK_MICRO_CALIBRATION_MISSING")
         gate_results.append(validate_final_calibration(calibration))
+    report["font_map_safety"] = {
+        "rejected_raster_asset_count": len(rejected_raster_assets),
+        "rejected_raster_assets": rejected_raster_assets,
+        "reason": "raster_reference_images_are_not_font_files",
+    }
     report["two_threshold_gate"] = {
         "current_stage_threshold_px": 0.1,
         "strict_threshold_px": 0.01,
