@@ -353,7 +353,7 @@ jobs:
                        '"phase_2_required_attempts": 3 * len(phase2_eligible), '
                        '"phase_2_metric_logs": phase2_metric_logs,',
                        "phase2 report attempts")
-          replace_once('"phase_2_complete": phase2_attempts in (0,3),',
+          replace_once('"phase_2_complete": phase2_attempts in (0, 3),',
                        '"phase_2_eligible_metrics": phase2_eligible, '
                        '"phase_2_unhandled_metrics": phase2_unhandled_metrics, '
                        '"phase_2_complete": (not phase2_unhandled_metrics and all('
