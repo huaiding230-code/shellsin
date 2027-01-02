@@ -206,6 +206,49 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         self.assertTrue(callable(watermark_pipeline.replace_batch_from_android_bytes))
         self.assertEqual(0.01, 0.01)
 
+    def test_light_photo_watermark_renderer_uses_8x_font_rasterization(self):
+        class ProbeEngine:
+            def __init__(self):
+                self.requested_heights = []
+
+            def _render_font_outline(self, font_path, glyph_char, cap_height):
+                self.requested_heights.append(int(cap_height))
+                height = int(cap_height)
+                width = max(1, int(round(height * 0.72)))
+                alpha = np.zeros((height, width), dtype=np.uint8)
+                cv2.putText(
+                    alpha, glyph_char,
+                    (int(round(height * 0.10)), int(round(height * 0.82))),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    height / 44.0, 255, max(1, int(round(height / 11.0))),
+                    cv2.LINE_8,
+                )
+                return alpha
+
+        engine = ProbeEngine()
+        original_render = engine._render_font_outline
+        hard = original_render("probe.ttf", "5", 88)
+        self.assertFalse(adapter._measure_edge_jaggedness(hard)["pass"])
+
+        restore = adapter._install_watermark_font_outline_supersampling(
+            engine, factor=8
+        )
+        try:
+            smooth = engine._render_font_outline("probe.ttf", "5", 88)
+            self.assertEqual((88, hard.shape[1]), smooth.shape)
+            self.assertEqual([704], engine.requested_heights[-1:])
+            report = adapter._measure_edge_jaggedness(smooth)
+            self.assertTrue(report["pass"], report)
+            self.assertGreaterEqual(
+                report["diagonal_antialias_coverage_ratio"], 0.18
+            )
+        finally:
+            restore()
+
+        self.assertFalse(
+            getattr(engine._render_font_outline, "_android_watermark_supersampled", False)
+        )
+
     def test_missing_same_row_native_donor_selects_independent_font_fallback(self):
         failure = RuntimeError(
             "WATERMARK_SAME_ROW_NATIVE_DONOR_MISSING target=2 replacement=5 "

@@ -497,6 +497,36 @@ def _render_font_outline_supersampled(render_outline, font_path, char, height, f
     )
 
 
+def _install_watermark_font_outline_supersampling(engine, factor=8):
+    """Temporarily rasterize camera-watermark vector fonts above output resolution.
+
+    The light-photo watermark route uses the same font-outline renderer as the
+    reference engine, but it can reach that renderer outside the sparse selector.
+    Apply 8x rasterization for the route itself, then area-filter to final pixels.
+    The returned callback restores the original bound method after the route.
+    """
+    current_renderer = engine._render_font_outline
+    base_renderer = getattr(
+        current_renderer, "_android_base_font_renderer", current_renderer
+    )
+    scale = max(2, int(factor))
+
+    def supersampled_renderer(font_path, glyph_char, cap_height):
+        return _render_font_outline_supersampled(
+            base_renderer, font_path, glyph_char, cap_height, factor=scale
+        )
+
+    supersampled_renderer._android_base_font_renderer = base_renderer
+    supersampled_renderer._android_watermark_supersampled = True
+    engine._render_font_outline = supersampled_renderer
+
+    def restore():
+        if engine._render_font_outline is supersampled_renderer:
+            engine._render_font_outline = base_renderer
+
+    return restore
+
+
 def _measure_edge_jaggedness(alpha):
     """Measure final white-core edge coverage, including diagonal stair-step edges."""
     values = np.asarray(alpha)
@@ -571,7 +601,10 @@ def _install_fast_sparse_selector(module):
     def fast_select(char, target, row, style, max_width, height,
                     labels, image, polarity, alpha_cache=None):
         exact_place = engine._subpixel_place_alpha_patch
-        original_render = engine._render_font_outline
+        current_render = engine._render_font_outline
+        original_render = getattr(
+            current_render, "_android_base_font_renderer", current_render
+        )
 
         def supersampled_render(font_path, glyph_char, cap_height):
             return _render_font_outline_supersampled(
@@ -593,7 +626,7 @@ def _install_fast_sparse_selector(module):
             )
         finally:
             engine._subpixel_place_alpha_patch = exact_place
-            engine._render_font_outline = original_render
+            engine._render_font_outline = current_render
 
         # Reconstruct the chosen font alpha from its recorded font/delta and
         # measured row edge distribution. Only this candidate gets 128x placement.
@@ -832,10 +865,16 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
                 f"ANDROID_WATERMARK_PIPELINE_IMPORT_FAILED: {failure}"
             ) from failure
         try:
-            watermark_result = watermark_pipeline.replace_batch_from_android_bytes(
-                engine, encoded_image, requests_json,
-                json.dumps(records, ensure_ascii=False), font_paths_json
+            restore_watermark_renderer = _install_watermark_font_outline_supersampling(
+                engine, factor=8
             )
+            try:
+                watermark_result = watermark_pipeline.replace_batch_from_android_bytes(
+                    engine, encoded_image, requests_json,
+                    json.dumps(records, ensure_ascii=False), font_paths_json
+                )
+            finally:
+                restore_watermark_renderer()
         except watermark_pipeline.WatermarkNotApplicable as not_applicable:
             watermark_not_applicable = str(not_applicable)
         except Exception as failure:
