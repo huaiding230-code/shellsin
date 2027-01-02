@@ -834,6 +834,31 @@ class SupersampledFontOutlineTest(unittest.TestCase):
         smooth_gray = int(np.count_nonzero((supersampled > 0) & (supersampled < 255)))
         self.assertGreater(smooth_gray, direct_gray)
 
+    def test_final_edge_jaggedness_gate_rejects_hard_staircase_and_accepts_8x_render(self):
+        height = 40
+        direct = np.zeros((height, height), dtype=np.uint8)
+        cv2.putText(
+            direct, "5", (2, height - 5), cv2.FONT_HERSHEY_SIMPLEX,
+            0.9, 255, 2, cv2.LINE_8,
+        )
+        high = np.zeros((height * 8, height * 8), dtype=np.uint8)
+        cv2.putText(
+            high, "5", (16, (height - 5) * 8), cv2.FONT_HERSHEY_SIMPLEX,
+            0.9 * 8, 255, 2 * 8, cv2.LINE_8,
+        )
+        smooth = cv2.resize(
+            high, (height, height), interpolation=cv2.INTER_AREA
+        )
+
+        jagged_report = adapter._measure_edge_jaggedness(direct)
+        smooth_report = adapter._measure_edge_jaggedness(smooth)
+        self.assertFalse(jagged_report["pass"], jagged_report)
+        self.assertTrue(smooth_report["pass"], smooth_report)
+        self.assertGreater(
+            smooth_report["diagonal_antialias_coverage_ratio"],
+            jagged_report["diagonal_antialias_coverage_ratio"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
