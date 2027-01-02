@@ -2110,8 +2110,6 @@ _source_replacements = [
                 ],'''
     )
 ]
-    )
-]
 for _source_old, _source_new in _source_replacements:
     if _source.count(_source_old) != 1:
         raise RuntimeError("WATERMARK_SOURCE_PATCH_ANCHOR_MISMATCH: replacement")
