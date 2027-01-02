@@ -63,19 +63,29 @@ jobs:
           test -s "$MODEL_DIR/generate.py"
           sha256sum "$MODEL_DIR/fontgpt_v2.6_rlsoupx_ckpt1.pt"
 
-      - name: Export FP32 and INT8 ONNX and verify numerical parity
+      - name: Export FP32 baseline and cache-aware FP32 graphs
         run: |
           set -euo pipefail
+          OUT="$RUNNER_TEMP/fontgpt-onnx-output"
           python photo-editor-apk/fontgpt-onnx-export/export_fontgpt_v26_onnx.py \
             --model-dir "$RUNNER_TEMP/fontgpt-v2.6" \
             --checkpoint fontgpt_v2.6_rlsoupx_ckpt1.pt \
-            --output-dir "$RUNNER_TEMP/fontgpt-onnx-output" \
-            --quantize
-          test -s "$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_fp32.onnx"
-          test -s "$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_int8.onnx"
-          test -s "$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json"
-          test -s "$RUNNER_TEMP/fontgpt-onnx-output/conversion_report.json"
-          test -s "$RUNNER_TEMP/fontgpt-onnx-output/fontgpt_v2.6_runtime_source_contract.json"
+            --output-dir "$OUT"
+          test -s "$OUT/fontgpt_v2.6_fp32.onnx"
+          test -s "$OUT/fontgpt_v2.6_fp32_prefill.onnx"
+          test -s "$OUT/fontgpt_v2.6_fp32_decode.onnx"
+          test -s "$OUT/fontgpt_v2.6_fp32.weights"
+          test -s "$OUT/fontgpt_v2.6_runtime_metadata.json"
+          test -s "$OUT/conversion_report.json"
+          python - "$OUT/fontgpt_v2.6_runtime_metadata.json" <<'PY'
+          import json, sys
+          meta = json.load(open(sys.argv[1], encoding="utf-8"))
+          cache = meta["export"]["cache_aware_prefill_decode"]
+          assert cache["decode_onnx_steps"] >= 8, cache
+          assert cache["decode_onnx_min_top1_agreement"] == 1.0, cache
+          assert cache["shared_weights"]["weights_bytes"] >= 400_000_000, cache
+          print("FontGPT cache-aware FP32 export PASS:", json.dumps(cache), flush=True)
+          PY
 
       - name: Test FP32 ONNX inference and autoregressive speed
         env:
@@ -185,10 +195,16 @@ jobs:
           print("FONTGPT_MODEL_ONLY_TEST PASS", flush=True)
           PY
 
-      - name: Upload ONNX models and conversion report
+      - name: Upload import-ready KV-cache model and conversion report
         uses: actions/upload-artifact@v7
         with:
-          name: fontgpt-v2.6-onnx-conversion
-          path: ${{ runner.temp }}/fontgpt-onnx-output/
+          name: fontgpt-v2.6-onnx-kvcache
+          path: |
+            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32_prefill.onnx
+            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32_decode.onnx
+            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_fp32.weights
+            ${{ runner.temp }}/fontgpt-onnx-output/fontgpt_v2.6_runtime_metadata.json
+            ${{ runner.temp }}/fontgpt-onnx-output/conversion_report.json
           if-no-files-found: error
+          compression-level: 0
           retention-days: 14
