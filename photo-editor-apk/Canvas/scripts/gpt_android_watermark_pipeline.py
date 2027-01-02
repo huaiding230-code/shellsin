@@ -744,7 +744,30 @@ def _calibration_metric_max(errors, keys):
 
 
 def validate_final_calibration(calibration):
-    """Accept <0.1 px for the current stage; strict final precision is <0.01 px."""
+    """Require final pixel-precision gates and a separate white-core edge audit."""
+    edge = calibration.get("edge_jaggedness")
+    if not isinstance(edge, dict):
+        raise RuntimeError("WATERMARK_FINAL_EDGE_JAGGEDNESS_MISSING")
+    try:
+        edge_coverage = float(edge["antialias_coverage_ratio"])
+        diagonal_coverage = float(edge["diagonal_antialias_coverage_ratio"])
+        diagonal_samples = int(edge["diagonal_boundary_samples"])
+        partial_gray_levels = int(edge["partial_gray_level_count"])
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WATERMARK_FINAL_EDGE_JAGGEDNESS_METRIC_INVALID")
+    if (
+        edge.get("pass") is not True
+        or not 0.0 <= edge_coverage <= 1.0
+        or not 0.0 <= diagonal_coverage <= 1.0
+        or edge_coverage < 0.12
+        or partial_gray_levels < 5
+        or (diagonal_samples >= 8 and diagonal_coverage < 0.18)
+    ):
+        raise RuntimeError(
+            "WATERMARK_FINAL_EDGE_JAGGEDNESS_FAILED: " +
+            json.dumps(edge, ensure_ascii=False)
+        )
+
     initial = calibration.get("initial_errors") or {}
     final = calibration.get("final_errors") or {}
     comparable = calibration.get("coverage_stroke_comparable", True)
@@ -901,6 +924,7 @@ def validate_final_calibration(calibration):
         "phase_two_status": phase_two_status,
         "current_phase_pass": final_max < 0.1,
         "final_precision_pass": final_precision_pass,
+        "edge_jaggedness": edge,
         "status": (
             "FINAL_PRECISION_PASS" if final_precision_pass
             else "CURRENT_PHASE_PASS_FINAL_PRECISION_PENDING"
