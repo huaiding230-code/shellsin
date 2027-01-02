@@ -35,7 +35,8 @@ internal object FontGptGlyphGenerator {
     private const val MAX_CONTOURS = 12
     private const val MAX_CONTOUR_POINTS = 96
     private const val MAX_MODEL_GENERATION_MS = 45_000L
-    private const val MAX_MODEL_NEW_TOKENS = 256
+    private const val MAX_MODEL_NEW_TOKENS = 900
+    private const val LEGACY_MODEL_NEW_TOKENS = 64
 
     private data class PixelGlyph(
         val hint: VisualCharacterHint,
@@ -287,7 +288,7 @@ internal object FontGptGlyphGenerator {
             reports += "FontGPT：运行时策略关闭；本次不生成模型字形。"
             return FontGptGenerationResult(emptyMap(), reports, null)
         }
-        reports += "FontGPT：开始实际模型字形生成；权重=${model.name}；最多 256 Token/目标；单批推理预算 45 秒。"
+        reports += "FontGPT：开始实际模型字形生成；权重=${model.name}；缓存解码优先；最多 900 Token/目标（旧版模型 64）；单批推理预算 45 秒。"
 
         val outputDirectory = File(context.cacheDir, "fontgpt-candidates-" + System.nanoTime())
         check(outputDirectory.mkdirs() || outputDirectory.isDirectory) {
@@ -345,7 +346,11 @@ internal object FontGptGlyphGenerator {
                         runtime = runtime,
                         references = referenceGlyphs,
                         target = target,
-                        maxNewTokens = MAX_MODEL_NEW_TOKENS,
+                        maxNewTokens = if (runtime.supportsKvCache) {
+                            MAX_MODEL_NEW_TOKENS
+                        } else {
+                            LEGACY_MODEL_NEW_TOKENS
+                        },
                         maxDurationMillis = remainingMillis,
                     )
 
