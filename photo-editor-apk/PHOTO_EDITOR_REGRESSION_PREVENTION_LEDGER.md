@@ -664,3 +664,12 @@ The final PNG must not be used to reconstruct glyph alpha for the edge-quality g
 The watermark route now retains the exact final rendered glyph alpha mask and its placement origin alongside the compositor context. Edge coverage, diagonal coverage, and partial gray-level count are measured directly from that mask before background and shadow compositing. Final PNG encoding remains lossless and is checked separately; it is not reverse-engineered into a replacement mask.
 
 Camera-watermark font outlines are rasterized at 16x target resolution and area-downsampled once before subpixel placement. The regression tests cover smooth vector-rasterized edges and reject hard staircase masks using the pre-composite alpha directly. This is limited to the camera-watermark route and does not change receipt processing.
+
+
+## 2027-01-02 FontGPT 字形轮廓平滑修复
+
+- 设备日志中的边缘验收只统计抗锯齿覆盖率、对角灰度覆盖率和部分灰度级数量；这些数字不能证明字形轮廓的几何曲线连续。
+- 旧版 `gpt_fontgpt_ttf_builder.py` 把模型输出的每个轮廓采样点直接写成直线段，等于把曲线轮廓固定成多段折线。高倍栅格化只能给折线做抗锯齿，不能改变折线几何。
+- 新版对采样轮廓进行角点识别；保留明确的字形转角和真实直线段，平滑区使用 Catmull–Rom 曲线插值，并由 `Cu2QuPen` 转成 TrueType 二次曲线（最大拟合误差 0.75 font unit）。
+- 本地测试：现有字形孔洞/advance 回归通过；“5”下半圆弧输出包含二次曲线控制点且外包框不变；直线端点/转角坐标保留。三个测试均通过。
+- 验证边界：这证明 FontGPT TTF 生成器输出了曲线，不等于证明当前 3008×4000 设备图片已经使用该候选或肉眼无锯齿。该设备日志的 `chosen_font` 记录为 `inter_display_medium.otf`，还需通过后续完整水印回归确认运行时最终选用的字形来源及实际输出。
