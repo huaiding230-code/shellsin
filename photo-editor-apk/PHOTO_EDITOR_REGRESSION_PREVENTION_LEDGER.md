@@ -451,3 +451,27 @@
 - Android adapter 回归已移动到 Gradle `testDebugUnitTest` 之后运行，因为它使用的 `gpt_reference_parts` 由 Gradle `assembleGptReferencePayloads` 生成。
 - 正式 APK 工作流 #1037（run `53230191584`，提交 `11450c3db4f1965fa74d45ef2d58380795ef52e2`）截至本节更新时已通过模型导出、字体资源、内核哈希校验及 Android SDK/OpenCV 准备；Python/Android 回归步骤仍在运行。签名 APK 尚未完成。
 - 本节属于代码和 CI 状态记录，不代表 OnePlus 9 Pro 真机上 `2→5` 已通过视觉验收；必须在新 APK 安装后再复测原图。
+
+
+## 13. 2027-01-02：修复 #1040 缺失的水印参考字形加载器
+
+### #1040 失败证据
+
+- 正式构建 #1040（run `53230191584`，提交 `11450c3db4f1965fa74d45ef2d58380795ef52e2`）在 Python 水印回归门禁失败；Gradle 构建成功，Android/Kotlin 单元测试 exit 0。
+- Python 35 项中有 2 项 ERROR：`test_camera_watermark_route_payload_is_patched_version` 和 `test_camera_watermark_gpt_reference_raster_keeps_antialias_and_exact_cap_height`。两者均因为 `gpt_android_watermark_pipeline` 没有 `_load_watermark_glyph_outline` 而报 AttributeError。
+- 直接原因：#1031 的导入修复移除了一个调用不存在内核函数的旧包装器，避免模块导入 NameError；但两个测试仍依赖该包装器所代表的真实参考字形栅格加载功能。仅删除旧包装器没有补齐其功能，导致 #1040 回归失败。
+
+### 修复内容
+
+- 提交：`4ab9c34064511eeed8a242cdd58be92c362ad26b`（`Restore validated antialiased watermark glyph template loader`）。
+- 在正式模块 `gpt_android_watermark_pipeline.py` 中恢复真实 `_load_watermark_glyph_outline(engine, template_path, char, cap_height)`，不是空函数/兼容占位符。
+- 支持灰度、RGB、RGBA 模板；依据边缘背景推断字形极性；保留灰度抗锯齿；按二值字芯高度等比例缩放，并校正阈值栅格化产生的一行误差；最后增加 2px 透明保护边，避免裁掉字芯或抗锯齿。
+- 如果引擎提供字符孔洞拓扑定义，则在返回前验证拓扑。保留现有两项测试，不删测试、不改阈值。
+- 嵌入的 141,837-byte 水印引擎及其 SHA-256 `888e159895432203f065931d065884432f40ccf4b478415db01ce0f06ff47f1b` 未更改；本次补的是外层实际使用的栅格模板加载器，未改动嵌入内核。
+
+### 模板专项核对与正式构建
+
+- 资源 `camera_timestamp_reference_5.png` 为 61×93 灰度 PNG，原始 `alpha >= 128` 字芯高度 87px。
+- 对其执行本次实现对应的等比例缩放模拟，输出字芯高度 88px；保留 207 个不同灰度级的抗锯齿值，抗锯齿像素占输出比例约 10.54%；数字 5 的二值拓扑孔洞数为 0。此为模板算法专项核对，不代替 CI 全量回归。
+- 正式 APK 构建 #1041（run `53231599654`，提交 `4ab9c34064511eeed8a242cdd58be92c362ad26b`）已触发。当前已完成 FontGPT 模型导出与 GaRNet 模型准备；主 build job 正在生成并验证多样式数字字库。Python/Android 回归、签名 APK 均尚未确认通过。
+- 仍未进行 OnePlus 9 Pro 真机安装和原图车牌水印 `2→5` 视觉复测；当前不得记作 APK 端到端或真机通过。
