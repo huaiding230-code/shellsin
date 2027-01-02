@@ -594,18 +594,33 @@ fun CanvasApp(
                         replacements = replacements,
                     )
                 }
+                val usedLocalBackgroundFallback =
+                    pythonReplacement.engineRoute.startsWith("local_pixel_archive_")
                 val pythonReportText = buildString {
-                    appendLine("执行引擎：GPT 原始视觉像素参考算法；APK 仅提供 OCR 语义锚点、界面和撤销/重做。")
-                    appendLine("字符分割：灰度 Adaptive Gaussian；blockSize=25；C=11；THRESH_BINARY_INV；8 邻域连通组件。")
-                    appendLine("几何与渲染：GPT 原始像素组件决定目标/供体边界、行样式、原生尺寸 alpha、矢量缺字回退。")
-                    appendLine("背景修复：所有目标共用一次 union mask 与一次 Telea 修复；同行使用原图真实颜色 medoid。")
-                    appendLine("GPT 像素补丁：变化像素=${pythonReplacement.changedPixels}；" +
+                    if (usedLocalBackgroundFallback) {
+                        appendLine("执行引擎：GPT 相机水印背景门禁未通过；切换到独立像素档案与局部模型修复兜底。")
+                        appendLine("字符分割：由原图 PixelTextScanner 独立扫描；OCR 只提供语义锚点，不决定字形边界。")
+                        appendLine("几何与渲染：使用像素扫描封存的原字档案、同行真实样本优先和既有本地矢量回退，并通过 79 项字段回读与最终像素审计。")
+                        appendLine("背景修复：按局部背景评估选择 masked Telea 或 GaRNet；只处理像素档案的修复区域，修复区域外保留原像素。")
+                    } else {
+                        appendLine("执行引擎：GPT 原始视觉像素参考算法；APK 仅提供 OCR 语义锚点、界面和撤销/重做。")
+                        appendLine("字符分割：灰度 Adaptive Gaussian；blockSize=25；C=11；THRESH_BINARY_INV；8 邻域连通组件。")
+                        appendLine("几何与渲染：GPT 原始像素组件决定目标/供体边界、行样式、原生尺寸 alpha、矢量缺字回退。")
+                        appendLine("背景修复：所有目标共用一次 union mask 与一次局部背景修复；同行使用原图真实颜色 medoid。")
+                    }
+                    appendLine("像素补丁：变化像素=${pythonReplacement.changedPixels}；" +
                         "范围=${pythonReplacement.bitmap.width}×${pythonReplacement.bitmap.height}；" +
-                        "偏移=${pythonReplacement.offset}")
+                        "偏移=${pythonReplacement.offset}；路线=${pythonReplacement.engineRoute}")
                     pythonReplacement.reports.forEach(::appendLine)
-                    appendLine("严格字符核验：对最终合成图重新执行 APK PaddleOCR；每个 GPT 绘制框只允许一个输出字符，且识别文字必须与期望完全一致。")
+                    appendLine("严格字符核验：对最终合成图重新执行 APK PaddleOCR；每个目标区域只允许一个输出字符，且识别文字必须与期望完全一致。")
                     semanticVerification.forEach(::appendLine)
-                    appendLine("最终状态：GPT 像素审计与严格字符核验均已通过。")
+                    appendLine(
+                        if (usedLocalBackgroundFallback) {
+                            "最终状态：局部背景修复、字形/像素审计与严格字符核验均已通过。"
+                        } else {
+                            "最终状态：GPT 像素审计与严格字符核验均已通过。"
+                        }
+                    )
                 }
                 val reportText = pythonReportText
 
