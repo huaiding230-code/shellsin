@@ -1,0 +1,421 @@
+name: Temporary patch camera watermark calibration
+on:
+  push:
+    branches: [photo-editor-apk]
+    paths: [".github/workflows/tmp-patch-watermark.yml"]
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch embedded production watermark engine
+        run: |
+          python - <<'PY'
+          import ast, base64, gzip, hashlib, re
+          from pathlib import Path
+          wrapper = Path("photo-editor-apk/Canvas/scripts/gpt_android_watermark_pipeline.py")
+          text = wrapper.read_text(encoding="utf-8")
+          tree = ast.parse(text)
+          values = {}
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id in {"_SOURCE_B64", "_SOURCE_SHA256"}:
+                          values[target.id] = ast.literal_eval(node.value)
+          source = gzip.decompress(base64.b64decode("".join(values["_SOURCE_B64"])))
+          if hashlib.sha256(source).hexdigest() != values["_SOURCE_SHA256"]:
+              raise SystemExit("Embedded watermark source hash mismatch")
+          s = source.decode("utf-8")
+
+          helpers = r'''
+          def _subpixel_alpha_y_baseline(alpha, threshold=0.60):
+              """Measure the bottom crossing at the source white-core threshold (60%)."""
+              values = np.asarray(alpha, dtype=np.float32)
+              if values.ndim != 2 or values.size == 0:
+                  raise RuntimeError("WATERMARK_ALPHA_BASELINE_INVALID")
+              if float(values.max()) > 1.5:
+                  values = values / 255.0
+              profile = np.clip(values, 0.0, 1.0).max(axis=1)
+              threshold = float(threshold)
+              if not 0.0 < threshold < 1.0:
+                  raise RuntimeError("WATERMARK_ALPHA_BASELINE_THRESHOLD_INVALID")
+              hits = np.flatnonzero(profile >= threshold)
+              if hits.size == 0:
+                  raise RuntimeError("WATERMARK_ALPHA_BASELINE_EMPTY")
+              last = int(hits[-1])
+              if last + 1 < profile.size:
+                  p0, p1 = float(profile[last]), float(profile[last+1])
+                  bottom = last + 0.5 + (p0-threshold) / max(1e-6, p0-p1)
+              else:
+                  bottom = float(profile.size)
+              return float(bottom)
+
+          def _subpixel_alpha_y_top(alpha, threshold=0.60):
+              """Measure the top crossing at the same 60% white-core boundary."""
+              values = np.asarray(alpha, dtype=np.float32)
+              if values.ndim != 2 or values.size == 0:
+                  raise RuntimeError("WATERMARK_ALPHA_TOP_INVALID")
+              if float(values.max()) > 1.5:
+                  values = values / 255.0
+              profile = np.clip(values, 0.0, 1.0).max(axis=1)
+              threshold = float(threshold)
+              hits = np.flatnonzero(profile >= threshold)
+              if hits.size == 0:
+                  raise RuntimeError("WATERMARK_ALPHA_TOP_EMPTY")
+              first = int(hits[0])
+              if first > 0:
+                  p0, p1 = float(profile[first-1]), float(profile[first])
+                  top = first - 0.5 + (threshold-p0) / max(1e-6, p1-p0)
+              else:
+                  top = 0.0
+              return float(top)
+
+          def _subpixel_alpha_y_cap_height(alpha, threshold=0.60):
+              return float(_subpixel_alpha_y_baseline(alpha, threshold) -
+                           _subpixel_alpha_y_top(alpha, threshold))
+
+          def _phase2_eligible_metrics(metric_errors):
+              """Schedule center and baseline independently through phase 2."""
+              return [name for name in ("center_error_px", "baseline_error_px")
+                      if name in metric_errors and 0.01 <= float(metric_errors[name]) < 0.1]
+
+          def _translate_alpha_y_exact(alpha, shift_px, pad=2):
+              """Apply one exact float32 vertical shift without accumulating prior attempts."""
+              source = np.asarray(alpha, dtype=np.float32)
+              if source.ndim != 2 or source.size == 0:
+                  raise RuntimeError("WATERMARK_PHASE_Y_ALPHA_INVALID")
+              height = int(source.shape[0])
+              sample_y = np.arange(height, dtype=np.float32) - float(shift_px)
+              y0 = np.floor(sample_y).astype(np.int32)
+              frac = (sample_y-y0).astype(np.float32)
+              y1 = y0+1
+              upper = np.zeros_like(source)
+              lower = np.zeros_like(source)
+              valid0 = (y0 >= 0) & (y0 < height)
+              valid1 = (y1 >= 0) & (y1 < height)
+              if np.any(valid0):
+                  upper[valid0, :] = source[y0[valid0], :]
+              if np.any(valid1):
+                  lower[valid1, :] = source[y1[valid1], :]
+              return upper*(1.0-frac[:, None])+lower*frac[:, None]
+
+          def _phase1_refine_vertical(engine, replacement, placed, top, target_baseline,
+                                      target_width, edge_error, center_error):
+              """Run three vertical baseline trials, each from the same input alpha."""
+              current = float(top) + _subpixel_alpha_y_baseline(placed)
+              correction = float(target_baseline) - current
+              if not math.isfinite(correction) or abs(correction) > 3.0:
+                  raise RuntimeError("WATERMARK_PHASE_1_BASELINE_CORRECTION_OUT_OF_BOUNDS " +
+                                     json.dumps({"correction_px": correction,
+                                                 "current_baseline_px": current,
+                                                 "target_baseline_px": float(target_baseline)}))
+              offsets = (correction-0.025, correction, correction+0.025)
+              expected_holes = int(engine.EXPECTED_HOLES.get(replacement, 0))
+              attempts, trials, log = 0, [], []
+              for offset in offsets:
+                  attempts += 1
+                  candidate = _translate_alpha_y_exact(placed, offset)
+                  candidate_top = int(top)
+                  binary = (candidate >= 128).astype(np.uint8)
+                  components = int(cv2.connectedComponents(binary, 8)[0]-1)
+                  holes = int(engine._hole_count(binary))
+                  if components != 1 or holes != expected_holes:
+                      log.append({"offset_px": float(offset), "valid": False,
+                                  "reason": "topology", "components": components, "holes": holes})
+                      continue
+                  stroke = float(engine._stroke_width(binary))
+                  stroke_error = abs(stroke-float(target_width))
+                  baseline_error = abs(candidate_top+_subpixel_alpha_y_baseline(candidate)-
+                                       float(target_baseline))
+                  score = max(stroke_error, float(edge_error), float(center_error), baseline_error)
+                  item = {"offset_px": float(offset), "valid": True,
+                          "binary_stroke_error_px": stroke_error,
+                          "edge_profile_mae": float(edge_error),
+                          "center_error_px": float(center_error),
+                          "baseline_error_px": baseline_error, "score": score}
+                  log.append(item)
+                  trials.append((score, stroke_error, baseline_error, candidate,
+                                 candidate_top, float(offset), item))
+              if not trials:
+                  return {"placed": placed, "top": int(top),
+                          "binary_stroke_error": float(engine._stroke_width((placed >= 128).astype(np.uint8))),
+                          "baseline_error": abs(current-float(target_baseline)),
+                          "attempts": attempts, "offsets": list(offsets),
+                          "selected_offset": 0.0, "candidate_log": log,
+                          "candidate_scores": [], "safe_candidate_found": False}
+              trials.sort(key=lambda item: (item[0], item[1], item[2], abs(item[5])))
+              best = trials[0]
+              return {"placed": best[3], "top": best[4],
+                      "binary_stroke_error": best[1], "baseline_error": best[2],
+                      "attempts": attempts, "offsets": list(offsets),
+                      "selected_offset": best[5], "candidate_log": log,
+                      "candidate_scores": [round(float(item[0]), 8) for item in trials],
+                      "safe_candidate_found": True}
+
+          def _phase2_refine_vertical(engine, replacement, placed, top, target_baseline,
+                                      target_width, edge_error, center_error):
+              """Run three final vertical refinements from the same phase-1 alpha."""
+              current = float(top) + _subpixel_alpha_y_baseline(placed)
+              correction = float(target_baseline) - current
+              if not math.isfinite(correction) or abs(correction) > 0.15:
+                  raise RuntimeError("WATERMARK_PHASE_2_BASELINE_CORRECTION_OUT_OF_BOUNDS " +
+                                     json.dumps({"correction_px": correction,
+                                                 "current_baseline_px": current,
+                                                 "target_baseline_px": float(target_baseline)}))
+              offsets = (correction-0.025, correction, correction+0.025)
+              expected_holes = int(engine.EXPECTED_HOLES.get(replacement, 0))
+              attempts, trials, log = 0, [], []
+              for offset in offsets:
+                  attempts += 1
+                  candidate = _translate_alpha_y_exact(placed, offset)
+                  candidate_top = int(top)
+                  binary = (candidate >= 128).astype(np.uint8)
+                  components = int(cv2.connectedComponents(binary, 8)[0]-1)
+                  holes = int(engine._hole_count(binary))
+                  if components != 1 or holes != expected_holes:
+                      log.append({"offset_px": float(offset), "valid": False,
+                                  "reason": "topology", "components": components, "holes": holes})
+                      continue
+                  stroke = float(engine._stroke_width(binary))
+                  stroke_error = abs(stroke-float(target_width))
+                  baseline_error = abs(candidate_top+_subpixel_alpha_y_baseline(candidate)-
+                                       float(target_baseline))
+                  score = max(stroke_error, float(edge_error), float(center_error), baseline_error)
+                  item = {"offset_px": float(offset), "valid": True,
+                          "binary_stroke_error_px": stroke_error,
+                          "edge_profile_mae": float(edge_error),
+                          "center_error_px": float(center_error),
+                          "baseline_error_px": baseline_error, "score": score}
+                  log.append(item)
+                  trials.append((score, stroke_error, baseline_error, candidate,
+                                 candidate_top, float(offset), item))
+              if not trials:
+                  return {"placed": placed, "top": int(top),
+                          "binary_stroke_error": float(engine._stroke_width((placed >= 128).astype(np.uint8))),
+                          "baseline_error": abs(current-float(target_baseline)),
+                          "attempts": attempts, "offsets": list(offsets),
+                          "selected_offset": 0.0, "candidate_log": log,
+                          "candidate_scores": [], "safe_candidate_found": False}
+              trials.sort(key=lambda item: (item[0], item[1], item[2], abs(item[5])))
+              best = trials[0]
+              return {"placed": best[3], "top": best[4],
+                      "binary_stroke_error": best[1], "baseline_error": best[2],
+                      "attempts": attempts, "offsets": list(offsets),
+                      "selected_offset": best[5], "candidate_log": log,
+                      "candidate_scores": [round(float(item[0]), 8) for item in trials],
+                      "safe_candidate_found": True}
+
+          '''
+          marker = "def _phase1_refine_horizontal(engine, replacement, placed, left, target_center,"
+          if marker not in s:
+              raise SystemExit("Vertical helper insertion marker missing")
+          s = s.replace(marker, helpers + marker, 1)
+
+          start = s.index("        phase1 = _phase1_refine_horizontal(")
+          end = s.index("        core_h, core_w = alpha.shape", start)
+          new_block = '''        phase1 = _phase1_refine_horizontal(
+              engine, replacement, placed, left, cx, target_source_width,
+              float(edge_info.get("mae",999.0)), float(baseline_candidate)
+          )
+          phase1_attempts = int(phase1["attempts"])
+          phase1_offsets = tuple(phase1["offsets"])
+          phase1_offset = float(phase1["selected_offset"])
+          width_err = float(phase1["binary_stroke_error"])
+          center_candidate = float(phase1["center_error"])
+          placed = phase1["placed"]
+          left = int(phase1["left"])
+
+          baseline_before_y = abs(float(top)+_subpixel_alpha_y_baseline(placed)-target_baseline)
+          cap_height_reference = _subpixel_alpha_y_cap_height(placed)
+          phase1_vertical = _phase1_refine_vertical(
+              engine,replacement,placed,top,target_baseline,target_source_width,
+              float(edge_info.get("mae",999.0)),float(center_candidate)
+          )
+          top = int(phase1_vertical["top"])
+          placed = phase1_vertical["placed"]
+          baseline_candidate = float(phase1_vertical["baseline_error"])
+          width_err = float(phase1_vertical["binary_stroke_error"])
+
+          phase2_attempts = 0
+          phase2_offsets = []
+          phase2_selected_offset = 0.0
+          phase2_adjustments = []
+          phase2_candidate_scores = []
+          phase2_metric_attempts = {"center_error_px":0,"baseline_error_px":0}
+          phase2_metric_logs = {"center_error_px":[],"baseline_error_px":[]}
+          phase1_metric_errors = {
+              "binary_stroke": float(width_err),
+              "edge_profile_mae": float(edge_info.get("mae",999.0)),
+              "baseline_error_px": float(baseline_candidate),
+              "center_error_px": float(center_candidate),
+          }
+          phase2_eligible = _phase2_eligible_metrics(phase1_metric_errors)
+          # Metrics advance independently: a failed baseline cannot suppress center repair.
+          for phase2_metric in phase2_eligible:
+              if phase2_metric == "center_error_px":
+                  phase2_x = _phase2_refine_horizontal(
+                      engine,replacement,placed,left,cx,target_source_width,
+                      float(edge_info.get("mae",999.0)),float(baseline_candidate)
+                  )
+                  phase2_metric_attempts["center_error_px"] = int(phase2_x["attempts"])
+                  phase2_metric_logs["center_error_px"] = list(phase2_x["candidate_log"])
+                  phase2_offsets = list(phase2_x["offsets"])
+                  phase2_selected_offset = float(phase2_x["selected_offset"])
+                  placed = phase2_x["placed"]
+                  left = int(phase2_x["left"])
+                  width_err = float(phase2_x["binary_stroke_error"])
+                  center_candidate = float(phase2_x["center_error"])
+              elif phase2_metric == "baseline_error_px":
+                  phase2_y = _phase2_refine_vertical(
+                      engine,replacement,placed,top,target_baseline,target_source_width,
+                      float(edge_info.get("mae",999.0)),float(center_candidate)
+                  )
+                  phase2_metric_attempts["baseline_error_px"] = int(phase2_y["attempts"])
+                  phase2_metric_logs["baseline_error_px"] = list(phase2_y["candidate_log"])
+                  placed = phase2_y["placed"]
+                  top = int(phase2_y["top"])
+                  width_err = float(phase2_y["binary_stroke_error"])
+                  baseline_candidate = float(phase2_y["baseline_error"])
+          phase2_unhandled_metrics = [
+              name for name,value in phase1_metric_errors.items()
+              if name not in ("center_error_px","baseline_error_px") and 0.01 <= value < 0.1
+          ]
+          phase2_attempts = int(sum(phase2_metric_attempts.values()))
+          phase2_adjustments = [
+              item for metric in ("center_error_px","baseline_error_px")
+              for item in phase2_metric_logs[metric]
+          ]
+          phase2_candidate_scores = [
+              float(item.get("score",999.0)) for item in phase2_adjustments if item.get("valid")
+          ]
+          '''
+          s = s[:start] + new_block + s[end:]
+
+          def replace_once(old, new, label):
+              global s
+              if old not in s:
+                  raise SystemExit("Patch anchor not found: " + label)
+              s = s.replace(old, new, 1)
+
+          replace_once("        baseline_err = abs(float(ny + nh) - target_baseline)",
+                       "        baseline_err = abs(float(top) + _subpixel_alpha_y_baseline(placed,0.60) - target_baseline)",
+                       "continuous baseline metric")
+          replace_once('''        rendered_core_height_error = abs(float(new_box[3]) - float(target_core_box[3]))
+          if new_box[2] != int(target_core_box[2]) or new_box[3] != int(target_core_box[3]):
+          ''',
+                       '''        rendered_core_height_error = abs(float(new_box[3]) - float(target_core_box[3]))
+          cap_height_final = _subpixel_alpha_y_cap_height(placed)
+          cap_height_drift = abs(cap_height_final-cap_height_reference)
+          height_raster_parity_ok = (rendered_core_height_error <= 1.0 and cap_height_drift < 0.1)
+          if new_box[2] != int(target_core_box[2]) or not height_raster_parity_ok:
+          ''', "subpixel height parity")
+          replace_once('''                    "height_error_px": rendered_core_height_error,
+          ''',
+                       '''                    "height_error_px": rendered_core_height_error,
+                      "continuous_cap_height_before_px": cap_height_reference,
+                      "continuous_cap_height_after_px": cap_height_final,
+                      "continuous_cap_height_drift_px": cap_height_drift,
+          ''', "height diagnostics")
+          replace_once('''                    "phase_1_attempts_executed": phase1_attempts,
+                    "phase_1_required_attempts": 3,
+                    "phase_1_selected_offset_px": phase1_offset,
+          ''',
+                       '''                    "phase_1_attempts_executed": phase1_attempts,
+                      "phase_1_vertical_attempts_executed": int(phase1_vertical["attempts"]),
+                      "phase_1_vertical_selected_offset_px": float(phase1_vertical["selected_offset"]),
+                      "phase_1_required_attempts_per_axis": 3,
+                      "phase_1_selected_offset_px": phase1_offset,
+          ''', "phase1 diagnostics")
+          replace_once('''                    "phase_2_attempts_executed": phase2_attempts,
+                    "phase_2_required_attempts": 3,
+          ''',
+                       '''                    "phase_2_attempts_executed": phase2_attempts,
+                      "phase_2_metric_attempts": phase2_metric_attempts,
+                      "phase_2_unhandled_metrics": phase2_unhandled_metrics,
+                      "phase_2_required_attempts_per_eligible_metric": 3,
+          ''', "phase2 hard failure diagnostics")
+          replace_once('''                    "phase_2_attempts_executed": phase2_attempts,
+                    "phase_2_required_attempts": 3,
+                    "phase_2_unsupported_metrics": phase2_unsupported_metrics,
+                    "phase_2_candidate_scores": phase2_candidate_scores,
+          ''',
+                       '''                    "phase_2_attempts_executed": phase2_attempts,
+                      "phase_2_metric_attempts": phase2_metric_attempts,
+                      "phase_2_unhandled_metrics": phase2_unhandled_metrics,
+                      "phase_2_required_attempts_per_eligible_metric": 3,
+                      "phase_2_candidate_scores": phase2_candidate_scores,
+          ''', "phase2 near miss diagnostics")
+          replace_once('''            "phase_1_candidate_scores": phase1["candidate_scores"],
+          ''',
+                       '''            "phase_1_candidate_scores": phase1["candidate_scores"],
+              "phase_1_vertical_initial_baseline_error_px": baseline_before_y,
+              "baseline_measurement_method": "white_core_60pct_alpha_bottom_crossing",
+              "continuous_cap_height_before_px": cap_height_reference,
+              "continuous_cap_height_after_px": cap_height_final,
+              "continuous_cap_height_drift_px": cap_height_drift,
+              "phase_1_vertical_attempts": int(phase1_vertical["attempts"]),
+              "phase_1_vertical_offsets_px": list(phase1_vertical["offsets"]),
+              "phase_1_vertical_selected_offset_px": float(phase1_vertical["selected_offset"]),
+              "phase_1_vertical_candidate_log": phase1_vertical["candidate_log"],
+          ''', "phase1 report")
+          replace_once('''            "phase_2_required_attempts": 3,
+            "phase_2_offsets_px": phase2_offsets,
+          ''',
+                       '''            "phase_2_required_attempts": 3 * len(phase2_eligible),
+            "phase_2_metric_logs": phase2_metric_logs,
+            "phase_2_offsets_px": phase2_offsets,
+          ''', "phase2 required attempts")
+          replace_once('''            "phase_2_metric_attempts": phase2_metric_attempts,
+            "phase_2_complete": phase2_attempts in (0,3),
+          ''',
+                       '''            "phase_2_metric_attempts": phase2_metric_attempts,
+              "phase_2_eligible_metrics": phase2_eligible,
+              "phase_2_unhandled_metrics": phase2_unhandled_metrics,
+              "phase_2_complete": (
+                  not phase2_unhandled_metrics and
+                  all(phase2_metric_attempts.get(name,0)==3 for name in phase2_eligible)
+              ),
+          ''', "phase2 complete")
+
+          compile(s, str(wrapper) + "<patched>", "exec")
+          new_source = s.encode("utf-8")
+          digest = hashlib.sha256(new_source).hexdigest()
+          compressed = gzip.compress(new_source, compresslevel=9, mtime=0)
+          encoded = base64.b64encode(compressed).decode("ascii")
+          chunks = [encoded[i:i+100] for i in range(0, len(encoded), 100)]
+          literal = "_SOURCE_B64 = (\n" + "".join('    "' + c + '"\n' for c in chunks) + ")"
+          text = re.sub(r'_SOURCE_SHA256 = "[0-9a-f]{64}"',
+                        '_SOURCE_SHA256 = "' + digest + '"', text, count=1)
+          text, count = re.subn(r'_SOURCE_B64 = \(.*?\)', literal, text,
+                                count=1, flags=re.S)
+          if count != 1:
+              raise SystemExit("Embedded payload rewrite failed")
+          wrapper.write_text(text, encoding="utf-8")
+          print("WATERMARK_SOURCE_SHA256", digest)
+          print("WATERMARK_SOURCE_BYTES", len(new_source))
+          print("WATERMARK_COMPRESSED_BYTES", len(compressed))
+          PY
+      - name: Verify production module and metric scheduling
+        run: |
+          python - <<'PY'
+          import sys
+          sys.path.insert(0, "photo-editor-apk/Canvas/scripts")
+          import gpt_android_watermark_pipeline as w
+          assert callable(w._phase1_refine_vertical)
+          assert callable(w._phase2_refine_vertical)
+          assert w._phase2_eligible_metrics({
+              "baseline_error_px":0.5,"center_error_px":0.019,
+              "binary_stroke":0.0,"edge_profile_mae":0.0009
+          }) == ["center_error_px"]
+          print("WATERMARK_EMBEDDED_MODULE_PATCH_PASS")
+          PY
+      - name: Commit production watermark module
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add photo-editor-apk/Canvas/scripts/gpt_android_watermark_pipeline.py
+          git commit -m "Fix independent camera watermark baseline and center refinement"
+          git push origin HEAD:photo-editor-apk
