@@ -598,18 +598,22 @@ def externalize_shared_model_weights(
     # This is stronger than comparing graph-local initializer names: the ONNX
     # legacy exporter often calls the very same Linear weight onnx::MatMul_N
     # in one graph and assigns another generated name in the second graph.
-    shared = onnx.load(str(prefill_path), load_external_data=True)
+    shared_refs = onnx.load(str(prefill_path), load_external_data=False)
+    shared_payload = onnx.load(str(prefill_path), load_external_data=True)
+    payload_by_name = {tensor.name: tensor for tensor in shared_payload.graph.initializer}
     by_name = {}
     by_content = {}
-    for source in shared.graph.initializer:
-        if not source.external_data:
+    for reference in shared_refs.graph.initializer:
+        payload = payload_by_name.get(reference.name)
+        if not reference.external_data or payload is None or not payload.raw_data:
             continue
-        raw = source.raw_data
-        if not raw:
-            continue
-        key = (source.data_type, tuple(source.dims), hashlib.sha256(raw).digest())
-        by_name[source.name] = source
-        by_content[key] = source
+        key = (
+            reference.data_type,
+            tuple(reference.dims),
+            hashlib.sha256(payload.raw_data).digest(),
+        )
+        by_name[reference.name] = reference
+        by_content[key] = reference
 
     decode = onnx.load(str(decode_path), load_external_data=False)
     externalized = 0
@@ -619,11 +623,22 @@ def externalize_shared_model_weights(
     remaining_large_bytes = 0
     for tensor in decode.graph.initializer:
         source = by_name.get(tensor.name)
-        if source is not None and (
-            tuple(tensor.dims) != tuple(source.dims)
-            or tensor.data_type != source.data_type
-            or hashlib.sha256(tensor.raw_data).digest() != hashlib.sha256(source.raw_data).digest()
-        ):
+        if source is not None and tensor.raw_data:
+            source_key = (
+                source.data_type,
+                tuple(source.dims),
+                hashlib.sha256(
+                    payload_by_name[source.name].raw_data
+                ).digest(),
+            )
+            tensor_key = (
+                tensor.data_type,
+                tuple(tensor.dims),
+                hashlib.sha256(tensor.raw_data).digest(),
+            )
+            if tensor_key != source_key:
+                source = None
+        else:
             source = None
         if source is None and tensor.raw_data:
             key = (tensor.data_type, tuple(tensor.dims), hashlib.sha256(tensor.raw_data).digest())
