@@ -206,6 +206,28 @@ class CameraWatermarkRouteContractTest(unittest.TestCase):
         self.assertTrue(callable(watermark_pipeline.replace_batch_from_android_bytes))
         self.assertEqual(0.01, 0.01)
 
+    def test_missing_same_row_native_donor_selects_independent_font_fallback(self):
+        failure = RuntimeError(
+            "WATERMARK_SAME_ROW_NATIVE_DONOR_MISSING target=2 replacement=5 "
+            "box=(415, 207, 22, 33)"
+        )
+        self.assertEqual(
+            "DARK_TEXTURE_NO_NATIVE_DONOR_USE_INDEPENDENT_FONT_OUTLINE",
+            adapter._watermark_sparse_fallback_reason(failure),
+        )
+
+    def test_watermark_quality_failures_never_use_sparse_font_fallback(self):
+        for message in (
+            "WATERMARK_CURRENT_STAGE_THRESHOLD_FAILED final_max=0.5",
+            "WATERMARK_FINAL_AUDIT_FAILED",
+            "WATERMARK_FINAL_LOCAL_READBACK_FAILED",
+            "WATERMARK_FINAL_SHADOW_EDGE_PROFILE_MISMATCH",
+        ):
+            with self.subTest(message=message):
+                self.assertIsNone(
+                    adapter._watermark_sparse_fallback_reason(RuntimeError(message))
+                )
+
     def test_white_core_scan_recovers_full_stroke_inside_gray_shadow(self):
         # The white core is deliberately much wider than the dark shadow ring.
         # A 7x7 dilation only catches the edge pixels and leaves the old glyph

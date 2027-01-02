@@ -59,7 +59,7 @@ Full output hashes and environment details are in `android_route_test_results.js
 
 ### Verification limits
 
-These are local Python route tests against the Q7 research-engine snapshot, not a local run against the APK's compressed XZ engine asset. The newly wired adapter, Kotlin threshold gate, and Roboto Light build asset still require the triggered CI build to validate packaging/compilation. No emulator or phone test has been run. The previous light-photo whole-row OCR mismatch remains documented; only local target readback is exact. Only white watermark text is verified. The dark textured path currently requires an exact same-row donor; missing-donor font fallback and colored watermark cases are not yet verified.
+These are local Python route tests against the Q7 research-engine snapshot, not a local run against the APK's compressed XZ engine asset. The newly wired adapter, Kotlin threshold gate, and Roboto Light build asset still require the triggered CI build to validate packaging/compilation. No emulator or phone test has been run. The previous light-photo whole-row OCR mismatch remains documented; only local target readback is exact. Only white watermark text is verified. The dark-texture native-pixel route prefers an exact same-row donor. If that donor is absent, the Android adapter dispatches only this specific condition to the independent font-outline generator; threshold, geometry, edge, readback, and pixel-audit failures remain hard failures. Real-image visual verification of this no-donor fallback is still pending. Colored watermark cases are not yet verified.
 
 
 

@@ -139,7 +139,7 @@
     "The light-photo whole-row OCR mismatch from the earlier test remains recorded; the current route test proves local target readback only.",
     "Coverage-width delta is diagnostic-only in the light-photo case because the measured source ROI includes gray shadow; comparable binary white-core stroke width, edge profile, baseline and center are strict metrics.",
     "Only white watermark text is verified; no colored watermark sample has passed.",
-    "The dark textured route currently requires an exact same-row donor; no-donor font fallback is not yet verified.",
+    "Dark-texture route prefers an exact same-row donor; missing-donor condition now dispatches to independent font-outline fallback with unchanged quality gates; real-image visual verification remains pending.",
     "Local route tests used the Q7 research-engine source; the APK's compressed XZ engine asset still requires CI validation.",
     "No Android emulator or phone runtime test has been completed.",
     "The watermark-specific phase-1 repair loop and phase-2 near-miss refinement loop are not implemented/verified. The adapter now fails closed instead of claiming retries that did not occur.",

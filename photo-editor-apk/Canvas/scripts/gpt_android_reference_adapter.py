@@ -795,6 +795,19 @@ def _install_fast_sparse_selector(module):
     engine._fast_sparse_selector_installed = True
 
 
+
+def _watermark_sparse_fallback_reason(failure):
+    """Only a missing native same-row glyph may use independent font generation.
+
+    All other failures in a positively classified watermark route remain hard
+    failures; in particular, never route threshold, geometry, audit, or readback
+    failures through the generic renderer.
+    """
+    message = str(failure).strip()
+    if message.startswith("WATERMARK_SAME_ROW_NATIVE_DONOR_MISSING"):
+        return "DARK_TEXTURE_NO_NATIVE_DONOR_USE_INDEPENDENT_FONT_OUTLINE"
+    return None
+
 def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_json,
                                      block_size=25, threshold_c=11,
                                      inpaint_radius=2.0, font_paths_json=b"",
@@ -829,9 +842,16 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
             engine._android_anchor_search_radius_by_anchor = {}
             engine._android_ocr_box_by_hint_id = {}
             engine._android_anchor_search_by_hint_id = {}
-            raise engine.RedrawError(
-                f"ANDROID_WATERMARK_ROUTE_FAILED: {failure}"
-            ) from failure
+            sparse_fallback_reason = _watermark_sparse_fallback_reason(failure)
+            if sparse_fallback_reason is None:
+                raise engine.RedrawError(
+                    f"ANDROID_WATERMARK_ROUTE_FAILED: {failure}"
+                ) from failure
+            # A dark-texture watermark without an exact same-row replacement
+            # glyph must use the engine's independent font-outline generator.
+            # Do not relax any downstream geometry, stroke, edge, readback, or
+            # pixel-protection gate.
+            watermark_not_applicable = sparse_fallback_reason
         else:
             engine._android_anchor_search_radius_by_anchor = {}
             engine._android_ocr_box_by_hint_id = {}
@@ -869,7 +889,14 @@ def replace_batch_from_android_bytes(encoded_image, requests_json, ocr_hints_jso
             report["watermark_route"] = {
                 "selected": False,
                 "reason": watermark_not_applicable,
+                "fallback_route": (
+                    "sparse_independent_font_outline"
+                    if watermark_not_applicable ==
+                    "DARK_TEXTURE_NO_NATIVE_DONOR_USE_INDEPENDENT_FONT_OUTLINE"
+                    else "legacy_reference"
+                ),
                 "legacy_fallback_allowed": True,
+                "downstream_quality_gates_unchanged": True,
             }
             report["sparse_search_policy"] = {
                 "coarse_candidate_factor": 16,
