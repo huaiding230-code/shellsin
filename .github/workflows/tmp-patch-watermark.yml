@@ -1,4 +1,4 @@
-name: Temporary patch camera watermark calibration
+name: Temporary patch camera watermark calibration - trigger
 on:
   push:
     branches: [photo-editor-apk]
