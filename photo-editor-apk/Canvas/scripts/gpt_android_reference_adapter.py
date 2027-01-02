@@ -497,6 +497,70 @@ def _render_font_outline_supersampled(render_outline, font_path, char, height, f
     )
 
 
+def _measure_edge_jaggedness(alpha):
+    """Measure final white-core edge coverage, including diagonal stair-step edges."""
+    values = np.asarray(alpha)
+    if values.ndim != 2 or values.size == 0:
+        raise RuntimeError("ANDROID_FINAL_EDGE_JAGGEDNESS_INPUT_INVALID")
+    gray = values.astype(np.float32)
+    if not np.isfinite(gray).all():
+        raise RuntimeError("ANDROID_FINAL_EDGE_JAGGEDNESS_INPUT_NONFINITE")
+    if float(gray.max()) <= 1.0:
+        gray *= 255.0
+    gray = np.clip(gray, 0.0, 255.0)
+    core = (gray >= 127.5).astype(np.uint8)
+    if not np.any(core):
+        raise RuntimeError("ANDROID_FINAL_EDGE_JAGGEDNESS_EMPTY_CORE")
+
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    boundary = cv2.morphologyEx(core, cv2.MORPH_GRADIENT, kernel).astype(bool)
+    edge_band = cv2.dilate(boundary.astype(np.uint8), kernel) > 0
+    edge_values = gray[edge_band]
+    partial = (edge_values > 5.0) & (edge_values < 250.0)
+    coverage_ratio = float(np.mean(partial)) if edge_values.size else 0.0
+    gray_levels = int(np.unique(edge_values[partial].astype(np.uint8)).size)
+
+    normalized = gray / 255.0
+    grad_x = cv2.Sobel(normalized, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+    grad_y = cv2.Sobel(normalized, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    diagonal_boundary = (
+        boundary
+        & (np.abs(grad_x) > 0.05)
+        & (np.abs(grad_y) > 0.05)
+    )
+    diagonal_values = gray[diagonal_boundary]
+    diagonal_partial = (
+        (diagonal_values > 5.0) & (diagonal_values < 250.0)
+    )
+    diagonal_ratio = (
+        float(np.mean(diagonal_partial)) if diagonal_values.size else 1.0
+    )
+
+    minimum_coverage = 0.12
+    minimum_diagonal_coverage = 0.18
+    minimum_gray_levels = 5
+    passed = (
+        coverage_ratio >= minimum_coverage
+        and gray_levels >= minimum_gray_levels
+        and (
+            diagonal_values.size < 8
+            or diagonal_ratio >= minimum_diagonal_coverage
+        )
+    )
+    return {
+        "method": "final_white_core_boundary_and_diagonal_coverage",
+        "edge_boundary_samples": int(edge_values.size),
+        "antialias_coverage_ratio": round(coverage_ratio, 6),
+        "diagonal_boundary_samples": int(diagonal_values.size),
+        "diagonal_antialias_coverage_ratio": round(diagonal_ratio, 6),
+        "partial_gray_level_count": gray_levels,
+        "minimum_antialias_coverage_ratio": minimum_coverage,
+        "minimum_diagonal_antialias_coverage_ratio": minimum_diagonal_coverage,
+        "minimum_partial_gray_levels": minimum_gray_levels,
+        "pass": bool(passed),
+    }
+
+
 def _install_fast_sparse_selector(module):
     """Search candidates at 16x; re-place and re-audit the winner at 128x."""
     engine = module.engine
