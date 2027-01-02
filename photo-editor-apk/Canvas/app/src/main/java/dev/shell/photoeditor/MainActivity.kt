@@ -161,7 +161,7 @@ class MainActivity : ComponentActivity() {
         // Home / Recents / switching to another app must not leave the editor,
         // Python interpreter, OpenCV, or bitmap caches resident in the background.
         setResult(RESULT_CANCELED, null)
-        finishAndRemoveTask()
+        finish()
         android.os.Process.killProcess(android.os.Process.myPid())
     }
 

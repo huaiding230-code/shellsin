@@ -71,7 +71,7 @@ class ModelManagerActivity : ComponentActivity() {
 
         // Model Manager is the launcher entry; leaving it for Home/another app
         // must not keep the editor's native and Python runtimes resident.
-        finishAndRemoveTask()
+        finish()
         android.os.Process.killProcess(android.os.Process.myPid())
     }
 

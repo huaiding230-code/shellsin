@@ -593,3 +593,12 @@
 - 新增最终合成图回读测试：硬阶梯边缘必须拒绝，8×面积缩小得到的平滑边缘必须通过。
 - 新增缺失报告路径测试：构造实际 PNG 输出和渲染框，验证报告是从 PNG 像素计算后再进入统一最终门禁。
 - CI 通过后仍需用同一张 3008×4000 原图在 OnePlus 9 Pro 复测 2→5，检查完整扫描、像素补丁审计、最终边缘和旁边数字保护；本节不代表真机复测已通过。
+
+
+## 2027-01-02 后台进程退出保护（必须保留）
+
+- 原始退出功能由提交 `733545b32594`（2026-12-25）加入：编辑 Activity 在 `isFinishing && !isChangingConfigurations` 时调用 `Process.killProcess(myPid())`。后续 `MainActivity.kt` 文件历史没有删除该代码的提交；当前问题是退出条件只覆盖显式 finish，未覆盖用户按 Home / 切换应用导致 Activity 进入后台。
+- MainActivity 和 ModelManagerActivity 的 `onUserLeaveHint()` 必须在真实用户离开应用时结束当前 Activity 并杀死应用进程，确保 Chaquopy Python、OpenCV native runtime、ONNX session、Bitmap/ViewModel 缓存不会作为后台进程驻留。
+- 以下应用内/系统临时流程必须标记为保留进程：CreateDocument 保存选择器、分享 chooser、编辑器内打开 ModelManager、ModelManager 的 OpenMultipleDocuments 导入选择器。返回应用后在 `onResume()` 清除此临时标记。
+- 结束 Activity 时使用 `finish()`，不要对可能承载外部图库的跨应用 task 使用 `finishAndRemoveTask()`，避免误删调用方图库任务；随后直接 `Process.killProcess(myPid())`。
+- 不得为了回归修复删掉这条退出路径，也不得把“只清 Python module/cache”当成等价实现；用户要求的是整个应用进程退出。
