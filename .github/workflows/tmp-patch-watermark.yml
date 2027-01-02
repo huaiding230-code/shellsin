@@ -9,11 +9,11 @@ jobs:
   patch:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Patch embedded production watermark engine
         run: |
           python - <<'PY'
-          import ast, base64, gzip, hashlib, re
+          import ast, base64, gzip, hashlib, re, textwrap
           from pathlib import Path
           wrapper = Path("photo-editor-apk/Canvas/scripts/gpt_android_watermark_pipeline.py")
           text = wrapper.read_text(encoding="utf-8")
@@ -217,7 +217,7 @@ jobs:
 
           start = s.index("        phase1 = _phase1_refine_horizontal(")
           end = s.index("        core_h, core_w = alpha.shape", start)
-          new_block = '''        phase1 = _phase1_refine_horizontal(
+          new_block = '''          phase1 = _phase1_refine_horizontal(
               engine, replacement, placed, left, cx, target_source_width,
               float(edge_info.get("mae",999.0)), float(baseline_candidate)
           )
@@ -293,6 +293,7 @@ jobs:
               float(item.get("score",999.0)) for item in phase2_adjustments if item.get("valid")
           ]
           '''
+          new_block = textwrap.indent(textwrap.dedent(new_block), "        ")
           s = s[:start] + new_block + s[end:]
 
           def replace_once(old, new, label):
