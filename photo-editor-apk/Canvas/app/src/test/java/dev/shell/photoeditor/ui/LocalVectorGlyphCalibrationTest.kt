@@ -56,6 +56,54 @@ class LocalVectorGlyphCalibrationTest {
     }
 
     @Test
+    fun convergedCandidateAlwaysReplacesUnconvergedCandidate() {
+        assertEquals(
+            true,
+            shouldSelectLocalVectorGlyphCandidate(
+                candidateConverged = true,
+                candidateScore = 18f,
+                selectedConverged = false,
+                selectedScore = 9f,
+            ),
+        )
+    }
+
+    @Test
+    fun unconvergedCandidateCannotReplaceConvergedCandidate() {
+        assertEquals(
+            false,
+            shouldSelectLocalVectorGlyphCandidate(
+                candidateConverged = false,
+                candidateScore = 1f,
+                selectedConverged = true,
+                selectedScore = 20f,
+            ),
+        )
+    }
+
+    @Test
+    fun scoresBreakTiesOnlyWithinTheSameConvergenceState() {
+        assertEquals(
+            true,
+            shouldSelectLocalVectorGlyphCandidate(
+                candidateConverged = true,
+                candidateScore = 5f,
+                selectedConverged = true,
+                selectedScore = 8f,
+            ),
+        )
+        assertEquals(
+            true,
+            shouldSelectLocalVectorGlyphCandidate(
+                candidateConverged = false,
+                candidateScore = 5f,
+                selectedConverged = false,
+                selectedScore = 8f,
+            ),
+        )
+    }
+
+    @Test
     fun rejectsAnAxisThatCannotMapCanvasYToTheMeasuredBaseline() {
         assertThrows(IllegalArgumentException::class.java) {
             calculateLocalVectorGlyphCalibrationStep(
