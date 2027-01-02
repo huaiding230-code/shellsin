@@ -1,4 +1,4 @@
-name: One-time camera watermark regression repair - rerun with correct root path and Phase-2 anchors
+name: One-time camera watermark regression repair - rerun with correct root path and Phase-2 anchors with corrected inserted indentation
 on:
   push:
     branches: [photo-editor-apk]
