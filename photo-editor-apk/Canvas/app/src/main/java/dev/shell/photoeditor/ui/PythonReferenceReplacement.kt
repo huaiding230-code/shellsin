@@ -39,6 +39,7 @@ internal data class PythonReferencePatch(
 
 internal fun isMicroCalibrationPhaseTwoSatisfied(
     isWatermarkRoute: Boolean,
+    initialMax: Double,
     finalMax: Double,
     phaseTwoAttempts: Int,
     adjustmentCount: Int,
@@ -48,8 +49,12 @@ internal fun isMicroCalibrationPhaseTwoSatisfied(
         return finalMax < 0.01 || phaseTwoAttempts == 3
     }
 
-    val strictPassWithoutRefinement = finalMax < 0.01 &&
-        phaseTwoAttempts == 0 && adjustmentCount == 0 && phaseTwoComplete
+    // A target already below the strict threshold at input needs no phase-two
+    // work. The Python report marks that path NOT_REQUIRED_ALREADY_STRICT and
+    // leaves phase_2_complete=false because no refinement loop was entered.
+    // Do not mistake that valid zero-attempt state for an incomplete retry.
+    val strictPassWithoutRefinement = initialMax < 0.01 && finalMax < 0.01 &&
+        phaseTwoAttempts == 0 && adjustmentCount == 0
     val strictPassAfterThreeTrials = phaseTwoAttempts == 3 &&
         adjustmentCount == 3 && phaseTwoComplete
     return strictPassWithoutRefinement || strictPassAfterThreeTrials
@@ -498,6 +503,7 @@ internal object PythonReferenceReplacement {
             val phaseTwoComplete = calibration.optBoolean("phase_2_complete", false)
             val phaseTwoSatisfied = isMicroCalibrationPhaseTwoSatisfied(
                 isWatermarkRoute = isWatermarkRoute,
+                initialMax = initialMax,
                 finalMax = finalMax,
                 phaseTwoAttempts = phaseTwoAttempts,
                 adjustmentCount = attempts.length(),
