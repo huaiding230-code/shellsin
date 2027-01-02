@@ -205,11 +205,23 @@ jobs:
           )
           session_load_ms = (time.perf_counter() - started) * 1000.0
 
+          metadata = json.loads((out / "fontgpt_v2.6_runtime_metadata.json").read_text(encoding="utf-8"))
+          app = metadata["app_runtime"]
+          special = metadata["special_tokens"]
+          hop0 = int(app["hop0"])
+          x_min, x_max = [int(value) for value in app["hop_x"]]
+          y_min, y_max = [int(value) for value in app["hop_y"]]
+          x_count = x_max - x_min + 1
+          y_count = y_max - y_min + 1
+          down, up = int(special["down"]), int(special["up"])
+          end, word, bos = int(special["end"]), int(special["word"]), int(special["bos"])
+          vocab = int(metadata["model_config"]["vocab_size"])
+
           text = np.zeros((1, 65), dtype=np.int64)
           encoded = [ord(c) + 1 for c in "H o a g 5"]
           text[0, :len(encoded)] = encoded
           text[0, len(encoded)] = 257
-          prefix = [1709, 8, 0, 2, 4, 6, 9, 1708, 1708, 8, 1, 3, 5, 7, 9, 1708]
+          prefix = [bos, down, 0, 2, 4, 6, up, word, word, down, 1, 3, 5, 7, up, word]
 
           tick = time.perf_counter()
           outputs = prefill.run(
@@ -220,8 +232,47 @@ jobs:
           prefill_ms = (time.perf_counter() - tick) * 1000.0
           logits, context_mask, cross_key, cross_value, label, pen, start, *caches = outputs
           decode_ms = []
-          for _ in range(8):
-              token = np.asarray([[int(np.argmax(logits[0]))]], dtype=np.int64)
+          generated = []
+          hop_state = 0
+          previous_token = prefix[-1]
+          for _ in range(64):
+              values = logits[0]
+              if not np.isfinite(values).all():
+                  raise RuntimeError("KV decode returned non-finite logits before grammar filtering")
+              allowed = np.zeros(vocab, dtype=np.bool_)
+              if hop_state == 0:
+                  allowed[hop0:hop0 + x_count] = True
+                  allowed[end] = True
+                  allowed[word] = True
+              elif hop_state == 1:
+                  allowed[hop0 + x_count:hop0 + x_count + y_count] = True
+              elif hop_state == 2:
+                  allowed[:hop0] = True
+                  allowed[down] = True
+              elif hop_state == 3:
+                  allowed[:hop0] = True
+                  allowed[up] = True
+              else:
+                  raise RuntimeError(f"Invalid FontGPT hop state: {hop_state}")
+              best = int(np.argmax(np.where(allowed, values, -np.inf)))
+              if not np.isfinite(values[best]):
+                  raise RuntimeError("FontGPT grammar produced no valid next token")
+              generated.append(best)
+              if best in (end, word):
+                  break
+              if previous_token == down and best == up:
+                  break
+
+              if best == up or best >= vocab - 2:
+                  hop_state = 0
+              elif hop0 <= best < hop0 + x_count:
+                  hop_state = 1
+              elif hop0 + x_count <= best < hop0 + x_count + y_count:
+                  hop_state = 2
+              elif best == down:
+                  hop_state = 3
+
+              token = np.asarray([[best]], dtype=np.int64)
               position = np.asarray([len(prefix)], dtype=np.int64)
               self_mask = np.ones((1, 1, 1, len(prefix) + 1), dtype=np.bool_)
               feed = {
@@ -244,15 +295,20 @@ jobs:
               )
               decode_ms.append((time.perf_counter() - tick) * 1000.0)
               logits, pen, start, *caches = result
-              if not np.isfinite(logits).all():
-                  raise RuntimeError("KV decode returned non-finite logits")
-              prefix.append(int(token[0, 0]))
+              prefix.append(best)
+              previous_token = best
+
+          if not generated:
+              raise RuntimeError("FontGPT cache smoke test generated no tokens")
           report = {
               "session_load_ms": round(session_load_ms, 1),
               "prefill_ms": round(prefill_ms, 1),
               "decode_steps": len(decode_ms),
-              "mean_incremental_step_ms": round(float(np.mean(decode_ms)), 1),
-              "p95_incremental_step_ms": round(float(np.percentile(decode_ms, 95)), 1),
+              "generated_tokens": len(generated),
+              "stopped": generated[-1] in (end, word) or
+                         (len(generated) >= 2 and generated[-2] == down and generated[-1] == up),
+              "mean_incremental_step_ms": round(float(np.mean(decode_ms)), 1) if decode_ms else 0.0,
+              "p95_incremental_step_ms": round(float(np.percentile(decode_ms, 95)), 1) if decode_ms else 0.0,
               "prefix_length_after": len(prefix),
               "provider": "CPUExecutionProvider",
           }
