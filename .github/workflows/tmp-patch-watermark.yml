@@ -82,17 +82,19 @@ jobs:
                       if name in metric_errors and 0.01 <= float(metric_errors[name]) < 0.1]
 
           def _translate_alpha_y_exact(alpha, shift_px, pad=2):
-              """Apply one exact float32 vertical shift without accumulating prior attempts."""
+              """Translate in a padded float32 raster so no edge is clipped."""
               source = np.asarray(alpha, dtype=np.float32)
               if source.ndim != 2 or source.size == 0:
                   raise RuntimeError("WATERMARK_PHASE_Y_ALPHA_INVALID")
+              pad = max(2, int(pad))
               height = int(source.shape[0])
-              sample_y = np.arange(height, dtype=np.float32) - float(shift_px)
+              output_height = height + 2 * pad
+              sample_y = np.arange(output_height, dtype=np.float32) - float(pad) - float(shift_px)
               y0 = np.floor(sample_y).astype(np.int32)
               frac = (sample_y-y0).astype(np.float32)
               y1 = y0+1
-              upper = np.zeros_like(source)
-              lower = np.zeros_like(source)
+              upper = np.zeros((output_height, source.shape[1]), dtype=np.float32)
+              lower = np.zeros_like(upper)
               valid0 = (y0 >= 0) & (y0 < height)
               valid1 = (y1 >= 0) & (y1 < height)
               if np.any(valid0):
@@ -117,7 +119,7 @@ jobs:
               for offset in offsets:
                   attempts += 1
                   candidate = _translate_alpha_y_exact(placed, offset)
-                  candidate_top = int(top)
+                  candidate_top = int(top) - 2
                   binary = (candidate >= 128).astype(np.uint8)
                   components = int(cv2.connectedComponents(binary, 8)[0]-1)
                   holes = int(engine._hole_count(binary))
@@ -302,15 +304,15 @@ jobs:
           replace_once("        baseline_err = abs(float(ny + nh) - target_baseline)",
                        "        baseline_err = abs(float(top) + _subpixel_alpha_y_baseline(placed,0.60) - target_baseline)",
                        "continuous baseline metric")
-          replace_once('''        rendered_core_height_error = abs(float(new_box[3]) - float(target_core_box[3]))
-          if new_box[2] != int(target_core_box[2]) or new_box[3] != int(target_core_box[3]):
-          ''',
-                       '''        rendered_core_height_error = abs(float(new_box[3]) - float(target_core_box[3]))
+          geometry_gate = "        if new_box[2] != int(target_core_box[2]) or new_box[3] != int(target_core_box[3]):"
+          if geometry_gate not in s:
+              raise SystemExit("Patch anchor not found: subpixel height parity")
+          geometry_replacement = """        rendered_core_height_error = abs(float(new_box[3]) - float(target_core_box[3]))
           cap_height_final = _subpixel_alpha_y_cap_height(placed)
           cap_height_drift = abs(cap_height_final-cap_height_reference)
           height_raster_parity_ok = (rendered_core_height_error <= 1.0 and cap_height_drift < 0.1)
-          if new_box[2] != int(target_core_box[2]) or not height_raster_parity_ok:
-          ''', "subpixel height parity")
+          if new_box[2] != int(target_core_box[2]) or not height_raster_parity_ok:"""
+          s = s.replace(geometry_gate, geometry_replacement, 1)
           replace_once('''                    "height_error_px": rendered_core_height_error,
           ''',
                        '''                    "height_error_px": rendered_core_height_error,
