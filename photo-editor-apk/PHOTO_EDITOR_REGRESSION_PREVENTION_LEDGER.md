@@ -715,3 +715,12 @@ Camera-watermark font outlines are rasterized at 16x target resolution and area-
 - #1076（run `53290754299`）在 Python 导入时失败，具体为 `WATERMARK_SOURCE_PATCH_ANCHOR_MISMATCH`。本地从 CI 快照复现后定位到嵌入源码报告键名是 `bias_bgr`，补丁锚点误写为 `biases_bgr`；提交 `6a85cdfccf489eaef3d4de383eee648bf37ee93e` 已修正真实键名，并在同一快照中验证水印模块可导入、FontGPT 压缩档位和 donor 拒绝函数可调用。
 - #1077（run `53291218667`）、#1078（run `53291237281`）是键名修复前启动的旧提交；#1079（run `53291661024`）包含键名修复，必须以该轮完整 Python 回归和 APK 构建结果作为验收依据。以上任何一个未完成的运行均不得写成 CI 通过。
 - 本轮只有诊断文本，没有上传对应原始照片及替换后 PNG，因此尚无真实照片底缘连续性或肉眼锯齿消失的结论。CI 成功也不能替代同一张 3008×4000 原图的最终 PNG 放大检查和 OnePlus 9 Pro 真机验收。
+
+## 25. 2027-01-02：修复 FontGPT 失败关闭补丁导致的水印模块语法错误
+
+- #1079（run `53291661024`，提交 `6a85cdfccf489eaef3d4de383eee648bf37ee93e`）的完整 Python 回归失败。日志定位到 `gpt_android_watermark_pipeline.py` 第 665 行：`_source_replacements = [` 在第 542 行开始，但列表结尾多出一个右括号，导致 Python 解析阶段报 `SyntaxError: closing parenthesis ')' does not match opening parenthesis '['`。
+- 根因是向嵌入源码补丁列表添加“FontGPT 候选未通过就失败关闭”替换时，列表项本身已经关闭，提交又额外保留了一层关闭括号。模块尚未导入，因而并未进入模型候选筛选或图像处理。
+- 修复提交：`ccac7246e613c30ace7c92c1da844a69eb93a74e`，删除多余右括号，保留候选验收调用及其他补丁。
+- 使用 #1079 实际 CI 复现包验证：外层模块 AST 解析通过；`gpt_android_watermark_pipeline` 正常导入；FontGPT 压缩档位返回完整的 0.55–1.075 搜索区间；强色偏 donor 安全检查正确拒绝。
+- 同一复现快照的本地测试：双阈值校准通过；最终边缘回读 6 项通过；曲线 TTF 3 项通过。适配器整合套件中的两个类因复现包未包含 `gpt_reference_parts/*.b64` 资源而无法在该裁剪包本地启动，须由完整 CI 结果确认，不能算作通过。
+- 修复提交触发工作流 #1080（run `53294588098`）。FontGPT 模型导出及 Android runtime smoke test 已通过；主构建在本节更新时仍处于多样式字体库生成步骤，Python/Android 回归和 APK 尚未完成。
