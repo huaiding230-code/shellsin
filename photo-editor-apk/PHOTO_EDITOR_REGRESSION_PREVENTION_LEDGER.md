@@ -795,3 +795,13 @@ Camera-watermark font outlines are rasterized at 16x target resolution and area-
 - 限定失败码路由回归：`89be6f1574b3d95b7904285dbbba1792933908eb`。
 - 诊断字符串插值修正：`ebe6c313d37bf5115e7a12e4f8c97b937577c046`。
 - 最新完整 CI 以 `#1089` / run `53307993246` 为准；在其完成前不视为构建/回归通过。当前没有该设备 3008×4000 原图与最终输出 PNG，因此即使 CI 通过，也不能代替同图真机视觉验收。
+
+
+## 29. 2027-01-02：修复局部像素档案兜底 Kotlin 导入并完成 #1090 Release 验收
+
+- #1089（run `53307993246`）Python glyph regression 54 项全部通过，但 Android/Kotlin 编译失败：`PythonReferenceReplacement.kt` 使用 `ImageBitmap.asAndroidBitmap()` 时漏掉 `androidx.compose.ui.graphics.asAndroidBitmap` 导入；后续两个 `compareTo` 报错是 bitmap 类型未解析引起的级联诊断。
+- 修复提交：`1f63e992d2cfdfb87bcaa07f1a4cb7ff4c85d48d`，只补充缺失扩展导入，不改算法、阈值或回退范围。
+- 最新完整构建 #1090（run `53309012538`，head `1f63e992d2cfdfb87bcaa07f1a4cb7ff4c85d48d`）所有四个 job 均 success：`prepare-garnet-model`、`build-fontgpt-model`、`build`、`build-release-apk`。
+- 完整 CI 日志确认：Python glyph regressions `Ran 54 tests ... OK`、`Python glyph regression exit: 0`；Gradle `BUILD SUCCESSFUL`；`Android/Kotlin unit-test exit: 0`；签名 Release APK 构建及上传成功。
+- Release artifact：`photo-editor-apk-ppocrv6-signed-release`，ID `18470751096`，ZIP digest `sha256:41aaf36a7f0c43d84dff260786a69dbaf7df988e63218e6d1c65f526dc2f3014`；APK 大小 `128,564,337` bytes，SHA-256 `9a1593b53aaf3c97aefe3c2265edeb81139cade849c041daaa40d7ef0143d279`。
+- 本轮仍未获得设备失败时那张 3008×4000 原图及最终输出 PNG；CI 和 APK 成功不代表这张真图已完成肉眼/真机验收。下一次同图 `2→5` 需检查实际执行路线（`local_pixel_archive_garnet_scene_text` 或 `local_pixel_archive_local_masked_telea`）、最终 OCR 核验和输出底纹连续性。
