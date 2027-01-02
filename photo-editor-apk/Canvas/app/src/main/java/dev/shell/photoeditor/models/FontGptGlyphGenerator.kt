@@ -62,7 +62,7 @@ internal object FontGptGlyphGenerator {
         if (!model.isFile) {
             return FontGptGenerationResult(
                 emptyMap(),
-                listOf("FontGPT：模型未安装；需要 ${FontGptOnnxRuntime.QUANTIZED_MODEL_FILE_NAME} 或 ${FontGptOnnxRuntime.MODEL_FILE_NAME}，本次无法生成模型字形。"),
+                listOf("FontGPT：模型未安装；需要 ${FontGptOnnxRuntime.MODEL_FILE_NAME}，本次无法生成模型字形。"),
                 null,
             )
         }
