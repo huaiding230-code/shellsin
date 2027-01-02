@@ -7,6 +7,8 @@ are recorded in the watermark research archive.
 import base64 as _base64
 import gzip as _gzip
 import hashlib as _hashlib
+import cv2
+import numpy as np
 _SOURCE_SHA256 = "888e159895432203f065931d065884432f40ccf4b478415db01ce0f06ff47f1b"
 _SOURCE_B64 = (
     "H4sIAAAAAAAC/+y9+3Mbx7Ew+rv+ig1cSQByAQGQqMi0qLq0RNu8oUQVScVJ4aL2WwJLYi0QQLCACFjR+dtvv+a5swAoOefkfGVX"
@@ -795,6 +797,111 @@ def validate_final_calibration(calibration):
             else "CURRENT_PHASE_PASS_FINAL_PRECISION_PENDING"
         ),
     }
+
+
+def _load_watermark_glyph_outline(engine, template_path, char, cap_height):
+    """Load an antialiased raster glyph template and scale it to an exact cap height.
+
+    The template is a grayscale or RGBA glyph image. Its foreground polarity is
+    inferred from the border, the aspect ratio is preserved, and a transparent
+    guard is added after scaling so the glyph's edge pixels are never clipped.
+    """
+    label = str(char)
+    if len(label) != 1:
+        raise RuntimeError("WATERMARK_GLYPH_TEMPLATE_CHAR_INVALID")
+    try:
+        target_height = int(cap_height)
+    except (TypeError, ValueError):
+        raise RuntimeError("WATERMARK_GLYPH_TARGET_HEIGHT_INVALID")
+    if target_height <= 0:
+        raise RuntimeError("WATERMARK_GLYPH_TARGET_HEIGHT_INVALID")
+
+    image = cv2.imread(str(template_path), cv2.IMREAD_UNCHANGED)
+    if image is None or image.size == 0:
+        raise RuntimeError("WATERMARK_GLYPH_TEMPLATE_READ_FAILED: " + str(template_path))
+
+    alpha_channel_is_mask = False
+    if image.ndim == 2:
+        gray = image
+    elif image.ndim == 3 and image.shape[2] == 4:
+        channel_alpha = image[:, :, 3]
+        if int(channel_alpha.max()) - int(channel_alpha.min()) > 3:
+            gray = channel_alpha
+            alpha_channel_is_mask = True
+        else:
+            gray = cv2.cvtColor(image[:, :, :3], cv2.COLOR_BGR2GRAY)
+    elif image.ndim == 3 and image.shape[2] == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    else:
+        raise RuntimeError("WATERMARK_GLYPH_TEMPLATE_INVALID_DIMS")
+
+    gray = np.asarray(gray, dtype=np.uint8)
+    if alpha_channel_is_mask:
+        alpha = gray.copy()
+    else:
+        border = np.concatenate((gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]))
+        background = float(np.median(border))
+        alpha = gray.copy() if background <= 127.0 else (255 - gray)
+
+    alpha = np.clip(alpha, 0, 255).astype(np.uint8)
+    core_y, core_x = np.where(alpha >= 128)
+    if len(core_x) == 0 or len(core_y) == 0:
+        raise RuntimeError("WATERMARK_GLYPH_TEMPLATE_EMPTY")
+    source_core_height = int(core_y.max() - core_y.min() + 1)
+    scale = float(target_height) / float(source_core_height)
+
+    resized_width = max(1, int(round(alpha.shape[1] * scale)))
+    resized_height = max(1, int(round(alpha.shape[0] * scale)))
+    alpha = cv2.resize(
+        alpha, (resized_width, resized_height), interpolation=cv2.INTER_CUBIC
+    )
+    alpha = np.clip(alpha, 0, 255).astype(np.uint8)
+
+    # Cubic sampling can move a thresholded edge by one row. Correct only by
+    # uniform scaling, preserving glyph proportions and all antialiased pixels.
+    measured_height = 0
+    for _ in range(4):
+        ys, xs = np.where(alpha >= 128)
+        if len(xs) == 0 or len(ys) == 0:
+            raise RuntimeError("WATERMARK_GLYPH_TEMPLATE_EMPTY_AFTER_SCALE")
+        measured_height = int(ys.max() - ys.min() + 1)
+        if measured_height == target_height:
+            break
+        correction = float(target_height) / float(measured_height)
+        old_height, old_width = alpha.shape[:2]
+        next_height = max(1, int(round(old_height * correction)))
+        next_width = max(1, int(round(old_width * correction)))
+        if next_height == old_height:
+            next_height += 1 if measured_height < target_height else -1
+        alpha = cv2.resize(
+            alpha, (next_width, next_height), interpolation=cv2.INTER_CUBIC
+        )
+        alpha = np.clip(alpha, 0, 255).astype(np.uint8)
+
+    ys, xs = np.where(alpha >= 128)
+    measured_height = int(ys.max() - ys.min() + 1) if len(ys) else 0
+    if measured_height != target_height:
+        raise RuntimeError(
+            "WATERMARK_GLYPH_CAP_HEIGHT_MISMATCH: "
+            f"requested={target_height}; measured={measured_height}"
+        )
+
+    # Add transparent storage margin only; never crop or stretch one axis.
+    alpha = cv2.copyMakeBorder(
+        alpha, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=0
+    )
+
+    expected_holes = getattr(engine, "EXPECTED_HOLES", {}) or {}
+    if label in expected_holes and callable(getattr(engine, "_hole_count", None)):
+        binary = (alpha >= 128).astype(np.uint8)
+        actual_holes = int(engine._hole_count(binary))
+        if actual_holes != int(expected_holes[label]):
+            raise RuntimeError(
+                "WATERMARK_GLYPH_TEMPLATE_TOPOLOGY_MISMATCH: "
+                f"char={label}; expected_holes={expected_holes[label]}; "
+                f"actual_holes={actual_holes}"
+            )
+    return alpha
 
 
 _original_replace_batch_from_android_bytes = replace_batch_from_android_bytes
